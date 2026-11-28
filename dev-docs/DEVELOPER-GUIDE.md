@@ -2776,8 +2776,9 @@ The acrylic on Windows is produced by the popup rather than by DWM, because DWM 
 behind the menu legible through it. Instead the popup copies the screen region it is about to cover
 before it is shown, blurs that copy, adds a fine noise and paints the surface over it at 80% (dark)
 or 84% (light) opacity - the same three layers real acrylic is made of. The blur is baked into the
-captured image because Skia ignores an image filter on the paint passed to `DrawImage`. If the
-capture fails, the surface falls back to fully opaque.
+captured image rather than left on a paint, because the capture is a one-time cost paid before the
+popup appears while the surface is repainted on every hover. If the capture fails, the surface falls
+back to fully opaque.
 
 
 ### Keyboard shortcuts

@@ -28,8 +28,10 @@ namespace Kolvir.Backend.Win32;
 /// -blur would leave the text behind the menu legible through it. Instead the popup grabs a copy of
 /// the screen region it is about to cover, blurs it with Skia, adds the acrylic noise, and paints
 /// the translucent surface over that - the same three layers real acrylic is made of. The blur is
-/// baked into the captured image because Skia ignores an image filter on the paint handed to
-/// <c>DrawImage</c>. If the capture fails the surface simply falls back to opaque.
+/// baked into the captured image rather than left on a paint, because the capture is a one-time
+/// cost paid before the popup is shown while the surface is repainted on every hover - a filter
+/// left on the draw would blur the same input again on each of those paints. If the capture fails
+/// the surface simply falls back to opaque.
 /// </para>
 /// <para>
 /// <see cref="Show"/> runs a nested message loop, so from the caller's point of view it behaves
@@ -733,7 +735,7 @@ internal sealed class Win32MenuWindow : IDisposable
 
     /// <summary>
     /// Blurs a captured frame into a new image. The blur is baked into the pixels rather than left on
-    /// a paint because Skia ignores an image filter on the paint handed to <c>DrawImage</c>.
+    /// a paint, so the cost is paid once per capture instead of on every paint of the surface.
     /// </summary>
     private SKImage? BlurBackdrop(SKImage source)
     {
