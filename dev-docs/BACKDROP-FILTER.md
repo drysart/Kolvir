@@ -447,7 +447,7 @@ cannot oscillate. In practice it settles in one pass for any two frosted control
 because only controls within reach of one another can chain at all.
 
 **The whole rule rests on the frosted population being small, and that is an assumption rather than an
-accident.** It is what makes 4.5's shape sufficient: a counter gate, one collected list, and `n` region
+accident.** It is what makes 4.5's shape sufficient: a one-flag gate, one collected list, and `n` region
 intersections per pass. With a handful of frosted controls that is a handful of intersections per frame,
 so no spatial index, no per-frame walk of the registry and no bucketing are needed - and that, together
 with 2.2's per-control realization, is the whole scaling story. The assumption is not engineered around;
@@ -506,14 +506,27 @@ non-finite reach must short-circuit to "always true" before any rect is inflated
 
 ### 4.5 Practical notes
 
-- **Gate the walk.** Keep a counter of visible controls whose realization has a non-null `ImageFilter`,
-  maintained in the property setter, in `Visible`, and on teardown, and skip the whole pass when it is
-  zero. A `BackdropBlur(0)` realizes nothing and so does not count. The no-frost case then costs an integer
-  compare per frame, which matters because `PaintCore` is the hottest path there is.
-- **Cache the collected list.** Walk the tree once and keep the list, invalidating the cache on structural
-  change - add, remove, show, hide - and on `BackdropFilter` assignment, rather than walking a large tree
-  every frame. The cache also has to be invalidated when a control's bounds change, or the stored surface
-  rects go stale.
+- **Gate the walk with one monotone flag, not a counter.** The host keeps a flag that says "this host has
+  seen a backdrop filter", set when one is assigned to a control belonging to it and when a control
+  carrying one arrives through `AttachHost`, and never cleared - so it can only over-report. The whole pass
+  short-circuits on it before collecting, which is one integer compare on the hottest path there is.
+  `BackdropBlur(0)` realizes nothing and never sets it. A counter of frosted controls would be tighter, but
+  it has to be exactly right at four write sites - assignment, removal, `Visible`, teardown - and being
+  wrong about one of them means missing a frosted control for the life of the host, which is a stale frame
+  rather than a wasted walk. The flag is what makes the no-frost case free in the literal sense: an
+  application that never uses a backdrop filter costs one compare per frame and never walks a tree, even on
+  the first partial frame after a reparent or a visibility change. A counter alone does not deliver that,
+  because the collected list still has to be rebuilt once to learn it is empty.
+- **Cache the list of frosted controls, not their rectangles.** Walk the tree once and keep the list,
+  rebuilding it only on structural change (add, remove), visibility change, attachment, and `BackdropFilter`
+  assignment. It holds controls; each control's surface rectangle is resolved when the rule runs. A
+  rectangle cannot be cached, because `Bounds` is in the parent's content space and a scrolling container
+  moves its children by changing `GetChildOffset` with no callback at all - a stored rect goes stale the
+  moment the container scrolls and there is no bounds-change hook to notice, which is why the earlier draft
+  of this note asking for invalidation "when a control's bounds change" could not have been implemented.
+  Resolving per expansion is not a regression: it is one ancestor walk per frosted control per frame, the
+  same order as the collect walk it replaces and strictly less than the whole-tree walk the cache exists to
+  avoid - and because it is, the small-population premise of 4.2 is sufficient rather than merely usual.
 - **Collect from all three render roots.** `_menuBar`, `_root` and every overlay (`UiHost.cs:965`-`:968`)
   all paint into the same surface, so a frosted control in any of them is affected by damage anywhere and
   can affect any other. A pass that only walks `_root` is wrong.
@@ -795,9 +808,10 @@ uses the **new** reach, because that is what the assigned filter samples with; a
 content - the panel's own bounds are damaged either way, and the closure re-tests every neighbour against
 *its own* reach.
 
-**The 500 ms toggle.** A timer created by `CreateTimer(TimeSpan.FromMilliseconds(500), ...)`
-(`Control.cs:2995`), which the control disposes with itself, created **stopped** and started and stopped by
-the button. Every tick recolours the cells and invalidates the grid.
+**The 500 ms toggle.** `CreateTimer` is a member of `Control` (`Control.cs:2995`) and a `DemoPage` is not a
+control, so the timer belongs to the cell grid: the grid creates it **stopped**, keeps it in a field, and
+`CreateTimer` hands it back to the grid's owning list (`Own`), so it is disposed with the grid. The button
+only starts and stops it. Every tick recolours the cells and invalidates the grid.
 
 ### 7.4 The page must be deterministic **(call)**
 
@@ -814,6 +828,13 @@ Note that the page is constructed once at start-up and kept for the life of the 
 (`DemoUi.cs:605`), along with every other page, so the timer must not start merely because the page
 exists. If any of the three points cannot hold, the page has to be excluded from the comparison by name
 rather than left to diff every build.
+
+The three points are necessary and not sufficient: they fix the page's inputs and say nothing about
+anything else that varies between two renders - a caret, a blink, a scroll position. So the page is
+**verified deterministic rather than assumed to be**: two renders of the same build must produce identical
+PNG bytes, and the committed `docs/assets/screenshots/backdrop-filter.png` must hash the same as both. That
+byte comparison is the property the manifest depends on, and it is the check to repeat whenever the page
+changes.
 
 ### 7.5 Registration
 
@@ -849,10 +870,12 @@ panel.
   translucent ancestor (3.1): a capture of the device inside a layer captures the layer's offscreen, which
   is the surface the backdrop filter already sees. That second claim is argued from what a layer is, not
   measured. The one other legitimate use of capture is a window-level blur, which is what
-  `Win32MenuWindow` already does. While in that code: the two comments claiming Skia ignores an image
-  filter on the paint handed to `DrawImage` (`Win32MenuWindow.cs:31` and `:736`) are **stale** -
+  `Win32MenuWindow` already does. That code used to carry two comments claiming Skia ignores an image
+  filter on the paint handed to `DrawImage`; both have since been corrected, because
   `DrawImage(image, x, y, sampling, paintWithImageFilter)` does apply the filter on 4.154, and all five
-  overload forms translate correctly, including under a `SaveLayer`.
+  overload forms translate correctly, including under a `SaveLayer`. The `SaveLayer` construction there is
+  left exactly as it is - it is correct, and replacing it with a direct filtered `DrawImage` is a rendering
+  change with no test behind it, which is a separate job from this note.
 - **The `Opacity` stacking as a construction.** That a frost layer with a `saveLayer` inside it renders as
   3.2 predicts - frost at full strength, subtree faded into it - follows from the chosen order and from the
   measured behaviour of each half, but the stacked construction itself is not one the spike measured. It is

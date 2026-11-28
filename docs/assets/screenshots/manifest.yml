@@ -14,3 +14,11 @@
   width: 1280
   height: 820
   appearance: light
+
+# The backdrop filter's page. Its cells come from a seeded sequence and its timer starts stopped, so
+# this image is the same picture from every build that changes nothing about the page.
+- image: screenshots/backdrop-filter.png
+  page: backdrop-filter
+  width: 1280
+  height: 820
+  appearance: light

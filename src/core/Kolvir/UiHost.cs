@@ -63,6 +63,63 @@ public sealed class UiHost
     private SKRegion _dirty = new();
     private SKRegion _painting = new();
     private bool _dirtyAll = true;
+
+    /// <summary>
+    /// The controls in this host's trees that carry a realized frost, in tree order, and whether the
+    /// list still describes the tree.
+    /// </summary>
+    /// <remarks>
+    /// Rebuilt when something structural, visible or filter-shaped changes and kept until then, so
+    /// the rule below walks the tree once per change rather than once per frame. Each control's
+    /// surface rectangle is resolved when the list is used rather than when it is built, because a
+    /// scrolled container moves its children without changing their bounds. Nothing is bucketed or
+    /// indexed: the expected population is a handful of controls, and section 4.2 of the backdrop
+    /// design note records that this is deliberately not engineered around.
+    /// </remarks>
+    private readonly List<Control> _frosted = [];
+    private readonly List<FrostedBounds> _frostedBounds = [];
+    private bool _frostedStale = true;
+
+    /// <summary>
+    /// True once any control on this host has held a backdrop filter. Monotone: it is set when one
+    /// is assigned and when a control carrying one is attached, and never cleared.
+    /// </summary>
+    /// <remarks>
+    /// It is what makes "an application that never uses a backdrop filter pays nothing" literally
+    /// true rather than nearly true. The cache above goes stale on every reparent and every
+    /// visibility change, and rebuilding it is a walk of the whole tree; an application that has
+    /// never assigned a filter would otherwise pay that walk on the first partial frame after
+    /// ordinary VDOM activity. This flag is checked before the cache is consulted at all, so it can
+    /// only ever over-report - it never suppresses a rebuild that was needed.
+    /// </remarks>
+    private bool _frostSeen;
+
+    /// <summary>How many times the frosted-control list has been rebuilt from the tree.</summary>
+    internal int BackdropCollections { get; private set; }
+
+    /// <summary>One frosted control's repaint rectangle in surface coordinates and its reach.</summary>
+    private readonly struct FrostedBounds
+    {
+        public FrostedBounds(SKRectI bounds, float reach)
+        {
+            Bounds = bounds;
+            Reach = reach;
+        }
+
+        /// <summary>The control's bounds in surface coordinates.</summary>
+        public SKRectI Bounds { get; }
+
+        /// <summary>How far inside those bounds the control's pixels depend on the surface.</summary>
+        public float Reach { get; }
+    }
+
+    /// <summary>
+    /// The largest reach that is inflated and compared as a finite number. Anything beyond it is
+    /// treated as unbounded, which is both safe and necessary: inflating a rectangle by an enormous
+    /// float overflows the integer arithmetic it is about to be given to.
+    /// </summary>
+    private const float MaxFiniteReach = 1 << 20;
+
     /// <summary>
     /// How many rounds of queued arrangements one frame runs before giving up on a container that
     /// keeps asking for itself.
@@ -806,6 +863,234 @@ public sealed class UiHost
     private SKRectI SurfaceBounds =>
         new(0, 0, (int)MathF.Ceiling(_clientSize.Width), (int)MathF.Ceiling(_clientSize.Height));
 
+    /// <summary>
+    /// Marks the collected frosted-control list as no longer describing the tree.
+    /// </summary>
+    /// <remarks>
+    /// Called when a control joins or leaves a tree, is shown or hidden, attaches or detaches, or
+    /// has its <see cref="Control.BackdropFilter"/> replaced. It is deliberately not called when a
+    /// control moves: the list holds the controls and their surface rectangles are resolved when the
+    /// rule runs, which is what a scrolled container's moving children require.
+    /// </remarks>
+    internal void InvalidateBackdropCache() => _frostedStale = true;
+
+    /// <summary>
+    /// Records that a control on this host was just assigned a backdrop filter, which also means the
+    /// host now has to look for frosted controls at all.
+    /// </summary>
+    internal void NoteBackdropAssigned()
+    {
+        _frostSeen = true;
+        _frostedStale = true;
+    }
+
+    /// <summary>
+    /// Records that a control and its subtree just arrived on this host, so a filter assigned while
+    /// the tree was detached is noticed before the first frame that would need it.
+    /// </summary>
+    /// <param name="control">The control that was attached.</param>
+    internal void NoteBackdropAttached(Control control)
+    {
+        if (!_frostSeen && HoldsFrost(control))
+        {
+            _frostSeen = true;
+        }
+    }
+
+    /// <summary>Answers whether this control or anything inside it carries a realized frost.</summary>
+    private static bool HoldsFrost(Control control)
+    {
+        if (control.RealizedBackdrop is { ImageFilter: not null })
+        {
+            return true;
+        }
+
+        int count = control.Controls.Count;
+
+        for (int i = 0; i < count; i++)
+        {
+            if (HoldsFrost(control.Controls[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Grows a damaged region until every frosted control within its reach has also been repainted.
+    /// </summary>
+    /// <param name="damage">
+    /// The region about to be repainted, in surface coordinates. It is grown in place.
+    /// </param>
+    /// <returns>
+    /// How many scans the closure made, which is one more than the number of rounds that grew the
+    /// region. Zero when there was nothing to test.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// The rule is one condition, over every visible frosted control whose realization reaches
+    /// inward: if the damage intersects the control's bounds grown by its reach, the whole control
+    /// joins the damage. That is exact because a frosted control's whole bounds is always a superset
+    /// of the pixels that changed in it, and it is the cheapest exact answer there is - widening the
+    /// damage instead, by the reach or twice the reach, leaves pixels that sampled the old backdrop.
+    /// </para>
+    /// <para>
+    /// The rule has to be closed: a repainted frosted control is itself damage for every other one it
+    /// sits within reach of, in either z-order. Each round either adds at least one whole control or
+    /// changes nothing, so the loop cannot oscillate and ends in at most one round per frosted
+    /// control; in practice it settles in one round per chain of controls that are within reach of
+    /// one another.
+    /// </para>
+    /// </remarks>
+    internal int ExpandBackdropDamage(SKRegion damage)
+    {
+        ArgumentNullException.ThrowIfNull(damage);
+
+        if (damage.IsEmpty)
+        {
+            return 0;
+        }
+
+        // The case every application that never asked for a frost is in, and it is the whole of what
+        // this feature costs such a frame: no walk, no matter how stale the cache is.
+        if (!_frostSeen)
+        {
+            return 0;
+        }
+
+        if (_frostedStale)
+        {
+            CollectFrosted();
+        }
+
+        if (_frosted.Count == 0)
+        {
+            return 0;
+        }
+
+        ResolveFrostedBounds();
+
+        if (_frostedBounds.Count == 0)
+        {
+            return 0;
+        }
+
+        var passes = 0;
+        var grew = true;
+
+        while (grew)
+        {
+            grew = false;
+            passes++;
+
+            foreach (var frosted in _frostedBounds)
+            {
+                // Already inside the damage, so adding it would say nothing - and asking before the
+                // reach test is what keeps the loop from counting its own last round as growth.
+                if (damage.Contains(frosted.Bounds) || !ReachesDamage(frosted, damage))
+                {
+                    continue;
+                }
+
+                damage.Op(frosted.Bounds, SKRegionOperation.Union);
+                grew = true;
+            }
+        }
+
+        return passes;
+    }
+
+    /// <summary>Answers whether any of <paramref name="damage"/> falls within the control's reach.</summary>
+    private static bool ReachesDamage(FrostedBounds frosted, SKRegion damage)
+    {
+        var reach = frosted.Reach;
+
+        // A reach that cannot be bounded - or one so large that inflating a rectangle by it would
+        // overflow - is within reach of any damage at all. This has to be decided before any
+        // arithmetic: SKRectI.Inflate(float.PositiveInfinity) is garbage, not a large rectangle.
+        if (!float.IsFinite(reach) || reach >= MaxFiniteReach)
+        {
+            return true;
+        }
+
+        var trigger = frosted.Bounds;
+        trigger.Inflate((int)MathF.Ceiling(reach), (int)MathF.Ceiling(reach));
+
+        return damage.Intersects(trigger);
+    }
+
+    /// <summary>Reads every collected control's surface rectangle and reach for one expansion.</summary>
+    private void ResolveFrostedBounds()
+    {
+        _frostedBounds.Clear();
+
+        foreach (var control in _frosted)
+        {
+            if (control.RealizedBackdrop is not { ImageFilter: not null } realization)
+            {
+                continue;
+            }
+
+            var bounds = ToRectI(control.BoundsInHost());
+
+            // A control with no area paints nothing, and an empty rectangle never counts as
+            // contained, which would leave the closure growing for ever.
+            if (bounds.Width <= 0 || bounds.Height <= 0)
+            {
+                continue;
+            }
+
+            _frostedBounds.Add(new FrostedBounds(bounds, realization.Reach));
+        }
+    }
+
+    /// <summary>Walks every render root and collects the visible controls that carry a frost.</summary>
+    /// <remarks>
+    /// The menu bar, the tree and every overlay paint into the same surface, so all three have to be
+    /// walked: a frosted control in any of them is affected by damage anywhere and can affect any
+    /// other. A hidden subtree cannot paint, so the walk stops at it.
+    /// </remarks>
+    private void CollectFrosted()
+    {
+        _frosted.Clear();
+        BackdropCollections++;
+
+        CollectFrosted(_menuBar);
+        CollectFrosted(_root);
+
+        if (_overlays is not null)
+        {
+            for (int i = 0; i < _overlays.Count; i++)
+            {
+                CollectFrosted(_overlays[i]);
+            }
+        }
+
+        _frostedStale = false;
+    }
+
+    private void CollectFrosted(Control? control)
+    {
+        if (control is null || !control.Visible)
+        {
+            return;
+        }
+
+        if (control.RealizedBackdrop is { ImageFilter: not null, Reach: > 0f })
+        {
+            _frosted.Add(control);
+        }
+
+        int count = control.Controls.Count;
+
+        for (int i = 0; i < count; i++)
+        {
+            CollectFrosted(control.Controls[i]);
+        }
+    }
+
     /// <summary>How long the last painted frame took to draw.</summary>
     /// <remarks>
     /// Measured around the library's own work - clipping, clearing and walking the tree - so it
@@ -902,6 +1187,17 @@ public sealed class UiHost
         }
 
         var whole = full || !PartialUpdates || _dirtyAll || _dirty.IsEmpty;
+
+        // A frosted control's pixels are a function of the surface behind it, so damage anywhere
+        // within its reach changes them even when nothing about the control itself changed - and
+        // no part of the tree below the root can see that. This is the only point that sees the
+        // whole surface and the finished layout at once, which is why the rule runs here, per
+        // frame, rather than when something is invalidated.
+        if (!whole)
+        {
+            ExpandBackdropDamage(_dirty);
+        }
+
         var area = whole ? SurfaceBounds : _dirty.Bounds;
 
         if (DebugPaintHoldMs > 0 && !whole)

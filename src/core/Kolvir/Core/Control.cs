@@ -55,6 +55,11 @@ public class Control : IDisposable
     private Control? _parent;
     private float _opacity = 1f;
     private ControlFilter? _filter;
+    private BackdropFilter? _backdropFilter;
+
+    // What _backdropFilter realized for this control, owned by this control. Null when no filter is
+    // assigned; BackdropFilterRealization.None when one is assigned that draws nothing.
+    private BackdropFilterRealization? _backdrop;
 
     // What was asked for, when it was not a number of pixels: a percentage or "auto" can only be
     // resolved by a parent, so it is kept until the parent's next layout pass answers it. Null is
@@ -804,6 +809,7 @@ public class Control : IDisposable
             }
 
             var wasAttached = _parent is not null;
+            var previousHost = Host;
 
             _parent = value;
 
@@ -812,6 +818,11 @@ public class Control : IDisposable
             // for a hidden container, and for a host that belongs to a different window.
             UpdateEffectiveEnabled();
             UpdateDisplayed();
+
+            // A frosted control's membership of a host's frosted list follows where it sits, so
+            // both ends of a move have to drop what they cached.
+            previousHost?.InvalidateBackdropCache();
+            Host?.InvalidateBackdropCache();
 
             // The same for appearance: the effective font and colours come from wherever the
             // control now sits, so what the old chain contributed is no longer the answer. The
@@ -864,6 +875,27 @@ public class Control : IDisposable
     {
         WalkTo(null, out var position);
         return position;
+    }
+
+    /// <summary>
+    /// This control's bounds in host coordinates, with every container's scroll offset, padding and
+    /// zoom applied - the rectangle the host's damage rules work in.
+    /// </summary>
+    /// <remarks>
+    /// It is <see cref="GetPositionInHost"/> for the corners and the scale multiplier for the size,
+    /// which is the same fold the invalidation path performs on a region: a control reports where it
+    /// paints, and the surface applies nothing further.
+    /// </remarks>
+    internal SKRect BoundsInHost()
+    {
+        var origin = GetPositionInHost();
+        var scale = EffectiveScaleMultiplier;
+
+        return new SKRect(
+            origin.X,
+            origin.Y,
+            origin.X + (Width * scale),
+            origin.Y + (Height * scale));
     }
 
     /// <summary>
@@ -1265,6 +1297,10 @@ public class Control : IDisposable
             {
                 Host?.SetFocus(null);
             }
+
+            // The host's list of frosted controls holds only the visible ones, so hiding or
+            // showing this subtree changes which controls are in it.
+            Host?.InvalidateBackdropCache();
 
             OnVisibleChanged();
             UpdateDisplayed();
@@ -2123,6 +2159,87 @@ public class Control : IDisposable
         }
     }
 
+    /// <summary>Blurs what is behind the control, clipped to the control's own bounds.</summary>
+    /// <remarks>
+    /// <para>
+    /// The control's own content - its text, its children, its border - is painted over the frost and
+    /// is not blurred. A backdrop filter and <see cref="Filter"/> are different things that can be
+    /// set on one control at the same time: this property blurs the surface the control is painted
+    /// onto, while <see cref="Filter"/> filters the control and its subtree.
+    /// </para>
+    /// <para>
+    /// <b>Use sparingly.</b> Assign one only where the design genuinely needs it, and keep the
+    /// number of controls carrying one small on any one screen. A single frosted control is
+    /// inexpensive; the cost is structural and compounds badly. A frosted control repaints its whole
+    /// bounds whenever anything is repainted within reach of it - including damage outside its own
+    /// bounds - so a screen full of them effectively disables partial repaint, and one over
+    /// animating content costs its own area on every frame however small the damaged rectangle is.
+    /// The layer is allocated for the control's own area rather than the part of it that is visible,
+    /// so put the frost on the smallest control that can carry the look. The blur radius is not a
+    /// cost lever: the cost is flat in radius.
+    /// </para>
+    /// <para>
+    /// Assigning a filter equal to the current one does nothing - no repaint and no allocation - so
+    /// a render pass that rebuilds the description every time costs nothing.
+    /// </para>
+    /// <para>
+    /// <see cref="Opacity"/> on this control fades its own content and not the frost: the glass is
+    /// drawn at full strength from the first frame. A control that fades itself in - a toast - shows
+    /// the frost immediately and fades its message over it, so do not animate the opacity of a
+    /// frosted control.
+    /// </para>
+    /// <para>
+    /// The control must not be painted inside a layer, which means no ancestor may have an
+    /// <see cref="Opacity"/> below one or a <see cref="Filter"/>. Inside a layer the filter samples
+    /// that layer instead of the surface behind the control and renders as if it were not set. This
+    /// is the rule CSS calls a backdrop root, and a debug build throws rather than drawing it wrong.
+    /// </para>
+    /// </remarks>
+    public BackdropFilter? BackdropFilter
+    {
+        get => _backdropFilter;
+        set
+        {
+            if (Equals(value, _backdropFilter))
+            {
+                return;
+            }
+
+            // Realized before the previous handle is released, so a throw from here leaves the
+            // control exactly as it was rather than holding a description whose realization belongs
+            // to the filter it replaced.
+            var realized = value?.Realize();
+            var previous = _backdrop;
+
+            _backdropFilter = value;
+            _backdrop = realized;
+
+            // This control's own realization, not the description's: see BackdropFilterRealization.
+            previous?.Dispose();
+
+            // The host's list of frosted controls is a cache, and this control just joined or left
+            // it. Assigning a filter at all also tells the host that frost is in use, so it stops
+            // taking the path where it never looks.
+            if (value is null)
+            {
+                Host?.InvalidateBackdropCache();
+            }
+            else
+            {
+                Host?.NoteBackdropAssigned();
+            }
+
+            // A frost cannot change any size, so the paint is invalidated without a measure.
+            InvalidatePaint(ClientRect, invalidateChildren: true);
+        }
+    }
+
+    /// <summary>
+    /// What this control's <see cref="BackdropFilter"/> realized, or null when none is assigned. The
+    /// render seam and the host's damage rule read this, so neither names a filter subclass.
+    /// </summary>
+    internal BackdropFilterRealization? RealizedBackdrop => _backdrop;
+
     /// <summary>
     /// Whether the control paints every pixel inside its own bounds, so that nothing behind it can
     /// show through and whatever it covers does not have to be repainted for its sake.
@@ -2133,9 +2250,11 @@ public class Control : IDisposable
     /// so a control whose background is transparent, whose border rounds its corners, which is faded
     /// or which is filtered is reported as not opaque without anything having to be told. A filter is
     /// in that list because even one that only recolours can leave a pixel translucent, and a blur
-    /// certainly does. Override it when a control paints over its whole bounds by other means - an
-    /// <see cref="Image"/> showing an opaque picture - or when it punches a hole in a background that
-    /// is otherwise solid.
+    /// certainly does. <see cref="BackdropFilter"/> deliberately is not: it changes what the control
+    /// paints, not whether the control covers, so a frosted control with an opaque background still
+    /// covers everything behind it. Override it when a control paints over its whole bounds by other
+    /// means - an <see cref="Image"/> showing an opaque picture - or when it punches a hole in a
+    /// background that is otherwise solid.
     /// </remarks>
     public virtual bool Opaque =>
         _filter is null && _opacity >= 1f && Border.IsRectangular && EffectiveBackColor.Alpha == 255;
@@ -2917,6 +3036,20 @@ public class Control : IDisposable
             canvas.ClipRect(local);
         }
 
+        // A backdrop filter samples the surface this control is drawn onto, so it goes on before
+        // anything the control paints. It is confined by the clip above, not by Bounds: Bounds is
+        // an allocation hint and setting it alone blurs the whole canvas. The realization belongs
+        // to this control, not to the shared BackdropFilter that produced it.
+        var frost = _backdrop?.ImageFilter;
+
+        if (frost is not null)
+        {
+#if DEBUG
+            ThrowIfFrostedInsideLayer();
+#endif
+            canvas.SaveLayer(new SKCanvasSaveLayerRec { Bounds = local, Backdrop = frost });
+        }
+
         // A faded control paints into a layer so the whole subtree is composited once, at
         // Opacity, rather than every fill and every child blending with what is already under it.
         // A filter needs the same layer for the same reason: its input is the subtree, not the
@@ -2945,8 +3078,64 @@ public class Control : IDisposable
             canvas.Restore();
         }
 
+        if (frost is not null)
+        {
+            canvas.Restore();
+        }
+
         canvas.Restore();
     }
+
+#if DEBUG
+    /// <summary>How many ancestors the backdrop-root check walks before giving up.</summary>
+    private const int MaxLayerAncestorDepth = 256;
+
+    /// <summary>
+    /// Throws when this control's frost is painted inside a layer, where it samples that layer
+    /// instead of the surface behind the control and renders as if no backdrop filter were set.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// An ancestor creates such a layer when its <see cref="Opacity"/> is below one or its
+    /// <see cref="Filter"/> is set, so either is what this looks for, and the exception names both
+    /// the frosted control and the ancestor responsible.
+    /// </para>
+    /// <para>
+    /// Only a paint sees the whole chain at once - the layer may be created long after the frosted
+    /// control was configured or reparented in - which is why the check is here rather than in the
+    /// setters, and why every other control pays nothing for it. A release build paints what it can
+    /// and says nothing: a library that throws in the middle of a frame is worse than one that looks
+    /// unfrosted.
+    /// </para>
+    /// </remarks>
+    private void ThrowIfFrostedInsideLayer()
+    {
+        Control? ancestor = Parent;
+
+        for (int depth = 0; ancestor is not null && depth < MaxLayerAncestorDepth; depth++)
+        {
+            var faded = OpacityAlpha(ancestor._opacity) < 255;
+            var filtered = ancestor._filter is not null;
+
+            if (faded || filtered)
+            {
+                var reason = faded && filtered
+                    ? $"Opacity {ancestor._opacity:0.##} and a Filter"
+                    : faded
+                        ? $"Opacity {ancestor._opacity:0.##}"
+                        : "a Filter";
+
+                throw new InvalidOperationException(
+                    $"The control '{Name}' has a BackdropFilter but is painted inside a layer created by its " +
+                    $"ancestor '{ancestor.Name}', which has {reason}. Inside a layer a backdrop filter samples " +
+                    "that layer instead of the surface behind the control and renders as if it were not set. " +
+                    "Move the control out of the faded or filtered ancestor, or remove the filter from it.");
+            }
+
+            ancestor = ancestor.Parent;
+        }
+    }
+#endif
 
     /// <summary>Moves keyboard focus to this control, unless it is not <see cref="Focusable"/>.</summary>
     public void Focus()
@@ -3024,20 +3213,7 @@ public class Control : IDisposable
         // Whatever changed might change how big this control wants to be, and a remembered
         // measurement is only good until then.
         InvalidateMeasure();
-
-        // The region is only built once the request is known to be worth making. A control that
-        // moves asks for a repaint from inside its parent's layout pass, and that request is
-        // always answered by the repaint the pass ends with, so building one here first meant a
-        // container arranging thousands of children allocated a native region per child per pass
-        // to throw every one of them away.
-        var area = ToRectI(Geometry.Normalize(rect));
-        if (area.Width <= 0 || area.Height <= 0 || DeferToParent())
-        {
-            return;
-        }
-
-        using var region = new SKRegion(area);
-        Invalidate(region, invalidateChildren);
+        InvalidatePaint(rect, invalidateChildren);
     }
 
     /// <summary>Requests a repaint of a region of this control, in its own coordinates.</summary>
@@ -3050,6 +3226,40 @@ public class Control : IDisposable
     public void Invalidate(SKRegion region, bool invalidateChildren)
     {
         InvalidateMeasure();
+        InvalidatePaint(region, invalidateChildren);
+    }
+
+    /// <summary>
+    /// The paint half of <see cref="Invalidate(SKRegion, bool)"/>, for a caller whose change provably
+    /// cannot alter any size and which therefore does not clear the measure epoch.
+    /// </summary>
+    /// <param name="rect">The area to repaint, in this control's coordinates.</param>
+    /// <param name="invalidateChildren">True to repaint the controls inside the area as well.</param>
+    private void InvalidatePaint(SKRect rect, bool invalidateChildren)
+    {
+        // The region is only built once the request is known to be worth making. A control that
+        // moves asks for a repaint from inside its parent's layout pass, and that request is
+        // always answered by the repaint the pass ends with, so building one here first meant a
+        // container arranging thousands of children allocated a native region per child per pass
+        // to throw every one of them away.
+        var area = ToRectI(Geometry.Normalize(rect));
+        if (area.Width <= 0 || area.Height <= 0 || DeferToParent())
+        {
+            return;
+        }
+
+        using var region = new SKRegion(area);
+        InvalidatePaint(region, invalidateChildren);
+    }
+
+    /// <summary>
+    /// The paint half of <see cref="Invalidate(SKRegion, bool)"/>: everything that turns an area into
+    /// a request for the parent, and nothing that assumes the control's size may have changed.
+    /// </summary>
+    /// <param name="region">The area to repaint, in this control's coordinates.</param>
+    /// <param name="invalidateChildren">True to repaint the controls inside the area as well.</param>
+    private void InvalidatePaint(SKRegion region, bool invalidateChildren)
+    {
         ArgumentNullException.ThrowIfNull(region);
 
         if (region.IsEmpty || DeferToParent())
@@ -3070,6 +3280,17 @@ public class Control : IDisposable
         // writes back, such a control repaints whole, and asks for its children with it because the
         // layer is the subtree.
         if (_filter is { HasMargin: true })
+        {
+            area.Op(ToRectI(ClientRect), SKRegionOperation.Replace);
+            invalidateChildren = true;
+        }
+
+        // A backdrop filter cannot be repainted in pieces either, for the mirror-image reason: the
+        // blur inside a small damaged area samples pixels just outside it, which still hold the old
+        // backdrop, so the seam would be drawn inside the control rather than at its edge. The
+        // condition reads the realization's reach rather than testing the filter's type, so a
+        // future subclass with no inward dependence keeps the small repaints.
+        if (_backdrop is { Reach: > 0f })
         {
             area.Op(ToRectI(ClientRect), SKRegionOperation.Replace);
             invalidateChildren = true;
@@ -3264,6 +3485,21 @@ public class Control : IDisposable
 
     internal void AttachHost(UiHost? host)
     {
+        var previous = _host;
+
+        // Only a change of host can change which host's frost bookkeeping this subtree belongs to,
+        // so attaching to the host that is already there writes nothing.
+        if (!ReferenceEquals(previous, host))
+        {
+            previous?.InvalidateBackdropCache();
+
+            if (host is not null)
+            {
+                host.InvalidateBackdropCache();
+                host.NoteBackdropAttached(this);
+            }
+        }
+
         _host = host;
         UpdateDisplayed();
     }
@@ -3834,6 +4070,13 @@ public class Control : IDisposable
             // control. The guard above is what limits this to one call for a control disposed
             // twice.
             _disposing?.Invoke(this);
+
+            // This control's own realization, never the description that produced it: a
+            // BackdropFilter may be shared with controls that are still painting.
+            _backdrop?.Dispose();
+            _backdrop = null;
+            _backdropFilter = null;
+            Host?.InvalidateBackdropCache();
 
             if (_resources is not null)
             {
