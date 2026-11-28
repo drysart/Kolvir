@@ -13,11 +13,12 @@ The whole design is one `SaveLayer` and two invalidation rules:
 
 | | decision |
 |---|---|
+| API | `Control.BackdropFilter`, typed `BackdropFilter?`: an abstract description with value equality, realized per assignment; `BackdropBlur(sigma)` is the first and only subclass |
 | construction | `SaveLayer(Backdrop = filter)`, created inside the control's existing clip |
 | padding | none - no capture, no readback, no picture, no shader |
 | outward margin | 0. The frost never paints outside the control's bounds |
-| inward reach | `ceil(3 sigma)` |
-| local invalidation | a frosted control repaints its whole client rect, mirroring `HasMargin` |
+| inward reach | `ceil(3 sigma)`, reported by the realization |
+| local invalidation | a frosted control repaints its whole client rect |
 | global invalidation | damage intersecting `bounds (+) ceil(3 sigma)` repaints `damage union bounds`, iterated to a fixed point |
 | cost | ~0.8 ms per 400x300 card per frame, flat in sigma, raster |
 
@@ -50,40 +51,202 @@ behind it would show", not "the card shows a constant colour".
 
 ## 2. API
 
-`Control.BackdropFilter`, of type `ControlFilter?`, next to `Control.Filter` (`Core/Control.cs:2111`). It
-reuses `ControlFilter` rather than introducing a second description language, because a backdrop filter is
-the same object in a different place: `Blur`, `Tint`, `DropShadow`, `FromColorFilter`, `Custom`, `Then`
-and `Merge` all produce an `SKImageFilter`, and an `SKImageFilter` is exactly what
-`SKCanvasSaveLayerRec.Backdrop` takes. The spike measured composed filters as byte-identical to a plain
-one, so frosted glass is `Blur(8).Then(Tint(...))` and needs nothing new. No new filter types.
+`Control.BackdropFilter`, of type `BackdropFilter?`, next to `Control.Filter` (`Core/Control.cs:2111`). It
+is **not** a reuse of `ControlFilter`, and the reason is construction cost. `ControlFilter` is a realized
+Skia object: its factories build the `SKImageFilter` eagerly (`ControlFilter.Blur`,
+`Core/ControlFilter.cs:77`), which is why it is `IDisposable` and is meant to be created once and held. A
+VDOM-style application rebuilds its whole description on every render, so reuse would mean one
+`SKImageFilter` per control per render, allocated and disposed to say nothing. That is the cost 2.3 exists
+to prevent, and it cannot be prevented by an `IDisposable` type whose construction is the allocation.
 
-Ownership matches `Filter`: the control does not own the filter, and disposing one while it is assigned
-leaves a control that cannot paint.
+### 2.1 The description
 
-What does not transfer is the meaning of the margin.
+`BackdropFilter` is a cheap immutable description with value equality - the same shape as `FontOverride`
+(`Core/FontOverride.cs`), which records the same argument for the same reason, and the equality pattern of
+`RowOrColumnStyle` (`Layout/RowOrColumnStyle.cs:93`).
 
-`ControlFilter.Margin` is documented as how far the filter's **output** reaches past the pixel it is given
-- outward, away from the control. It exists to answer "must this control repaint whole", and for a blur
-it is `ceil(3 sigma)`.
+```csharp
+// Core/BackdropFilter.cs
+public abstract class BackdropFilter : IEquatable<BackdropFilter>
+{
+    internal BackdropFilter()
+    {
+    }
 
-A backdrop filter needs the mirror image: how far **outside** the control damage can reach **inward** and
-change the control's pixels. For a blur it is the same number, because a kernel that spreads output
-outward by r also pulls input inward by r. For `Tint` it is 0, also the same. It is nevertheless a
-different concept, with a different consumer and a different failure mode: `Margin` is read by
-`Control.Invalidate` to decide how much to repaint, `Reach` is read by `UiHost` to decide whether to
-repaint this control *at all*; a `Margin` that is too small leaves a seam, a `Reach` that is too small
-leaves a stale frame that never corrects itself.
+    internal abstract BackdropFilterRealization Realize();
 
-**Decision: a separate property, `ControlFilter.Reach`,** initialised from the same value as `Margin` for
-every filter that ships today, with the inverted direction stated in both doc comments. Reusing `Margin`
-would put one field on both sides of one inequality in two files, and the next reader would invert it -
-which produces a stale frame, the one failure in this design that nothing else detects. A separate
-property costs one `float` and one `=>`, and makes each call site's sentence true.
+    public abstract bool Equals(BackdropFilter? other);
 
-Equality for today's filters is a property of those filters, not of the abstraction. A one-sided filter -
-an offset shadow, a motion blur - pulls input in on one side only, and `Reach` is then the larger side,
-which is the correct conservative answer: over-wide costs one unnecessary repaint, too narrow is wrong.
-`Custom(imageFilter, margin)` is unchanged; a non-finite margin means the reach is unbounded (4.4).
+    public override bool Equals(object? obj) => Equals(obj as BackdropFilter);
+
+    public override int GetHashCode() => HashCode.Combine(GetType());
+
+    public static bool operator ==(BackdropFilter? left, BackdropFilter? right) =>
+        left is null ? right is null : left.Equals(right);
+
+    public static bool operator !=(BackdropFilter? left, BackdropFilter? right) => !(left == right);
+}
+
+// Core/BackdropBlur.cs - the only subclass, and the only file in the library that names it.
+public sealed class BackdropBlur : BackdropFilter
+{
+    private readonly float _sigma;
+
+    public BackdropBlur(float sigma)
+    {
+        if (float.IsNaN(sigma) || sigma < 0f)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sigma), sigma, "A blur sigma cannot be negative.");
+        }
+
+        _sigma = sigma;
+    }
+
+    public float Sigma => _sigma;
+
+    internal override BackdropFilterRealization Realize() => _sigma <= 0f
+        ? BackdropFilterRealization.None
+        : new RealizedBlur(SKImageFilter.CreateBlur(_sigma, _sigma), MathF.Ceiling(3f * _sigma));
+
+    public override bool Equals(BackdropFilter? other) =>
+        other is not null && other.GetType() == GetType() && ((BackdropBlur)other)._sigma == _sigma;
+
+    public override int GetHashCode() => HashCode.Combine(GetType(), _sigma);
+}
+```
+
+The constructor stores the radius and nothing else: no `SKImageFilter`, no cached realization, no lazy
+state. Two `BackdropBlur(8f)` instances are equal, interchangeable, and free to rebuild. `GetType()` in the
+comparison is what keeps a future `BackdropTint(8f)` from ever equalling one - the rule `RowOrColumnStyle`
+uses so that a row style never equals a column style with the same numbers.
+
+The sketch omits the XML documentation every public member needs (`CS1591` is an error for the projects
+that ship, `Kolvir` among them - `Directory.Build.props:40`); the doc comments carry the same arguments as
+this section, and the two things they must state plainly are the internal constructor's restriction and
+the direction of `Reach`.
+
+The constructor is plain `internal`, not `protected internal`. That is the whole mechanism: an outside
+assembly cannot chain to an internal base constructor, so `BackdropFilter` can be extended only inside
+core, while applications can still name the type, hold it, compare it and assign it. It is the same
+restriction, for the same reason, that `FontOverride` takes (`Core/FontOverride.cs:36`).
+
+**Two files, not one.** `Control` and `UiHost` name only `BackdropFilter` and
+`BackdropFilterRealization`: no type test, no `switch` on subclasses, no factory. The subclass lives in
+its own file so that its trimmability is a property of the file rather than of a comment - see 2.4.
+
+`BackdropBlur(0)` is a no-op, by the same rule `ControlFilter.Blur(0)` already follows
+(`Core/ControlFilter.cs:71`): it realizes nothing, so there is no layer and the reach is zero, and the
+control repaints exactly as it would unfrosted. That is expressed inside `Realize()` on purpose, so that
+`Control` never tests a radius and its only dependency stays the abstract type. A negative or NaN radius
+throws in the constructor, matching `ControlFilter.ValidateSigma` (`Core/ControlFilter.cs:235`).
+
+Composed filters are not part of this API yet. The spike measured a blur composed with a colour filter as
+byte-identical to the blur alone, so the first subclass that composes them - a `Then`, a `Tint` - adds no
+new rendering risk; it will be a second subclass of the same base. Only `BackdropBlur` exists for now.
+
+### 2.2 Realization, ownership, and the use-after-dispose hazard
+
+The requirement is that `BackdropFilter` expose whatever internal members `Control` needs to set up the
+processing and to clean it up when the filter is replaced or nulled. That collides with 2.1 unless
+ownership is pinned down, because a value-equality description is eminently shareable: an application will
+hold one `static readonly BackdropBlur(8f)` and assign it to five controls. A cleanup call made *on the
+instance* would then dispose something four other controls are still painting with - a use-after-dispose
+that appears only once two controls share one filter, which is the common case and not the edge case.
+
+The invariant that decides the shape:
+
+> **A control never disposes, mutates or caches anything on a `BackdropFilter`. A `BackdropFilter` is
+> immutable and shared. Every per-use Skia object is created for, owned by, and disposed by the control
+> that created it.**
+
+So `Realize()` does not mean "prepare this filter". It means "give *me* my own realization", exactly one
+per assignment, and it returns an internal handle that owns the Skia side. That is the one internal call
+`Control` makes per assignment, and the handle's `Dispose` is the counterpart call; the vocabulary is the
+repository's own - `FontManager.Realize` turns a `Font` into a `RealizedFont` the same way
+(`Core/FontManager.cs:89`), for the same shape of problem. The handle:
+
+```csharp
+// Core/BackdropFilter.cs
+internal abstract class BackdropFilterRealization : IDisposable
+{
+    /// <summary>The filter to hand to the layer's Backdrop, or null when this is a no-op.</summary>
+    public SKImageFilter? ImageFilter { get; protected init; }
+
+    /// <summary>How far outside its bounds this control's pixels depend on the device.</summary>
+    public float Reach { get; protected init; }
+
+    public abstract void Dispose();
+}
+```
+
+The reach is named for what it is - the inward sampling reach - and not `Margin`, which in this codebase
+already means the opposite direction (how far a filter's *output* reaches past its input, `ControlFilter`).
+Putting one word on both sides of one inequality is how a future reader inverts it, and an inverted reach
+is a stale frame rather than a seam.
+
+`Control` holds the handle and exposes it internally, which is also what section 4 reads:
+
+```csharp
+private BackdropFilter? _backdropFilter;
+private BackdropFilterRealization? _backdrop;
+
+internal BackdropFilterRealization? RealizedBackdrop => _backdrop;
+```
+
+`Control.Render` uses `_backdrop?.ImageFilter`, and `UiHost`'s global rule uses `RealizedBackdrop?.Reach`,
+so no part of the rendering or invalidation path names a subclass either.
+
+The handle's `Dispose` is the only place a realization is freed, and there are exactly three call sites:
+the setter replacing a value, the setter nulling one, and `Control.Dispose(bool)` (`Core/Control.cs:3822`)
+- the last of which is a case `ControlFilter` does not have, because a control never owns a
+`ControlFilter`. `BackdropFilterRealization.None` is a stateless singleton whose `Dispose` does nothing,
+so a `BackdropBlur(0)` realizes no Skia object at all and still obeys the invariant: what may not be
+shared is state, not a stateless constant. `RealizedBlur` is the other handle - the one `BackdropBlur`
+returns - named after `RealizedFont`, owning one `SKImageFilter` and the reach that goes with it.
+
+### 2.3 The property setter
+
+The setter is where value equality earns its place. Assigning an equal filter must cost nothing at all -
+no invalidation, no re-realization, no frame:
+
+```csharp
+public BackdropFilter? BackdropFilter
+{
+    get => _backdropFilter;
+    set
+    {
+        if (Equals(value, _backdropFilter))    // the static object.Equals: null-safe, then virtual
+        {
+            return;
+        }
+
+        var realized = value?.Realize();
+        var previous = _backdrop;
+        _backdropFilter = value;
+        _backdrop = realized;
+        previous?.Dispose();
+        Invalidate();
+    }
+}
+```
+
+Realize before disposing, so that a throw from `Realize()` leaves the control exactly as it was instead of
+holding a description whose realization belongs to the previous one. A VDOM render that rebuilds
+`new BackdropBlur(8f)` on every pass reaches the `return` and does no work - which is the point, and is the
+argument `FontOverride` records for `InheritedFont.WithSize(14f)`.
+
+### 2.4 Trimming
+
+`Kolvir` is `IsAotCompatible` (`src/core/Kolvir/Kolvir.csproj:10`). Nothing here needs
+`DynamicallyAccessedMembers` or `DynamicDependency`, because the dependency graph is ordinary virtual
+dispatch from `Control` to `BackdropFilter.Realize()`, and the library's only reference to `BackdropBlur`
+is in the file that defines it. An application that sets the property roots the subclass by naming it,
+which is the intent; one that does not gets the subclass and its Skia calls trimmed away and keeps the
+abstract type, which is a few bytes of vtable.
+
+The VDOM attribute mapping is deferred (section 6), but the property is a plain settable property on
+`Control` with value equality, which is exactly the shape the attribute writer needs: it assigns a
+description per render and relies on the setter deciding that nothing changed.
 
 ## 3. Render seam
 
@@ -95,8 +258,9 @@ clip and the shared layer**:
 ```csharp
         // A backdrop filter samples the surface this control is drawn onto, so it goes on before
         // anything the control paints. It is confined by the clip above, not by Bounds: Bounds is
-        // an allocation hint and setting it alone blurs the whole canvas.
-        var frost = _backdropFilter?.ImageFilter;
+        // an allocation hint and setting it alone blurs the whole canvas. The realization belongs
+        // to this control, not to the shared BackdropFilter that produced it (section 2.2).
+        var frost = _backdrop?.ImageFilter;
 
         if (frost is not null)
         {
@@ -182,8 +346,9 @@ unrelated but identical reason, at `:3072`:
 
 **A frosted control needs the same clause.** `HasMargin` says "my layer cannot be built from a partial
 paint"; a backdrop filter says the same thing for a different reason, and the remedy is identical - paint
-the whole card. So: if `_backdropFilter` is non-null (and `Reach > 0`), replace the area with
-`ClientRect` and set `invalidateChildren = true`.
+the whole card. So: if `_backdrop is { Reach: > 0f }`, replace the area with `ClientRect` and set
+`invalidateChildren = true`. The reach is the realization's, so a future subclass whose processing has no
+inward dependence - a tint - keeps fine-grained invalidation without a clause of its own.
 
 This covers damage that arrives at the control itself - its own content and its own children. It does not
 cover damage elsewhere in the window, and cannot: `Control.Invalidate` clips the area to `ClientRect` and
@@ -199,7 +364,8 @@ two reasons: layout may have moved the controls since the last frame, and the di
 there and may still be growing anywhere else. The pass being amended - what `_dirty` holds and what it
 costs - is `dev-docs/PARTIAL-DAMAGE-AND-FILL-COST.md`.
 
-The rule, as one condition, over every visible control `B` with a non-null `BackdropFilter` and reach `R`:
+The rule, as one condition, over every visible control `B` whose realization has a non-null `ImageFilter`
+and a reach `R` greater than zero:
 
 ```
 if D intersects (B (+) R)  then  D := D union B
@@ -247,11 +413,13 @@ fails safe: too wide costs one unnecessary repaint, too narrow is a stale frame.
 
 ### 4.4 Unbounded reach
 
-`ControlFilter.Custom(filter, float.PositiveInfinity)` means the trigger always fires: any damage
-anywhere repaints the card. Measured at a gap of 300 px, repainting `D union B` is still exactly 0 - it is
-what a correct frame needs, because a control's whole bounds is always a superset of the pixels that
-changed. So an unbounded reach is **expensive, not wrong**, and it does not require `_dirtyAll`: the rest
-of the surface is untouched.
+No subclass that ships has an unbounded reach - `BackdropBlur` never does, because `ceil(3 sigma)` is
+finite - but the rule has to handle one, because the reach is a `float` the base can report and a future
+subclass may report `float.PositiveInfinity`. The spike measured the rule against an equivalently
+unbounded filter: the trigger then always fires, so any damage anywhere repaints the card. At a gap of
+300 px, repainting `D union B` was still exactly 0 - it is what a correct frame needs, because a control's
+whole bounds is always a superset of the pixels that changed. An unbounded reach is therefore
+**expensive, not wrong**, and it does not require `_dirtyAll`: the rest of the surface is untouched.
 
 The only hazard is arithmetic. `SKRectI.Inflate(float.PositiveInfinity)` overflows to garbage, so a
 non-finite reach must short-circuit to "always true" before any rect is inflated rather than being fed to
@@ -259,12 +427,14 @@ non-finite reach must short-circuit to "always true" before any rect is inflated
 
 ### 4.5 Practical notes
 
-- **Gate the walk.** Keep a counter of visible controls with a backdrop filter, maintained where
-  `BackdropFilter` and `Visible` are set, and skip the whole pass when it is zero. The no-filter case then
-  costs an integer compare per frame, which matters because `PaintCore` is the hottest path there is.
-- **Cache the collected list.** Walk the tree once and keep the list (it changes rarely), invalidating the
-  cache on structural change - add, remove, show, hide - rather than walking a large tree every frame. The
-  cache also has to be invalidated when a control's bounds change, or the stored surface rects go stale.
+- **Gate the walk.** Keep a counter of visible controls whose realization has a non-null `ImageFilter`,
+  maintained in the property setter, in `Visible`, and on teardown, and skip the whole pass when it is
+  zero. A `BackdropBlur(0)` realizes nothing and so does not count. The no-frost case then costs an integer
+  compare per frame, which matters because `PaintCore` is the hottest path there is.
+- **Cache the collected list.** Walk the tree once and keep the list, invalidating the cache on structural
+  change - add, remove, show, hide - and on `BackdropFilter` assignment, rather than walking a large tree
+  every frame. The cache also has to be invalidated when a control's bounds change, or the stored surface
+  rects go stale.
 - **Collect from all three render roots.** `_menuBar`, `_root` and every overlay (`UiHost.cs:965`-`:968`)
   all paint into the same surface, so a frosted control in any of them is affected by damage anywhere and
   can affect any other. A pass that only walks `_root` is wrong.
@@ -301,6 +471,12 @@ Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. O
 - **Allocation**, geometric from the construction and not measured at the Skia level: the `saveLayer`'s
   clip area is 468 KiB; the blur's intermediate is the filter region, 548/621/781 KiB at sigma 4/8/16.
   Capture-and-blur would add an 8.3 MiB full-surface snapshot copy on top.
+- **Realization is per control, not per frame.** The `SKImageFilter` is created when the property is
+  assigned and lives until it is replaced or the control is disposed (2.2), so none of the figures above
+  change with how many controls share a sigma value. What multiplies is the filter objects themselves -
+  `N` controls using one sigma hold `N` equal filters - and possibly Skia's own per-filter caches. Whether
+  those caches are shared between two equal but separate filters was not measured; that is open
+  question 6.
 - **The damage rule in the common case** - a static frosted card with a 60x60 block animating under it:
   full repaint 11.3 ms, `damage union card` 2.49 ms, damage only 0.67 ms. The rule repaints 6.4% of the
   surface for 0.21% damage, so it keeps a 4.5x saving over a full frame; the extra 6.2% is exactly what
@@ -331,6 +507,10 @@ Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. O
   overload forms translate correctly, including under a `SaveLayer`.
 - **More than a handful of frosted controls at once.** ~0.8 ms each on raster; many of them, or one very
   large one, is a real budget question rather than a correctness one.
+- **The VDOM attribute mapping.** The property must be settable through VDOM when that layer lands, and
+  the shape it needs - a per-render description compared by value, with the setter deciding that nothing
+  changed - is already this API (2.3). What is deferred is the attribute name and whether a shorthand
+  string maps to a `BackdropBlur`, which are decisions for that layer rather than for this one.
 - **`Opacity` or `Filter` on the same control as a backdrop filter.** The order in section 3 puts the
   frost outside the shared layer, so the frost is resolved against the device and only the subtree is
   faded or filtered - which is what the order is chosen for. That stacking (a frost layer with another
@@ -357,3 +537,15 @@ Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. O
 5. **Do the numbers hold for text-heavy frost?** Every test backdrop was a flat pattern plus one moving
    block. A frosted toolbar over a scrolling list of text was not measured, and text is the hardest
    backdrop to judge by eye - the visible reach of a blur is exactly what a blur is expected to remove.
+6. **Should realizations be interned by value?** Two hundred controls using one sigma hold two hundred
+   equal `SKImageFilter`s, because each control realizes its own (2.2). `Font` / `RealizedFont` /
+   `FontManager` is this repository's answer to exactly that problem - a cheap value-equality description
+   in front of a table of pooled heavyweights, keyed by value, read lock-free, with the lifetime kept by a
+   finalizer that removes the entry (`Core/FontManager.cs:89`) - and it is the pattern the font work was
+   driven to. The trade-off: per-control realization is simple, has no global state and no lifetime
+   question at all, and costs one filter object per control; interning costs a lock-free read on the happy
+   path and inherits a shared-lifetime problem that `FontManager` already solves, but that a filter would
+   have to re-earn. I lean to **per-control realization for now**: the number of frosted controls on a
+   surface is small, the per-frame cost is the same either way because the blur runs per card regardless,
+   and the decision is contained inside `Realize()` - interning would be added behind that same call
+   without `Control` or `UiHost` changing.
