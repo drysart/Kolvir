@@ -204,6 +204,18 @@ so a `BackdropBlur(0)` realizes no Skia object at all and still obeys the invari
 shared is state, not a stateless constant. `RealizedBlur` is the other handle - the one `BackdropBlur`
 returns - named after `RealizedFont`, owning one `SKImageFilter` and the reach that goes with it.
 
+**Per-control realization is the decision.** A control realizes its own filter and no intern table, no
+registry and no shared-lifetime machinery is built. The reason is the expected population: the number of
+backdrop filters live in a UI at any one time is small. Combined with 2.3, that also bounds how often
+realization happens at all - once per actual radius change per control, not once per render - so the
+alternative `Font` / `RealizedFont` / `FontManager` shape, which exists for a description used by hundreds
+of consumers, buys nothing here and would add a shared lifetime for the filter to answer. Section 4.2
+states the premise this rests on and the one scenario that would break it.
+
+The decision is cheap to revisit because of the seam: interning would be one method body inside
+`Realize()`, invisible to `Control`, to `UiHost` and to every subclass. That is the reason nothing here
+needs to be reconsidered unless the premise fails.
+
 ### 2.3 The property setter
 
 The setter is where value equality earns its place. Assigning an equal filter must cost nothing at all -
@@ -385,6 +397,22 @@ whole control's bounds to the region or changes nothing, so it terminates in at 
 cannot oscillate. In practice it settles in one pass for any two frosted controls more than `2R` apart,
 because only controls within reach of one another can chain at all.
 
+**The whole rule rests on the frosted population being small, and that is an assumption rather than an
+accident.** It is what makes 4.5's shape sufficient: a counter gate, one collected list, and `n` region
+intersections per pass. With a handful of frosted controls that is a handful of intersections per frame,
+so no spatial index, no per-frame walk of the registry and no bucketing are needed - and that, together
+with 2.2's per-control realization, is the whole scaling story.
+
+The case that would break it is a virtualised list whose rows each carry frosted chrome, which is the one
+realistic way to get many frosted controls on screen at once. What breaks there is not the filter count but
+this closure: each pass scans every frosted control and the region may need up to `n` passes, so the loop
+is **O(n squared)** region intersections - 100 at ten controls, 10,000 at a hundred, still trivial in
+absolute terms but growing quadratically. The escape, if it ever matters, is to bucket or spatially index
+the frosted controls by reach so only mutually reachable ones are tested - not to reach for an intern
+table, which would not touch this cost at all. And in that scenario the loop is not the dominant cost
+either: the damage floor is, because every frosted control repaints whole for any damage within its reach,
+so `n` frosted rows means `n` whole repaints per frame before the closure is consulted.
+
 The three candidate rules, and why only one of them is exact:
 
 | repaint region | max error (sigma 7) | verdict |
@@ -475,8 +503,9 @@ Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. O
   assigned and lives until it is replaced or the control is disposed (2.2), so none of the figures above
   change with how many controls share a sigma value. What multiplies is the filter objects themselves -
   `N` controls using one sigma hold `N` equal filters - and possibly Skia's own per-filter caches. Whether
-  those caches are shared between two equal but separate filters was not measured; that is open
-  question 6.
+  those caches are shared between two equal but separate filters was not measured; the decision in 2.2 does
+  not depend on the answer, because the number of frosted controls is expected to be small enough that the
+  objects themselves are not the budget.
 - **The damage rule in the common case** - a static frosted card with a 60x60 block animating under it:
   full repaint 11.3 ms, `damage union card` 2.49 ms, damage only 0.67 ms. The rule repaints 6.4% of the
   surface for 0.21% damage, so it keeps a 4.5x saving over a full frame; the extra 6.2% is exactly what
@@ -537,15 +566,3 @@ Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. O
 5. **Do the numbers hold for text-heavy frost?** Every test backdrop was a flat pattern plus one moving
    block. A frosted toolbar over a scrolling list of text was not measured, and text is the hardest
    backdrop to judge by eye - the visible reach of a blur is exactly what a blur is expected to remove.
-6. **Should realizations be interned by value?** Two hundred controls using one sigma hold two hundred
-   equal `SKImageFilter`s, because each control realizes its own (2.2). `Font` / `RealizedFont` /
-   `FontManager` is this repository's answer to exactly that problem - a cheap value-equality description
-   in front of a table of pooled heavyweights, keyed by value, read lock-free, with the lifetime kept by a
-   finalizer that removes the entry (`Core/FontManager.cs:89`) - and it is the pattern the font work was
-   driven to. The trade-off: per-control realization is simple, has no global state and no lifetime
-   question at all, and costs one filter object per control; interning costs a lock-free read on the happy
-   path and inherits a shared-lifetime problem that `FontManager` already solves, but that a filter would
-   have to re-earn. I lean to **per-control realization for now**: the number of frosted controls on a
-   surface is small, the per-frame cost is the same either way because the blur runs per card regardless,
-   and the decision is contained inside `Realize()` - interning would be added behind that same call
-   without `Control` or `UiHost` changing.
