@@ -160,6 +160,23 @@ public sealed class BackdropFilterTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void ARealizationIsDisposedTwiceSafelyAndByItsOwnAct()
+    {
+        var realization = new BackdropBlur(4f).Realize();
+
+        Assert.IsNotNull(realization.ImageFilter, "a real blur owns a filter");
+
+        realization.Dispose();
+
+        Assert.IsNull(
+            realization.ImageFilter,
+            "disposing clears the filter itself, so the second call has nothing to release and does not lean on SkiaSharp");
+        Assert.AreEqual(12f, realization.Reach, "the reach still describes what the control painted");
+
+        realization.Dispose();
+    }
+
+    [TestMethod]
     public void DisposingAControlReleasesItsRealization()
     {
         var (root, card) = Stage(null);

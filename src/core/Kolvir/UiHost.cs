@@ -80,6 +80,23 @@ public sealed class UiHost
     private readonly List<FrostedBounds> _frostedBounds = [];
     private bool _frostedStale = true;
 
+    /// <summary>
+    /// True once any control on this host has held a backdrop filter. Monotone: it is set when one
+    /// is assigned and when a control carrying one is attached, and never cleared.
+    /// </summary>
+    /// <remarks>
+    /// It is what makes "an application that never uses a backdrop filter pays nothing" literally
+    /// true rather than nearly true. The cache above goes stale on every reparent and every
+    /// visibility change, and rebuilding it is a walk of the whole tree; an application that has
+    /// never assigned a filter would otherwise pay that walk on the first partial frame after
+    /// ordinary VDOM activity. This flag is checked before the cache is consulted at all, so it can
+    /// only ever over-report - it never suppresses a rebuild that was needed.
+    /// </remarks>
+    private bool _frostSeen;
+
+    /// <summary>How many times the frosted-control list has been rebuilt from the tree.</summary>
+    internal int BackdropCollections { get; private set; }
+
     /// <summary>One frosted control's repaint rectangle in surface coordinates and its reach.</summary>
     private readonly struct FrostedBounds
     {
@@ -858,6 +875,50 @@ public sealed class UiHost
     internal void InvalidateBackdropCache() => _frostedStale = true;
 
     /// <summary>
+    /// Records that a control on this host was just assigned a backdrop filter, which also means the
+    /// host now has to look for frosted controls at all.
+    /// </summary>
+    internal void NoteBackdropAssigned()
+    {
+        _frostSeen = true;
+        _frostedStale = true;
+    }
+
+    /// <summary>
+    /// Records that a control and its subtree just arrived on this host, so a filter assigned while
+    /// the tree was detached is noticed before the first frame that would need it.
+    /// </summary>
+    /// <param name="control">The control that was attached.</param>
+    internal void NoteBackdropAttached(Control control)
+    {
+        if (!_frostSeen && HoldsFrost(control))
+        {
+            _frostSeen = true;
+        }
+    }
+
+    /// <summary>Answers whether this control or anything inside it carries a realized frost.</summary>
+    private static bool HoldsFrost(Control control)
+    {
+        if (control.RealizedBackdrop is { ImageFilter: not null })
+        {
+            return true;
+        }
+
+        int count = control.Controls.Count;
+
+        for (int i = 0; i < count; i++)
+        {
+            if (HoldsFrost(control.Controls[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Grows a damaged region until every frosted control within its reach has also been repainted.
     /// </summary>
     /// <param name="damage">
@@ -892,13 +953,18 @@ public sealed class UiHost
             return 0;
         }
 
+        // The case every application that never asked for a frost is in, and it is the whole of what
+        // this feature costs such a frame: no walk, no matter how stale the cache is.
+        if (!_frostSeen)
+        {
+            return 0;
+        }
+
         if (_frostedStale)
         {
             CollectFrosted();
         }
 
-        // The case every application that never asks for a frost is in: one integer compare, which
-        // is all this whole feature costs a frame that has nothing to do with it.
         if (_frosted.Count == 0)
         {
             return 0;
@@ -989,6 +1055,7 @@ public sealed class UiHost
     private void CollectFrosted()
     {
         _frosted.Clear();
+        BackdropCollections++;
 
         CollectFrosted(_menuBar);
         CollectFrosted(_root);

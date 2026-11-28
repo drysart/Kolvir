@@ -80,6 +80,13 @@ public sealed class BackdropBlur : BackdropFilter
             Reach = reach;
         }
 
-        public override void Dispose() => ImageFilter?.Dispose();
+        public override void Dispose()
+        {
+            // Cleared rather than only disposed, so this class - not SkiaSharp - is what makes the
+            // second call do nothing. The reach stays: it is what the control painted with.
+            var filter = ImageFilter;
+            ImageFilter = null;
+            filter?.Dispose();
+        }
     }
 }

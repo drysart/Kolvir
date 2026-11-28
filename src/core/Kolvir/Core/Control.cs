@@ -2217,8 +2217,17 @@ public class Control : IDisposable
             // This control's own realization, not the description's: see BackdropFilterRealization.
             previous?.Dispose();
 
-            // The host's list of frosted controls is a cache, and this control just joined or left it.
-            Host?.InvalidateBackdropCache();
+            // The host's list of frosted controls is a cache, and this control just joined or left
+            // it. Assigning a filter at all also tells the host that frost is in use, so it stops
+            // taking the path where it never looks.
+            if (value is null)
+            {
+                Host?.InvalidateBackdropCache();
+            }
+            else
+            {
+                Host?.NoteBackdropAssigned();
+            }
 
             // A frost cannot change any size, so the paint is invalidated without a measure.
             InvalidatePaint(ClientRect, invalidateChildren: true);
@@ -3478,13 +3487,20 @@ public class Control : IDisposable
     {
         var previous = _host;
 
+        // Only a change of host can change which host's frost bookkeeping this subtree belongs to,
+        // so attaching to the host that is already there writes nothing.
         if (!ReferenceEquals(previous, host))
         {
             previous?.InvalidateBackdropCache();
+
+            if (host is not null)
+            {
+                host.InvalidateBackdropCache();
+                host.NoteBackdropAttached(this);
+            }
         }
 
         _host = host;
-        host?.InvalidateBackdropCache();
         UpdateDisplayed();
     }
 

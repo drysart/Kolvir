@@ -84,8 +84,11 @@ public abstract class BackdropFilter : IEquatable<BackdropFilter>
 /// </remarks>
 internal abstract class BackdropFilterRealization : IDisposable
 {
-    /// <summary>The filter to hand to the layer's backdrop, or null when this is a no-op.</summary>
-    public SKImageFilter? ImageFilter { get; protected init; }
+    /// <summary>
+    /// The filter to hand to the layer's backdrop, or null when this is a no-op. Disposing the
+    /// realization clears it, which is what makes a second dispose a no-op.
+    /// </summary>
+    public SKImageFilter? ImageFilter { get; protected set; }
 
     /// <summary>
     /// How far inside its own bounds this control's pixels depend on the surface behind it, in
@@ -106,7 +109,11 @@ internal abstract class BackdropFilterRealization : IDisposable
     /// </summary>
     internal static BackdropFilterRealization None { get; } = new NoneRealization();
 
-    /// <summary>Releases the Skia object this realization owns. Disposing twice does nothing.</summary>
+    /// <summary>
+    /// Releases the Skia object this realization owns and clears <see cref="ImageFilter"/>, so a
+    /// second call is a no-op by this class's own act rather than by SkiaSharp's disposal
+    /// idempotence. <see cref="Reach"/> is left alone: it still describes what the control painted.
+    /// </summary>
     public abstract void Dispose();
 
     /// <summary>The one realization that owns nothing.</summary>

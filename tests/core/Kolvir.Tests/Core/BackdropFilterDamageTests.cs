@@ -178,6 +178,54 @@ public sealed class BackdropFilterDamageTests : HeadlessTestBase
         Assert.AreEqual(new SKRectI(65, 65, 75, 75), scene.Host.LastFrameArea, "the frame covers the damage and no more");
     }
 
+    [TestMethod]
+    public void ATreeThatNeverHadAFrostIsNeverWalkedForOne()
+    {
+        var root = Stage();
+
+        var neighbour = new Panel
+        {
+            Bounds = new SKRect(60f, 60f, 80f, 100f),
+            Padding = Thickness.Empty,
+            Border = Border.None,
+            BackColor = SKColors.Black,
+        };
+
+        root.Controls.Add(neighbour);
+
+        using var scene = HeadlessScene.Create(root, 300f, 200f);
+        scene.Host.PartialUpdates = true;
+        scene.Paint();
+
+        // Ordinary application activity: a subtree arrives, a control is hidden and shown, one is
+        // removed. Every one of those marks the frosted list stale, so without the "a frost has ever
+        // been seen" gate the next partial frame would walk the whole tree looking for one.
+        var entering = new Panel
+        {
+            Bounds = new SKRect(120f, 60f, 140f, 100f),
+            Padding = Thickness.Empty,
+            Border = Border.None,
+            BackColor = SKColors.Black,
+        };
+
+        root.Controls.Add(entering);
+        entering.Visible = false;
+        entering.Visible = true;
+        root.Controls.Remove(entering);
+
+        scene.Paint();
+
+        neighbour.Invalidate(new SKRect(5f, 5f, 15f, 15f), invalidateChildren: false);
+        scene.Paint();
+
+        Assert.AreEqual(
+            0,
+            scene.Host.BackdropCollections,
+            "an application that never assigns a backdrop filter never walks its tree looking for one");
+
+        Assert.AreEqual(new SKRectI(65, 65, 75, 75), scene.Host.LastFrameArea, "and the frame is still exactly the damage");
+    }
+
     /// <summary>A filled stage with nothing on it.</summary>
     private static Panel Stage() => new()
     {
