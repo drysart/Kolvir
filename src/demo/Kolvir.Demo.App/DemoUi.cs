@@ -594,6 +594,7 @@ public sealed class DemoUi
         ("rich-label-markup", "Rich label markup", demo => new RichLabelMarkupPage(demo)),
         ("asset-loading", "Asset loading", demo => new AssetLoadingPage(demo)),
         ("baseline-align", "Baseline alignment", demo => new BaselineAlignPage(demo)),
+        ("backdrop-filter", "Backdrop filter", demo => new BackdropFilterPage(demo)),
     };
 
     /// <summary>
