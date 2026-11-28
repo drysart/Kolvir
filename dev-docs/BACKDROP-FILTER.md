@@ -17,6 +17,7 @@ The whole design is one `SaveLayer` and two invalidation rules:
 |---|---|
 | API | `Control.BackdropFilter`, typed `BackdropFilter?`: an abstract description with value equality, realized per assignment; `BackdropBlur(sigma)` is the first and only subclass |
 | construction | `SaveLayer(Backdrop = filter)`, created inside the control's existing clip |
+| opacity | the frost does not fade: `Opacity` fades only the control's own content, and fading a frost needs the capture path (3.2) |
 | padding | none - no capture, no readback, no picture, no shader |
 | outward margin | 0. The frost never paints outside the control's bounds |
 | inward reach | `ceil(3 sigma)`, reported by the realization |
@@ -241,7 +242,7 @@ public BackdropFilter? BackdropFilter
         _backdropFilter = value;
         _backdrop = realized;
         previous?.Dispose();
-        Invalidate();
+        InvalidatePaint(ClientRect, invalidateChildren: true);   // not Invalidate(): a frost cannot change any size
     }
 }
 ```
@@ -250,6 +251,21 @@ Realize before disposing, so that a throw from `Realize()` leaves the control ex
 holding a description whose realization belongs to the previous one. A VDOM render that rebuilds
 `new BackdropBlur(8f)` on every pass reaches the `return` and does no work - which is the point, and is the
 argument `FontOverride` records for `InheritedFont.WithSize(14f)`.
+
+**Why not plain `Invalidate()`.** `Invalidate()` is `Invalidate(ClientRect, true)` (`Control.cs:3005`) and
+both region overloads open with `InvalidateMeasure()` (`:3026`, `:3052`), which clears the measure epoch
+and has the control re-measured by the next layout pass. A backdrop filter takes no part in measurement -
+it does not change the size the control wants and it is not measured - so a radius change **cannot** alter
+any size, and a slider being dragged would clear the measure epoch at pointer-move rate and re-measure the
+control, and any auto-sized ancestor, for a change that is purely paint.
+
+The fix is small and local: factor the body of `Invalidate(SKRegion, bool)` below its `InvalidateMeasure()`
+into a private `InvalidatePaint(SKRegion, bool)`, and have the public overloads keep calling
+`InvalidateMeasure()` first exactly as they do now. The setter is then the one caller of the paint-only
+path, and the comment at `:3024` stays true for every public caller. For the public API this is a pure
+refactor: nothing about a public call changes, and the new caller's effects are identical apart from a
+measure that provably cannot find anything. `Filter`'s setter has the same pointless measure today
+(`:2122`); this note does not change it, it only stops the new API from copying it.
 
 ### 2.4 Trimming
 
@@ -300,7 +316,8 @@ entire scoping, and it is already correct.
 the surface the control is being painted onto, and that surface is the real device only if nothing has put
 a layer above the frost. `Opacity` and `Filter` need a layer *around the subtree*, so the order is forced:
 frost outermost, subtree layer inside it. The two cannot share a layer at all, which is why the `layer`
-paint at `:2924` is left exactly as it is and the frost gets its own.
+paint at `:2924` is left exactly as it is and the frost gets its own. The ordering has a consequence an
+application will notice immediately, and 3.2 is it.
 
 ### 3.1 The frost cannot be inside any other layer - the backdrop root
 
@@ -329,6 +346,30 @@ is worse than one that looks unfrosted.
 This is a correctness defect and not a performance trade, so section 6's guidance does not cover it and
 nothing there licenses rendering it wrong: an application may choose to have fewer frosted controls, but
 it cannot choose to have this one render as if unfiltered, and the check stays a throw.
+
+### 3.2 The frost does not fade
+
+The ordering above has a consequence that follows from it rather than from a measurement, and it is the
+opposite of what an application will expect. `Opacity` on a frosted control fades **only that control's own
+painted content**: the shared layer composites the subtree at 50% *into* the frost layer, and the frost
+layer then composites at full alpha. So the blurred backdrop is drawn at full strength from the first
+frame, and the text fades in over glass that was already there.
+
+`Toast` is exactly this case. `Controls/Toast.cs:239` assigns `Opacity` on itself to run its fade, and its
+own remarks at `:197` describe the whole message compositing as one - so a frosted toast pops its glass
+instantly and then fades the message over it. That is the canonical frosted-and-animating widget and the
+first thing anyone will try.
+
+It is **not** fixable with this construction. Fading the frost together with the content requires the two
+to composite as one group at reduced alpha, which puts the frost inside a layer - which is the 3.1 failure.
+The two properties cannot both hold at once.
+
+Capture **does** fix it, because the blurred backdrop becomes an image the control draws through its own
+opacity paint, so one paint at reduced alpha fades the glass and the content together. That is a genuine
+argument for the capture path, and a different case from 3.1, which capture does not fix.
+
+**Disposition: documented, not fixed in v1.** Section 6 tells applications that a frosted control's own
+`Opacity` does not fade the frost, and fading a frost belongs to the capture path (section 8).
 
 ## 4. Invalidation
 
@@ -563,6 +604,12 @@ three-pass box approximation: a soft 16 px blur costs about what a tight 4 px bl
 area. Choose the radius for the look. The measured milliseconds are in section 5 and are not repeated in
 application-facing documentation, because the numbers age and the structure does not.
 
+**`Opacity` does not fade the frost.** A frosted control that fades itself - a toast, or anything else
+that animates its own opacity - draws its glass at full strength from the first frame and fades only its
+own content over it (3.2). If the glass has to fade with the content, that cannot be done with a backdrop
+filter in this version: do not animate `Opacity` on a frosted control, and design the animation so the
+control does not have to fade.
+
 **Rebuilding the description every render is free.** Assigning a filter equal to the current one neither
 invalidates nor realizes anything (2.3), so a VDOM-style application that constructs a fresh
 `BackdropBlur` per pass should not be told to cache it.
@@ -598,6 +645,11 @@ timings.
     /// <para>
     /// Assigning a filter equal to the current one does nothing - no repaint and no allocation - so a
     /// render pass that rebuilds the description every time costs nothing.
+    /// </para>
+    /// <para>
+    /// <see cref="Opacity"/> on this control fades its own content and not the frost: the glass is drawn
+    /// at full strength from the first frame. A control that fades itself in - a toast - shows the frost
+    /// immediately and fades its message over it, so do not animate the opacity of a frosted control.
     /// </para>
     /// <para>
     /// The control must not be painted inside a layer, which means no ancestor may have an
@@ -670,6 +722,7 @@ space the clamp works in.
 | the cell grid | damage at a cell's granularity, so a click damages one 20x20 rect |
 | the frosted panel | the feature - the only thing on the page that uses it |
 | the label inside the panel | the assertion: the panel's own content is not blurred |
+| the readout label inside the panel | damage **inside** the frost: its text follows the slider, and it is the only thing on the page that makes 4.1 load-bearing |
 | dragging the panel | damage from `Bounds` changing, old rect and new |
 | the radius slider | that replacing the description is cheap, and that the reach follows the radius |
 | the 500 ms button | the stress case, and the damage floor section 6 warns about |
@@ -709,8 +762,12 @@ whole bounds (drag, radius change) or originates outside the panel (both clicks)
 has a smaller area to widen and fires inertly. The clause is load-bearing only when something *inside* a
 frosted control changes: a child's `ChildInvalidate` reaches the panel's `Invalidate` with the child's
 rect, and without the clause the panel would repaint in pieces around it, blurring its own stale output.
-One cheap addition covers it **(call)**: a readout label inside the panel whose text follows the slider -
-"blur sigma 8, reaching 24 px" - which changes only the label's bounds and nothing else. Without it the
+
+The readout label covers it **(call, approved in review)**: its text follows the slider - "blur sigma 8,
+reaching 24 px" - so it changes only its own bounds and nothing else, which is the one construction on the
+page that produces damage inside the frost with the backdrop untouched. It is sized to span most of the
+panel's width over two lines, so that the area which would be repainted in pieces is a meaningful fraction
+of the panel rather than a sliver, and so the seam it would leave is visible at a glance. Without it the
 demo has no manual check on 4.1 at all, and the first symptom of a mistake there would be a user reporting
 a band around the text of a frosted toolbar.
 
@@ -785,25 +842,27 @@ panel.
 - **Clipping ancestors** (scrolling panels, popups). Argued safe and untested: an ancestor clip removes the
   card's pixels from the device entirely, so it cannot reintroduce stale input. The *layer* case is
   measured and is a real failure; the clip case is not the same thing.
-- **The capture path, and the only case that would justify it.** Capture-and-blur is byte-identical to the
-  `SaveLayer` form on raster and costs 4-5x, so nothing in this note needs it. The case one would reach for
-  it is frost inside a translucent ancestor (3.1) - and it would not help there either, because a capture
-  of the device inside a layer captures the layer's offscreen, which is the same surface the backdrop
-  filter already sees. That is argued from what a layer is, not measured. The one remaining legitimate use
-  of capture is a window-level blur, which is what `Win32MenuWindow` already does. While in that code: the
-  two comments claiming Skia ignores an image filter on the paint handed to `DrawImage`
-  (`Win32MenuWindow.cs:31` and `:736`) are **stale** -
+- **The capture path, and the two cases that would justify it.** Capture-and-blur is byte-identical to the
+  `SaveLayer` form on raster and costs 4-5x, so nothing in this note needs it on correctness. It is needed
+  for one thing only: fading a frost with its content (3.2), because there the blurred backdrop has to
+  become an image the control paints through its own opacity. It does **not** help with frost inside a
+  translucent ancestor (3.1): a capture of the device inside a layer captures the layer's offscreen, which
+  is the surface the backdrop filter already sees. That second claim is argued from what a layer is, not
+  measured. The one other legitimate use of capture is a window-level blur, which is what
+  `Win32MenuWindow` already does. While in that code: the two comments claiming Skia ignores an image
+  filter on the paint handed to `DrawImage` (`Win32MenuWindow.cs:31` and `:736`) are **stale** -
   `DrawImage(image, x, y, sampling, paintWithImageFilter)` does apply the filter on 4.154, and all five
   overload forms translate correctly, including under a `SaveLayer`.
+- **The `Opacity` stacking as a construction.** That a frost layer with a `saveLayer` inside it renders as
+  3.2 predicts - frost at full strength, subtree faded into it - follows from the chosen order and from the
+  measured behaviour of each half, but the stacked construction itself is not one the spike measured. It is
+  the only thing about `Opacity` on a frosted control that is genuinely unknown; the fade behaviour is not.
+- **Fading a frost in v1.** Not built. 3.2 records why it cannot be done with the layer construction and
+  that the capture path would do it, at its measured 4-5x cost.
 - **The VDOM attribute mapping.** The property must be settable through VDOM when that layer lands, and
   the shape it needs - a per-render description compared by value, with the setter deciding that nothing
   changed - is already this API (2.3). What is deferred is the attribute name and whether a shorthand
   string maps to a `BackdropBlur`, which are decisions for that layer rather than for this one.
-- **`Opacity` or `Filter` on the same control as a backdrop filter.** The order in section 3 puts the
-  frost outside the shared layer, so the frost is resolved against the device and only the subtree is
-  faded or filtered - which is what the order is chosen for. That stacking (a frost layer with another
-  `saveLayer` inside it) is not one of the constructions the spike measured, and the resulting appearance
-  is unmeasured.
 - **Skia's native allocation.** Process-level peak came out at 28-51 MiB, which is not credible for a
   468 KiB layer plus a 781 KiB filter region and is almost certainly allocator growth I could not
   attribute. The allocation figures above are derived from the geometry; the timings are measured.
@@ -820,8 +879,10 @@ panel.
 3. **Is `ceil(3 sigma)` the right trigger radius, or should it track the measured visible reach?** The
    wider radius is safe and free here, but it is 7 px wider than needed at sigma 16 (48 against a measured
    reach of 41), and at 60 fps with many frosted controls that margin is paid in repainted pixels.
-4. **What does `Opacity` on the same control as a backdrop filter look like when the two are composed?**
-   The order is decided; the appearance is unmeasured (section 8).
+4. **Does a frost layer containing the subtree's `saveLayer` render exactly as 3.2 predicts?** The fade
+   behaviour follows from the order and is what the guidance and the XML docs state; what is unmeasured is
+   the stacked construction itself, since the spike never put a `saveLayer` inside a frost layer. If it
+   differs, what changes is the guidance and not the ordering.
 5. **Do the numbers hold for text-heavy frost?** Every test backdrop was a flat pattern plus one moving
    block. A frosted toolbar over a scrolling list of text was not measured, and text is the hardest
    backdrop to judge by eye - the visible reach of a blur is exactly what a blur is expected to remove.
