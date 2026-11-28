@@ -7,7 +7,8 @@ source for every number used here; nothing is restated from it except the number
 to meet.
 
 File and line references describe `src/core/Kolvir` at `2879e5e`. Where a section is an argument rather
-than a decision it says so. Section 6 is what is deferred and why; section 7 is what is genuinely open.
+than a decision it says so. Section 6 is the guidance published to applications, with the XML documentation
+it goes into; section 7 is what is deferred and why; section 8 is what is genuinely open.
 
 The whole design is one `SaveLayer` and two invalidation rules:
 
@@ -121,9 +122,9 @@ comparison is what keeps a future `BackdropTint(8f)` from ever equalling one - t
 uses so that a row style never equals a column style with the same numbers.
 
 The sketch omits the XML documentation every public member needs (`CS1591` is an error for the projects
-that ship, `Kolvir` among them - `Directory.Build.props:40`); the doc comments carry the same arguments as
-this section, and the two things they must state plainly are the internal constructor's restriction and
-the direction of `Reach`.
+that ship, `Kolvir` among them - `Directory.Build.props:40`); section 6.1 drafts all three of them, and
+the two things they must state plainly are the internal constructor's restriction and the direction of
+`Reach`.
 
 The constructor is plain `internal`, not `protected internal`. That is the whole mechanism: an outside
 assembly cannot chain to an internal base constructor, so `BackdropFilter` can be extended only inside
@@ -210,11 +211,13 @@ backdrop filters live in a UI at any one time is small. Combined with 2.3, that 
 realization happens at all - once per actual radius change per control, not once per render - so the
 alternative `Font` / `RealizedFont` / `FontManager` shape, which exists for a description used by hundreds
 of consumers, buys nothing here and would add a shared lifetime for the filter to answer. Section 4.2
-states the premise this rests on and the one scenario that would break it.
+states the premise this rests on and the one scenario that would break it, and section 6 is how that
+premise reaches applications.
 
 The decision is cheap to revisit because of the seam: interning would be one method body inside
-`Realize()`, invisible to `Control`, to `UiHost` and to every subclass. That is the reason nothing here
-needs to be reconsidered unless the premise fails.
+`Realize()`, invisible to `Control`, to `UiHost` and to every subclass. It is **not planned** and nothing
+in this note proposes it: the answer to many frosted controls is application guidance rather than an
+intern table (section 6), so nothing here needs revisiting unless the premise fails.
 
 ### 2.3 The property setter
 
@@ -256,7 +259,7 @@ is in the file that defines it. An application that sets the property roots the 
 which is the intent; one that does not gets the subclass and its Skia calls trimmed away and keeps the
 abstract type, which is a few bytes of vtable.
 
-The VDOM attribute mapping is deferred (section 6), but the property is a plain settable property on
+The VDOM attribute mapping is deferred (section 7), but the property is a plain settable property on
 `Control` with value equality, which is exactly the shape the attribute writer needs: it assigns a
 description per render and relies on the setter deciding that nothing changed.
 
@@ -321,6 +324,10 @@ have a frost, and is debug-only. It cannot be a validation in the `Opacity` or `
 those are set before the frosted child exists or is reparented in; only the paint pass sees the whole
 chain at once. In release builds it paints what it can and says nothing - a library that throws mid-frame
 is worse than one that looks unfrosted.
+
+This is a correctness defect and not a performance trade, so section 6's guidance does not cover it and
+nothing there licenses rendering it wrong: an application may choose to have fewer frosted controls, but
+it cannot choose to have this one render as if unfiltered, and the check stays a throw.
 
 ## 4. Invalidation
 
@@ -401,17 +408,19 @@ because only controls within reach of one another can chain at all.
 accident.** It is what makes 4.5's shape sufficient: a counter gate, one collected list, and `n` region
 intersections per pass. With a handful of frosted controls that is a handful of intersections per frame,
 so no spatial index, no per-frame walk of the registry and no bucketing are needed - and that, together
-with 2.2's per-control realization, is the whole scaling story.
+with 2.2's per-control realization, is the whole scaling story. The assumption is not engineered around;
+it is published to applications as guidance (section 6).
 
 The case that would break it is a virtualised list whose rows each carry frosted chrome, which is the one
 realistic way to get many frosted controls on screen at once. What breaks there is not the filter count but
 this closure: each pass scans every frosted control and the region may need up to `n` passes, so the loop
-is **O(n squared)** region intersections - 100 at ten controls, 10,000 at a hundred, still trivial in
-absolute terms but growing quadratically. The escape, if it ever matters, is to bucket or spatially index
-the frosted controls by reach so only mutually reachable ones are tested - not to reach for an intern
-table, which would not touch this cost at all. And in that scenario the loop is not the dominant cost
-either: the damage floor is, because every frosted control repaints whole for any damage within its reach,
-so `n` frosted rows means `n` whole repaints per frame before the closure is consulted.
+is **O(n squared)** region intersections - 100 at ten controls, 10,000 at a hundred, trivial in absolute
+terms but quadratic. If it ever became a real problem, one way to revisit it would be to bucket or spatially
+index the frosted controls by reach so only mutually reachable pairs are tested; that is **not planned**,
+because the decision is that an unusual screen's cost is the application's to manage. Note also that the
+loop would not be the dominant cost even then: the damage floor is, since every frosted control repaints
+whole for any damage within its reach, so `n` frosted rows means `n` whole repaints per frame before this
+closure is consulted - and no amount of indexing changes that.
 
 The three candidate rules, and why only one of them is exact:
 
@@ -481,7 +490,8 @@ non-finite reach must short-circuit to "always true" before any rect is inflated
 ## 5. Cost
 
 Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. One 400x300 card on a
-1920x1080 surface, median of 40 frames:
+1920x1080 surface, median of 40 frames. These are the measurements behind section 6's guidance, not the
+guidance itself:
 
 | sigma | no filter | `SaveLayer(Backdrop)` | capture-and-blur |
 |---|---|---|---|
@@ -497,7 +507,8 @@ Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. O
 - **Marginal cost is nearly flat in surface size** (0.79 ms at 1280x720, 0.80 ms at 1920x1080, 1.12 ms at
   3840x2160 at sigma 8), so it is the card's size that matters, not the window's.
 - **Allocation**, geometric from the construction and not measured at the Skia level: the `saveLayer`'s
-  clip area is 468 KiB; the blur's intermediate is the filter region, 548/621/781 KiB at sigma 4/8/16.
+  clip area is 468 KiB - the 400x300 card's own area, not the surface's, which is what section 6's layer
+  guidance rests on; the blur's intermediate is the filter region, 548/621/781 KiB at sigma 4/8/16.
   Capture-and-blur would add an 8.3 MiB full-surface snapshot copy on top.
 - **Realization is per control, not per frame.** The `SKImageFilter` is created when the property is
   assigned and lives until it is replaced or the control is disposed (2.2), so none of the figures above
@@ -511,7 +522,134 @@ Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. O
   surface for 0.21% damage, so it keeps a 4.5x saving over a full frame; the extra 6.2% is exactly what
   correctness costs.
 
-## 6. Deferred, with reasons
+## 6. Guidance for application developers
+
+The cost of this feature is structural rather than subtle, and the decision is that applications manage it
+rather than the library engineering around it: one frosted toolbar is the intended use and is cheap, and a
+screen full of frosted controls is the application's problem. Nothing below is a mitigation the library
+performs; it is what an application has to know, and 6.1 is the same content as the XML documentation,
+because the design note is for us and IntelliSense is what an application developer actually reads.
+
+**Assign a backdrop filter only where the design genuinely needs one, and keep the number of controls
+carrying one small.** That is the whole of the guidance. There is no tuning knob - a control either has a
+frost or it does not - so the only lever an application has is the count.
+
+**A frosted control repaints its whole bounds for any damage within reach of it.** This is the part nobody
+would guess. If anything is repainted within `ceil(3 sigma)` of a frosted control - including damage
+entirely outside its own bounds, and including damage nowhere near it when the blur is large - the control
+repaints all of itself, because no partial repaint of a frosted control can be exact (4.1, 4.2). That is
+required for correctness and is not a tunable. Two consequences an application will feel: a screen full of
+frosted controls effectively disables partial repaint, and a frosted control over animating content costs
+its own area on every frame no matter how small the damaged rectangle is.
+
+**The layer is the control's own area, and the blur's input is that area grown by the reach.** Skia
+allocates the frosted layer for the clip in force, which for a control is its own bounds: the frost layer
+is created *after* `Control.Render` clips to `ClientRect`, so it can never be larger than the control
+itself. The measured figure for a 400x300 card is 468 KiB - the card's area, not the 1920x1080 surface's.
+Two things follow for an application. A frost on a large control costs the large control even if only a
+small part of it reads as glass, so put the frost on the smallest control that can carry the look. And a
+clipping ancestor - a scrolled viewport - narrows the layer for free, because it narrows the control's paint
+as well. Splitting one frosted area into several controls gains nothing on layer area, since the tiles sum
+to the same; it only adds a frost halo and a damage floor per tile.
+
+One correction to the shorthand this section first carried, because it is easy to believe: a small frosted
+card inside a container that clips to a much larger rect does **not** pay for the container's clip. The
+control's own clip is already in force when the frost layer is created, so the container's clip can only
+make it smaller.
+
+**Do not tune the blur radius for performance.** Marginal cost is flat in sigma because the blur is a
+three-pass box approximation: a soft 16 px blur costs about what a tight 4 px blur costs over the same
+area. Choose the radius for the look. The measured milliseconds are in section 5 and are not repeated in
+application-facing documentation, because the numbers age and the structure does not.
+
+**Rebuilding the description every render is free.** Assigning a filter equal to the current one neither
+invalidates nor realizes anything (2.3), so a VDOM-style application that constructs a fresh
+`BackdropBlur` per pass should not be told to cache it.
+
+### 6.1 The XML documentation
+
+`docs.yml` builds the published guide by generating the control reference from the library's XML
+documentation, and `CS1591` is an error for the projects that ship (`Directory.Build.props:40`), so a
+missing or thin doc comment on a public member is a build break rather than a nicety. The three public
+members are `Control.BackdropFilter`, the abstract `BackdropFilter` and `BackdropBlur`; each needs a
+summary and remarks, and the remarks are where the guidance above goes - in structural terms, with no
+timings.
+
+```csharp
+    /// <summary>Blurs what is behind the control, clipped to the control's own bounds.</summary>
+    /// <remarks>
+    /// <para>
+    /// The control's own content - its text, its children, its border - is painted over the frost and is
+    /// not blurred. A backdrop filter and <see cref="Filter"/> are different things that can be set on
+    /// one control at the same time: this property blurs the surface the control is painted onto, while
+    /// <see cref="Filter"/> filters the control and its subtree.
+    /// </para>
+    /// <para>
+    /// <b>Use sparingly.</b> Assign one only where the design genuinely needs it, and keep the number of
+    /// controls carrying one small on any one screen. A single frosted control is inexpensive; the cost
+    /// is structural and compounds badly. A frosted control repaints its whole bounds whenever anything
+    /// is repainted within reach of it - including damage outside its own bounds - so a screen full of
+    /// them effectively disables partial repaint, and one over animating content costs its own area on
+    /// every frame however small the damaged rectangle is. The layer is allocated for the control's own
+    /// area rather than the part of it that is visible, so put the frost on the smallest control that can
+    /// carry the look. The blur radius is not a cost lever: the cost is flat in radius.
+    /// </para>
+    /// <para>
+    /// Assigning a filter equal to the current one does nothing - no repaint and no allocation - so a
+    /// render pass that rebuilds the description every time costs nothing.
+    /// </para>
+    /// <para>
+    /// The control must not be painted inside a layer, which means no ancestor may have an
+    /// <see cref="Opacity"/> below one or a <see cref="Filter"/>. Inside a layer the filter samples that
+    /// layer instead of the surface behind the control and renders as if it were not set. This is the
+    /// rule CSS calls a backdrop root, and a debug build throws rather than drawing it wrong.
+    /// </para>
+    /// </remarks>
+    public BackdropFilter? BackdropFilter { get; set; }
+
+    /// <summary>Describes the filter that blurs what is behind a control.</summary>
+    /// <remarks>
+    /// <para>
+    /// A description, not a rendering object: it is immutable, cheap to construct and compares by value,
+    /// so a render pass can build a fresh instance every time and assign it - <see
+    /// cref="Control.BackdropFilter"/> ignores an assignment that equals the current one. The filter Skia
+    /// draws with is created per control that uses the description and is owned by that control, so one
+    /// instance may be shared by any number of controls and is never disposed by them.
+    /// </para>
+    /// <para>
+    /// This type can only be extended inside the library, so the set of backdrop filters available is
+    /// Kolvir's. See <see cref="Control.BackdropFilter"/> for the cost guidance that applies to all of
+    /// them.
+    /// </para>
+    /// </remarks>
+    public abstract class BackdropFilter : IEquatable<BackdropFilter>
+
+    /// <summary>A Gaussian blur of what is behind the control.</summary>
+    /// <remarks>
+    /// <para>
+    /// The cost does not depend on the radius: a large, soft blur costs about what a tight one costs over
+    /// the same area, because the blur is a box approximation, so choose the radius for the look.
+    /// </para>
+    /// <para>
+    /// How far the blur samples past the control's edge grows with the radius as <c>ceil(3 sigma)</c>,
+    /// and so does the distance at which damage outside the control repaints it whole. See
+    /// <see cref="Control.BackdropFilter"/> for the rest of the cost guidance.
+    /// </para>
+    /// </remarks>
+    public sealed class BackdropBlur : BackdropFilter
+
+    /// <summary>Creates a blur with the given radius.</summary>
+    /// <param name="sigma">
+    /// The standard deviation of the blur, in logical pixels. Zero disables the effect rather than
+    /// drawing an unfiltered layer.
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="sigma"/> is negative or not a number.
+    /// </exception>
+    public BackdropBlur(float sigma)
+```
+
+## 7. Deferred, with reasons
 
 - **Every GPU backend.** All of the above is raster. Whether a Vulkan/D3D12/GL/Metal backdrop filter can
   read back the target it is drawing into, whether that forces a flush or a tile resolve, and whether the
@@ -534,8 +672,6 @@ Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. O
   (`Win32MenuWindow.cs:31` and `:736`) are **stale** -
   `DrawImage(image, x, y, sampling, paintWithImageFilter)` does apply the filter on 4.154, and all five
   overload forms translate correctly, including under a `SaveLayer`.
-- **More than a handful of frosted controls at once.** ~0.8 ms each on raster; many of them, or one very
-  large one, is a real budget question rather than a correctness one.
 - **The VDOM attribute mapping.** The property must be settable through VDOM when that layer lands, and
   the shape it needs - a per-render description compared by value, with the setter deciding that nothing
   changed - is already this API (2.3). What is deferred is the attribute name and whether a shorthand
@@ -549,7 +685,7 @@ Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. O
   468 KiB layer plus a 781 KiB filter region and is almost certainly allocator growth I could not
   attribute. The allocation figures above are derived from the geometry; the timings are measured.
 
-## 7. Open questions
+## 8. Open questions
 
 1. **Does "input is the whole device" survive on GPU backends?** Everything in section 3 rests on it. If it
    does not, the fallback is capture-and-blur at 4-5x cost, and the question becomes whether that cost is
@@ -562,7 +698,7 @@ Raster only - `SKSurface` on `Rgba8888/Premul`, Win32 natives, no GPU backend. O
    wider radius is safe and free here, but it is 7 px wider than needed at sigma 16 (48 against a measured
    reach of 41), and at 60 fps with many frosted controls that margin is paid in repainted pixels.
 4. **What does `Opacity` on the same control as a backdrop filter look like when the two are composed?**
-   The order is decided; the appearance is unmeasured (section 6).
+   The order is decided; the appearance is unmeasured (section 7).
 5. **Do the numbers hold for text-heavy frost?** Every test backdrop was a flat pattern plus one moving
    block. A frosted toolbar over a scrolling list of text was not measured, and text is the hardest
    backdrop to judge by eye - the visible reach of a blur is exactly what a blur is expected to remove.
