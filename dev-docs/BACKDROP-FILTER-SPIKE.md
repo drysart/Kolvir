@@ -20,7 +20,10 @@ Two questions were asked:
 - **The edge is clean, and it needs no help.** One `SaveLayer` with `Backdrop = blur`, inside the
   control's ordinary clip, is pixel-identical to an independently computed ground truth: **max
   error 0/255 everywhere, including at distance 0 from the card's edge**, at sigma 4, 7 and 16.
-  There is no band to work around and no padding to hand it.
+  There is no band to work around and no padding to hand it. The backdrop in that test is
+  **continuous under and around the card**; a backdrop that *ends* at the card's edge is also
+  reproduced exactly, and the transition it contains is the backdrop's own, ~2.3 sigma deep
+  (section 2).
 - **The 13-16 px band was a measurement artifact.** Eight structurally different constructions,
   including a clean re-implementation of capture-and-blur, all reproduce the ground truth exactly.
   The backdrop filter's **input is the whole device**; only its **output** is confined by the clip.
@@ -122,6 +125,31 @@ conclusion: those are two different things, and only the output is confined.
   nothing, because the plain layer was already correct.
 - **H5 mask the band — n/a.** There is no band.
 
+### What "clean" means, precisely
+
+"Pixel-clean" here means: **the card's pixels are exactly what the same blur of the whole backdrop
+produces when it is computed with no boundary anywhere near the card** - no more, and no less. It
+does not mean "no visible transition at the edge", because a backdrop that ends at the edge has a
+real transition in it, and a correct blur keeps it.
+
+Both cases were measured, with the card clipped to its real bounds (`ClipRect`, and the layer clipped
+by it), so the filter's output is confined by a genuine clip rather than by the rect of a fill:
+
+| backdrop under and around the card | error vs a correct blur of that same backdrop | max at distance 0 |
+|---|---|---|
+| continuous (pattern continues past the card) | 0 at every depth | **0** |
+| ends exactly at the card's edge, page colour outside | 0 at every depth | **0** |
+
+And the cost of the hard edge itself, i.e. how far a degenerate backdrop differs from a continuous
+one, by depth inward from the card's left edge (mean per-pixel max-channel difference, 43% card):
+
+```
+d=0:15  d=1:34  d=2:30  d=3:26  d=4:22  d=8:10  d=12:4  d=16:1  d=20..36:1
+```
+
+Worst at d=1, down to 1/255 by d=16 - which is 2.3 sigma, the reach measured in section 4. So the
+transition is real, its depth is the reach, and the filter reproduces it rather than adding to it.
+
 ### Why the band was probably believed
 
 The brief already names the likely culprit: a single-column adjacent-pixel difference pulses at any
@@ -130,11 +158,18 @@ same way: the earlier harness's own "raw blur, no card" panel reported a clean i
 inconsistent with the blur carrying sharp pixels; and its panels A and B quoted identical profiles
 to two decimal places, which is what *correct* looks like when both constructions are right.
 
-One honest gap: an earlier version of my own harness cropped a padded render with
-`DrawImage(image, -pad, -pad, ...)` and got visibly different pixels than rendering at the origin. I
-did not chase that down; I removed cropping from the harness instead, so it cannot be a factor in
-the numbers above. It is a plausible way for a capture-based harness to produce a fictitious edge
-defect.
+An earlier version of my own harness did produce such a disagreement, and it turned out to be a **sign
+error in its ground truth, not in the construction under test**. It padded a render by drawing the
+pattern with `DrawBackdrop(canvas, +pad, ...)` where growing a surface around existing content needs
+`-pad`; the padded render therefore showed a region `2 * pad` away from the canvas region, and every
+reference it produced was shifted by that amount. That reproduces all of its numbers:
+`2 * 64 = 128`, which is `2 (mod 6)`, flips the checkerboard's parity (mean error 87), while
+`2 * 192 = 384`, which is `0 (mod 6)`, leaves only hairlines, bars and text mismatched (mean 33), and
+`pad = 0` is exact. With the sign corrected the cropped path is **max 0, mean 0.00** against a direct
+render at `pad = 8, 64 and 192` - and reading the padded pixels back without any blit at all gives the
+same numbers, so the blit is not implicated either (`DrawImage` translates correctly in all five forms
+tested, including under a `SaveLayer`). The final harness pads nothing - one surface, the pattern drawn
+once, the blur applied in place - so it has no direction to get wrong.
 
 ---
 
@@ -373,8 +408,6 @@ the numbers are about the filter and not the scene.
 - **More than a handful of frosted controls at once.** Cost is ~0.8 ms per card at sigma <= 16 on
   raster, which extrapolates badly for a window full of them, but I measured one card and two
   stacked cards only.
-- **Why my first harness's cropped blit disagreed with a direct render.** Not chased; the final
-  harness never crops.
 
 ---
 
