@@ -8,7 +8,8 @@ to meet.
 
 File and line references describe `src/core/Kolvir` at `2879e5e`. Where a section is an argument rather
 than a decision it says so. Section 6 is the guidance published to applications, with the XML documentation
-it goes into; section 7 is what is deferred and why; section 8 is what is genuinely open.
+it goes into; section 7 is the demo page that verifies the rule by hand; section 8 is what is deferred and
+why; section 9 is what is genuinely open.
 
 The whole design is one `SaveLayer` and two invalidation rules:
 
@@ -259,7 +260,7 @@ is in the file that defines it. An application that sets the property roots the 
 which is the intent; one that does not gets the subclass and its Skia calls trimmed away and keeps the
 abstract type, which is a few bytes of vtable.
 
-The VDOM attribute mapping is deferred (section 7), but the property is a plain settable property on
+The VDOM attribute mapping is deferred (section 8), but the property is a plain settable property on
 `Control` with value equality, which is exactly the shape the attribute writer needs: it assigns a
 description per render and relies on the setter deciding that nothing changed.
 
@@ -649,7 +650,129 @@ timings.
     public BackdropBlur(float sigma)
 ```
 
-## 7. Deferred, with reasons
+## 7. Demo page
+
+The only manual verification this feature will have, and the harness for the invalidation rule - 7.2 is
+exact about which parts of it the page covers and which it does not. The specification is the user's; the
+decisions marked **(call)** are mine and can be revisited.
+
+**What the page shows.** A grid of individually coloured 20x20 cells filling the available area, each cell
+recolouring itself to a random colour when clicked. Above it in z-order, a movable panel carrying the
+backdrop filter, with a label inside it. A slider sets the blur radius and a button turns on a 500 ms
+auto-recolour of the grid.
+
+Both are children of the stage panel, the grid added first and the frosted panel second: children paint in
+order, so later is on top, and the panel's `Bounds` is then in the stage's client coordinates, which is the
+space the clamp works in.
+
+| piece | what it is for |
+|---|---|
+| the cell grid | damage at a cell's granularity, so a click damages one 20x20 rect |
+| the frosted panel | the feature - the only thing on the page that uses it |
+| the label inside the panel | the assertion: the panel's own content is not blurred |
+| dragging the panel | damage from `Bounds` changing, old rect and new |
+| the radius slider | that replacing the description is cheap, and that the reach follows the radius |
+| the 500 ms button | the stress case, and the damage floor section 6 warns about |
+
+### 7.1 The cell grid is one control, not a table of children **(call)**
+
+The user's words are "a table of individually colored 20px square cells". The look and the behaviour are
+the same either way, but a page's worth of 20 px cells in a 1280x820 stage is well over two thousand
+children, which turns the 500 ms toggle into a layout benchmark and gives a misleading cost signal for the
+one thing the page exists to demonstrate. So it is **one** custom-painted control, subclassing `Control`
+and overriding `OnPaint(SKCanvas, SKRect)`, which paints the cells and hit-tests clicks against them
+itself. It still calls `Invalidate` for the one changed cell, with
+`invalidateChildren: false`, so the damage path the rule works on is genuinely exercised rather than
+bypassed.
+
+If the real `TableLayoutPanel` was wanted as a demonstration of the table itself, this is the decision to
+revisit - the cost of revisiting is one class.
+
+### 7.2 What each interaction actually exercises
+
+One correction to the framing this section first carried, because it decides what the demo is good for:
+
+| interaction | damage | what it proves |
+|---|---|---|
+| click a cell under the panel | one small rect, inside the panel's bounds | the panel must repaint **whole**; without the global rule it repaints in pieces and the frost samples stale pixels just outside the damaged cell (the 26-33/255 seam) |
+| click a cell beside the panel, within `ceil(3 sigma)` | one small rect, **outside** the panel | the trigger radius: without the rule the panel is never invalidated and keeps its old pixels (9/255 at 6 px, measured) |
+| drag the panel | its old rect (`InvalidateAreaInParent`, `Control.cs:3188`) and its new rect (`OnBoundsChanged` -> `Invalidate()`) | moving needs nothing special; the spike measured a moved card as exact |
+| change the radius | the panel's whole bounds | a real change realizes and disposes a handle, and the trigger uses the **new** reach |
+| 500 ms auto-recolour | the whole grid, which contains the panel and its whole halo | **not** a correctness probe: everything the panel samples is inside the damage, so it would be right even without the rule. It is the cost probe - the whole grid plus the panel repainting whole every tick, which is exactly the damage floor |
+
+So the toggle demonstrates the cost and the two single-click cases demonstrate the rule. That is worth
+saying in the note because the toggle is the more impressive-looking one and it is the one that would
+still pass with the rule removed.
+
+**What the page as specified does not cover: 4.1.** Every interaction above either damages the panel's
+whole bounds (drag, radius change) or originates outside the panel (both clicks), so the local clause never
+has a smaller area to widen and fires inertly. The clause is load-bearing only when something *inside* a
+frosted control changes: a child's `ChildInvalidate` reaches the panel's `Invalidate` with the child's
+rect, and without the clause the panel would repaint in pieces around it, blurring its own stale output.
+One cheap addition covers it **(call)**: a readout label inside the panel whose text follows the slider -
+"blur sigma 8, reaching 24 px" - which changes only the label's bounds and nothing else. Without it the
+demo has no manual check on 4.1 at all, and the first symptom of a mistake there would be a user reporting
+a band around the text of a frosted toolbar.
+
+The label is the assertion and not filler: it distinguishes a working backdrop filter from one that has
+accidentally become a `ControlFilter` on the panel, because a `ControlFilter` would blur the label as
+well. The visual test looks at the label's edge, and at nothing else.
+
+### 7.3 The controls **(call)**
+
+**Dragging.** `CaptureMouse()` on mouse down and `ReleaseMouseCapture()` on mouse up (`Control.cs:2961`,
+`:2967`), so a fast drag or one that leaves the panel keeps tracking. The panel's position is clamped to
+its container's client rect, and moved by setting `Bounds` with the grab offset preserved so it does not
+jump to the cursor.
+
+**The radius slider.** A `TrackBar` from 0 to 16 with a default of 6, following `FiltersPage`
+(`Pages/FiltersPage.cs:65`), whose handler assigns `_panel.BackdropFilter = new BackdropBlur(value)`. That
+is worth doing per change precisely because it is cheap: the setter's equality check makes an unchanged
+value a no-op (2.3), and a real change disposes the previous handle (2.2). Note the contrast with that
+page's `ControlFilter` bookkeeping - the `_owned` list and the dispose dance disappear here, because a
+control owns its realization and a `ControlFilter` is the page's to own.
+
+Two ordering details the implementation has to get right: the invalidation that follows a radius change
+uses the **new** reach, because that is what the assigned filter samples with; and removing a filter
+(radius 0, which realizes nothing) needs no old reach, because removing it cannot change a neighbour's
+content - the panel's own bounds are damaged either way, and the closure re-tests every neighbour against
+*its own* reach.
+
+**The 500 ms toggle.** A timer created by `CreateTimer(TimeSpan.FromMilliseconds(500), ...)`
+(`Control.cs:2995`), which the control disposes with itself, created **stopped** and started and stopped by
+the button. Every tick recolours the cells and invalidates the grid.
+
+### 7.4 The page must be deterministic **(call)**
+
+The screenshot set is rendered through the headless renderer from `docs/assets/screenshots/manifest.yml`
+and compared by PNG bytes across builds; a page that differs from itself in two renders of the same build
+is not a baseline at all, which is why `animated-gif` and `animated-webp` are excluded by name
+(`dev-docs/BORDERS.md:412`). So:
+
+- cell colours come from a seeded `Random` at construction, so the page before any click is fixed;
+- the timer starts stopped, so the page does not animate unprompted;
+- the panel's initial position and the label's text are fixed constants.
+
+Note that the page is constructed once at start-up and kept for the life of the window
+(`DemoUi.cs:605`), along with every other page, so the timer must not start merely because the page
+exists. If any of the three points cannot hold, the page has to be excluded from the comparison by name
+rather than left to diff every build.
+
+### 7.5 Registration
+
+A `BackdropFilterPage : DemoPage` in `src/demo/Kolvir.Demo.App/Pages/`, built like `BaselineAlignPage`
+(`Pages/BaselineAlignPage.cs:23`), plus a tuple appended to the `Demos` table in `DemoUi.cs`. Append at the
+end rather than in the middle: the comment above the tail of the table (`DemoUi.cs:589`) says new pages go
+after `graphics-acceleration` so that adding one renumbers nothing above it, because a screenshot script
+can name a page by `--page <position>`. Then an entry in `docs/assets/screenshots/manifest.yml` at
+1280x820, which is what puts the page in the picture set the comparison renders; the `check` step fails on
+a manifest entry whose page id is not in the sample's page table, so the two halves stay together.
+
+The page is also a check on 3.1: if it is built with the panel inside a container that has an `Opacity`
+below one or a `Filter`, a debug build throws at the first paint instead of quietly rendering an unfrosted
+panel.
+
+## 8. Deferred, with reasons
 
 - **Every GPU backend.** All of the above is raster. Whether a Vulkan/D3D12/GL/Metal backdrop filter can
   read back the target it is drawing into, whether that forces a flush or a tile resolve, and whether the
@@ -685,7 +808,7 @@ timings.
   468 KiB layer plus a 781 KiB filter region and is almost certainly allocator growth I could not
   attribute. The allocation figures above are derived from the geometry; the timings are measured.
 
-## 8. Open questions
+## 9. Open questions
 
 1. **Does "input is the whole device" survive on GPU backends?** Everything in section 3 rests on it. If it
    does not, the fallback is capture-and-blur at 4-5x cost, and the question becomes whether that cost is
@@ -698,7 +821,7 @@ timings.
    wider radius is safe and free here, but it is 7 px wider than needed at sigma 16 (48 against a measured
    reach of 41), and at 60 fps with many frosted controls that margin is paid in repainted pixels.
 4. **What does `Opacity` on the same control as a backdrop filter look like when the two are composed?**
-   The order is decided; the appearance is unmeasured (section 7).
+   The order is decided; the appearance is unmeasured (section 8).
 5. **Do the numbers hold for text-heavy frost?** Every test backdrop was a flat pattern plus one moving
    block. A frosted toolbar over a scrolling list of text was not measured, and text is the hardest
    backdrop to judge by eye - the visible reach of a blur is exactly what a blur is expected to remove.
