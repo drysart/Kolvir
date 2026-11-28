@@ -34,9 +34,10 @@ Two questions were asked:
   whole control**.
 - **Partial repaint is the real defect.** Repainting only the damage leaves 23-37/255 errors inside
   a frosted card (55/255 with a more transparent card) every time something moves under it or
-  beside it. The cause is not a starved clip: it is that the filter samples the framebuffer, which
+  beside it - and damage that never touches the card at all, only its reach, is stale too (9/255 at
+  6 px outside). The cause is not a starved clip: it is that the filter samples the framebuffer, which
   still holds the card's *own previous* pixels outside the repainted region. Painting
-  `damage + the whole bounds of every frosted control the damage reaches` is exact (0/255).
+  `damage + the whole bounds of every frosted control the damage reaches`, iterated, is exact (0/255).
 - **Hard constraint found on the way:** a frosted control drawn inside an ancestor's `saveLayer`
   (which `Control.Render` builds for `Opacity < 255` and for any `Filter`) **silently loses its
   blur**.
@@ -235,8 +236,16 @@ and the largest change it produces anywhere inside the card:
 | 16 | 41 px (2.6 sigma) | 42 px | 48 px |
 
 So `ControlFilter.Margin`'s existing constant - Skia clips the blur kernel at three sigma - is a safe
-bound in this direction too. An unbounded reach needs no special case: `D ∩ (B ⊕ ∞)` is always true,
-so the control is repainted on every frame it is visible, and nothing else is forced.
+bound in this direction too, and the *visible* reach is a little narrower than it in every case
+(2.25, 2.3 and 2.6 sigma): the kernel is truncated at 3 sigma, so nothing beyond `ceil(3 sigma)` can
+matter even in principle, and the 8-bit measurement runs out of signal 3-7 px earlier. Section 5
+confirms that a trigger radius of `ceil(3 sigma)` covers every case where outside damage actually
+changes the card's pixels, at gap 6 and at gap 30.
+
+A radius slightly too wide costs only an unnecessary repaint of one control; a radius too narrow
+leaves stale frames. Err wide. An unbounded reach needs no special case in the rule - `D ∩ (B ⊕ ∞)`
+is always true, so the control is in the repaint region whenever there is any damage at all - and
+section 5 shows that this is expensive but not wrong.
 
 **Repaint granularity: the whole control.** See section 5; no amount of dilating the damage
 substitutes for it.
@@ -266,17 +275,22 @@ Let `D` be the dirty region, and `C` the visible controls wearing a backdrop fil
 paint = D
 repeat until fixpoint:
     for each c in C:
-        if paint ∩ (B_c ⊕ R_c) ≠ ∅:      # the damage reaches this control
+        if paint ∩ (B_c ⊕ R_c) ≠ ∅:      # the region now touches this control's halo
             paint = paint ∪ B_c           # repaint the whole control
 ```
 
-- The fixpoint matters: repainting `B_c` is itself damage as far as any frosted control painted
-  *above* `c` is concerned. Walking front-to-back usually settles in one pass; the loop is what makes
-  it correct in general.
+- The condition tests the region **as it grows**, not just `D`. Repainting `B_c` is itself damage for
+  any frosted control within `R` of it, above or below in z-order, so the loop is what makes the
+  result correct - see the stacked-controls measurements below, where repainting A alone leaves
+  26/255 in A itself and `D ∪ A ∪ B` is 0.
+- It terminates in at most `|C|` passes (each pass adds at least one bound or stops) and cannot
+  oscillate, because the region only grows. Walking by z-order does not shorten it: the propagation
+  runs in both directions.
 - `B_c` (not `B_c ⊕ R_c`): the control's own output never leaves its bounds.
 - No `_dirtyAll` is needed. The result is an `SKRegion`, which `UiHost.ClipToPaintArea` already
   accepts, and the re-walk inside that clip repaints the backdrop under the card and the card itself
   without any new machinery.
+- A non-finite reach means the test is always true; do not actually inflate a rect by infinity.
 
 ### The differential test
 
@@ -320,18 +334,76 @@ The card moving, being hidden or being shown are all exact with today's rule alr
 damage already covers the card's whole bounds. The rule only bites for damage that is *smaller* than
 a frosted control within its reach.
 
-### Stacked frosted controls: the rule must be transitive
+### Stacked frosted controls: the rule must be transitive, in both directions
 
-Two frosted cards, B overlapping A's bottom-right, a block animating under A only:
+Two frosted cards, B overlapping A's bottom-right, a block animating under A only, sigma 7:
 
-| repaint region | max err | where |
+| repaint region | max in A | max in B |
 |---|---|---|
-| `D` | 26 | inside A, at the damage outline |
-| `D ∪ A` | 26 | inside B ("rest of card") - A became exact, B did not |
-| `D ∪ A ∪ B` | **0** | - |
+| `D` | 26 | 0 |
+| `D ∪ A` | 26 | 26 |
+| `D ∪ A ∪ B` | **0** | **0** |
 
-Repainting A makes A's own pixels new, and B samples A. That is why the rule has to iterate to a
-fixed point rather than test the original damage once.
+Note the middle row, which corrects an expectation I had earlier: repainting A whole does **not**
+make A correct. A's own filter samples the device, and B - painted above A, overlapping it - is still
+there as the previous frame's pixels within A's reach, so A's freshly painted edge inherits B's stale
+output. The propagation is therefore bidirectional; z-order does not let the loop stop early.
+
+Three frosted 200x180 cards 10 px apart (reach is 21 px), block under A only:
+
+| repaint region | max in A | max in B | max in C |
+|---|---|---|---|
+| `D` | 31 | 0 | 0 |
+| `D ∪ A` | 2 | 0 | 0 |
+| `D ∪ A ∪ B` | 0 | 3 | 0 |
+| `D ∪ A ∪ B ∪ C` | **0** | **0** | **0** |
+
+So **one extra iteration is not enough in general**: each pass fixes the card it just added and
+uncovers the next one down the chain. The loop is bounded by the number of controls (each pass adds
+at least one bound or stops, so at most `|C|` passes), and it cannot oscillate, because the rule only
+ever *adds* bounds - it is a monotone closure over a finite set of controls. In practice it settles in
+one pass for any two frosted controls more than `2 * ceil(3 sigma)` apart, since only controls within
+reach of one another can chain at all.
+
+### The trigger: damage entirely outside the control
+
+Everything above had the damage under the card. The trigger is the other half of the rule - damage
+that never touches `B` but lands inside `B ⊕ reach`. A 60x60 block entirely left of the card, moving
+20 px down, `gap` = distance from the block's right edge to the card's left edge. "Effect" is how much
+the card's pixels actually change between the two frames, i.e. the error of not repainting it:
+
+| sigma | reach | gap | trigger fires | effect in card | repaint `D` only | repaint `D ∪ B` |
+|---|---|---|---|---|---|---|
+| 7 | 21 | 6 | yes | 9 | 9 | **0** |
+| 7 | 21 | 30 | no | 0 | 0 | 0 |
+| 7 | 21 | 60, 300 | no | 0 | 0 | 0 |
+| 16 | 48 | 6 | yes | 10 | 10 | **0** |
+| 16 | 48 | 30 | yes | 1 | 1 | **0** |
+| 16 | 48 | 60, 300 | no | 0 | 0 | 0 |
+
+- Outside-only damage **is** stale today and the error is not the ring error of section 5 but the
+  whole difference: with nothing invalidating the card it keeps its old pixels (9/255 at gap 6,
+  sigma 7), and repainting `D ∪ B` is exactly 0.
+- At gap 30 (sigma 7) the effect is **0**, and at gap 30 with sigma 16 it is 1 - which is the
+  discriminating pair: 30 px is outside a 21 px reach and inside a 48 px one. So the trigger radius
+  is the reach, and 30 px is far enough to be a no-op only for the smaller sigma.
+- The trigger radius `ceil(3 sigma)` exceeds the visible reach by 3, 5 and 7 px at sigma 4, 7, 16.
+  That margin is free - the test is one intersection - and it is the direction that fails safe.
+
+### Unbounded reach
+
+With a reach of `float.PositiveInfinity` the trigger fires for damage anywhere, so the card is
+repainted on every frame that has any damage at all. Measured at a gap of 300 px (sigma 7, far beyond
+any blur): repainting `D ∪ B` is still **0**, and it is what a correct frame needs - repainting a
+control's whole bounds is always a superset of the pixels that changed. So an unbounded reach is
+**expensive, not wrong**: the card pays its ~2.5 ms on every damaged frame (against 0.67 ms for
+damage-only at 1080p, section 6), and the rest of the surface is untouched - `_dirtyAll` is still not
+required by it. The only implementation hazard is arithmetic: `rect.Inflate(∞)` overflows, so the
+test has to treat a non-finite reach as "always true" rather than actually inflating.
+
+I could not construct a genuinely unbounded *backdrop* filter on this Skia version - a blur's reach
+is always `3 sigma` - so "unbounded" here is the rule being exercised with an infinite radius, which
+is what `ControlFilter` would hand it for an unbounded custom filter.
 
 ### What it means for `UiHost`
 
@@ -340,7 +412,8 @@ invalidated. It needs one step before `var whole = ...; var area = ...;`: expand
 above. Then:
 
 - a frosted control that the damage reaches is repainted whole, which mirrors the existing
-  "a control wearing a margin filter repaints whole" rule - same idea, opposite direction;
+  "a control wearing a margin filter repaints whole" rule - same idea, opposite direction - and the
+  expansion iterates over frosted controls because a repaint is damage for its neighbours;
 - nothing needs `_dirtyAll`, and `whole` can stay false;
 - `area` (the region's bounds) grows to take in the card, which is what invalidates the extra pixels
   for the backend;
