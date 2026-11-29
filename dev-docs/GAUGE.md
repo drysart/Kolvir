@@ -18,7 +18,7 @@ The whole design is one value on one arc:
 | thickness | a fraction of the outer radius, default 0.4 - not a pixel width |
 | colour | a stop collection sampled at the current fill, then painted as **one flat colour** |
 | interpolation | `ColorRamp` in core, Oklab by default, the space per call as `ColorSpace` |
-| readout | `Percent` through `ValueFormat`, never `Text` |
+| readout | `Value` through `ValueFormat` or a format handler, never `Text` |
 | animation | `ValueDuration` / `ValueEasing` in `Kolvir.Feature.Animations`, state in a weak table |
 | input | none: no focus, no tab stop, no timer, no per-frame work |
 | cost | rung 1 of [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) section 4 |
@@ -90,12 +90,15 @@ public class Gauge : Control
     public bool   ShowValue   { get; set; }   // true
     public string ValueFormat { get; set; }   // "{0:0}%"
     public string ValueText   { get; }
+    public IDisposable AddValueFormatCalculateHandler(ValueFormatCalculateHandler handler);
+    public void RemoveValueFormatCalculateHandler(ValueFormatCalculateHandler handler);
 
     public IDisposable AddValueChangedHandler(Action<object> handler);
     public void RemoveValueChangedHandler(Action<object> handler);
 }
 
 public delegate SKColor ArcColorCalculateHandler(object sender, float percent);
+public delegate string? ValueFormatCalculateHandler(object sender, float value);
 ```
 
 `Value` and `Percent` are two properties because they are two different numbers: the target and the
@@ -104,10 +107,18 @@ fraction drawn. Section 7 is the rule between them, and it is `Expander`'s rule,
 Every setter invalidates (9). `Percent` rejects NaN rather than clamping it: `Math.Clamp` returns NaN
 unchanged, so a clamped NaN would sail through as a fraction and paint an arc of indeterminate length.
 
+`AddValueFormatCalculateHandler` / `RemoveValueFormatCalculateHandler` mirror the arc-colour pair
+exactly, including its allocation discipline and its "the last one wins" multicast rule (6.5): a
+registered handler replaces `ValueFormat` entirely rather than composing with it, because one answer
+is the point and two answers can disagree. It receives the gauge and the current `Value` - not
+`Percent` - and returns the text to draw. A null return is painted as an empty readout rather than
+throwing, because the readout is painted from inside a frame and a formatting bug should not take the
+frame down. `ShowValue = false` wins over everything: the handler is not consulted at all.
+
 The class remarks must say in as many words that **`Text` is not read by the gauge**. `Text` is
 inherited from `Control`, it is inert here, and an inherited property that silently does nothing is
-exactly the sort of thing a developer sets and then wonders about. The readout is `Percent` formatted
-through `ValueFormat` (5).
+exactly the sort of thing a developer sets and then wonders about. The readout is `Value` formatted
+through `ValueFormat`, or through a format handler when one is installed (5).
 
 ### 2.2 The geometry value
 
@@ -366,15 +377,27 @@ sliding around when the control is given more room than its arc needs. The reado
 shape, not to the space around it, so a gauge stretched into a wide cell keeps its number where the
 design put it.
 
-The formatted number is the value the current fraction corresponds to:
+The formatted number is `Value` itself:
 
 ```
-shown = Minimum + Percent x (Maximum - Minimum)
-ValueText = string.Format(ValueFormat, shown)
+ValueText = string.Format(ValueFormat, Value)
 ```
 
-which equals `Value` except while something is driving `Percent` (7) - and that is what makes the
-number count up during an animation (8) instead of jumping to its target on the first frame.
+It is not derived from the fill, so it does not move while `Percent` does. This is a deliberate design
+change from the first shipped version, which formatted `Minimum + Percent x (Maximum - Minimum)` and
+therefore counted up during an animation: the arc is the visual the animation drives and the number is
+the value the application set (8), so a gauge mid-flight never displays a number nobody asked for.
+
+A handler added with `AddValueFormatCalculateHandler` replaces `ValueFormat` entirely while it is
+installed - the same single-authority rule the arc-colour handler follows (6.5) - and receives that
+same `Value` rather than the fraction. It returns the text to draw; a null return is painted as an
+empty readout rather than throwing, because the readout is painted from inside a frame. With several
+handlers installed, the multicast's last return wins.
+
+One consequence is worth stating plainly rather than discovering later: an application that assigns
+`Percent` directly gets an arc at that fraction and a readout showing `Value`, and the two may
+disagree. That is the intended contract - the arc is the visual, the readout is the truth - and it is
+why the two properties exist rather than one.
 
 The default `"{0:0}%"` therefore produces `64%` on the default 0..100 range with no configuration, and
 a developer who wants no percent sign sets `"{0:0}"`. `ValueFormat` is a composite format string and
@@ -389,7 +412,13 @@ protected helpers reads the properties in one place per operation, and a control
 `TextRenderer` directly can drift.
 
 `ShowValue = false` hides the readout. Neither `ShowValue` nor `ValueFormat` is required for the other
-to work; a gauge with a format set and the value hidden formats nothing it does not draw.
+to work; a gauge with a format set and the value hidden formats nothing it does not draw, and a
+format handler is not called at all - a hidden readout runs no application code.
+
+Both formatting paths allocate one string per paint, which is inherent to painting text rather than a
+regression: the default path calls `string.Format`, and a handler that builds its answer allocates it.
+No cache stands in front of either, because a cached string would have to be invalidated against the
+value, the format, the culture and any state the handler closes over.
 
 ## 6. Colour
 
@@ -552,9 +581,9 @@ notices first.
 
 ## 7. Value versus Percent
 
-`Value` is the target. `Percent` is the visual fraction the arc and the readout are drawn from. They
-agree except while something drives `Percent` - which is the same sentence `Expander` uses for
-`IsExpanded` and `ExpandProgress`, and this is deliberately that pattern rather than a new one.
+`Value` is the target and the number the readout shows. `Percent` is the visual fraction the arc is
+drawn from. They agree except while something drives `Percent` - which is the same sentence `Expander`
+uses for `IsExpanded` and `ExpandProgress`, and this is deliberately that pattern rather than a new one.
 
 The `Value` setter:
 
@@ -607,9 +636,13 @@ Everything the expander does about *when* to start, stop and settle is the same 
 - **Changing `ValueEasing` mid-flight affects the next transition**, not the current one - matching how
   a duration change treats an in-flight fold, rather than restarting the current transition from its
   eased position with a different curve.
-- **The displayed number counts up during the animation**, because the readout derives from `Percent`
-  (5). That is intended and worth stating: it is the reason `Percent` is public rather than an
-  implementation detail of the paint.
+- **Only the arc animates; the readout does not.** The displayed number is `Value`, the target the
+  application assigned, so it is already correct on the first frame and never changes during the
+  transition (5). That sharp split is the point: the arc is the visual it animates, so something must
+  move; the number is the value the application set, so nothing may move it. A gauge mid-flight never
+  displays a number nobody asked for - in particular it never displays a value derived from where the
+  fill happens to be. It is also why `Percent` is public rather than an implementation detail of the
+  paint.
 - **A colour animation blends through `ColorRamp`, in the space it is given** - Oklab unless a
   `ColorSpace` is passed to `ValueAnimation.Create` - which is the behaviour change recorded in 2.3.
   It is the same package and the same kind of change: one default in one place, with the old look
@@ -638,17 +671,18 @@ turns it off and the 2:1 fit takes over. `MinimumSize` is 2:1, `TabStop` and `Fo
 no padding is taken for a frame - the arc *is* the control.
 
 Every setter calls `Invalidate()`, which clears the measure epoch and the paint area together:
-`Value` and `Percent` change the readout, so they change the preferred size rather than only the
-pixels. **Nothing here is paint-only**, which is the contrast worth drawing with the backdrop filter,
-whose invalidation is deliberately paint-only because a frost has no height
+`Value` changes the readout and `Percent` changes the arc, so both invalidate the measure epoch as
+well as the paint area: **nothing here is paint-only**, which is the contrast worth drawing with the
+backdrop filter, whose invalidation is deliberately paint-only because a frost has no height
 ([BACKDROP-FILTER.md](BACKDROP-FILTER.md) section 4). A gauge with `AutoSize` on is the opposite case,
-and the setter that invalidates only paint would leave a stale measurement behind it.
+and the setter that invalidated only paint would leave a stale measurement behind it.
 
 Paint is the track then the fill, both one stroked `SKCanvas.DrawArc` with `SKStrokeCap.Butt`, which is
 what produces the radial cut at the fill end in the reference image rather than a square or round end.
-No timer, no state, no per-frame work: an idle dashboard runs nothing. The paint path allocates
-nothing either - the stop array is snapshotted on set (6.1), the handler is invoked directly (6.5), and
-`ColorRamp` returns a struct.
+No timer, no state, no per-frame work: an idle dashboard runs nothing. The arc path allocates nothing -
+the stop array is snapshotted on set (6.1), the handler is invoked directly (6.5), and `ColorRamp`
+returns a struct. The readout allocates the one string it formats on every path (5), which is inherent
+to painting text rather than a cost the split introduced.
 
 ## 10. Cost
 
@@ -672,8 +706,9 @@ obligations are documentation, not code.
 The animation half is rung 3 in its own package by construction, the same construction that made
 `Kolvir.Feature.Animations` a measured zero for applications that do not reference it.
 
-The handler delegate and the colour ramp allocate nothing on the paint path, which is the only place
-this control does work at all.
+The arc-colour handler delegate and the colour ramp allocate nothing on the paint path. The
+value-format handler is not free and is not claimed to be: it returns the string the readout paints,
+so one string is allocated per paint exactly as the `ValueFormat` path allocates one.
 
 ## 11. What the implementation must carry
 
@@ -683,6 +718,13 @@ In `tests/core/Kolvir.Tests`, these are the acceptance criteria:
 
 - `Value` clamping, `Percent` for a zero-width and for an inverted range, `Increment`.
 - `ValueText` for the default format, a custom format, and `ShowValue = false`.
+- `ValueText` is the value, not the fill: assigning `Percent` directly paints the arc at that fraction
+  while the readout keeps showing `Value`, and the two are asserted together so the split cannot drift
+  back.
+- The value-format handler replacing `ValueFormat`, two handlers resolving to the last, removal
+  restoring `ValueFormat`, `ShowValue = false` suppressing the handler (asserted by the handler never
+  being invoked, not merely by an empty string), and a null return painting an empty readout without
+  throwing.
 - `GaugeGeometry.Fit`:
   - exactly 2:1 for the default semicircle, from a wide rect and from a tall rect;
   - 1.17:1 for 270 deg from 135 deg, and explicitly **not** square;
@@ -715,13 +757,16 @@ In `Kolvir.Feature.Animations.Tests`:
 - per-frame percent under a known easing;
 - a mid-flight retarget starting from the current percent;
 - settle on duration removal, with and without a scheduler;
-- the count-up reflected in `ValueText`.
+- the readout not moving: a transition driven frame by frame moves `Percent` while `ValueText` stays
+  exactly the value that was assigned, on every frame.
 
 ### 11.2 The demo page
 
 `GaugePage.cs` reproducing the reference image - black background, `#FF7704` arc on `#535353` track,
 32 px readout, a 183 x 92 arc - plus a row at 25 / 50 / 75 / 100 showing the ramp and the flat-fill
-rule in one place, and one gauge driven by a `TrackBar` with a duration set. Registered in `DemoUi.cs`
+rule in one place, and one gauge driven by a `TrackBar` with a duration set. The page's caption and
+explanatory text say that only the arc moves and the readout already reads the target; nothing on the
+page promises a counting number. Registered in `DemoUi.cs`
 with its own id.
 
 ### 11.3 Documentation

@@ -6,13 +6,17 @@ namespace Kolvir.Feature.Animations.Tests;
 
 /// <summary>
 /// The gauge's fill as the feature animates it: one timeline moving
-/// <see cref="Gauge.Percent"/>, which is what the arc, its colour and the readout all come from.
+/// <see cref="Gauge.Percent"/>, which is what the arc and its colour come from.
 /// </summary>
 /// <remarks>
 /// <para>
 /// The scheduler the tests drive is the one the application was given, so what is being proved is
 /// the production path - the control asks the application for its clock - and not a stand-in beside
 /// it. The clock only moves when a test moves it.
+/// </para>
+/// <para>
+/// Only the arc moves. The readout keeps showing <see cref="Gauge.Value"/> on every frame, so a test
+/// that drives a transition and pins the text is pinning the target rather than the fill.
 /// </para>
 /// <para>
 /// The four edges worth pinning are the ones a transition can be interrupted in the middle of: a
@@ -29,7 +33,7 @@ public sealed class GaugeAnimationTests : AnimationsTestBase
     private static readonly TimeSpan TwoHundred = TimeSpan.FromMilliseconds(200);
 
     [TestMethod]
-    public void TheFillFollowsTheAnimationFrameByFrame()
+    public void OnlyTheFillAnimatesAndTheReadoutStaysOnTheValue()
     {
         using var scene = AnimatedGauge.Create(TwoHundred);
 
@@ -38,21 +42,34 @@ public sealed class GaugeAnimationTests : AnimationsTestBase
         gauge.Value = 100f;
 
         Assert.AreEqual(0f, gauge.Percent, 0.001f, "the fill starts where the gauge is, not at the target");
-
-        scene.Harness.Frame(100);
-
         Assert.AreEqual(
-            0.75f,
-            gauge.Percent,
-            0.002f,
-            "half the duration in, EaseOutQuad has travelled three quarters of the way");
+            "100%",
+            gauge.ValueText,
+            "the readout shows the value the moment it is assigned, before the fill has moved");
 
-        Assert.AreEqual("75%", gauge.ValueText, "and the readout has counted up with it");
+        float previous = gauge.Percent;
 
-        scene.Harness.Frame(100);
+        foreach (float expected in new[] { 0.4375f, 0.75f, 0.9375f })
+        {
+            scene.Harness.Frame(50);
+
+            Assert.IsTrue(
+                gauge.Percent > previous,
+                $"the arc keeps travelling: {gauge.Percent} should be past {previous}");
+            Assert.AreEqual(expected, gauge.Percent, 0.005f, "EaseOutQuad, frame by frame");
+
+            Assert.AreEqual(
+                "100%",
+                gauge.ValueText,
+                "and the readout never follows the fill - it is the value that was assigned");
+
+            previous = gauge.Percent;
+        }
+
+        scene.Harness.Frame(50);
 
         Assert.AreEqual(1f, gauge.Percent, 0.000001f, "the animation ends on the target");
-        Assert.AreEqual("100%", gauge.ValueText);
+        Assert.AreEqual("100%", gauge.ValueText, "with the readout unchanged throughout");
         Assert.IsFalse(scene.Harness.Scheduler.IsRunning, "and the application's clock stopped with it");
     }
 

@@ -11,14 +11,14 @@ namespace Kolvir.Feature.Animations;
 /// animation carries none of it, and a gauge that never animates is the same control it was.
 /// </para>
 /// <para>
-/// The duration animates the one number the control draws itself from - <see cref="Gauge.Percent"/>,
-/// which moves the fill, its colour and the readout together - so there is no second timeline that
-/// could disagree with the first, and the number counting up mid-flight is exactly what
-/// <see cref="Gauge.Value"/> says the gauge is heading for.
+/// The duration animates the one number the arc is drawn from - <see cref="Gauge.Percent"/>, which
+/// moves the fill and its colour together - and it moves nothing else: the readout shows
+/// <see cref="Gauge.Value"/>, the target the application assigned, so a gauge mid-flight never
+/// displays a number derived from where the fill happens to be.
 /// </para>
 /// <code>
 /// pressure.ValueDuration = TimeSpan.FromMilliseconds(220);
-/// pressure.Value = 64;   // fills over 220 ms, the readout counting up with it
+/// pressure.Value = 64;   // fills over 220 ms; the readout reads 64% throughout
 /// </code>
 /// <para>
 /// Paying for it is voluntary twice over: the assembly is a package the application references, and
