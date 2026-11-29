@@ -126,6 +126,13 @@ plan document and a decision rather than a line in this table.
 | Editable rich text | `RichLabel` is display-only and the text-box spans are annotation, not formatting. In-place bold, italic and colour editing needs a document model, a formatting toolbar and a caret that understands runs - a project of its own, not a control. |
 | Charts | Arguably belongs to an application rather than to a control toolkit, the same argument that keeps printing out. If it does belong here, it needs a plan for axes, scales, series types and hit-testing. |
 
+**A single-value radial readout is not that project, and [GAUGE.md](GAUGE.md) is the evidence.**
+That note specifies a `Gauge` - one value on one arc, with no axes, no scales across a domain, no
+series and no hit-testing - and it is small enough to be decided and built as a control, which is why
+it is a design note rather than a plan. `Charts` stays undecided because it still needs the plan this
+row asks for: an axis is a layout problem, a scale is a numeric one and a series is a data shape, and
+none of them survives having the chart removed.
+
 ## 5. Deliberately not planned
 
 Recorded so the decision is not re-litigated every time someone asks:
