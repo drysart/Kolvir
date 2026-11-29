@@ -120,8 +120,8 @@ public readonly struct TextBoxSpec : IEquatable<TextBoxSpec>
 
     /// <summary>
     /// <c>normal</c>: no trimming, so the block is the font's line height per line. This is the
-    /// default of <see cref="Control.TextBox"/> and of the shared renderer, which is what makes the
-    /// feature change nothing until it is asked for.
+    /// default of <see cref="Control.TextBoxSpec"/> and of the shared renderer, which is what makes
+    /// the feature change nothing until it is asked for.
     /// </summary>
     public static TextBoxSpec Normal => default;
 

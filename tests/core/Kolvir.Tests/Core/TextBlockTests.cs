@@ -291,7 +291,7 @@ public sealed class TextBlockTests : HeadlessTestBase
             {
                 Font = font,
                 TextAlign = ContentAlignment.TopLeft,
-                TextBox = "cap alphabetic",
+                TextBoxSpec = "cap alphabetic",
             };
 
             var size = trimmed.Measure(new SKSize(200f, 200f));
@@ -321,11 +321,11 @@ public sealed class TextBlockTests : HeadlessTestBase
             int measured = label.Measures;
             Assert.AreEqual(1, measured);
 
-            label.TextBox = TextBoxSpec.Normal;
+            label.TextBoxSpec = TextBoxSpec.Normal;
             label.Measure(available);
             Assert.AreEqual(measured, label.Measures, "assigning the value it already has costs nothing");
 
-            label.TextBox = "cap alphabetic";
+            label.TextBoxSpec = "cap alphabetic";
             float trimmed = label.Measure(available).Height;
             Assert.AreEqual(measured + 1, label.Measures, "a different value drops the remembered measurement");
 
@@ -368,7 +368,7 @@ public sealed class TextBlockTests : HeadlessTestBase
             var realized = font.Realize();
 
             var normal = new Button("Go") { Font = font };
-            var trimmed = new Button("Go") { Font = font, TextBox = "cap alphabetic" };
+            var trimmed = new Button("Go") { Font = font, TextBoxSpec = "cap alphabetic" };
 
             float normalHeight = normal.Measure(new SKSize(400f, 400f)).Height;
             var size = trimmed.Measure(new SKSize(400f, 400f));
@@ -425,7 +425,7 @@ public sealed class TextBlockTests : HeadlessTestBase
             var realized = font.Realize();
 
             var normal = new CheckBox("Check") { Font = font };
-            var trimmed = new CheckBox("Check") { Font = font, TextBox = "cap alphabetic" };
+            var trimmed = new CheckBox("Check") { Font = font, TextBoxSpec = "cap alphabetic" };
 
             float normalHeight = normal.Measure(new SKSize(500f, 400f)).Height;
             var size = trimmed.Measure(new SKSize(500f, 400f));
