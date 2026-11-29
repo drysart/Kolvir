@@ -52,6 +52,7 @@ internal static class ControlMap
         new("ComboBox", "combo-boxes"),
         new("DateTimePicker", "date-and-time", Related: ["DateTimePickerFormat"]),
         new("Expander", "expander"),
+        new("Gauge", "gauge", Related: ["ArcColorCalculateHandler"]),
         new("GroupBox", "group-boxes"),
         new("Image", "images-and-layout"),
         new("Label", "labels-and-text"),

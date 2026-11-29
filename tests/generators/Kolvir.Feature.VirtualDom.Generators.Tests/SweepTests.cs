@@ -106,15 +106,18 @@ public sealed class SweepTests
     [TestMethod]
     public void ASweepEmitsANodeForAControlTheApplicationDeclaresInternal()
     {
+        // The control is deliberately named something no core control is called: the sweep names node
+        // classes by the control's simple name, so a name the core library also has would be a
+        // VNodeNameConflict placeholder rather than the node this test is about.
         var generated = VirtualDomCompiler.Build("""
             using Kolvir;
             using Kolvir.Feature.VirtualDom;
 
             namespace TestApp
             {
-                internal sealed class Gauge : Kolvir.Control
+                internal sealed class Meter : Kolvir.Control
                 {
-                    internal Gauge()
+                    internal Meter()
                     {
                     }
                 }
@@ -133,8 +136,8 @@ public sealed class SweepTests
         // The node class is emitted into the same assembly, so an internal control is reachable and
         // needs no exclusion. The node follows the control's accessibility: a public node class naming
         // an internal control would not compile.
-        StringAssert.Contains(generated.Source, "internal sealed class VGauge : global::Kolvir.Feature.VirtualDom.VNode");
-        StringAssert.Contains(generated.Source, "typeof(global::TestApp.Gauge)");
+        StringAssert.Contains(generated.Source, "internal sealed class VMeter : global::Kolvir.Feature.VirtualDom.VNode");
+        StringAssert.Contains(generated.Source, "typeof(global::TestApp.Meter)");
     }
 
     [TestMethod]
@@ -146,7 +149,7 @@ public sealed class SweepTests
 
             namespace TestApp
             {
-                public sealed class Gauge : Kolvir.Control
+                public sealed class Meter : Kolvir.Control
                 {
                 }
             }
@@ -159,7 +162,7 @@ public sealed class SweepTests
             """);
 
         Assert.IsEmpty(generated.CompileErrors, string.Join("\n", generated.CompileErrors));
-        StringAssert.Contains(generated.Source, "public sealed class VGauge : global::Kolvir.Feature.VirtualDom.VNode");
+        StringAssert.Contains(generated.Source, "public sealed class VMeter : global::Kolvir.Feature.VirtualDom.VNode");
     }
 
     [TestMethod]
