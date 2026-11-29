@@ -60,9 +60,12 @@ public static class ColorRamp
     /// <para>
     /// The Oklab path clips each linear channel to <c>0..1</c> before encoding it rather than reducing
     /// chroma toward the grey of the same lightness. That is a documented limitation, and it only
-    /// bites on an extreme pair such as blue to yellow, whose OkLab straight line passes outside the
-    /// sRGB gamut: the result is the nearest colour on the gamut's edge along that channel, which is
-    /// slightly more saturated than a chroma-reduced blend of the same lightness.
+    /// bites on an extreme pair such as blue to yellow, whose OkLab straight line leaves the sRGB
+    /// gamut partway along rather than at its midpoint: the result is the nearest colour on the
+    /// gamut's edge along that channel, which is slightly more saturated than a chroma-reduced blend
+    /// of the same lightness. Which is why the core suite's gamut test uses blue to lime instead - its
+    /// departure is at the midpoint, where an interpolated colour actually has to be clipped - and both
+    /// halves say so in the same words.
     /// </para>
     /// </remarks>
     public static SKColor Lerp(SKColor from, SKColor to, double t, ColorSpace space = ColorSpace.Oklab) =>
