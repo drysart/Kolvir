@@ -595,6 +595,7 @@ public sealed class DemoUi
         ("asset-loading", "Asset loading", demo => new AssetLoadingPage(demo)),
         ("baseline-align", "Baseline alignment", demo => new BaselineAlignPage(demo)),
         ("backdrop-filter", "Backdrop filter", demo => new BackdropFilterPage(demo)),
+        ("gauge", "Gauge", demo => new GaugePage(demo)),
     };
 
     /// <summary>

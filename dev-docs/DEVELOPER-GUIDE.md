@@ -138,6 +138,7 @@ has to read `--classic-menus` before it can build a backend.
 | `CheckBox` | `CheckBox` | Square glyph plus label; two-state by default, `ThreeState` adds the indeterminate state |
 | `RadioButton` | `RadioButton` | Round glyph; one checked per group, grouped by parent or by `GroupName`, arrow keys move the selection |
 | `ProgressBar` | `ProgressBar` | Continuous/Blocks/Marquee fill between `Minimum` and `Maximum`; only a marquee bar runs a timer, at the display's refresh rate by default |
+| `Gauge` | - | A single value on a circular arc: a track for the whole sweep, a flat-coloured fill for the part reached, and the value centred in the cavity. No input, no tab stop, no timer |
 | `BusyIndicator` | - | An indeterminate spinner: a ring with a rotating arc, on a timer that runs only while it is on screen and busy |
 | `Overlay` | - | A modal layer: dims what is under it, takes every press and swallows every key while it shows |
 | `Toast` | - | A transient message bar: an accent bar coloured by severity, a message and a close glyph, dismissed by a countdown or by the user |
@@ -1230,6 +1231,79 @@ var calmer = new ProgressBar
     MarqueeAnimationSpeed = TimeSpan.FromMilliseconds(50),   // ignore the display's own rate
 };
 ```
+
+### Gauge
+
+`Gauge` shows one value on a circular arc: a track for the whole sweep, a fill for the part reached,
+and the value as text centred in the cavity the arc leaves. It takes no input - no focus, no tab
+stop and no timer - so an idle dashboard containing a hundred of them runs nothing. It is a control
+rather than a chart: there is no axis, no scale across a domain, no series and no hit-testing, which
+is why it is not part of the `Charts` work [CONTROLS-TODO.md](CONTROLS-TODO.md) still has undecided.
+
+| Member | Behaviour |
+| --- | --- |
+| `Minimum`, `Maximum` | The range the value is read against; 0 and 100 by default |
+| `Value` | The value, clamped to the range as ordered. Assigning it raises `AddValueChangedHandler` before the fraction follows |
+| `Percent` | The fraction actually drawn, 0 ... 1, clamped. Settable, because an animation drives it; NaN throws rather than clamping |
+| `Increment(amount)` | `Value` plus `amount`, clamped like any other assignment |
+| `StartAngle`, `SweepAngle` | Degrees, Skia's convention: 0 is 3 o'clock and positive is clockwise. 180/180, the default, is the semicircle that opens at the bottom; 135/270 opens at the bottom of a three-quarter turn; a negative sweep runs the other way; a magnitude above 360 throws |
+| `ThicknessRatio` | The band's width as a fraction of the outer radius rather than a pixel count, default 0.4, from just above 0 to 1 |
+| `ArcColor` | The stops the fill's colour comes from: one is a flat colour, two are the ends of a ramp, N are N equally spaced positions. Defaults to a single `ThemeColor.Accent`; the setter takes a snapshot |
+| `ArcColorSpace` | The space the ramp is sampled in, `Oklab` by default, so green to red keeps its lightness through the middle instead of going through a muddy olive |
+| `TrackColor` | The unfilled remainder: a colour or a palette role, defaulting to the palette's track colour |
+| `ArcColorAt(percent)` | The collection's colour at a fraction, in `ArcColorSpace` |
+| `AddArcColorCalculateHandler` / `RemoveArcColorCalculateHandler` | A handler that chooses the colour instead of the collection, receiving the gauge and the current fill |
+| `ShowValue`, `ValueFormat`, `ValueText` | Whether the number is drawn, the composite format string applied to it (`"{0:0}%"` by default) and what that produces |
+
+Two things are worth knowing before the rest of the members mean anything.
+
+**`Text` is not read.** The property is inherited from `Control` and the gauge ignores it: the
+readout is `Percent` formatted through `ValueFormat`. A gauge configured with `Text` therefore
+looks exactly like one that was not.
+
+**The fill is one flat colour.** It is the ramp sampled at the current fill - 64 percent of the way
+from green to red is one colour, and every pixel of the filled arc is that colour - never a gradient
+swept along the arc. That is what makes the calculate handler coherent, since it returns one
+`SKColor`, and it is what a gauge is for: the fill's colour is a state readout, so the gauge is amber
+because the reading is amber. A handler replaces the collection for as long as it is installed;
+`ArcColorAt` still answers for the collection, because it is a pure function of the stops.
+
+The shape has an intrinsic proportion. A semicircle drawn as a band with radial ends is exactly 2:1
+at every thickness, so the preferred size is five line heights across and two and a half down, and
+a 270 degree gauge is taller for the same width. The band is stroked with butt caps, which is what
+produces the radial cut at the fill's end. There is no border and no padding: the arc is the control.
+Every setter invalidates the measure as well as the paint, because the readout is part of the
+preferred size rather than something drawn into space the layout has already decided.
+
+```csharp
+var load = new Gauge
+{
+    Dock = DockStyle.Top,
+    Height = 120f,
+    AutoSize = false,
+    Minimum = 0f,
+    Maximum = 100f,
+    Value = 64f,
+    ArcColor = [new SKColor(0x22, 0xC5, 0x5E), new SKColor(0xEF, 0x44, 0x44)],
+};
+
+load.AddValueChangedHandler(_ => status.Text = load.ValueText);
+```
+
+`Kolvir.Feature.Animations` adds a `ValueDuration` and a `ValueEasing` extension member, which move
+`Percent` on the application's clock. The readout counts up with it, because the number is the value
+the current fraction corresponds to:
+
+```csharp
+load.ValueDuration = TimeSpan.FromMilliseconds(220);   // null, the default, jumps
+load.Value = 82;                                        // fills over 220 ms, the number counting up
+```
+
+The default easing is `EaseOutQuad` - a gauge usually moves because the thing it measures moved, so
+it should arrive quickly and settle - and changing `ValueEasing` mid-flight affects the next
+transition rather than restarting the current one. A duration removed mid-flight settles the fill on
+its target, and an application that never called `AddAnimations()` snaps. The control itself runs
+no timer at all; there is nothing for an idle gauge to do.
 
 ### Busy indicator and overlay
 
@@ -4315,18 +4389,19 @@ gets a snap rather than a section stuck half open:
 appearance.ExpandDuration = TimeSpan.FromMilliseconds(180);   // null, the default, jumps
 ```
 
-The same shape covers the two controls that had no animation of their own:
+The same shape covers the controls that had no animation of their own:
 
 | Control | Extension member | What it drives |
 | --- | --- | --- |
 | `Expander` | `ExpandDuration` | `ExpandProgress`, so the height and the chevron fold together |
+| `Gauge` | `ValueDuration`, `ValueEasing` | `Percent`, so the fill, its colour and the readout move together |
 | `Toast` | `ShowDuration`, `DismissDuration` | `ShowProgress`, so the message fades and slides in from its docked edge and reverses on the way out |
 | `Overlay` | `FadeDuration` | `Opacity`, so the layer - and the card inside it - dims in as one picture |
 
-Each of the three progress values follows its control on its own, so none of them is state that only
-an animation can reach: `ExpandProgress` follows `IsExpanded`, `ShowProgress` follows `IsOpen`, and
-`Opacity` defaults to fully opaque and is clamped. A duration removed mid-flight settles the control
-on its target in every case, and no scheduler means a snap.
+Each of these numbers follows its control on its own, so none of them is state that only an
+animation can reach: `ExpandProgress` follows `IsExpanded`, `Percent` follows `Value`,
+`ShowProgress` follows `IsOpen`, and `Opacity` defaults to fully opaque and is clamped. A duration
+removed mid-flight settles the control on its target in every case, and no scheduler means a snap.
 
 The demo's **Animations** page runs nine animations on one timeline - a block that eases across its
 track, a bar that blends two colours on a different curve, three tiles that each arrive in a stagger
@@ -4334,7 +4409,8 @@ of position and opacity, and a readout that is itself an animated value - with S
 Restart and End wired to the one set. The demo's **Expander** page puts an animated section beside an
 instant one, which is the shortest way to see what the duration buys; **Toast animation** puts a
 switch on the same page that takes both durations away, and **Overlay fade** shows a layer dimming in
-over the panel it holds still.
+over the panel it holds still. The demo's **Gauge** page puts a duration on a gauge driven by a track
+bar, beside the same control without one.
 
 ### Images and animations
 
