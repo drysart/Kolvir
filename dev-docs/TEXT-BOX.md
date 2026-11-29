@@ -49,7 +49,7 @@ exactly what the CSS edges express and a percentage would not.
 
 ```csharp
 // Control, beside Font
-public TextBoxSpec TextBox { get; set; } = TextBoxSpec.Normal;
+public TextBoxSpec TextBoxSpec { get; set; } = TextBoxSpec.Normal;
 public float?      LineHeight { get; set; }
 ```
 
@@ -71,8 +71,14 @@ trimmed box is a different **height**, so it has to clear the remembered measure
 assignment - which is what a Virtual DOM render makes on every pass - costs nothing.
 
 `TextBoxSpec` is a `readonly struct` in its own file, in `namespace Kolvir`. **It cannot be called
-`TextBox`**: that name is the text-entry control. The property is called `TextBox` because that is what
-CSS calls the property, and a property name can coexist with a type name where a type name cannot.
+`TextBox`**: that name is the text-entry control. **The property has the same name as its type** -
+the two match, so `label.TextBoxSpec = "cap alphabetic"` reads as a declaration about a text box's
+edges rather than as an assignment to the `TextBox` control, and nobody mistakes one for the other.
+That is the C# "Color Color" case, a property named after its own type, and it compiles: member
+access resolves by staticness, so inside `Control` the bare `TextBoxSpec` is the property
+(`P:Kolvir.Control.TextBoxSpec`) while `TextBoxSpec.Normal` is the type's static
+(`P:Kolvir.TextBoxSpec.Normal`). The renames that made the vocabulary match end to end changed no
+behaviour: the type, the grammar, the defaults and the arithmetic are the ones this note describes.
 
 It follows the repository's value-description conventions, the ones `ControlLength` and `Font` follow:
 
@@ -107,7 +113,7 @@ Three details decide most of the implementation:
   edge", so an edge on its own implies `trim-both`. `"auto"` therefore drops the leading below the
   block, and `"normal"` is the word that leaves the box alone. This is the mistake the feature invites
   and it is in the XML documentation in as many words, in the type's remarks and on
-  `Control.TextBox`.
+  `Control.TextBoxSpec`.
 - **An omitted trim is `trim-both`.** That is what makes a bare edge usable: `"cap alphabetic"` trims
   both ends and sets both edges in one declaration, with no second property to forget.
 - **`||` is order-insensitive.** `"cap trim-both"` and `"trim-both cap"` are the same value, and the
@@ -185,10 +191,11 @@ height of zero, and a trim to zero would collapse the box. `CapHeight` falls bac
 and `XHeight` to `CapHeight * 0.7`, defined once so a trimmed text box and an underline agree about
 where the letters are.
 
-**`TextRenderer`** - `Measure`, `GetBlockTop` and `Draw` take `(TextBoxSpec textBox = default, float?
-lineHeight = null)`, and `GetBlockBaseline` follows. The defaults are "no trim, the font's own step",
-which is why every existing caller - `RichLabel`, `TextBox`, the menus, tooltips, list rows, the date
-picker - is byte-identical without being touched. `Measure` and `GetBlockTop` share one
+**`TextRenderer`** - `Measure`, `GetBlockTop` and `Draw` take
+`(TextBoxSpec textBoxSpec = default, float? lineHeight = null)`, and `GetBlockBaseline` follows. The
+defaults are "no trim, the font's own step", which is why every existing caller - `RichLabel`,
+`TextBox`, the menus, tooltips, list rows, the date picker - is byte-identical without being
+touched. `Measure` and `GetBlockTop` share one
 `GetBlockHeight`, and `GetBlockBaseline` adds `GetBlockTopOffset`: one expression per question, so a
 measurement and the ink cannot drift.
 
@@ -227,7 +234,7 @@ button's preferred height drops from 48 to 33 logical pixels with the cap edges,
 
 ## 6. Which controls honour it
 
-| control | honours `TextBox` / `LineHeight` | why |
+| control | honours `TextBoxSpec` / `LineHeight` | why |
 | --- | --- | --- |
 | `Label` | yes | the control the feature was written for |
 | `Button` and `SplitButton` / `DropDownButton` | yes | one line, padding top and bottom, so the slack is the most visible. `SplitButton` overrides measure and paint rather than inheriting them, so it was converted too - leaving it out would have given it a base class that reports a trimmed baseline and a subclass that paints an untrimmed one |
@@ -236,8 +243,9 @@ button's preferred height drops from 48 to 33 logical pixels with the cap edges,
 | `TextBox` | **no** | it is not auto-sized, so trimming would move its ink without changing its box, which is a separate decision |
 | menus, tooltips, list rows, headers, the status line | **no** | they draw through `TextRenderer` directly and keep the full line box |
 
-That table is in the XML documentation of `Control.TextBox` and `Control.LineHeight` as well, because a
-property that silently does nothing on half its audience is the wart this section exists to avoid.
+That table is in the XML documentation of `Control.TextBoxSpec` and `Control.LineHeight` as well,
+because a property that silently does nothing on half its audience is the wart this section exists
+to avoid.
 
 ## 7. `RichLabel`, and the rule that is not built
 
@@ -285,8 +293,8 @@ these metrics, and a face loaded from a file may report none of them.
 
 ## 10. What is not done
 
-- **Inheritance.** `TextBox` and `LineHeight` are per-control. The union machinery that makes `Font`
-  inherited is deliberately not used.
+- **Inheritance.** `TextBoxSpec` and `LineHeight` are per-control. The union machinery that makes
+  `Font` inherited is deliberately not used.
 - **`RichLabel`** (7), **`TextBox`**, and the controls that draw their own text (6).
 - **`ideographic` / `ideographic-ink`** (3).
 - **A demo page.** The render diff over the sample's pages is the evidence that the default changed

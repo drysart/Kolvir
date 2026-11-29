@@ -90,7 +90,7 @@ public class Control : IDisposable
 
     // Text-layout set on this control. Deliberately not inherited - unlike _font - because a trim is
     // a decision about one control's box, not a property of the type in it.
-    private TextBoxSpec _textBox = TextBoxSpec.Normal;
+    private TextBoxSpec _textBoxSpec = TextBoxSpec.Normal;
     private float? _lineHeight;
 
     // What the parent chain contributes. Resolved in one walk, then reused until something that
@@ -1948,10 +1948,10 @@ public class Control : IDisposable
     /// <para>
     /// <b>Assigning <c>auto</c> is not the same as assigning <c>normal</c>.</b> <c>normal</c> - the
     /// default - trims nothing, while <c>auto</c> names a trimmed edge, which implies
-    /// <c>trim-both</c>: <c>label.TextBox = "auto"</c> drops the leading below the block, and
-    /// <c>label.TextBox = TextBoxSpec.Normal</c> puts the full line box back. A string that cannot be
-    /// read becomes <see cref="TextBoxSpec.Normal"/> rather than throwing, because the strings come
-    /// from a render that may be wrong.
+    /// <c>trim-both</c>: <c>label.TextBoxSpec = "auto"</c> drops the leading below the block, and
+    /// <c>label.TextBoxSpec = TextBoxSpec.Normal</c> puts the full line box back. A string that
+    /// cannot be read becomes <see cref="TextBoxSpec.Normal"/> rather than throwing, because the
+    /// strings come from a render that may be wrong.
     /// </para>
     /// <para>
     /// The value is not inherited: a child does not trim because its parent does. Assigning a value
@@ -1960,17 +1960,17 @@ public class Control : IDisposable
     /// the measure as well as the paint, because a trimmed box is a different height.
     /// </para>
     /// </remarks>
-    public TextBoxSpec TextBox
+    public TextBoxSpec TextBoxSpec
     {
-        get => _textBox;
+        get => _textBoxSpec;
         set
         {
-            if (_textBox.Equals(value))
+            if (_textBoxSpec.Equals(value))
             {
                 return;
             }
 
-            _textBox = value;
+            _textBoxSpec = value;
 
             // A trimmed box is a different height, so this is a layout invalidation and not only a
             // repaint. Same path as Padding, which is the closest thing to it.
@@ -1986,13 +1986,13 @@ public class Control : IDisposable
     /// <para>
     /// This is the step between baselines and never the outer edges of the block. Untrimmed, the
     /// outer edges come from the font's ascent, descent and leading regardless of this value;
-    /// trimmed, from <see cref="TextBox"/>. That is a deliberate difference from CSS, where
+    /// trimmed, from <see cref="TextBoxSpec"/>. That is a deliberate difference from CSS, where
     /// <c>line-height</c> is split as half-leading above and below the text: splitting it here would
     /// move the ink of every label already on screen, so the leading stays entirely below the
     /// baseline, which is where it was before this property existed.
     /// </para>
     /// <para>
-    /// Honoured by the same controls as <see cref="TextBox"/> - <see cref="Label"/>, <see cref="Button"/>
+    /// Honoured by the same controls as <see cref="TextBoxSpec"/> - <see cref="Label"/>, <see cref="Button"/>
     /// and <see cref="ToggleControl"/> with their subclasses - and ignored by the same ones.
     /// </para>
     /// </remarks>
@@ -2024,8 +2024,8 @@ public class Control : IDisposable
     protected float TextLineHeight => LineHeight ?? EffectiveFont.LineHeight;
 
     /// <summary>
-    /// Measures text the way this control paints it, with this control's <see cref="TextBox"/> and
-    /// <see cref="LineHeight"/>.
+    /// Measures text the way this control paints it, with this control's
+    /// <see cref="TextBoxSpec"/> and <see cref="LineHeight"/>.
     /// </summary>
     /// <param name="text">The text to measure; null or empty measures zero.</param>
     /// <param name="maxWidth">The width available, which only matters when wrapping.</param>
@@ -2036,14 +2036,14 @@ public class Control : IDisposable
     /// properties are read in one place, which is the difference between a rule and a thing somebody
     /// remembered. A control that wants the box a plain renderer gives keeps calling
     /// <see cref="TextRenderer"/> directly, which is what every control that does not honour
-    /// <see cref="TextBox"/> does.
+    /// <see cref="TextBoxSpec"/> does.
     /// </remarks>
     protected SKSize MeasureText(string? text, float maxWidth, bool wrap) =>
-        TextRenderer.Measure(text, EffectiveFont, maxWidth, wrap, TextBox, LineHeight);
+        TextRenderer.Measure(text, EffectiveFont, maxWidth, wrap, TextBoxSpec, LineHeight);
 
     /// <summary>
-    /// Paints text with this control's <see cref="TextBox"/> and <see cref="LineHeight"/>, aligned
-    /// inside <paramref name="bounds"/>.
+    /// Paints text with this control's <see cref="TextBoxSpec"/> and <see cref="LineHeight"/>,
+    /// aligned inside <paramref name="bounds"/>.
     /// </summary>
     /// <param name="canvas">The canvas to draw into.</param>
     /// <param name="text">The text to draw, which may contain CR, LF or CRLF line breaks.</param>
@@ -2058,7 +2058,7 @@ public class Control : IDisposable
         SKRect bounds,
         ContentAlignment alignment,
         bool wrap = false) =>
-        TextRenderer.Draw(canvas, text, EffectiveFont, color, bounds, alignment, wrap, TextBox, LineHeight);
+        TextRenderer.Draw(canvas, text, EffectiveFont, color, bounds, alignment, wrap, TextBoxSpec, LineHeight);
 
     /// <summary>
     /// The top of this control's text block inside <paramref name="bounds"/>, which is where
@@ -2069,7 +2069,7 @@ public class Control : IDisposable
     /// <param name="alignment">Where the text sits in the box.</param>
     /// <returns>The top of the block, in the coordinates of <paramref name="bounds"/>.</returns>
     protected float GetTextTop(SKRect bounds, int lineCount, ContentAlignment alignment) =>
-        TextRenderer.GetBlockTop(bounds, EffectiveFont, lineCount, alignment, TextBox, LineHeight);
+        TextRenderer.GetBlockTop(bounds, EffectiveFont, lineCount, alignment, TextBoxSpec, LineHeight);
 
     /// <summary>
     /// The baseline of this control's first line inside <paramref name="bounds"/>, which is where
@@ -2080,7 +2080,7 @@ public class Control : IDisposable
     /// <param name="alignment">Where the text sits in the box.</param>
     /// <returns>The first line's baseline, in the coordinates of <paramref name="bounds"/>.</returns>
     protected float GetTextBaseline(SKRect bounds, int lineCount, ContentAlignment alignment) =>
-        TextRenderer.GetBlockBaseline(bounds, EffectiveFont, lineCount, alignment, TextBox, LineHeight);
+        TextRenderer.GetBlockBaseline(bounds, EffectiveFont, lineCount, alignment, TextBoxSpec, LineHeight);
 
     /// <summary>
     /// The font this control actually draws with: its own assignment, else the nearest ancestor's,

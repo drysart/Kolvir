@@ -722,9 +722,9 @@ height or top is a function of.
 [BASELINE-ALIGNMENT.md](BASELINE-ALIGNMENT.md) is the design: the shared helper's contract, how each
 panel fills it in, and why the two passes are not one.
 
-Where the number comes from can be changed. `Control.TextBox = "cap alphabetic"` trims the label's
-box to its capitals, so the baseline it reports is the cap height rather than the ascent and a row
-lines the capitals up across two font sizes. [TEXT-BOX.md](TEXT-BOX.md) has the grammar, the
+Where the number comes from can be changed. `Control.TextBoxSpec = "cap alphabetic"` trims the
+label's box to its capitals, so the baseline it reports is the cap height rather than the ascent and
+a row lines the capitals up across two font sizes. [TEXT-BOX.md](TEXT-BOX.md) has the grammar, the
 arithmetic and the measurement that motivated it.
 
 ### Scrolling
