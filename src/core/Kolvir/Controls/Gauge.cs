@@ -10,10 +10,20 @@ namespace Kolvir;
 /// <remarks>
 /// <para>
 /// <b><see cref="Gauge"/> does not read <see cref="Control.Text"/>.</b> The property is inherited from
-/// <see cref="Control"/> and has no effect here: the readout is <see cref="Percent"/> formatted
-/// through <see cref="ValueFormat"/>, and there is deliberately no third way to say the same thing. A
-/// gauge configured with <c>Text</c> therefore looks exactly like one that was not, which is why this
-/// paragraph exists rather than a silently inert property.
+/// <see cref="Control"/> and has no effect here: the readout is <see cref="Value"/> formatted through
+/// <see cref="ValueFormat"/> - or through a handler added with
+/// <see cref="AddValueFormatCalculateHandler"/> - and there is deliberately no third way to say the
+/// same thing. A gauge configured with <c>Text</c> therefore looks exactly like one that was not,
+/// which is why this paragraph exists rather than a silently inert property.
+/// </para>
+/// <para>
+/// <b>The arc is the visual and the readout is the truth.</b> <see cref="Percent"/> is the fraction the
+/// arc is drawn from and <see cref="Value"/> is the number the readout shows, so an animation moving
+/// the arc never changes what the text says: a gauge mid-flight shows the value the application
+/// assigned, not a number derived from where the fill happens to be. The two agree unless something
+/// drives <see cref="Percent"/> on its own, and an application that assigns it directly gets an arc at
+/// that fraction with the readout still showing <see cref="Value"/> - a disagreement that is the
+/// intended contract rather than a bug.
 /// </para>
 /// <para>
 /// It is a readout, like <see cref="ProgressBar"/>: an application assigns a value and the control
@@ -64,6 +74,7 @@ public class Gauge : Control
     private bool _showValue = true;
     private string _valueFormat = DefaultValueFormat;
     private ArcColorCalculateHandler? _arcColorCalculate;
+    private ValueFormatCalculateHandler? _valueFormatCalculate;
     private Action<object>? _valueChanged;
     private SKPaint? _paint;
 
@@ -118,10 +129,11 @@ public class Gauge : Control
     /// <summary>The value the gauge stands for, clamped to <see cref="Minimum"/>..<see cref="Maximum"/>.</summary>
     /// <remarks>
     /// <para>
-    /// This is the target; <see cref="Percent"/> is the fraction actually drawn. They agree except
-    /// while something is driving the fraction - an animation, or a handler that takes the
-    /// transition over - which is what makes the readout count up instead of jumping to its new
-    /// number on the first frame.
+    /// This is the target and the number the readout always shows; <see cref="Percent"/> is the
+    /// fraction the arc is drawn from. They agree except while something is driving the fraction - an
+    /// animation, or a handler that takes the transition over - and the readout is unaffected by that
+    /// difference: it formats this value on every frame, so a gauge mid-flight shows the value the
+    /// application assigned rather than a number derived from the fill.
     /// </para>
     /// <para>
     /// Assigning it raises the handlers added with <see cref="AddValueChangedHandler"/> before the
@@ -170,14 +182,20 @@ public class Gauge : Control
     }
 
     /// <summary>
-    /// How far round the arc is drawn, from 0 to 1: the fill's length, its colour and the readout all
-    /// come from it.
+    /// How far round the arc is drawn, from 0 to 1: the fill's length and its colour both come from
+    /// it.
     /// </summary>
     /// <remarks>
     /// <para>
     /// It follows <see cref="Value"/> on its own, so an application that never animates never assigns
     /// it. It is public because something else - <c>ValueDuration</c> in
     /// <c>Kolvir.Feature.Animations</c> - drives it a frame at a time.
+    /// </para>
+    /// <para>
+    /// It is the fraction of the <b>arc</b> and nothing else: the readout shows <see cref="Value"/>, so
+    /// an application that assigns this directly gets an arc at one fraction and a number that may
+    /// disagree with it. That is intended - the arc is the visual, the readout is the truth - and it is
+    /// why the two properties exist rather than one.
     /// </para>
     /// <para>
     /// Out of range values are clamped, and the flag that records "something else is driving this" is
@@ -464,7 +482,8 @@ public class Gauge : Control
     /// Hiding it changes nothing else: the cavity is part of the arc's proportion rather than
     /// something the text reserves, so the control keeps its size and the arc keeps its shape. A
     /// gauge with the value hidden formats nothing it does not draw, so <see cref="ValueText"/> is
-    /// empty.
+    /// empty and a handler added with <see cref="AddValueFormatCalculateHandler"/> is not called at
+    /// all.
     /// </remarks>
     public bool ShowValue
     {
@@ -488,9 +507,8 @@ public class Gauge : Control
     /// <remarks>
     /// It is a format string and nothing more: no units, no prefix and no culture decision of the
     /// control's own, because <c>string.Format</c> already takes the caller's culture and the format
-    /// string is the whole of what a caller needs to say. The argument is the value the current
-    /// fraction corresponds to, so the number counts up while the fill animates rather than jumping
-    /// to its target.
+    /// string is the whole of what a caller needs to say. The argument is <see cref="Value"/>, so the
+    /// number does not move while the arc animates.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="value"/> is null.</exception>
     public string ValueFormat
@@ -510,12 +528,16 @@ public class Gauge : Control
         }
     }
 
-    /// <summary>The readout as it is drawn: <see cref="ValueFormat"/> applied to the current fill.</summary>
+    /// <summary>
+    /// The readout as it is drawn: <see cref="Value"/> formatted through a handler added with
+    /// <see cref="AddValueFormatCalculateHandler"/>, or through <see cref="ValueFormat"/> when none is
+    /// installed.
+    /// </summary>
     /// <remarks>
     /// <para>
-    /// The number is <c>Minimum + Percent x (Maximum - Minimum)</c> formatted with the current
-    /// culture, so a culture whose decimal separator is a comma produces a comma. Empty when
-    /// <see cref="ShowValue"/> is false.
+    /// The number is <see cref="Value"/> itself, formatted with the current culture, so a culture whose
+    /// decimal separator is a comma produces a comma, and so an arc moving under an animation never
+    /// changes the text. Empty when <see cref="ShowValue"/> is false.
     /// </para>
     /// <para>
     /// It is what the control paints, so a test that pins it is pinning what appears in the cavity
@@ -523,8 +545,56 @@ public class Gauge : Control
     /// </para>
     /// </remarks>
     public string ValueText => _showValue
-        ? string.Format(CultureInfo.CurrentCulture, _valueFormat, ShownValue)
+        ? _valueFormatCalculate is { } calculate
+            ? calculate(this, _value) ?? string.Empty
+            : string.Format(CultureInfo.CurrentCulture, _valueFormat, _value)
         : string.Empty;
+
+    /// <summary>
+    /// Adds a handler that formats the readout, replacing <see cref="ValueFormat"/> for as long as it
+    /// is installed.
+    /// </summary>
+    /// <param name="handler">
+    /// The handler, which receives the gauge and its current <see cref="Value"/>, and returns the text
+    /// to draw.
+    /// </param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    /// <remarks>
+    /// <para>
+    /// When one is installed <see cref="ValueFormat"/> is not consulted at all: the handler is the
+    /// authority, and a gauge that consulted both would be two answers that could disagree. Several
+    /// handlers resolve to the last one's return value, which is what a multicast delegate already
+    /// does, so they are invoked once rather than looped over.
+    /// </para>
+    /// <para>
+    /// <b>A null return is drawn as an empty readout rather than throwing.</b> The text is painted from
+    /// inside a frame, where an exception takes the frame down with it, and a formatting bug should not
+    /// do that. The readout is painted from <see cref="ValueText"/> and nothing else.
+    /// </para>
+    /// <para>
+    /// The handler is not called while <see cref="ShowValue"/> is false: a hidden readout runs no
+    /// application code. Both paths allocate one string per paint, which is inherent to painting text
+    /// and is not a regression; the handler is not free and no cache pretends otherwise.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="handler"/> is null.</exception>
+    public IDisposable AddValueFormatCalculateHandler(ValueFormatCalculateHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _valueFormatCalculate += handler;
+        Invalidate();
+        return new HandlerToken<ValueFormatCalculateHandler>(RemoveValueFormatCalculateHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddValueFormatCalculateHandler"/> added.</summary>
+    /// <param name="handler">The handler to remove.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="handler"/> is null.</exception>
+    public void RemoveValueFormatCalculateHandler(ValueFormatCalculateHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _valueFormatCalculate -= handler;
+        Invalidate();
+    }
 
     /// <summary>
     /// Adds a handler that runs when <see cref="Value"/> was assigned a different value, before
@@ -555,11 +625,6 @@ public class Gauge : Control
         ArgumentNullException.ThrowIfNull(handler);
         _valueChanged -= handler;
     }
-
-    /// <summary>
-    /// The value the current fraction corresponds to, which is what the readout shows.
-    /// </summary>
-    private float ShownValue => _minimum + (_percent * (_maximum - _minimum));
 
     /// <summary>
     /// The preferred size, derived from the readout: the inner radius is one and a half line
@@ -748,3 +813,22 @@ public class Gauge : Control
 /// <see cref="Gauge.ArcColorAt"/>, which answers in the gauge's own colour space.
 /// </remarks>
 public delegate SKColor ArcColorCalculateHandler(object sender, float percent);
+
+/// <summary>
+/// Formats the readout of a <see cref="Gauge"/>: the text drawn in the cavity, given the gauge and the
+/// value it stands for.
+/// </summary>
+/// <param name="sender">The gauge being painted.</param>
+/// <param name="value">The gauge's current <see cref="Gauge.Value"/>, which is not the fraction filled.</param>
+/// <returns>
+/// The text to draw, or null for an empty readout. With several handlers installed, the last one's.
+/// </returns>
+/// <remarks>
+/// It replaces <see cref="Gauge.ValueFormat"/> while installed, for the same reason the arc-colour
+/// handler replaces the stop collection: one answer rather than two that can disagree. The value it
+/// receives is the target the application assigned, so it does not change while the arc animates.
+/// A null return is painted as an empty readout rather than throwing, because the text is drawn from
+/// inside a frame. Two parameters rather than an event-args object, for the same allocation reason
+/// <see cref="ArcColorCalculateHandler"/> gives.
+/// </remarks>
+public delegate string? ValueFormatCalculateHandler(object sender, float value);

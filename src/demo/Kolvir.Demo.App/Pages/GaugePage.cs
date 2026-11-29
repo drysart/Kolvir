@@ -35,7 +35,7 @@ internal sealed class GaugePage : DemoPage
         card.Controls.Add(Heading("Gauge"));
 
         card.Controls.Add(new Label(
-            "One value on one arc. Text is not read - the readout is Percent formatted through " +
+            "One value on one arc. Text is not read - the readout is Value formatted through " +
             "ValueFormat - and every pixel of a fill is one flat colour: the ramp sampled at the " +
             "current fill, never a gradient along the arc. A gauge runs no timer; the duration lives " +
             "in Kolvir.Feature.Animations and its clock stops when nothing is moving. The second arc " +
@@ -96,7 +96,7 @@ internal sealed class GaugePage : DemoPage
 
         card.Controls.Add(BuildRampRow());
 
-        card.Controls.Add(ScrollCaption("Driven by a track bar, with a 400 ms duration from Kolvir.Feature.Animations"));
+        card.Controls.Add(ScrollCaption("Driven by a track bar, with a 400 ms duration from Kolvir.Feature.Animations: only the arc moves"));
 
         var driven = new Gauge
         {
@@ -126,7 +126,7 @@ internal sealed class GaugePage : DemoPage
         track.AddValueChangedHandler(_ =>
         {
             driven.Value = track.Value;
-            SetStatus($"Gauge value {track.Value:0} - the fill counts up rather than jumping.");
+            SetStatus($"Gauge value {track.Value:0} - the arc fills towards it; the readout already reads it.");
         });
 
         card.Controls.Add(driven);

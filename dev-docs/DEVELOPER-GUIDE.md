@@ -1244,7 +1244,7 @@ is why it is not part of the `Charts` work [CONTROLS-TODO.md](CONTROLS-TODO.md) 
 | --- | --- |
 | `Minimum`, `Maximum` | The range the value is read against; 0 and 100 by default |
 | `Value` | The value, clamped to the range as ordered. Assigning it raises `AddValueChangedHandler` before the fraction follows |
-| `Percent` | The fraction actually drawn, 0 ... 1, clamped. Settable, because an animation drives it; NaN throws rather than clamping |
+| `Percent` | The fraction of the arc actually drawn, 0 ... 1, clamped. Settable, because an animation drives it; NaN throws rather than clamping. It drives the arc and its colour, never the readout |
 | `Increment(amount)` | `Value` plus `amount`, clamped like any other assignment |
 | `StartAngle`, `SweepAngle` | Degrees, Skia's convention: 0 is 3 o'clock and positive is clockwise. 180/180, the default, is the semicircle that opens at the bottom; 135/270 opens at the bottom of a three-quarter turn; a negative sweep runs the other way; a magnitude above 360 throws |
 | `ThicknessRatio` | The band's width as a fraction of the outer radius rather than a pixel count, default 0.4, from just above 0 to 1 |
@@ -1253,13 +1253,21 @@ is why it is not part of the `Charts` work [CONTROLS-TODO.md](CONTROLS-TODO.md) 
 | `TrackColor` | The unfilled remainder: a colour or a palette role, defaulting to the palette's track colour |
 | `ArcColorAt(percent)` | The collection's colour at a fraction, in `ArcColorSpace` |
 | `AddArcColorCalculateHandler` / `RemoveArcColorCalculateHandler` | A handler that chooses the colour instead of the collection, receiving the gauge and the current fill |
-| `ShowValue`, `ValueFormat`, `ValueText` | Whether the number is drawn, the composite format string applied to it (`"{0:0}%"` by default) and what that produces |
+| `ShowValue`, `ValueFormat`, `ValueText` | Whether the number is drawn, the composite format string applied to `Value` (`"{0:0}%"` by default) and what that produces |
+| `AddValueFormatCalculateHandler` / `RemoveValueFormatCalculateHandler` | A handler that formats the readout instead of `ValueFormat`, receiving the gauge and the current `Value` and returning the text to draw |
 
 Two things are worth knowing before the rest of the members mean anything.
 
 **`Text` is not read.** The property is inherited from `Control` and the gauge ignores it: the
-readout is `Percent` formatted through `ValueFormat`. A gauge configured with `Text` therefore
-looks exactly like one that was not.
+readout is `Value` formatted through `ValueFormat`, or through a calculate handler when one is
+installed. A gauge configured with `Text` therefore looks exactly like one that was not.
+
+**The arc is the visual and the readout is the truth.** `Percent` is the fraction the arc is drawn
+from; `ValueText` always formats `Value`, the target the application assigned. They agree unless
+something drives `Percent` on its own, and assigning it directly is legal: the arc moves to that
+fraction and the readout keeps showing `Value`, so the two can disagree. A value format handler
+replaces `ValueFormat` entirely while it is installed - the same single-authority rule the arc-colour
+handler follows - and a null return is painted as an empty readout rather than throwing.
 
 **The fill is one flat colour.** It is the ramp sampled at the current fill - 64 percent of the way
 from green to red is one colour, and every pixel of the filled arc is that colour - never a gradient
@@ -1291,12 +1299,12 @@ load.AddValueChangedHandler(_ => status.Text = load.ValueText);
 ```
 
 `Kolvir.Feature.Animations` adds a `ValueDuration` and a `ValueEasing` extension member, which move
-`Percent` on the application's clock. The readout counts up with it, because the number is the value
-the current fraction corresponds to:
+`Percent` on the application's clock. Only the arc moves: the readout keeps showing `Value`, so a
+gauge mid-flight never displays a number nobody asked for:
 
 ```csharp
 load.ValueDuration = TimeSpan.FromMilliseconds(220);   // null, the default, jumps
-load.Value = 82;                                        // fills over 220 ms, the number counting up
+load.Value = 82;                                        // the arc fills over 220 ms; the readout reads 82%
 ```
 
 The default easing is `EaseOutQuad` - a gauge usually moves because the thing it measures moved, so
@@ -4394,7 +4402,7 @@ The same shape covers the controls that had no animation of their own:
 | Control | Extension member | What it drives |
 | --- | --- | --- |
 | `Expander` | `ExpandDuration` | `ExpandProgress`, so the height and the chevron fold together |
-| `Gauge` | `ValueDuration`, `ValueEasing` | `Percent`, so the fill, its colour and the readout move together |
+| `Gauge` | `ValueDuration`, `ValueEasing` | `Percent`, so the fill and its colour move together; the readout stays on `Value` |
 | `Toast` | `ShowDuration`, `DismissDuration` | `ShowProgress`, so the message fades and slides in from its docked edge and reverses on the way out |
 | `Overlay` | `FadeDuration` | `Opacity`, so the layer - and the card inside it - dims in as one picture |
 

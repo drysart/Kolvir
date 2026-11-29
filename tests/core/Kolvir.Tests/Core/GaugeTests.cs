@@ -106,7 +106,7 @@ public sealed class GaugeTests : HeadlessTestBase
     }
 
     [TestMethod]
-    public void TheReadoutIsTheFractionFormattedThroughValueFormat()
+    public void TheReadoutIsTheValueFormattedThroughValueFormat()
     {
         var gauge = new Gauge { Value = 64f };
 
@@ -120,6 +120,92 @@ public sealed class GaugeTests : HeadlessTestBase
 
         gauge.ShowValue = false;
         Assert.AreEqual(string.Empty, gauge.ValueText, "a hidden readout formats nothing it does not draw");
+    }
+
+    [TestMethod]
+    public void TheReadoutShowsTheValueEvenWhenTheArcIsElsewhere()
+    {
+        var gauge = new Gauge { Value = 50f, ArcColor = [Green, Red], TrackColor = GreyTrack };
+        using var scene = new GaugeScene(gauge, 200, 100);
+
+        scene.Render();
+        Assert.AreEqual("50%", gauge.ValueText, "the value and the fill agree to begin with");
+
+        gauge.Percent = 0.2f;
+
+        scene.Render();
+
+        Assert.AreEqual(50f, gauge.Value, "assigning the fraction does not touch the value");
+        Assert.AreEqual(0.2f, gauge.Percent, 0.000001f, "the arc is where it was told to be");
+        Assert.AreEqual("50%", gauge.ValueText, "and the readout still shows the value the application set");
+
+        // 200 degrees is inside a fifth of a semicircle and 225 degrees is not, so the pixels and the
+        // text describe the same disagreement: the arc is at 0.2 and the number says 50.
+        Assert.AreEqual(gauge.ArcColorAt(0.2f), scene.PixelAt(25, 73), "the fill is painted at the assigned fraction");
+        Assert.AreEqual(GreyTrack, scene.PixelAt(43, 43), "and beyond it is the track");
+    }
+
+    [TestMethod]
+    public void AValueFormatHandlerReplacesTheFormatAndTheLastOneWins()
+    {
+        var gauge = new Gauge { Value = 64f, ValueFormat = "{0:0} units" };
+
+        Assert.AreEqual("64 units", gauge.ValueText, "the format string, while no handler is installed");
+
+        using (gauge.AddValueFormatCalculateHandler((_, value) => $"load {value:0}"))
+        {
+            Assert.AreEqual("load 64", gauge.ValueText, "the handler is the authority");
+
+            using (gauge.AddValueFormatCalculateHandler((_, value) => $"peaked {value:0}"))
+            {
+                Assert.AreEqual("peaked 64", gauge.ValueText, "a multicast returns its last value");
+            }
+
+            Assert.AreEqual("load 64", gauge.ValueText, "and removal leaves the other one in charge");
+        }
+
+        Assert.AreEqual("64 units", gauge.ValueText, "removing the last one restores ValueFormat");
+    }
+
+    [TestMethod]
+    public void AHiddenReadoutDoesNotRunTheHandler()
+    {
+        var gauge = new Gauge { Value = 64f };
+        int invoked = 0;
+
+        using (gauge.AddValueFormatCalculateHandler((_, _) =>
+        {
+            invoked++;
+            return "never";
+        }))
+        {
+            gauge.ShowValue = false;
+
+            Assert.AreEqual(string.Empty, gauge.ValueText, "a hidden readout is empty");
+            Assert.AreEqual(0, invoked, "and the handler was never consulted");
+
+            using var scene = new GaugeScene(gauge, 200, 100);
+            scene.Render();
+
+            Assert.AreEqual(0, invoked, "painting a hidden readout does not run it either");
+        }
+    }
+
+    [TestMethod]
+    public void AHandlerThatReturnsNullPaintsNothingRatherThanThrowing()
+    {
+        var gauge = new Gauge { Value = 64f };
+
+        using var scene = new GaugeScene(gauge, 200, 100);
+
+        using (gauge.AddValueFormatCalculateHandler((_, _) => null))
+        {
+            Assert.AreEqual(string.Empty, gauge.ValueText, "a null format is an empty readout");
+
+            scene.Render();
+
+            Assert.AreEqual(string.Empty, gauge.ValueText, "and painting it does not throw");
+        }
     }
 
     [TestMethod]

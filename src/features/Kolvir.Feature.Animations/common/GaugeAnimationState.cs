@@ -30,7 +30,8 @@ namespace Kolvir.Feature.Animations;
 /// The target is computed here rather than read from the control, because the fraction a value
 /// corresponds to is not part of the control's public surface: it is the same ordered-range rule
 /// <see cref="Gauge.Percent"/> follows, and the animation's own tests pin that a transition ends on
-/// the fraction the control's own follow would have produced.
+/// the fraction the control's own follow would have produced. The readout is not animated: it keeps
+/// showing <see cref="Gauge.Value"/> on every frame, so the arc is the only thing in flight.
 /// </para>
 /// </remarks>
 internal sealed class GaugeAnimationState
