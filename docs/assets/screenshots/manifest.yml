@@ -22,3 +22,12 @@
   width: 1280
   height: 820
   appearance: light
+
+# The gauge's page. Its gauges are static: the only value assignment happens while the page is being
+# built, so no transition starts, and a headless render registers no frame clock to run one. Two
+# renders of this page from the same binary compare equal, which is what makes the image reproducible.
+- image: screenshots/gauge.png
+  page: gauge
+  width: 1280
+  height: 820
+  appearance: light
