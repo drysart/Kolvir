@@ -14,7 +14,9 @@ namespace Kolvir.Feature.Animations.Tests;
 /// </para>
 /// <para>
 /// The blends are asserted through the same path the timeline uses, so what is checked is the value
-/// an animation would assign rather than the arithmetic in isolation.
+/// an animation would assign rather than the arithmetic in isolation. The colour arithmetic itself
+/// belongs to <see cref="ColorRamp"/> and is tested with it in the core suite; what is checked here
+/// is that an animation of a colour forwards the space it is given.
 /// </para>
 /// </remarks>
 [TestClass]
@@ -94,15 +96,28 @@ public sealed class EasingAndInterpolationTests : AnimationsTestBase
     }
 
     [TestMethod]
-    public void AColourBlendsChannelByChannelAndClampsToTheChannelsRange()
+    public void AColourAnimationBlendsInTheSpaceTheCallerNames()
     {
-        SKColor middle = Interpolation.Lerp(new SKColor(0, 0, 0, 255), new SKColor(200, 100, 40, 5), 0.5d);
+        using var harness = new AnimationHarness();
+        SKColor colour = default;
 
-        Assert.AreEqual(new SKColor(100, 50, 20, 130), middle);
+        var animation = ValueAnimation.Create(
+            new SKColor(0x22, 0xC5, 0x5E),
+            new SKColor(0xEF, 0x44, 0x44),
+            TimeSpan.FromMilliseconds(100),
+            value => colour = value,
+            colorSpace: ColorSpace.Srgb);
 
-        // An easing that overshoots must not wrap a channel round to the other end of the byte.
-        SKColor overshot = Interpolation.Lerp(new SKColor(0, 0, 0, 0), new SKColor(200, 200, 200, 200), 2d);
-        Assert.AreEqual(new SKColor(255, 255, 255, 255), overshot);
+        var set = harness.Set();
+        set.Add(animation);
+        set.Start();
+
+        Assert.AreEqual(new SKColor(0x22, 0xC5, 0x5E), colour, "the start value arrives on the first frame");
+
+        // Half way in straight sRGB is #898551. The default space gives #B49351, so this pins the
+        // argument as wired rather than merely present.
+        harness.Frame(50);
+        Assert.AreEqual(new SKColor(0x89, 0x85, 0x51), colour);
     }
 
     [TestMethod]

@@ -4259,8 +4259,11 @@ var lift = new ValueAnimation<Level>(
 **Easing** functions are static methods on `Easing`, pure and allocation-free: `Linear`,
 `EaseInQuad`, `EaseOutQuad`, `EaseInOutQuad`, and the same three for `Cubic` and `Sine`. Each maps
 `0` to `0` and `1` to `1`, which is what makes an animation settle exactly on its end value; a curve
-you write has to do the same. `Interpolation` has the blends, as overloads of `Lerp` so a
-method group picks the right one.
+you write has to do the same. `Interpolation` has the blends for the floating-point and Skia geometry
+types, as overloads of `Lerp` so a method group picks the right one. Colours are not blended there:
+`ColorRamp` in the core library owns that, and it takes a `ColorSpace` that defaults to Oklab, so the
+colour overload of `ValueAnimation.Create` fades through the midpoint the eye sees unless the caller
+passes `colorSpace: ColorSpace.Srgb` for the straight channel arithmetic.
 
 The five methods and what each one means:
 

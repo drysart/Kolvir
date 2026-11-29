@@ -24,6 +24,10 @@ namespace Kolvir.Feature.Animations;
 /// set.Add(ValueAnimation.Create(0f, 240f, TimeSpan.FromMilliseconds(400), v =&gt; panel.Left = v));
 /// set.Add(ValueAnimation.Create(SKColors.Blue, SKColors.Red, TimeSpan.FromMilliseconds(400), v =&gt; panel.BackColor = v));
 /// </code>
+/// The overloads take the feature's own blends for the floating-point and Skia geometry types, and
+/// the core library's <see cref="ColorRamp"/> for a colour, which blends in Oklab unless the last
+/// argument names another space. So the second line above fades blue into red through the colour
+/// that is halfway between them to the eye rather than halfway between their bytes.
 /// </para>
 /// <para>
 /// The callback runs on the UI thread, once per frame, and only when the value has changed. A
@@ -120,14 +124,24 @@ public abstract class ValueAnimation
     /// <param name="assign">Puts the current value where it belongs.</param>
     /// <param name="startTime">When it begins, relative to the set's timeline.</param>
     /// <param name="easing">The easing curve; linear when null.</param>
+    /// <param name="colorSpace">
+    /// The space the two colours are blended in; Oklab by default. Passing
+    /// <see cref="ColorSpace.Srgb"/> gets the straight channel-by-channel arithmetic, which is what
+    /// every colour in the library did before the blend moved to <see cref="ColorRamp"/>.
+    /// </param>
     public static ValueAnimation<SKColor> Create(
         SKColor from,
         SKColor to,
         TimeSpan duration,
         Action<SKColor> assign,
         TimeSpan startTime = default,
-        Func<double, double>? easing = null) =>
-        new(from, to, duration, assign, Interpolation.Lerp, startTime, easing);
+        Func<double, double>? easing = null,
+        ColorSpace colorSpace = ColorSpace.Oklab) =>
+        // One closure per animation, created here and not per frame: the space is captured once and
+        // the blend it calls is arithmetic. Hoisting the space out of the lambda would mean a second
+        // delegate type or a mutable field on the animation, and neither buys anything at 60 frames a
+        // second - so do not "optimise" this into an allocation per Advance.
+        new(from, to, duration, assign, (a, b, t) => ColorRamp.Lerp(a, b, t, colorSpace), startTime, easing);
 
     /// <summary>Creates an animation of an <see cref="SKPoint"/>.</summary>
     /// <param name="from">The value when the animation begins.</param>

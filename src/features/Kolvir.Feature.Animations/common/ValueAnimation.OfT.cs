@@ -31,9 +31,9 @@ public sealed class ValueAnimation<T> : ValueAnimation
     /// <param name="duration">How long it takes. Zero applies the end value as soon as the start time arrives.</param>
     /// <param name="assign">Puts the current value where it belongs. Called on the UI thread.</param>
     /// <param name="interpolate">
-    /// Blends the two values by a fraction. <see cref="Interpolation"/> has the ones the
-    /// framework ships; a method group such as <c>Interpolation.Lerp</c> selects the right
-    /// overload from the type.
+    /// Blends the two values by a fraction. <see cref="Interpolation"/> has the ones the framework
+    /// ships for arithmetic and geometry, and <see cref="ColorRamp"/> blends colours; a method group
+    /// such as <c>Interpolation.Lerp</c> selects the right overload from the type.
     /// </param>
     /// <param name="startTime">When it begins, relative to the set's timeline.</param>
     /// <param name="easing">The easing curve; linear when null.</param>

@@ -263,6 +263,38 @@ public enum ColorMode
     Hsv = 2,
 }
 
+/// <summary>Which colour space a <see cref="ColorRamp"/> blend happens in.</summary>
+/// <remarks>
+/// <para>
+/// <see cref="Oklab"/> is the zero value deliberately. A field nobody set, a <c>default</c> and a
+/// "nothing" that came back from somewhere all mean the documented default then, instead of
+/// silently meaning whichever member happens to sit at zero.
+/// </para>
+/// <para>
+/// Oklch is not here, and the omission is a decision rather than an oversight. A polar blend needs
+/// a shortest-arc rule for hue, and a rule for powerless hue when one endpoint is achromatic - a
+/// chroma near zero leaves the hue meaningless, so blending from a nominal 0 degree hue sweeps
+/// through unrelated colours. Neither rule is worth carrying until something asks for it.
+/// </para>
+/// </remarks>
+public enum ColorSpace
+{
+    /// <summary>
+    /// Björn Ottosson's Oklab: perceptual lightness with two opponent axes. The default, because the
+    /// midpoint of two colours in it is the middle the eye sees rather than the middle of the bytes.
+    /// </summary>
+    Oklab = 0,
+
+    /// <summary>Straight sRGB bytes blended channel by channel, with no transfer function applied.</summary>
+    Srgb = 1,
+
+    /// <summary>
+    /// Linear light: the sRGB transfer function is undone before blending, so equal steps are equal
+    /// steps of light rather than equal steps of encoded value.
+    /// </summary>
+    LinearSrgb = 2,
+}
+
 /// <summary>Mouse cursor requested by a control.</summary>
 public enum Cursor
 {
