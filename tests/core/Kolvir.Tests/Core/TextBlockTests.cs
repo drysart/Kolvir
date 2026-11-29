@@ -245,6 +245,41 @@ public sealed class TextBlockTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void AFaceThatReportsNoCapOrXHeightFallsBackToAProportionOfTheAscent()
+    {
+        float cap = RealizedFont.CapHeightOf(reported: 0f, ascent: 20f);
+        float x = RealizedFont.XHeightOf(reported: 0f, capHeight: cap);
+
+        Assert.AreEqual(14f, cap, Tolerance, "seven tenths of the ascent");
+        Assert.AreEqual(9.8f, x, Tolerance, "seven tenths of the cap height, not of anything else");
+    }
+
+    [TestMethod]
+    public void AReportedCapOrXHeightIsUsedAsItIs()
+    {
+        float cap = RealizedFont.CapHeightOf(reported: 11.5f, ascent: 20f);
+
+        Assert.AreEqual(11.5f, cap, Tolerance, "a reported cap height is not adjusted");
+        Assert.AreEqual(8.25f, RealizedFont.XHeightOf(reported: 8.25f, capHeight: cap), Tolerance);
+
+        float guessed = RealizedFont.CapHeightOf(reported: 0f, ascent: 20f);
+        Assert.AreEqual(
+            8.25f,
+            RealizedFont.XHeightOf(reported: 8.25f, capHeight: guessed),
+            Tolerance,
+            "a reported x-height wins even when the cap height had to be guessed");
+    }
+
+    [TestMethod]
+    public void ANegativeCapOrXHeightFallsBackLikeAZero()
+    {
+        float cap = RealizedFont.CapHeightOf(reported: -1f, ascent: 20f);
+
+        Assert.AreEqual(14f, cap, Tolerance, "a negative height is not a measurement either");
+        Assert.AreEqual(9.8f, RealizedFont.XHeightOf(reported: -1f, capHeight: cap), Tolerance);
+    }
+
+    [TestMethod]
     public void ALabelMeasuresToTheTrimAndReportsTheTrimmedBaseline()
     {
         using (TestFont.Pin())

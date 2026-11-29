@@ -273,9 +273,15 @@ baseline; that an equal assignment invalidates nothing and a changed one re-meas
 `ToggleControl` measuring, and reporting their baseline, exactly as before at `Normal` and shorter with
 a spec.
 
-The cap/x-height fallback has no test. No face on the development machine reports a cap height of zero -
-95 installed families checked - so a test would exercise the fallback branch only on a machine where
-the branch is not reachable. Recorded here rather than covered by a test that proves nothing.
+The cap/x-height fallback is tested directly rather than through a font. No face on the development
+machine reports a cap height of zero - 95 installed families checked - so a test that went looking for
+one would exercise the branch only on a machine where it is unreachable. The fallback is therefore two
+pure functions, `RealizedFont.CapHeightOf` and `XHeightOf`, that the constructor calls: they take the
+reported value and the number to fall back on rather than `SKFontMetrics`, which cannot be built by
+hand, and the tests pin the chain with synthesised numbers - a zero and a negative both falling back to
+seven tenths, and a reported x-height winning even when the cap height had to be guessed. That is the
+cross-platform hazard covered: FreeType, DirectWrite and CoreText do not agree about which faces report
+these metrics, and a face loaded from a file may report none of them.
 
 ## 10. What is not done
 
