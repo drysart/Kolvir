@@ -14,7 +14,8 @@ internal sealed class TableLayoutPage : DemoPage
     /// <summary>
     /// One of each sizing style, so the difference between them is visible rather than described:
     /// column 0 is a fixed width, column 1 takes a percentage and column 2 sizes to its content,
-    /// and the three rows do the same. The cells are outlined so the tracks can be read off.
+    /// and the three rows do the same. The cells are outlined so the tracks can be read off. The
+    /// bottom cell keeps its own padding rather than the table's, so the two are side by side.
     /// </summary>
     private Panel Build()
     {
@@ -50,12 +51,17 @@ internal sealed class TableLayoutPage : DemoPage
                     Cell("Absolute row\n90 px", 0, 2),
                     Cell("Percent row, percent column", 1, 2),
                     Cell("AutoSize\nboth ways", 2, 2),
-                    Cell("One cell over all three columns: TableColumnSpan = 3", 0, 3, columnSpan: 3),
+                    Cell(
+                        "One cell over all three columns: TableColumnSpan = 3, and this cell keeps its own TableCellPadding = 2 instead of the table's 8",
+                        0,
+                        3,
+                        columnSpan: 3,
+                        cellPadding: new Thickness(2f)),
                 },
         };
     }
 
-    private static Panel Cell(string caption, int column, int row, int columnSpan = 1)
+    private static Panel Cell(string caption, int column, int row, int columnSpan = 1, Thickness? cellPadding = null)
     {
         var cell = new SurfacePanel
         {
@@ -65,6 +71,10 @@ internal sealed class TableLayoutPage : DemoPage
             TableColumn = column,
             TableRow = row,
             TableColumnSpan = columnSpan,
+
+            // Unset is the table's 8 px; the one cell that sets it is the page's example of the
+            // override, and its caption says so.
+            TableCellPadding = cellPadding,
         };
 
         cell.Controls.Add(new Label(caption)

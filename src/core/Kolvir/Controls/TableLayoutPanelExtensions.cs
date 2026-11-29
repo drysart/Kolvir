@@ -17,7 +17,9 @@ namespace Kolvir;
 /// <see cref="Control"/>'s own surface and the entry goes away with the control. The properties below
 /// are extension members, which a consumer needs C# 14 to use;
 /// <see cref="TableLayoutPanel.SetCellPosition"/> and <see cref="TableLayoutPanel.GetCellPosition"/>
-/// reach the same state from any language version.
+/// reach the same state from any language version, and
+/// <see cref="TableLayoutPanel.SetCellPadding"/> and <see cref="TableLayoutPanel.GetCellPadding"/>
+/// reach the padding the same way.
 /// </remarks>
 public static class TableLayoutPanelExtensions
 {
@@ -30,6 +32,35 @@ public static class TableLayoutPanelExtensions
     /// <summary>The cell a control covers, or one track each way where it has never been given one.</summary>
     internal static (int ColumnSpan, int RowSpan) GetSpan(Control control) =>
         Cells.TryGetValue(control, out var cell) ? (cell.ColumnSpan, cell.RowSpan) : (1, 1);
+
+    /// <summary>The padding a control asked for in its cell, or null where it never asked for one.</summary>
+    internal static Thickness? GetCellPadding(Control control) =>
+        Cells.TryGetValue(control, out var cell) ? cell.Padding : null;
+
+    /// <summary>
+    /// Sets the padding a control keeps inside its cell, or clears it with null so the table's
+    /// <see cref="TableLayoutPanel.CellPadding"/> applies again.
+    /// </summary>
+    /// <remarks>
+    /// Clearing an entry that was never created does nothing at all rather than creating one, so a
+    /// control that only ever inherits the table's padding is still not in the table.
+    /// </remarks>
+    internal static void SetCellPadding(Control control, Thickness? padding)
+    {
+        if (padding is not { } value)
+        {
+            if (Cells.TryGetValue(control, out var existing) && existing.Padding is not null)
+            {
+                existing.Padding = null;
+                InvalidateParent(control);
+            }
+
+            return;
+        }
+
+        Cells.GetOrCreateValue(control).Padding = value;
+        InvalidateParent(control);
+    }
 
     /// <summary>
     /// Moves a control to a cell. Nothing here looks for the table: the state goes on the control,
@@ -104,6 +135,19 @@ public static class TableLayoutPanelExtensions
             get => GetSpan(control).RowSpan;
             set => SetSpan(control, GetSpan(control).ColumnSpan, value);
         }
+
+        /// <summary>
+        /// The space this control keeps inside its cell, overriding the table's
+        /// <see cref="TableLayoutPanel.CellPadding"/> for this cell alone. Unset - the default -
+        /// means the table's value, so a control that never sets it is laid out exactly as before.
+        /// Setting it while the control is in a table lays the table out again, and setting it back
+        /// to null restores the table's padding.
+        /// </summary>
+        public Thickness? TableCellPadding
+        {
+            get => GetCellPadding(control);
+            set => SetCellPadding(control, value);
+        }
     }
 
     /// <summary>What is attached to a control that has been given a cell or a span.</summary>
@@ -116,5 +160,7 @@ public static class TableLayoutPanelExtensions
         public int ColumnSpan = 1;
 
         public int RowSpan = 1;
+
+        public Thickness? Padding;
     }
 }

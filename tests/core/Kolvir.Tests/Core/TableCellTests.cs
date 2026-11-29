@@ -3,8 +3,8 @@ using SkiaSharp;
 namespace Kolvir.Tests;
 
 /// <summary>
-/// Cell positions are attached to the control rather than held by the table, which is what lets them
-/// be set in the initializer that creates the control.
+/// Cell positions, spans and padding are attached to the control rather than held by the table,
+/// which is what lets them be set in the initializer that creates the control.
 /// </summary>
 [TestClass]
 [TestCategory("Core")]
@@ -215,6 +215,136 @@ public sealed class TableCellTests
         Assert.AreEqual(new SKRect(0f, 0f, 200f, 30f), child.Bounds);
     }
 
+    [TestMethod]
+    public void ACellWithNoPaddingOfItsOwnTakesTheTables()
+    {
+        using var table = Filled(new Thickness(7f, 3f, 11f, 5f));
+        using var child = Filling(column: 0, row: 0);
+        table.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(table, 200f, 100f);
+
+        // 7/3/11/5 is nothing like the four-pixel default, so this is the table's number being read
+        // rather than a copy of it that happens to agree.
+        Assert.AreEqual(new SKRect(7f, 3f, 189f, 95f), child.Bounds);
+        Assert.IsNull(child.TableCellPadding);
+    }
+
+    [TestMethod]
+    public void AnOverrideChangesTheMeasuredSizeAndTheArrangedBounds()
+    {
+        using var table = AutoSizedGrid();
+        using var child = Filling(column: 0, row: 0);
+        child.MinimumSize = new SKSize(40f, 10f);
+        child.TableCellPadding = new Thickness(12f, 2f, 12f, 2f);
+
+        table.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(table, 200f, 100f);
+
+        var measured = table.Measure(new SKSize(float.PositiveInfinity, float.PositiveInfinity));
+
+        Assert.AreEqual(64f, measured.Width, 0.01f, "40 px of content and 12 px either side of it");
+        Assert.AreEqual(14f, measured.Height, 0.01f, "10 px of content and 2 px above and below it");
+        Assert.AreEqual(new SKRect(12f, 2f, 52f, 12f), child.Bounds, "and the same box the measurement described");
+    }
+
+    [TestMethod]
+    public void ARowIsTallEnoughForTheLargestPaddingInIt()
+    {
+        using var table = AutoSizedGrid(columns: 2);
+
+        using var tight = Filling(column: 0, row: 0);
+        tight.MinimumSize = new SKSize(20f, 20f);
+        tight.TableCellPadding = new Thickness(2f);
+
+        using var loose = Filling(column: 1, row: 0);
+        loose.MinimumSize = new SKSize(20f, 30f);
+        loose.TableCellPadding = new Thickness(10f);
+
+        table.Controls.Add(tight);
+        table.Controls.Add(loose);
+
+        using var scene = HeadlessScene.Create(table, 400f, 200f);
+
+        var measured = table.Measure(new SKSize(float.PositiveInfinity, float.PositiveInfinity));
+
+        // One number for the whole row, so it is the taller of the two cells rather than either child's
+        // own answer: 30 px of content plus 10 px twice, and not 20 plus 2 twice.
+        Assert.AreEqual(50f, measured.Height, 0.01f);
+
+        // And the row it measured is the row it arranges, so the child that asked for the most keeps
+        // its whole box and leaves its bottom padding below it.
+        Assert.AreEqual(30f, loose.Height, 0.01f, "the child whose cell is the taller one");
+        Assert.AreEqual(40f, loose.Bounds.Bottom, 0.01f);
+        Assert.AreEqual(46f, tight.Height, 0.01f, "the other fills the rest of the taller row");
+        Assert.AreEqual(50f, tight.Bounds.Bottom + 2f, 0.01f, "and stops its own padding short of the row's bottom");
+    }
+
+    [TestMethod]
+    public void SettingThePaddingOfAChildAlreadyInTheTableLaysItOutAgain()
+    {
+        using var table = Filled(new Thickness(4f));
+        using var child = Filling(column: 0, row: 0);
+        table.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(table, 200f, 100f);
+        Assert.AreEqual(new SKRect(4f, 4f, 196f, 96f), child.Bounds, "the table's padding to start with");
+
+        // No PerformLayout here, for the same reason as the cell: the property is the whole API.
+        child.TableCellPadding = new Thickness(1f);
+
+        Assert.AreEqual(new SKRect(1f, 1f, 199f, 99f), child.Bounds);
+    }
+
+    [TestMethod]
+    public void ClearingThePaddingGivesTheCellTheTablesBack()
+    {
+        using var table = Filled(new Thickness(4f));
+        using var child = Filling(column: 0, row: 0);
+        child.TableCellPadding = new Thickness(1f);
+        table.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(table, 200f, 100f);
+        Assert.AreEqual(new SKRect(1f, 1f, 199f, 99f), child.Bounds);
+
+        // The method pair, for the caller below C# 14 that the position pair exists for.
+        table.SetCellPadding(child, null);
+
+        Assert.IsNull(table.GetCellPadding(child));
+        Assert.IsNull(child.TableCellPadding);
+        Assert.AreEqual(new SKRect(4f, 4f, 196f, 96f), child.Bounds, "laid out again with the table's padding");
+    }
+
+    [TestMethod]
+    public void APaddingSetOutsideATableIsKeptAndChangesNothing()
+    {
+        using var host = new Panel { Padding = Thickness.Empty };
+        using var loose = new Panel { Dock = DockStyle.Fill, TableCellPadding = new Thickness(3f) };
+
+        host.Controls.Add(loose);
+
+        using var scene = HeadlessScene.Create(host, 100f, 60f);
+
+        Assert.AreEqual(new Thickness(3f), loose.TableCellPadding, "the value goes with the control");
+        Assert.AreEqual(new SKRect(0f, 0f, 100f, 60f), loose.Bounds, "a panel that lays nothing out per cell has no use for it");
+    }
+
+    [TestMethod]
+    public void ASpanPadsTheSpannedBoxOnce()
+    {
+        using var table = Grid();
+        using var child = Filling(column: 0, row: 0, columnSpan: 2, rowSpan: 2);
+        child.TableCellPadding = new Thickness(5f, 5f, 7f, 3f);
+        table.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(table, 200f, 130f);
+
+        // The whole four-cell box, deflated once - not each track in it, which would take 5 off
+        // both columns and squeeze the child into the middle of its own cell.
+        Assert.AreEqual(new SKRect(5f, 5f, 193f, 127f), child.Bounds);
+    }
+
     private static TableLayoutPanel Grid() => new()
     {
         Dock = DockStyle.Fill,
@@ -231,6 +361,44 @@ public sealed class TableCellTests
             new RowStyle(SizeType.Percent, 100f),
         },
     };
+
+    /// <summary>A table of percent tracks with the padding its cells use, so bounds are the padding.</summary>
+    private static TableLayoutPanel Filled(Thickness cellPadding) => new()
+    {
+        Dock = DockStyle.Fill,
+        Padding = Thickness.Empty,
+        CellPadding = cellPadding,
+        ColumnStyles =
+        {
+            new ColumnStyle(SizeType.Percent, 100f),
+        },
+        RowStyles =
+        {
+            new RowStyle(SizeType.Percent, 100f),
+        },
+    };
+
+    /// <summary>A table of tracks that size to their content, which is where the padding is counted twice.</summary>
+    private static TableLayoutPanel AutoSizedGrid(int columns = 1)
+    {
+        var table = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            Padding = Thickness.Empty,
+            CellPadding = new Thickness(4f),
+            RowStyles =
+            {
+                new RowStyle(SizeType.AutoSize, 0f),
+            },
+        };
+
+        for (int i = 0; i < columns; i++)
+        {
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize, 0f));
+        }
+
+        return table;
+    }
 
     private static TableLayoutPanel PlainGrid() => new()
     {

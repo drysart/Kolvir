@@ -124,7 +124,7 @@ has to read `--classic-menus` before it can build a backend.
 | `BackColor` | `BackColor` | The background a control assigned: a colour, a palette role, or inherit; a transparent class default paints nothing |
 | `UiHost` | the window/`Form` | Owns the root control, lays out, paints into an `SKCanvas`, routes input, tracks hover/capture/focus |
 | `Panel` | `Panel` | Docking layout, `None`/`Automatic`/`Always` scrolling per axis, and `ScaleFactor` to zoom the subtree. It paints no background and draws no border of its own - assign `BackColor` and `Border` for a card |
-| `TableLayoutPanel` | `TableLayoutPanel` | Absolute / Percent / AutoSize rows and columns, `CellPadding`, per-cell positions and spans attached to the child, and a row style that can line its cells up on their text baselines |
+| `TableLayoutPanel` | `TableLayoutPanel` | Absolute / Percent / AutoSize rows and columns, `CellPadding` with a per-cell `TableCellPadding` that overrides it, per-cell positions and spans attached to the child, and a row style that can line its cells up on their text baselines |
 | `SplitContainer` | `SplitContainer` | Two panels with a draggable splitter, min/max sizes, and which of them a resize keeps |
 | `WrapPanel` | `FlowLayoutPanel` (wrapping) | Items flow along one axis and start a new line at the available size, with a gap between items and lines |
 | `GroupBox` | `GroupBox` | Labelled frame: the caption sits in a break in the top edge and the content is laid out below it. It is a `Panel` whose border is `SimpleBorder.Thin.WithCornerRadius(8f).WithControlText()` |
@@ -357,7 +357,9 @@ button.AddClickHandler(_ => Console.WriteLine("clicked"));
 
 // A cell is attached to the control, not held by the table, so a child can name its own place
 // in the initializer that creates it: no variables, and nothing to assign afterwards.
-// TableColumnSpan and TableRowSpan widen a cell onto the tracks beside it.
+// TableColumnSpan and TableRowSpan widen a cell onto the tracks beside it, and TableCellPadding
+// overrides the table's CellPadding for one cell; unset means the table's value, so a control
+// that never sets it is laid out exactly as it was.
 var table = new TableLayoutPanel
 {
     Dock = DockStyle.Fill,
@@ -376,6 +378,11 @@ host.Root = root;
 host.SetClientSize(800, 600);   // lays out the tree
 host.Paint(canvas);             // any SKCanvas: window surface, bitmap, PDF, ...
 ```
+
+A cell's padding is the table's `CellPadding` unless the control sets `TableCellPadding`, in which
+case its own value is what the cell is measured with and arranged in - one cell can sit tighter or
+looser than the grid around it without a second table or a spacer. It is attached to the child for the
+same reason the cell is, and setting it back to null returns that cell to the table's padding.
 
 Input is plain method calls, so any backend can drive it:
 
