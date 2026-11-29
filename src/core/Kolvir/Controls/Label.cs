@@ -42,7 +42,7 @@ public class Label : Control
             ? MathF.Max(0f, availableSize.Width)
             : float.PositiveInfinity;
 
-        var measured = TextRenderer.Measure(Text, EffectiveFont, maxWidth, WrapText && !float.IsInfinity(maxWidth));
+        var measured = MeasureText(Text, maxWidth, WrapText && !float.IsInfinity(maxWidth));
         return new SKSize(MathF.Ceiling(measured.Width), MathF.Ceiling(measured.Height));
     }
 
@@ -73,7 +73,7 @@ public class Label : Control
             return false;
         }
 
-        baseline = TextRenderer.GetBlockBaseline(content, EffectiveFont, lines.Count, TextAlign);
+        baseline = GetTextBaseline(content, lines.Count, TextAlign);
         return true;
     }
 
@@ -89,7 +89,7 @@ public class Label : Control
         }
 
         var content = Geometry.Deflate(rect, Padding);
-        TextRenderer.Draw(canvas, Text, EffectiveFont, EffectiveForeColor, content, TextAlign, WrapText);
+        DrawText(canvas, Text, EffectiveForeColor, content, TextAlign, WrapText);
     }
 
     /// <summary>
@@ -105,13 +105,13 @@ public class Label : Control
             return 0f;
         }
 
-        float lineHeight = EffectiveFont.LineHeight;
+        float lineHeight = TextLineHeight;
         if (lineHeight <= 0f)
         {
             return 0f;
         }
 
-        float top = TextRenderer.GetBlockTop(content, EffectiveFont, lines.Count, TextAlign);
+        float top = GetTextTop(content, lines.Count, TextAlign);
         int index = Math.Clamp((int)MathF.Floor((pointInLocal.Y - top) / lineHeight), 0, lines.Count - 1);
 
         var line = lines[index];
@@ -137,8 +137,8 @@ public class Label : Control
         }
 
         int end = start + length;
-        float lineHeight = EffectiveFont.LineHeight;
-        float top = TextRenderer.GetBlockTop(content, EffectiveFont, lines.Count, TextAlign);
+        float lineHeight = TextLineHeight;
+        float top = GetTextTop(content, lines.Count, TextAlign);
 
         for (int i = 0; i < lines.Count; i++)
         {

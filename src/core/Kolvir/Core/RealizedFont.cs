@@ -46,6 +46,10 @@ internal sealed class RealizedFont
     private readonly SKFont _font;
     private readonly float _lineHeight;
     private readonly float _baselineOffset;
+    private readonly float _descent;
+    private readonly float _leading;
+    private readonly float _capHeight;
+    private readonly float _xHeight;
     private readonly bool _fixedFace;
 
     /// <summary>
@@ -119,6 +123,15 @@ internal sealed class RealizedFont
         var metrics = _font.Metrics;
         _baselineOffset = -metrics.Ascent;
         _lineHeight = -metrics.Ascent + metrics.Descent + metrics.Leading;
+        _descent = metrics.Descent;
+        _leading = metrics.Leading;
+
+        // Fonts frequently report a zero cap height and an x-height of zero along with it, and a
+        // trim to zero would collapse the box, so both fall back to a proportion of the ascent. The
+        // chain lives here rather than in each drawing path because RichLabel's decorations and a
+        // trimmed text box have to agree about where the letters are.
+        _capHeight = CapHeightOf(metrics.CapHeight, -metrics.Ascent);
+        _xHeight = XHeightOf(metrics.XHeight, _capHeight);
         _coversAscii = CoversAscii(_font);
     }
 
@@ -141,6 +154,67 @@ internal sealed class RealizedFont
 
     /// <summary>Distance from the top of a line box to the baseline.</summary>
     internal float BaselineOffset => _baselineOffset;
+
+    /// <summary>
+    /// Distance from the top of a line box to the baseline, named as the metric rather than as the
+    /// offset it is used as: the same number as <see cref="BaselineOffset"/>.
+    /// </summary>
+    internal float Ascent => _baselineOffset;
+
+    /// <summary>Distance from the baseline to the bottom of the line box, below the descenders.</summary>
+    internal float Descent => _descent;
+
+    /// <summary>The extra space the font asks for between lines, which is zero for most faces.</summary>
+    internal float Leading => _leading;
+
+    /// <summary>
+    /// The cap height: where capital letters reach above the baseline, or seven tenths of the ascent
+    /// for a face that reports none.
+    /// </summary>
+    internal float CapHeight => _capHeight;
+
+    /// <summary>
+    /// The x-height: where lowercase letters without ascenders reach above the baseline, or seven
+    /// tenths of the cap height for a face that reports none.
+    /// </summary>
+    internal float XHeight => _xHeight;
+
+    /// <summary>
+    /// The cap height to use: the reported one, or seven tenths of the ascent when the face reports
+    /// none.
+    /// </summary>
+    /// <param name="reported">The face's own cap height, as its metrics state it.</param>
+    /// <param name="ascent">The face's ascent, positive and measured up from the baseline.</param>
+    /// <returns>The cap height, in logical pixels.</returns>
+    /// <remarks>
+    /// <para>
+    /// A face is allowed to report no cap height, and the three text backends do not agree about
+    /// which ones do: FreeType, DirectWrite and CoreText read the same tables differently, and a face
+    /// loaded from a file may fill in none of the optional metrics at all. A zero is not a
+    /// measurement, so it is replaced rather than trusted - a trim to zero would collapse a box to
+    /// nothing. A negative value is treated the same way, for the same reason.
+    /// </para>
+    /// <para>
+    /// This is a pure function of two numbers rather than a step inside the constructor - and it
+    /// takes them rather than <c>SKFontMetrics</c>, which cannot be built by hand - so the fallback
+    /// can be tested on metrics that no installed face on a machine reports.
+    /// </para>
+    /// </remarks>
+    internal static float CapHeightOf(float reported, float ascent) =>
+        reported > 0f ? reported : ascent * 0.7f;
+
+    /// <summary>
+    /// The x-height to use: the reported one, or seven tenths of <paramref name="capHeight"/> when
+    /// the face reports none.
+    /// </summary>
+    /// <param name="reported">The face's own x-height, as its metrics state it.</param>
+    /// <param name="capHeight">
+    /// The cap height already resolved by <see cref="CapHeightOf"/>, which is what the fallback is a
+    /// proportion of - the two fallbacks are one chain, so an x-height is never derived from a zero.
+    /// </param>
+    /// <returns>The x-height, in logical pixels.</returns>
+    internal static float XHeightOf(float reported, float capHeight) =>
+        reported > 0f ? reported : capHeight * 0.7f;
 
     /// <summary>The Skia font that draws the primary face at this size.</summary>
     internal SKFont SkFont => _font;

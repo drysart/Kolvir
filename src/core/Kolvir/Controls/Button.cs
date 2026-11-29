@@ -78,7 +78,7 @@ public class Button : Control
     /// </summary>
     protected override SKSize MeasureContent(SKSize availableSize)
     {
-        var measured = TextRenderer.Measure(Text, EffectiveFont, float.PositiveInfinity, wrap: false);
+        var measured = MeasureText(Text, float.PositiveInfinity, wrap: false);
         return new SKSize(MathF.Ceiling(measured.Width), MathF.Ceiling(measured.Height));
     }
 
@@ -114,7 +114,7 @@ public class Button : Control
 
         var (_, textColor) = ResolveColors();
         var content = Geometry.Deflate(rect, Padding);
-        TextRenderer.Draw(canvas, Text, EffectiveFont, textColor, content, ContentAlignment.MiddleCenter);
+        DrawText(canvas, Text, textColor, content, ContentAlignment.MiddleCenter);
     }
 
     /// <summary>
@@ -149,7 +149,7 @@ public class Button : Control
             return false;
         }
 
-        baseline = TextRenderer.GetBlockBaseline(content, EffectiveFont, lines.Count, ContentAlignment.MiddleCenter);
+        baseline = GetTextBaseline(content, lines.Count, ContentAlignment.MiddleCenter);
         return true;
     }
 
