@@ -17,7 +17,7 @@ The whole design is one value on one arc:
 | angles | Skia's convention, in degrees: 0 is 3 o'clock, positive is clockwise. No conversion layer |
 | thickness | a fraction of the outer radius, default 0.4 - not a pixel width |
 | colour | a stop collection sampled at the current fill, then painted as **one flat colour** |
-| interpolation | perceptual, in OKLab, published as `ColorRamp.Lerp` in `Kolvir` |
+| interpolation | `ColorRamp` in core, Oklab by default, the space per call as `ColorSpace` |
 | readout | `Percent` through `ValueFormat`, never `Text` |
 | animation | `ValueDuration` / `ValueEasing` in `Kolvir.Feature.Animations`, state in a weak table |
 | input | none: no focus, no tab stop, no timer, no per-frame work |
@@ -81,6 +81,7 @@ public class Gauge : Control
     public float SweepAngle { get; set; }       // 180
 
     public IReadOnlyCollection<Union<SKColor, ThemeColor>> ArcColor { get; set; }
+    public ColorSpace ArcColorSpace { get; set; }   // ColorSpace.Oklab
     public Union<SKColor, ThemeColor> TrackColor { get; set; }
     public SKColor ArcColorAt(float percent);
     public IDisposable AddArcColorCalculateHandler(ArcColorCalculateHandler handler);
@@ -125,58 +126,60 @@ That is the same reason `BusyIndicator.RingBounds` is an `internal static` retur
 `Center` is the arc's centre, `Radius` the outer radius, `Thickness` the band, and `Bounds` the tight
 box of the drawn shape - not the content rectangle, which is usually larger.
 
-### 2.3 `ColorRamp`, the public colour lerp
+### 2.3 `ColorRamp`: colour interpolation in core
 
 ```csharp
 namespace Kolvir;
 
-/// <summary>
-/// Blends colours in OKLab: interpolation that keeps lightness and chroma where a reader expects
-/// them, rather than darkening the middle of a ramp the way a straight sRGB blend does.
-/// </summary>
+public enum ColorSpace
+{
+    Oklab = 0,      // the default: perceptual
+    Srgb,
+    LinearSrgb,
+}
+
 public static class ColorRamp
 {
-    public static SKColor Lerp(SKColor from, SKColor to, float t);
-    internal static SKColor At(IReadOnlyList<SKColor> stops, float t);
+    public static SKColor Lerp(SKColor from, SKColor to, double t, ColorSpace space = ColorSpace.Oklab);
+    internal static SKColor At(IReadOnlyList<SKColor> stops, double t, ColorSpace space = ColorSpace.Oklab);
 }
 ```
 
-**`Lerp` is public API**, and the reason is not testability: mixing two colours in a perceptual space
-is a question any application with a ramp, a border or a theme eventually asks, and it is arithmetic
-that goes subtly wrong when each caller writes it themselves - section 6.3 is what "subtly wrong"
-costs, measured. A library that already owns the sRGB blend in a feature package and the OKLab blend
-in core should own the OKLab one somewhere an application can call, rather than leaving every caller
-to inherit the mistake or to paste the conversion matrices.
+**`ColorRamp` is the library's home for colour interpolation, not something the gauge introduces.** The
+gauge is a caller. Two things argue for one home rather than two: mixing two colours is a question any
+application with a ramp, a border or a theme eventually asks, and it is arithmetic that goes subtly
+wrong when each caller writes it themselves - section 6.3 is what "subtly wrong" costs, measured. A
+caller who needs it should call it, not paste the matrices.
 
-Being public carries the obligations of a public surface: full XML documentation on the type and on
-`Lerp`, with the summary's **first sentence naming the space** - OKLab, perceptual - because a reader
-must not have to infer it from the body, and because `CS1591` is an error in the shipping projects.
+**The space is the caller's, and Oklab is the default.** `Oklab = 0` is deliberate: an unset field or a
+`default` then means the documented default rather than whichever member happens to be listed first, so
+a struct or a generated attribute that forgets the value still blends perceptually instead of silently
+falling back to the worst of the three.
 
 `At` stays `internal`. Multi-stop spacing - N stops at `i / (N - 1)` - is the gauge's own rule, and
 publishing it would freeze a decision nothing else has asked for. `Lerp` is the part with general
 value; `At` is the part with one caller. Keeping both in `src/core/Kolvir/Core/` also leaves both
 directly testable, which is a consequence of the placement rather than the argument for it.
 
-**The name collision is a stated hazard, not an accident.** `Kolvir.Feature.Animations` already
-exposes `Interpolation.Lerp(SKColor, SKColor, double)`, which is sRGB (`Interpolation.cs:54`). After
-this work the library has two public colour lerps with near-identical signatures, in different
-assemblies, in different spaces. A caller can pick the wrong one and get a plausible-looking wrong
-result - a muddy midpoint where they expected a clean one, or a crisp one where every other blended
-colour in the tree is muddy.
+**The library has one colour lerp now, and the justification for two is retired.**
+`Interpolation.Lerp(SKColor, SKColor, double)` leaves
+`Kolvir.Feature.Animations` in a separate PR, and `ValueAnimation.Create` for colours gains an optional
+`ColorSpace` parameter that forwards to `ColorRamp`. What that retires is the doc comment's
+justification - "blending in a perceptual space would look better and disagree with every other colour
+in the tree". It was true while sRGB was the library's only blend: a perceptual animation would have
+disagreed with every other blended colour, so sRGB was the consistent answer. The disagreement was the
+problem, not the reason for two answers, and one default in one place removes it.
 
-The split is deliberate and the two doc comments have to say so, each naming its own space and
-cross-referencing the other:
+Being public carries the obligations of a public surface: full XML documentation on the type, the enum,
+the members and on `Lerp`, with the summary's **first sentence naming the default space** - Oklab,
+perceptual - and each member saying which space it blends in, because a reader must not have to infer
+it from the body and because `CS1591` is an error in the shipping projects.
 
-- **`ColorRamp.Lerp` is for a spatial mix** - one colour placed on a surface: a ramp, a gradient stop,
-  a border, a theme roll. The result is looked at, so it is chosen to look right.
-- **`Interpolation.Lerp(SKColor)` is for a temporal transition** - a colour moving across frames of an
-  animation, where sRGB is what CSS transitions do and where the intermediate frames are not a
-  designed ramp. The result is a moment, not a colour anyone designed.
-
-A spatial mix and a temporal transition are different questions and get different answers. If the two
-ever prove confusing in practice, the fix is to route the animation overload through `ColorRamp` -
-which is a behaviour change to every existing animated colour, so it is recorded as a decision to make
-later rather than made here.
+**This is a behaviour change to the animations package, and it is recorded as one.** Animated colours
+now blend in Oklab unless the caller passes `ColorSpace.Srgb`, so existing animated colours move: the
+demo's blue-to-pink bar and the two pinned colour assertions change value. That is the intended result
+of one default rather than a side effect to be discovered after the merge, and the package's own note
+should say so in the same terms.
 
 ### 2.4 The animation extension
 
@@ -418,7 +421,8 @@ control, and it is the reason the default is a role rather than a literal.
 
 **The arc is always painted as a single flat colour, and that colour is the ramp sampled at the
 current fill.** At 64% with stops `[green, red]`, every pixel of the filled arc is one colour: the
-perceptual interpolation 64% of the way from green to red. It is not a gradient swept along the arc.
+interpolation 64% of the way from green to red, in `ArcColorSpace` (6.3). It is not a gradient swept
+along the arc.
 
 Two reasons, and the second is the one that decided it:
 
@@ -433,34 +437,54 @@ Two reasons, and the second is the one that decided it:
 
 It is also the cheaper decision, which is a consequence rather than the reason: a gradient along the
 arc would need an `SKShader` per paint and something to key a cache on. A flat colour needs an array
-of resolved stops and a cube root.
+of resolved stops and, in the default space, a cube root.
 
 `TrackColor` stays a scalar `Union<SKColor, ThemeColor>`. Only the fill has stops; the unfilled
 remainder is one colour, and giving it a collection too would be a second, smaller feature nobody has
 asked for.
 
-### 6.3 OKLab, and what the alternatives cost
+`ArcColorSpace` is the space the ramp is sampled in (6.3) and defaults to `ColorSpace.Oklab`. It is a
+property rather than an argument to `ArcColorAt` so the control has one colour rule an application sets
+once, and so `ArcColorAt` answers in the same space the paint uses - the alternative would be two
+spaces in one control, with the wrong one always one call away.
 
-Interpolation is perceptual, in OKLab: lerp L, a and b linearly, which is what CSS
-`color-mix(in oklab)` does. Measured on `#22C55E` -> `#EF4444`, which is why this matters:
+### 6.3 Oklab by default, and the spaces a caller can ask for
 
-| position | sRGB lerp | OKLab lerp |
-|---|---|---|
-| 0.25 | #55A558 | #87AE57 |
-| 0.50 | #888451 | #B49351 |
-| 0.64 | #A5724D | #C8824D |
-| 0.75 | #BC644A | #D5734A |
+Interpolation runs in the space `ArcColorSpace` names, and the default is Oklab: lerp L, a and b
+linearly, which is what CSS `color-mix(in oklab)` does. Measured on `#22C55E` -> `#EF4444` through all
+three spaces, with the Oklab column validated by round trip - both endpoints return unchanged through
+the transform, so that column is the trustworthy one:
 
-The endpoints have OKLab lightness 0.7227 (green) and 0.6368 (red), mean 0.6798. The sRGB midpoint's
+| t | sRGB | Linear sRGB | Oklab |
+|---|---|---|---|
+| 0.25 | #55A558 | #83B058 | #87AE57 |
+| 0.50 | #898551 | #B19752 | #B49351 |
+| 0.75 | #BC644B | #D3774C | #D5734A |
+
+**The rounding convention is part of the table, not a footnote to it.** These colours land on exact
+ties: at 0.75 the blue channel is 74.5, which is `#BC644B` rounded away from zero and `#BC644A` rounded
+to even. The library rounds away from zero - `Interpolation`'s private `Channel` already does - and the
+sRGB column above is the away-from-zero one. The convention travels with the moved sRGB path because
+that path has to stay byte-identical to the code it replaces: an application that pinned an animated
+sRGB colour should not see its low bit move because the code was relocated. Oklab encoding uses the
+same convention, which is what makes the pinned `#B49351` reproducible rather than merely plausible.
+
+The endpoints have Oklab lightness 0.7227 (green) and 0.6368 (red), mean 0.6798. The sRGB midpoint's
 lightness is **0.6044 - below both endpoints**, which is the muddy olive: a straight sRGB ramp goes
-dark in the middle, and its chroma collapses to 0.0708 against endpoint chromas of 0.192 and 0.208. A
-green-to-red ramp blended in sRGB therefore spends its middle saying "nothing in particular". The
-OKLab midpoint is 0.6796 - the arithmetic mean of the endpoints, to four decimal places - so the ramp
-keeps the lightness it has at both ends.
+dark in the middle, and its chroma collapses to under 0.071 against endpoint chromas of 0.192 and
+0.208. A green-to-red ramp blended in sRGB therefore spends its middle saying "nothing in particular".
+The Oklab midpoint is 0.6796 - the arithmetic mean of the endpoints, to four decimal places - so the
+ramp keeps the lightness it has at both ends.
 
-Pure `#00C000` -> `#FF0000` shows it more starkly: sRGB gives `#806000` (dark brown) where OKLab gives
+Pure `#00C000` -> `#FF0000` shows it more starkly: sRGB gives `#806000` (dark brown) where Oklab gives
 `#BC8A00` (clear amber). A traffic-light gauge is exactly the case where that difference is the
 difference between a control that reads and one that does not.
+
+**Linear sRGB is offered because the space is sometimes chosen for you.** It blends the values light
+carries rather than the values a screen encodes, which is what a GPU blend does by default and what an
+application reproducing an existing blend needs. It is not the default, and this is an argument rather
+than a measurement: light-linear blending does not hold perceived lightness either, so a dark-to-light
+pair passes through a midpoint that reads too bright - the sRGB failure with the sign flipped.
 
 The alternatives, and why they were not taken:
 
@@ -468,7 +492,7 @@ The alternatives, and why they were not taken:
   a hue path for you. That is right for blending one colour toward another - a hover state, a fade -
   and wrong for a ramp a designer drew, where the hue at 50% is the designer's decision and the
   library silently overriding it is a bug with good intentions.
-- **CIELAB** is the classic answer and has the blue-purple hue shift that OKLab exists to avoid. A
+- **CIELAB** is the classic answer and has the blue-purple hue shift that Oklab exists to avoid. A
   ramp through blue is common enough in a gauge that the shift would be the first thing an application
   reported.
 
@@ -477,11 +501,13 @@ The alternatives, and why they were not taken:
 Alpha interpolates linearly in straight, non-premultiplied alpha regardless of space, matching CSS.
 Space affects where a colour sits, not how much of it there is.
 
-Out-of-sRGB results are **clipped per channel** after conversion rather than chroma-reduced. That is a
-limitation and it is stated as one: it only matters for extreme pairs like blue -> yellow, where a
+Out-of-gamut results are **clipped per channel** after conversion rather than chroma-reduced. That is
+a limitation and it is stated as one: it only matters for extreme pairs like blue -> yellow, where a
 perceptual path leaves the gamut between the endpoints; the path is then the straight line in RGB
 clipped to the cube, which is duller than a chroma-reduced path would be but is what every browser
-does with the same pair by default.
+does with the same pair by default. `ColorSpace.Srgb` is a convex combination per channel and so
+cannot leave the cube at all - clipping is a property of the perceptual and linear paths, which is
+worth knowing when an application wonders why the two disagree only for extreme pairs.
 
 ### 6.5 The calculate handler
 
@@ -491,8 +517,8 @@ public delegate SKColor ArcColorCalculateHandler(object sender, float percent);
 
 `AddArcColorCalculateHandler` / `RemoveArcColorCalculateHandler` take one of these; it receives the
 gauge's current fill as a `float` percent and returns the `SKColor` to use. A handler that wants the
-ramp's colour calls `ArcColorAt`, which is why both exist: the control answers for its own collection,
-and `ColorRamp.Lerp` answers for two colours.
+ramp's colour calls `ArcColorAt`, which answers in `ArcColorSpace`; the control answers for its own
+collection, and `ColorRamp.Lerp` answers for two colours in a space the caller names.
 
 **No event-args class, deliberately.** An args object built per paint is an allocation sixty times a
 second; a cached mutable one is a subtle "only valid during the call" contract that a handler storing
@@ -584,6 +610,10 @@ Everything the expander does about *when* to start, stop and settle is the same 
 - **The displayed number counts up during the animation**, because the readout derives from `Percent`
   (5). That is intended and worth stating: it is the reason `Percent` is public rather than an
   implementation detail of the paint.
+- **A colour animation blends through `ColorRamp`, in the space it is given** - Oklab unless a
+  `ColorSpace` is passed to `ValueAnimation.Create` - which is the behaviour change recorded in 2.3.
+  It is the same package and the same kind of change: one default in one place, with the old look
+  still available to an application that asks for `ColorSpace.Srgb`.
 
 ## 9. Measure, invalidation and paint
 
@@ -632,9 +662,12 @@ measured with section 8's command from build roots of equal length before the im
 request quotes it. **No number is quoted in this note**, because nothing is implemented yet and a
 figure invented now would be folklore by the time it mattered.
 
-Publishing `ColorRamp` does not change that, and the distinction is worth recording: a public type that
-nothing always-retained names is trimmed exactly like an internal one, and an application that never
-calls `Lerp` contains none of it. `CS1591` obligations are documentation, not code.
+`ColorRamp` and `ColorSpace` do not change that, and the distinction is worth recording: a public type
+that nothing always-retained names is trimmed exactly like an internal one, and an application that
+never calls `Lerp` contains none of it. The animations package keeps its own rung-3 construction -
+`ValueAnimation.Create` gaining an optional space parameter adds a member to a type that only an
+application referencing the package can reach, and core gains no reference to the package. `CS1591`
+obligations are documentation, not code.
 
 The animation half is rung 3 in its own package by construction, the same construction that made
 `Kolvir.Feature.Animations` a measured zero for applications that do not reference it.
@@ -659,13 +692,17 @@ In `tests/core/Kolvir.Tests`, these are the acceptance criteria:
   - `ratio = 1` collapsing the inner radius with no NaN;
   - the box centred in the content rect for an asymmetric sweep.
 - `ColorRamp.At`: exact at each stop, piecewise between them, clamped outside 0..1, and single stop
-  flat.
-- The invariant that makes perceptual interpolation testable without pinning rounding: the midpoint's
-  OKLab lightness equals the mean of the endpoints' to within 0.002. sRGB interpolation violates this
-  by 0.075 (6.3), so the test fails if anyone reverts the space.
-- A pinned exact value from 6.3's table, `#22C55E` -> `#EF4444` at 0.5 is `#B49351`, as a regression
-  anchor - with a comment recording that the constant depends on the rounding convention used to
-  encode back to sRGB (13).
+  flat - for each `ColorSpace`, since the space is a parameter and the spacing rule is not.
+- `ColorRamp.Lerp` with no space argument, and with `default(ColorSpace)`, both blending in Oklab:
+  `Oklab = 0` is what makes an omitted argument and an unset field agree with the documentation.
+- The invariant that makes perceptual interpolation testable without pinning rounding: in Oklab the
+  midpoint's lightness equals the mean of the endpoints' to within 0.002. sRGB misses it by 0.075
+  (6.3), so the test fails if anyone changes the default space by accident.
+- Pinned exact values from 6.3's table: `#22C55E` -> `#EF4444` at 0.5 is `#B49351` in Oklab, and the
+  sRGB and linear-sRGB columns are pinned at the same positions - with a comment recording that the
+  constants depend on the rounding convention used to encode back to sRGB bytes (6.3, 13).
+- The gauge painting in `ArcColorSpace`, and `ArcColorAt` answering in the same space, so a control
+  whose space was changed cannot report one colour and paint another.
 - The handler overriding the collection, two handlers resolving to the last, removal restoring the
   collection, and `ArcColorAt` still reporting the collection with a handler installed.
 - A headless raster asserting the fill's pixel colour at a sampled point matches the ramp, and that
@@ -696,8 +733,11 @@ asks of every control, carrying the two things a developer would otherwise have 
 The class remarks on `Control.Text` are untouched; the note about `Text` being inert goes on `Gauge`
 itself, where the control's own documentation is.
 
-`ColorRamp` and `Interpolation.Lerp(SKColor)` each get a doc comment naming its space and
-cross-referencing the other (2.3).
+`ColorRamp`, `ColorSpace` and `ColorRamp.Lerp` get full XML documentation naming the default space in
+the summary's first sentence and the space of each member (2.3). The `Interpolation.Lerp(SKColor)`
+removal is documented where the animations package's colour support is documented, with the behaviour
+change stated rather than discovered: an application that pinned an animated colour and wants it back
+passes `ColorSpace.Srgb`.
 
 ## 12. Not in this version
 
@@ -730,12 +770,12 @@ Each with its reason, so the decision is not re-litigated:
 
 Both are for whoever implements this, and both are cheap now and expensive later.
 
-1. **The rounding convention for the ramp constants.** `#B49351` is what the OKLab round trip produces
-   with one particular rule for encoding back to sRGB bytes - round-half-away-from-zero, as
-   `Interpolation`'s private `Channel` already does. That rule has to be the explicit one in
-   `ColorRamp.Lerp`, because the pinned regression value depends on it: a different convention moves
-   the low bit and the test fails for no reason an implementer would guess. Pin the convention, then
-   pin the value.
+1. **The rounding convention for the ramp constants.** The convention is decided - round half away
+   from zero, as `Interpolation`'s private `Channel` already does, because the moved sRGB path has to
+   stay byte-identical (6.3). What is left is making it explicit and keeping it identical in the Oklab
+   encode: `#B49351` is what the Oklab round trip produces with that rule, and a different one moves
+   the low bit, at which point the pinned test fails for no reason an implementer would guess. Encode
+   with the same rule, then pin the value.
 
 2. **`SKCanvas.DrawArc` at a sweep of exactly 360.** Whether Skia closes the ring at exactly 360 deg,
    or needs the sweep to exceed it, should be verified on raster before the 360 deg test is written
