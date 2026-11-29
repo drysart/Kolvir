@@ -202,6 +202,10 @@ The target appearance was measured from a reference image - 280x154, pure black 
 than guessed. Every number in this note comes from that measurement; nothing here is a figure chosen
 because it looked plausible.
 
+The table is in **image pixel coordinates**: the band spans x 51..233 and y 47..138, so its centre is
+(142, 138) and its outer radius is 91. Nothing in the table is in box-local or content coordinates,
+which is what makes the fill row checkable against the geometry instead of only readable.
+
 | Quantity | Measured | Implied |
 |---|---|---|
 | arc band box | 183 x 92 | aspect 1.99:1 |
@@ -212,6 +216,23 @@ because it looked plausible.
 | colours | arc `#FF7704`, track `#535353`, text `#E1E1E1` | literal application colours, not palette roles |
 | title ink | y 20..42 | |
 | readout ink | y 106..129 | |
+
+**The fill row was checked against the geometry, not merely read off it.** 64% of 180 deg is 115.2 deg
+from the left end, so the fill's outer corner is at
+
+```
+end angle   = 180 + (0.64 x 180) = 295.2 deg
+x           = 142 + 91 x cos(295.2) = 180.75
+y           = 138 + 91 x sin(295.2) =  55.66
+```
+
+which is x = 181 to the pixel, against a measured orange maximum of 181. The other two extremes of the
+same sample corroborate the frame: the orange minimum x of 51 is the outer corner at the start angle
+(142 - 91), and the orange minimum y of 47 is 138 - 91, the band's top at the 270 deg cardinal. The
+same point reads as 130.25 in box-local coordinates (91.5 + 91 x cos 295.2 with a 183-wide box), which
+is why the frame is stated above rather than left to the reader: 181 and 130 are the same corner, and
+a specification that records a measurement without the check behind it invites the next reader to
+derive a contradiction that is not there.
 
 Three of those readings decided the design.
 
