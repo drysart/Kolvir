@@ -10,8 +10,9 @@ public static class TextRenderer
 {
     /// <summary>
     /// Measures the space <paramref name="text"/> occupies: the width of its widest line and the
-    /// total height of the lines it lays out into, which is the line count times the font's line
-    /// height. It uses the same line breaking as <see cref="Draw"/>, so the two agree.
+    /// height of the block it lays out into. With no <paramref name="textBox"/> that height is the
+    /// line count times the font's line height; a trimmed one reports what the trimming arithmetic
+    /// leaves. It uses the same line breaking as <see cref="Draw"/>, so the two agree.
     /// </summary>
     /// <param name="text">
     /// The text to measure. Null or empty measures <see cref="SKSize.Empty"/>.
@@ -19,8 +20,23 @@ public static class TextRenderer
     /// <param name="font">The font it will be drawn with.</param>
     /// <param name="maxWidth">The width available, which only matters when wrapping.</param>
     /// <param name="wrap">True to break lines that do not fit into <paramref name="maxWidth"/>.</param>
+    /// <param name="textBox">
+    /// Which outer edges of the block are trimmed, and to what. The default trims nothing, which is
+    /// the height every caller measured before this parameter existed.
+    /// </param>
+    /// <param name="lineHeight">
+    /// The distance between baselines, or null for the font's own. It never decides the outer edges:
+    /// an untrimmed edge comes from the font's ascent, descent and leading, and a trimmed one from
+    /// <paramref name="textBox"/>.
+    /// </param>
     /// <returns>The size of the laid-out text.</returns>
-    public static SKSize Measure(string? text, Font font, float maxWidth, bool wrap)
+    public static SKSize Measure(
+        string? text,
+        Font font,
+        float maxWidth,
+        bool wrap,
+        TextBoxSpec textBox = default,
+        float? lineHeight = null)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -34,7 +50,7 @@ public static class TextRenderer
             width = MathF.Max(width, font.MeasureWidth(line.Text));
         }
 
-        return new SKSize(width, lines.Count * font.LineHeight);
+        return new SKSize(width, GetBlockHeight(font, lines.Count, textBox, lineHeight));
     }
 
     /// <summary>
@@ -52,6 +68,14 @@ public static class TextRenderer
     /// the middle of the left edge.
     /// </param>
     /// <param name="wrap">True to break lines that do not fit the width of the box.</param>
+    /// <param name="textBox">
+    /// Which outer edges of the block are trimmed, and to what. The default trims nothing.
+    /// </param>
+    /// <param name="lineHeight">
+    /// The distance between baselines, or null for the font's own. <see cref="Measure"/> and
+    /// <see cref="GetBlockBaseline"/> take the same pair, which is what keeps a control's measurement,
+    /// its ink and its reported baseline one piece of arithmetic.
+    /// </param>
     public static void Draw(
         SKCanvas canvas,
         string? text,
@@ -59,7 +83,9 @@ public static class TextRenderer
         SKColor color,
         SKRect bounds,
         ContentAlignment alignment = ContentAlignment.MiddleLeft,
-        bool wrap = false)
+        bool wrap = false,
+        TextBoxSpec textBox = default,
+        float? lineHeight = null)
     {
         if (string.IsNullOrEmpty(text) || bounds.Width <= 0f || bounds.Height <= 0f)
         {
@@ -72,8 +98,8 @@ public static class TextRenderer
             return;
         }
 
-        float lineHeight = font.LineHeight;
-        float blockBaseline = GetBlockBaseline(bounds, font, lines.Count, alignment);
+        float step = lineHeight ?? font.LineHeight;
+        float blockBaseline = GetBlockBaseline(bounds, font, lines.Count, alignment, textBox, lineHeight);
 
         using var paint = new SKPaint
         {
@@ -86,7 +112,7 @@ public static class TextRenderer
         {
             var line = lines[i];
             float x = GetLineLeft(bounds, font, line.Text, alignment);
-            float baseline = blockBaseline + (i * lineHeight);
+            float baseline = blockBaseline + (i * step);
             font.Realize().DrawText(canvas, line.Text, x, baseline, paint);
         }
     }
@@ -102,21 +128,56 @@ public static class TextRenderer
     /// Where the block sits in the box, both horizontally and vertically. The default puts it against
     /// the middle of the left edge.
     /// </param>
+    /// <param name="textBox">
+    /// Which outer edges of the block are trimmed, and to what. The default trims nothing.
+    /// </param>
+    /// <param name="lineHeight">
+    /// The distance between baselines, or null for the font's own. The first line sits a fixed
+    /// distance below the top of the block, but the step decides the block's height, so a centred or
+    /// bottom-aligned block starts at a different place and its baseline moves with it.
+    /// </param>
     /// <returns>The baseline of the first line, in the coordinates of <paramref name="bounds"/>.</returns>
     /// <remarks>
-    /// <see cref="Draw"/> takes the first line's baseline from here and steps down by the font's line
-    /// height for each line after it, so a caller that asks this question gets the number the ink is
-    /// actually drawn at rather than a second piece of arithmetic that can drift from it. A control
+    /// <see cref="Draw"/> takes the first line's baseline from here and steps down by the effective
+    /// line height for each line after it, so a caller that asks this question gets the number the ink
+    /// is actually drawn at rather than a second piece of arithmetic that can drift from it. A control
     /// that reports its baseline to a container uses this, which is what keeps a baseline-aligned row
-    /// aligned with the glyphs rather than with the box.
+    /// aligned with the glyphs rather than with the box - and, trimmed to <c>cap</c>, lines the
+    /// capitals up across fonts of different sizes.
     /// </remarks>
-    public static float GetBlockBaseline(SKRect bounds, Font font, int lineCount, ContentAlignment alignment) =>
-        GetBlockTop(bounds, font, lineCount, alignment) + font.BaselineOffset;
+    public static float GetBlockBaseline(
+        SKRect bounds,
+        Font font,
+        int lineCount,
+        ContentAlignment alignment,
+        TextBoxSpec textBox = default,
+        float? lineHeight = null) =>
+        GetBlockTop(bounds, font, lineCount, alignment, textBox, lineHeight) +
+        GetBlockTopOffset(font, textBox);
 
-    /// <summary>Top of the text block inside <paramref name="bounds" /> for the given alignment.</summary>
-    public static float GetBlockTop(SKRect bounds, Font font, int lineCount, ContentAlignment alignment)
+    /// <summary>
+    /// Top of the text block inside <paramref name="bounds" /> for the given alignment.
+    /// </summary>
+    /// <param name="bounds">The box the text is laid out and aligned in.</param>
+    /// <param name="font">The font the block is drawn with.</param>
+    /// <param name="lineCount">How many lines the block has been laid out into.</param>
+    /// <param name="alignment">Where the block sits in the box.</param>
+    /// <param name="textBox">
+    /// Which outer edges of the block are trimmed, and to what. The default trims nothing.
+    /// </param>
+    /// <param name="lineHeight">
+    /// The distance between baselines, or null for the font's own. It does not move the top of the
+    /// block; only its height, and therefore where a centred or bottom-aligned block starts.
+    /// </param>
+    public static float GetBlockTop(
+        SKRect bounds,
+        Font font,
+        int lineCount,
+        ContentAlignment alignment,
+        TextBoxSpec textBox = default,
+        float? lineHeight = null)
     {
-        float blockHeight = lineCount * font.LineHeight;
+        float blockHeight = GetBlockHeight(font, lineCount, textBox, lineHeight);
         return alignment switch
         {
             ContentAlignment.MiddleLeft or ContentAlignment.MiddleCenter or ContentAlignment.MiddleRight
@@ -126,6 +187,55 @@ public static class TextRenderer
             _ => bounds.Top,
         };
     }
+
+    /// <summary>
+    /// The height of a block of <paramref name="lineCount"/> lines, which is what <see cref="Measure"/>
+    /// reports and where <see cref="GetBlockTop"/> starts from.
+    /// </summary>
+    /// <param name="font">The font the block is drawn with.</param>
+    /// <param name="lineCount">How many lines the block has been laid out into.</param>
+    /// <param name="textBox">Which outer edges are trimmed, and to what.</param>
+    /// <param name="lineHeight">The distance between baselines, or null for the font's own.</param>
+    /// <remarks>
+    /// <para>
+    /// The arithmetic is the one every measurement and every paint shares:
+    /// <c>(lines - 1) * step + top + bottom</c>, where an untrimmed <c>top</c> is the font's ascent and
+    /// an untrimmed <c>bottom</c> is its descent plus leading, and a trimmed one is the edge the
+    /// <see cref="TextBoxSpec"/> names.
+    /// </para>
+    /// <para>
+    /// The untrimmed case with the font's own line height takes the old expression - the line count
+    /// times the line height - rather than this one. The two are the same arithmetic but not always
+    /// the same bits, and a control that never asks for a trim must measure exactly what it always
+    /// measured.
+    /// </para>
+    /// </remarks>
+    internal static float GetBlockHeight(Font font, int lineCount, TextBoxSpec textBox, float? lineHeight)
+    {
+        var realized = font.Realize();
+
+        if (lineHeight is null && !textBox.TrimsStart && !textBox.TrimsEnd)
+        {
+            return lineCount * realized.LineHeight;
+        }
+
+        float step = lineHeight ?? realized.LineHeight;
+        float top = GetBlockTopOffset(realized, textBox);
+        float bottom = textBox.TrimsEnd ? textBox.EndValue(realized) : realized.Descent + realized.Leading;
+        return ((lineCount - 1) * step) + top + bottom;
+    }
+
+    /// <summary>
+    /// Distance from the top of a block to the baseline of its first line: the trimmed start edge's
+    /// value, or the font's ascent when the start is not trimmed.
+    /// </summary>
+    /// <param name="font">The font the block is drawn with.</param>
+    /// <param name="textBox">Which outer edges are trimmed, and to what.</param>
+    internal static float GetBlockTopOffset(Font font, TextBoxSpec textBox) =>
+        GetBlockTopOffset(font.Realize(), textBox);
+
+    private static float GetBlockTopOffset(RealizedFont font, TextBoxSpec textBox) =>
+        textBox.TrimsStart ? textBox.StartValue(font) : font.Ascent;
 
     /// <summary>Left edge of a single line inside <paramref name="bounds" /> for the given alignment.</summary>
     public static float GetLineLeft(SKRect bounds, Font font, string line, ContentAlignment alignment)

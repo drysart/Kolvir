@@ -46,6 +46,10 @@ internal sealed class RealizedFont
     private readonly SKFont _font;
     private readonly float _lineHeight;
     private readonly float _baselineOffset;
+    private readonly float _descent;
+    private readonly float _leading;
+    private readonly float _capHeight;
+    private readonly float _xHeight;
     private readonly bool _fixedFace;
 
     /// <summary>
@@ -119,6 +123,15 @@ internal sealed class RealizedFont
         var metrics = _font.Metrics;
         _baselineOffset = -metrics.Ascent;
         _lineHeight = -metrics.Ascent + metrics.Descent + metrics.Leading;
+        _descent = metrics.Descent;
+        _leading = metrics.Leading;
+
+        // Fonts frequently report a zero cap height and an x-height of zero along with it, and a
+        // trim to zero would collapse the box, so both fall back to a proportion of the ascent. The
+        // chain lives here rather than in each drawing path because RichLabel's decorations and a
+        // trimmed text box have to agree about where the letters are.
+        _capHeight = metrics.CapHeight > 0f ? metrics.CapHeight : -metrics.Ascent * 0.7f;
+        _xHeight = metrics.XHeight > 0f ? metrics.XHeight : _capHeight * 0.7f;
         _coversAscii = CoversAscii(_font);
     }
 
@@ -141,6 +154,30 @@ internal sealed class RealizedFont
 
     /// <summary>Distance from the top of a line box to the baseline.</summary>
     internal float BaselineOffset => _baselineOffset;
+
+    /// <summary>
+    /// Distance from the top of a line box to the baseline, named as the metric rather than as the
+    /// offset it is used as: the same number as <see cref="BaselineOffset"/>.
+    /// </summary>
+    internal float Ascent => _baselineOffset;
+
+    /// <summary>Distance from the baseline to the bottom of the line box, below the descenders.</summary>
+    internal float Descent => _descent;
+
+    /// <summary>The extra space the font asks for between lines, which is zero for most faces.</summary>
+    internal float Leading => _leading;
+
+    /// <summary>
+    /// The cap height: where capital letters reach above the baseline, or seven tenths of the ascent
+    /// for a face that reports none.
+    /// </summary>
+    internal float CapHeight => _capHeight;
+
+    /// <summary>
+    /// The x-height: where lowercase letters without ascenders reach above the baseline, or seven
+    /// tenths of the cap height for a face that reports none.
+    /// </summary>
+    internal float XHeight => _xHeight;
 
     /// <summary>The Skia font that draws the primary face at this size.</summary>
     internal SKFont SkFont => _font;

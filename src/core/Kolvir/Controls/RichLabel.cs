@@ -1131,10 +1131,14 @@ public class RichLabel : Control
             return;
         }
 
-        var metrics = font.Realize().SkFont.Metrics;
+        var realized = font.Realize();
+        var metrics = realized.SkFont.Metrics;
         float size = font.Size;
-        float capHeight = metrics.CapHeight > 0f ? metrics.CapHeight : -metrics.Ascent * 0.7f;
-        float xHeight = metrics.XHeight > 0f ? metrics.XHeight : capHeight * 0.7f;
+
+        // The fallback for a font that reports no cap height or x-height lives on the realization,
+        // so this and a trimmed text box agree about where the letters are.
+        float capHeight = realized.CapHeight;
+        float xHeight = realized.XHeight;
         float thickness = MathF.Max(1f, metrics.UnderlineThickness ?? 1f);
         paint.Color = color;
 

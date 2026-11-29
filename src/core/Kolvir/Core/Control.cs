@@ -88,6 +88,11 @@ public class Control : IDisposable
     private Union<SKColor, ThemeColor, InheritedValue> _backColor = PropertyValue.Inherited;
     private Union<SKColor, ThemeColor, InheritedValue> _foreColor = PropertyValue.Inherited;
 
+    // Text-layout set on this control. Deliberately not inherited - unlike _font - because a trim is
+    // a decision about one control's box, not a property of the type in it.
+    private TextBoxSpec _textBox = TextBoxSpec.Normal;
+    private float? _lineHeight;
+
     // What the parent chain contributes. Resolved in one walk, then reused until something that
     // can change the answer - a value set on an ancestor, or a new parent - drops it.
     private bool _inheritedResolved;
@@ -1916,6 +1921,166 @@ public class Control : IDisposable
             UpdateLayoutAfterAppearanceChange();
         }
     }
+
+    /// <summary>
+    /// How this control's block of text is trimmed at its outer edges, the CSS <c>text-box</c>
+    /// shorthand. The default, <see cref="TextBoxSpec.Normal"/>, trims nothing.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A font's line box runs from its ascender to its descender, and most fonts reserve room above
+    /// the capitals that empty or Latin text never uses. Trimming takes that room out of the height
+    /// a control asks for, so the spacing between controls can be the spacing a reader sees. Use
+    /// <see cref="LineHeight"/> beside it to set the distance between baselines independently of the
+    /// outer edges.
+    /// </para>
+    /// <para>
+    /// <b>Honoured by <see cref="Label"/>, <see cref="Button"/> and its subclasses, and
+    /// <see cref="ToggleControl"/> and its subclasses.</b> A control that draws its own text with the
+    /// shared renderer and does not read this property is unaffected: <see cref="RichLabel"/> does
+    /// not honour it yet, because a mixed-font label needs a per-run rule - the top edge would be the
+    /// maximum across the first line's runs and the bottom edge the maximum across the last line's -
+    /// rather than one font's metrics; and <see cref="Kolvir.TextBox"/> does not, because it is not
+    /// auto-sized, so trimming would move its ink without changing its box, which is a separate
+    /// decision. Menus, tooltips, list rows and every other control that draws text through
+    /// <see cref="TextRenderer"/> keep the full line box.
+    /// </para>
+    /// <para>
+    /// <b>Assigning <c>auto</c> is not the same as assigning <c>normal</c>.</b> <c>normal</c> - the
+    /// default - trims nothing, while <c>auto</c> names a trimmed edge, which implies
+    /// <c>trim-both</c>: <c>label.TextBox = "auto"</c> drops the leading below the block, and
+    /// <c>label.TextBox = TextBoxSpec.Normal</c> puts the full line box back. A string that cannot be
+    /// read becomes <see cref="TextBoxSpec.Normal"/> rather than throwing, because the strings come
+    /// from a render that may be wrong.
+    /// </para>
+    /// <para>
+    /// The value is not inherited: a child does not trim because its parent does. Assigning a value
+    /// equal to the current one invalidates nothing, which is what a Virtual DOM render that rebuilds
+    /// the same description every pass relies on. An assignment that changes the value invalidates
+    /// the measure as well as the paint, because a trimmed box is a different height.
+    /// </para>
+    /// </remarks>
+    public TextBoxSpec TextBox
+    {
+        get => _textBox;
+        set
+        {
+            if (_textBox.Equals(value))
+            {
+                return;
+            }
+
+            _textBox = value;
+
+            // A trimmed box is a different height, so this is a layout invalidation and not only a
+            // repaint. Same path as Padding, which is the closest thing to it.
+            Invalidate();
+        }
+    }
+
+    /// <summary>
+    /// The distance between two baselines of this control's text, in logical pixels, or null - the
+    /// default - for the font's own.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This is the step between baselines and never the outer edges of the block. Untrimmed, the
+    /// outer edges come from the font's ascent, descent and leading regardless of this value;
+    /// trimmed, from <see cref="TextBox"/>. That is a deliberate difference from CSS, where
+    /// <c>line-height</c> is split as half-leading above and below the text: splitting it here would
+    /// move the ink of every label already on screen, so the leading stays entirely below the
+    /// baseline, which is where it was before this property existed.
+    /// </para>
+    /// <para>
+    /// Honoured by the same controls as <see cref="TextBox"/> - <see cref="Label"/>, <see cref="Button"/>
+    /// and <see cref="ToggleControl"/> with their subclasses - and ignored by the same ones.
+    /// </para>
+    /// </remarks>
+    public float? LineHeight
+    {
+        get => _lineHeight;
+        set
+        {
+            if (_lineHeight == value)
+            {
+                return;
+            }
+
+            _lineHeight = value;
+            Invalidate();
+        }
+    }
+
+    /// <summary>
+    /// The distance between two baselines of this control's text: <see cref="LineHeight"/> when one is
+    /// set, otherwise the effective font's own line height.
+    /// </summary>
+    /// <remarks>
+    /// The step between lines, never the outer edges of the block. <see cref="Label"/> walks its
+    /// selection rows with this, and the controls that report a baseline to a parent take the same
+    /// number rather than reading the font themselves, so none of them can disagree with what
+    /// <see cref="DrawText"/> paints.
+    /// </remarks>
+    protected float TextLineHeight => LineHeight ?? EffectiveFont.LineHeight;
+
+    /// <summary>
+    /// Measures text the way this control paints it, with this control's <see cref="TextBox"/> and
+    /// <see cref="LineHeight"/>.
+    /// </summary>
+    /// <param name="text">The text to measure; null or empty measures zero.</param>
+    /// <param name="maxWidth">The width available, which only matters when wrapping.</param>
+    /// <param name="wrap">True to break lines that do not fit <paramref name="maxWidth"/>.</param>
+    /// <returns>The size the same text occupies when <see cref="DrawText"/> paints it.</returns>
+    /// <remarks>
+    /// The pair exists so a control cannot measure with one trim and paint with another: the two
+    /// properties are read in one place, which is the difference between a rule and a thing somebody
+    /// remembered. A control that wants the box a plain renderer gives keeps calling
+    /// <see cref="TextRenderer"/> directly, which is what every control that does not honour
+    /// <see cref="TextBox"/> does.
+    /// </remarks>
+    protected SKSize MeasureText(string? text, float maxWidth, bool wrap) =>
+        TextRenderer.Measure(text, EffectiveFont, maxWidth, wrap, TextBox, LineHeight);
+
+    /// <summary>
+    /// Paints text with this control's <see cref="TextBox"/> and <see cref="LineHeight"/>, aligned
+    /// inside <paramref name="bounds"/>.
+    /// </summary>
+    /// <param name="canvas">The canvas to draw into.</param>
+    /// <param name="text">The text to draw, which may contain CR, LF or CRLF line breaks.</param>
+    /// <param name="color">The colour of the text.</param>
+    /// <param name="bounds">The box the text is laid out and aligned in.</param>
+    /// <param name="alignment">Where the text sits in the box.</param>
+    /// <param name="wrap">True to break lines that do not fit the width of the box.</param>
+    protected void DrawText(
+        SKCanvas canvas,
+        string? text,
+        SKColor color,
+        SKRect bounds,
+        ContentAlignment alignment,
+        bool wrap = false) =>
+        TextRenderer.Draw(canvas, text, EffectiveFont, color, bounds, alignment, wrap, TextBox, LineHeight);
+
+    /// <summary>
+    /// The top of this control's text block inside <paramref name="bounds"/>, which is where
+    /// <see cref="DrawText"/> starts from.
+    /// </summary>
+    /// <param name="bounds">The box the text is laid out and aligned in.</param>
+    /// <param name="lineCount">How many lines the text laid out into.</param>
+    /// <param name="alignment">Where the text sits in the box.</param>
+    /// <returns>The top of the block, in the coordinates of <paramref name="bounds"/>.</returns>
+    protected float GetTextTop(SKRect bounds, int lineCount, ContentAlignment alignment) =>
+        TextRenderer.GetBlockTop(bounds, EffectiveFont, lineCount, alignment, TextBox, LineHeight);
+
+    /// <summary>
+    /// The baseline of this control's first line inside <paramref name="bounds"/>, which is where
+    /// <see cref="DrawText"/> paints it.
+    /// </summary>
+    /// <param name="bounds">The box the text is laid out and aligned in.</param>
+    /// <param name="lineCount">How many lines the text laid out into.</param>
+    /// <param name="alignment">Where the text sits in the box.</param>
+    /// <returns>The first line's baseline, in the coordinates of <paramref name="bounds"/>.</returns>
+    protected float GetTextBaseline(SKRect bounds, int lineCount, ContentAlignment alignment) =>
+        TextRenderer.GetBlockBaseline(bounds, EffectiveFont, lineCount, alignment, TextBox, LineHeight);
 
     /// <summary>
     /// The font this control actually draws with: its own assignment, else the nearest ancestor's,
