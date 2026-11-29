@@ -17,12 +17,22 @@ namespace Kolvir.Feature.Animations;
 /// new ValueAnimation&lt;MyColor&gt;(from, to, duration, Assign, (a, b, t) =&gt; MyColor.Blend(a, b, t));
 /// </code>
 /// The overloads here are only the ones worth not rewriting: the two floating-point types and the
-/// four Skia geometry and colour types.
+/// three Skia geometry types.
+/// </para>
+/// <para>
+/// Colours are not blended here. <see cref="ColorRamp"/> in the core library owns the one colour
+/// blend in the tree, in a colour space the caller selects, and an animation of an
+/// <see cref="SKColor"/> reaches it through its own <c>Create</c> overload. This class used to carry
+/// a fourth <c>Lerp</c> that blended straight sRGB, and its remarks justified that with an exception
+/// clause: a perceptual blend "would look better and disagree with every other colour in the tree".
+/// That clause is retired along with the overload, because making one surface look the way the eye
+/// expects and every other surface arithmetic is the disagreement, not the fix for it. The overload
+/// is deleted rather than deprecated, so there is no second name for the operation.
 /// </para>
 /// <para>
 /// Nothing here clamps the fraction, so an easing function that overshoots - a curve that goes past
-/// 1 and comes back - is blended faithfully. <see cref="SKColor"/> is the exception, because a
-/// colour channel has nowhere to overshoot to: its channels are clamped to <c>0..255</c>.
+/// 1 and comes back - is blended faithfully. <see cref="ColorRamp"/> keeps that behaviour and clamps
+/// the channels instead, because a colour channel has nowhere to overshoot to.
 /// </para>
 /// </remarks>
 public static class Interpolation
@@ -38,24 +48,6 @@ public static class Interpolation
     /// <param name="to">The value at <paramref name="t"/> 1.</param>
     /// <param name="t">The fraction of the way from <paramref name="from"/> to <paramref name="to"/>.</param>
     public static double Lerp(double from, double to, double t) => from + ((to - from) * t);
-
-    /// <summary>
-    /// Blends two colours channel by channel in straight (non-premultiplied) sRGB.
-    /// </summary>
-    /// <param name="from">The colour at <paramref name="t"/> 0.</param>
-    /// <param name="to">The colour at <paramref name="t"/> 1.</param>
-    /// <param name="t">The fraction of the way from <paramref name="from"/> to <paramref name="to"/>.</param>
-    /// <remarks>
-    /// Straight sRGB, not a perceptual space: a fade from a dark colour to a light one passes
-    /// through the midpoint of the two in the same way the platform's own colour arithmetic does, so
-    /// a colour blended here matches what the rest of the library paints. Blending in a perceptual
-    /// space would look better and disagree with every other colour in the tree.
-    /// </remarks>
-    public static SKColor Lerp(SKColor from, SKColor to, double t) => new(
-        Channel(from.Red, to.Red, t),
-        Channel(from.Green, to.Green, t),
-        Channel(from.Blue, to.Blue, t),
-        Channel(from.Alpha, to.Alpha, t));
 
     /// <summary>Blends two points coordinate by coordinate.</summary>
     /// <param name="from">The point at <paramref name="t"/> 0.</param>
@@ -85,10 +77,4 @@ public static class Interpolation
         Lerp(from.Top, to.Top, t),
         Lerp(from.Right, to.Right, t),
         Lerp(from.Bottom, to.Bottom, t));
-
-    private static byte Channel(byte from, byte to, double t)
-    {
-        double value = from + ((to - from) * t);
-        return (byte)Math.Clamp(Math.Round(value, MidpointRounding.AwayFromZero), 0d, 255d);
-    }
 }
