@@ -379,6 +379,12 @@ host.SetClientSize(800, 600);   // lays out the tree
 host.Paint(canvas);             // any SKCanvas: window surface, bitmap, PDF, ...
 ```
 
+A `Panel` has no padding of its own: it paints no background, draws no border and reserves no inset
+unless `BackColor`, `Border` and `Padding` are assigned. The root above wants a 16 px gutter, so it
+says so. A class that wants a padding as part of its own look sets it in its constructor - `GroupBox`,
+`TabPage` and `StackPanel` are examples in the library - rather than relying on a default from the
+base type.
+
 A cell's padding is the table's `CellPadding` unless the control sets `TableCellPadding`, in which
 case its own value is what the cell is measured with and arranged in - one cell can sit tighter or
 looser than the grid around it without a second table or a spacer. It is attached to the child for the
@@ -723,6 +729,8 @@ var split = new SplitContainer
 };
 
 split.FixedPanelSize = 320f;             // and this is that width
+split.Panel1.Padding = new Thickness(8f);   // the panes are plain panels: no padding unless assigned
+split.Panel2.Padding = new Thickness(8f);
 split.Panel1.Controls.Add(new Label("Navigation"));
 split.Panel2.Controls.Add(content);
 split.AddSplitterMovedHandler(_ => Console.WriteLine($"panel 1 is now {split.SplitterDistance:0} px"));
@@ -1000,7 +1008,7 @@ filtered rather than point sampled; animated GIF and WebP frames keep their own 
 design, which is what keeps pixel art crisp.
 
 ```csharp
-var zoom = new Panel { Dock = DockStyle.Fill, ScaleFactor = 1.75f };
+var zoom = new Panel { Dock = DockStyle.Fill, ScaleFactor = 1.75f, Padding = new Thickness(8f) };
 zoom.Controls.Add(new Label("A 14 px label, at 24.5 px on screen") { Dock = DockStyle.Top });
 ```
 
@@ -1562,7 +1570,7 @@ fade out would mean the control holding on to a hidden layer until a clock it ma
 
 ```csharp
 var overlay = new Overlay();                    // Dock = Fill
-var busy = new Panel { AutoSize = false, Size = new SKSize(220f, 72f) };
+var busy = new Panel { AutoSize = false, Size = new SKSize(220f, 72f), Padding = new Thickness(8f) };
 busy.Controls.Add(new BusyIndicator { Dock = DockStyle.Left, Margin = new Thickness(16f) });
 busy.Controls.Add(new Label("Loading the project...") { Dock = DockStyle.Fill });
 overlay.Controls.Add(busy);                          // centred by ChildAlignment
@@ -3151,6 +3159,7 @@ var card = new Panel
 {
     Border = new SimpleBorder(new Thickness(4f, 1f, 1f, 1f), new CornerRadii(12f, 12f, 0f, 0f))
         .WithColor(BorderSide.Left, ThemeColor.Accent),
+    Padding = new Thickness(8f),
 };
 ```
 
@@ -3172,6 +3181,7 @@ var card = new Panel
 {
     Border = SimpleBorder.Thin.WithHoverColor(ThemeColor.Accent).WithCornerRadius(8f),
     HoverIncludesChildren = true,
+    Padding = new Thickness(8f),
 };
 ```
 
@@ -3842,7 +3852,7 @@ opaque.
 
 ```csharp
 // The whole strip - background, text and the buttons inside it - at 60%.
-var strip = new Panel { Dock = XDock.Top, Height = 48f, Opacity = 0.6f };
+var strip = new Panel { Dock = XDock.Top, Height = 48f, Opacity = 0.6f, Padding = new Thickness(8f) };
 strip.Controls.Add(new Label("Faded as one group"));
 strip.Controls.Add(new Button("And so is this"));
 ```
@@ -5441,6 +5451,7 @@ Constructing a tree is then plain C# object and collection syntax:
 VNode content = new VPanel
 {
     Dock = DockStyle.Fill,
+    Padding = new Thickness(8f),
     Children =
     [
         new VLabel { Text = "Ready" },
@@ -5617,6 +5628,7 @@ new VSplitContainer
     },
     Panel2 = new VPanel
     {
+        Padding = new Thickness(8f),
         Children = [new VTreeView { .. }],
     },
 }
@@ -5705,6 +5717,7 @@ internal sealed class Counter : Component
     public override VNode Render() => new VPanel
     {
         Dock = DockStyle.Fill,
+        Padding = new Thickness(8f),
         Children =
         [
             new VButton { Text = $"{_count} clicks", Click = _ => Count() },
@@ -5772,6 +5785,7 @@ so the rules are the reconciler's rules plus one: a slot is matched by component
 new VPanel
 {
     Dock = XDock.Fill,
+    Padding = new Thickness(8f),
     Children = [.. _rows.Select(row => new VComponent(row) { Key = row })],
 }
 ```
@@ -6229,6 +6243,7 @@ internal sealed class ReleaseCard : ObservableComponent<ReleaseModel>
         return new VPanel
         {
             Dock = DockStyle.Fill,
+            Padding = new Thickness(8f),
             Children =
             [
                 new VLabel { Dock = DockStyle.Top, Text = model.Name },

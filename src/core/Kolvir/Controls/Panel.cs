@@ -10,11 +10,13 @@ namespace Kolvir;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The panel brings no look of its own: it paints no background and draws no border unless
-/// <see cref="Control.BackColor"/> and <see cref="Control.Border"/> say otherwise. A card is those
-/// two assigned - <see cref="ThemeColor.Surface"/> and
-/// <c>SimpleBorder.Thin.WithCornerRadius(8f)</c> - which keeps the choice of how a container looks
-/// with the code that wants it.
+/// The panel brings no look of its own: it paints no background, draws no border and reserves no
+/// padding unless <see cref="Control.BackColor"/>, <see cref="Control.Border"/> and
+/// <see cref="Control.Padding"/> say otherwise. A card is those assigned -
+/// <see cref="ThemeColor.Surface"/>, <c>SimpleBorder.Thin.WithCornerRadius(8f)</c> and an 8 px
+/// padding - which keeps the choice of how a container looks with the code that wants it. A class
+/// that wants a padding of its own sets it in its own constructor, the way
+/// <see cref="GroupBox"/> and <see cref="TabPage"/> do.
 /// </para>
 /// <para>
 /// Each axis can scroll independently through <see cref="HorizontalScroll"/> and
@@ -61,12 +63,11 @@ public class Panel : Control
     }
 
     /// <summary>
-    /// Creates a panel with no children, no scrolling and an 8 pixel padding on every side.
+    /// Creates a panel with no children, no scrolling and no padding.
     /// </summary>
     public Panel()
     {
         _scroll = new ScrollBars(this);
-        Padding = new Thickness(8f);
     }
 
     /// <summary>
