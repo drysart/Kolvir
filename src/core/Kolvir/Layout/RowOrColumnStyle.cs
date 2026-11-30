@@ -27,6 +27,17 @@ namespace Kolvir;
 /// assignment that differs only in a name is a rename, and a comparison that did not see it would
 /// drop the rename and leave every cell pointing at the old name.
 /// </para>
+/// <para>
+/// The three kinds mean two different things depending on what the table is being asked for. When
+/// it has a size - it is docked, or given a width and a height - <see cref="SizeType.Absolute"/>
+/// tracks keep their pixels, <see cref="SizeType.AutoSize"/> ones fit their content and
+/// <see cref="SizeType.Percent"/> ones split whatever the other two leave. When it is being sized
+/// to its content, which is what an AutoSize track around it asks, every track contributes the least
+/// it needs: an Absolute track its value, an AutoSize track its content and a Percent track its
+/// content too, so an empty Percent track contributes nothing. A Percent track is therefore a share
+/// of leftover room at arrange time and content at measure time, and never a claim on the room the
+/// table was offered.
+/// </para>
 /// </remarks>
 public class RowOrColumnStyle : IEquatable<RowOrColumnStyle>
 {
@@ -100,8 +111,13 @@ public class RowOrColumnStyle : IEquatable<RowOrColumnStyle>
     public static RowOrColumnStyle Absolute(float pixels, string? name = null) =>
         new(SizeType.Absolute, pixels) { Name = name };
 
-    /// <summary>Creates a style sized as a percentage of the table's available room.</summary>
-    /// <param name="percent">The share of the room to take, from 0 to 100.</param>
+    /// <summary>Creates a style that takes a share of the room the other tracks leave.</summary>
+    /// <remarks>
+    /// The share is of the room left when the table has a size; when the table is sized to its
+    /// content the track is only as big as what is in it, so an empty Percent track asks for no room
+    /// at all. See <see cref="RowOrColumnStyle"/>.
+    /// </remarks>
+    /// <param name="percent">The share of the leftover room, from 0 to 100.</param>
     /// <param name="name">The name a cell can refer to this track by; null for one with no name.</param>
     /// <returns>The new style.</returns>
     public static RowOrColumnStyle Percent(float percent, string? name = null) =>
@@ -221,8 +237,11 @@ public sealed class RowStyle : RowOrColumnStyle
     public static new RowStyle Absolute(float pixels, string? name = null) =>
         new(SizeType.Absolute, pixels) { Name = name };
 
-    /// <summary>Creates a row sized as a percentage of the table's available height.</summary>
-    /// <param name="percent">The share of the height to take, from 0 to 100.</param>
+    /// <summary>
+    /// Creates a row that takes a share of the room the other rows leave, and only its content when
+    /// the table is sized to its content.
+    /// </summary>
+    /// <param name="percent">The share of the leftover height, from 0 to 100.</param>
     /// <param name="name">The name a cell can refer to this row by; null for one with no name.</param>
     /// <returns>The new row style.</returns>
     public static new RowStyle Percent(float percent, string? name = null) =>
@@ -261,8 +280,11 @@ public sealed class ColumnStyle : RowOrColumnStyle
     public static new ColumnStyle Absolute(float pixels, string? name = null) =>
         new(SizeType.Absolute, pixels) { Name = name };
 
-    /// <summary>Creates a column sized as a percentage of the table's available width.</summary>
-    /// <param name="percent">The share of the width to take, from 0 to 100.</param>
+    /// <summary>
+    /// Creates a column that takes a share of the room the other columns leave, and only its content
+    /// when the table is sized to its content.
+    /// </summary>
+    /// <param name="percent">The share of the leftover width, from 0 to 100.</param>
     /// <param name="name">The name a cell can refer to this column by; null for one with no name.</param>
     /// <returns>The new column style.</returns>
     public static new ColumnStyle Percent(float percent, string? name = null) =>

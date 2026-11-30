@@ -384,6 +384,34 @@ case its own value is what the cell is measured with and arranged in - one cell 
 looser than the grid around it without a second table or a spacer. It is attached to the child for the
 same reason the cell is, and setting it back to null returns that cell to the table's padding.
 
+A `Percent` track is a share of leftover room at arrange time and content at measure time, and the
+difference is the whole reason a spacer row works. When the table has a size - it is docked, or given
+a width and a height - the percent rows and columns split whatever the `Absolute` and `AutoSize`
+tracks leave, exactly as WinForms does. When the table is asked how big it is, which is what an
+`AutoSize` track around it asks, a percent track contributes the least its content needs and no
+share of the room the measure offered: an empty one contributes nothing. So empty percent rows above
+and below two content rows centre those rows in a table that has a height, and leave a table that
+sizes to its content exactly as tall as its content:
+
+```csharp
+var centred = new TableLayoutPanel
+{
+    AutoSize = true,
+    Dock = DockStyle.Fill,
+    RowStyles = { RowStyle.Percent(50), RowStyle.AutoSize(), RowStyle.AutoSize(), RowStyle.Percent(50) },
+    Controls =
+    {
+        new Label("Name") { TableColumn = 0, TableRow = 1 },
+        new Label("value") { TableColumn = 0, TableRow = 2 },
+    },
+};
+```
+
+A percent track that holds something is measured for what it holds, so a wrapping label in one is
+measured at the width its column will be given rather than at the whole table and its row is tall
+enough for the lines that wrapping produces. A cell taller than its eventual share still overflows
+it, as any cell taller than its track does; nothing is clipped.
+
 A cell names its tracks rather than counting them: `TableColumn` and `TableRow` take a
 `TableRowOrColumnSpec`, which is a position, the name of a track, or two names meaning the run from
 the first through the second. The name lives on the style:
