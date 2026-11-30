@@ -220,20 +220,40 @@ public sealed class SetterLayoutRequestTests : HeadlessTestBase
 
     /// <summary>
     /// The other half of the rule: an assignment that leaves the value where it was is not a change,
-    /// so it asks for neither a repaint nor a pass - including the assignments that only look
-    /// different, a negative floor that normalizes to the one already held and a zero cap that means
-    /// the unlimited size it already holds.
+    /// so it asks for neither a repaint nor a pass.
     /// </summary>
+    /// <remarks>
+    /// The repeats are of values the control was <em>given</em>, not only of the ones it was born
+    /// with: a guard that recognised the defaults, or that compared the argument against something
+    /// other than the value it stores, would pass the first half of this and fail the second. The
+    /// two sizes are also asked for in their normalized forms - a negative floor is the empty floor,
+    /// and a cap of zero is no limit - once the floor and the cap are the defaults again.
+    /// </remarks>
     [TestMethod]
     public void AssignmentsThatRepeatTheValueTheControlHoldsAskForNothing()
     {
         using var font = TestFont.Pin();
 
         var label = new Label(Narrow);
-        var (scene, content) = BuildAutoSizedTree(label);
+        var (scene, _) = BuildAutoSizedTree(label);
 
         using (scene)
         {
+            var padding = new Thickness(6f, 4f, 6f, 4f);
+            var floor = new SKSize(40f, 0f);
+            var cap = new SKSize(200f, 0f);
+            const string Trimmed = "cap alphabetic";
+
+            // The values the repeats below are about, none of which is what the label was born with.
+            label.AutoSize = false;
+            label.Padding = padding;
+            label.TextBoxSpec = Trimmed;
+            label.MinimumSize = floor;
+            label.MaximumSize = cap;
+            label.WrapText = true;
+
+            scene.Paint();
+
             int passes = 0;
             using var subscription = UiHost.AddLayoutCompletedHandler(host =>
             {
@@ -245,18 +265,36 @@ public sealed class SetterLayoutRequestTests : HeadlessTestBase
 
             var before = label.Bounds;
 
-            label.AutoSize = label.AutoSize;
-            label.Padding = label.Padding;
-            label.TextBoxSpec = label.TextBoxSpec;
-            label.MinimumSize = new SKSize(-5f, -5f);
-            label.MaximumSize = new SKSize(0f, 0f);
-            label.WrapText = false;
+            label.AutoSize = false;
+            label.Padding = padding;
+            label.TextBoxSpec = Trimmed;
+            label.MinimumSize = floor;
+            label.MaximumSize = cap;
+            label.WrapText = true;
 
             scene.Paint();
 
             Assert.AreEqual(0, passes, "every assignment was the value the control already held");
             Assert.AreEqual(before, label.Bounds, "so nothing moved");
-            Assert.AreEqual(before.Width, content.Bounds.Width, 0.01f, "and nothing around it did either");
+
+            // The floor and the cap come off, which is a real change and the one pass it asks for.
+            label.MinimumSize = SKSize.Empty;
+            label.MaximumSize = SKSize.Empty;
+            scene.Paint();
+
+            var reset = label.Bounds;
+            int afterReset = passes;
+            Assert.IsTrue(afterReset >= 1, "removing the floor and the cap is a change that asks for a pass");
+
+            // And now the assignments that only look different: -5 normalizes to the empty floor the
+            // control holds, and a cap of 0 is the unlimited size it holds.
+            label.MinimumSize = new SKSize(-5f, -5f);
+            label.MaximumSize = new SKSize(0f, 0f);
+
+            scene.Paint();
+
+            Assert.AreEqual(afterReset, passes, "a negative floor is the empty floor, and zero is no limit");
+            Assert.AreEqual(reset, label.Bounds, "so neither of them moved anything");
         }
     }
 
