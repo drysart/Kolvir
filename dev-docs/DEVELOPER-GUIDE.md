@@ -124,7 +124,7 @@ has to read `--classic-menus` before it can build a backend.
 | `BackColor` | `BackColor` | The background a control assigned: a colour, a palette role, or inherit; a transparent class default paints nothing |
 | `UiHost` | the window/`Form` | Owns the root control, lays out, paints into an `SKCanvas`, routes input, tracks hover/capture/focus |
 | `Panel` | `Panel` | Docking layout, `None`/`Automatic`/`Always` scrolling per axis, and `ScaleFactor` to zoom the subtree. It paints no background and draws no border of its own - assign `BackColor` and `Border` for a card |
-| `TableLayoutPanel` | `TableLayoutPanel` | Absolute / Percent / AutoSize rows and columns, `CellPadding` with a per-cell `TableCellPadding` that overrides it, per-cell positions and spans attached to the child, and a row style that can line its cells up on their text baselines |
+| `TableLayoutPanel` | `TableLayoutPanel` | Absolute / Percent / AutoSize rows and columns, `CellPadding` with a per-cell `TableCellPadding` that overrides it, per-cell positions, track names and spans attached to the child, and a row style that can line its cells up on their text baselines |
 | `SplitContainer` | `SplitContainer` | Two panels with a draggable splitter, min/max sizes, and which of them a resize keeps |
 | `WrapPanel` | `FlowLayoutPanel` (wrapping) | Items flow along one axis and start a new line at the available size, with a gap between items and lines |
 | `GroupBox` | `GroupBox` | Labelled frame: the caption sits in a break in the top edge and the content is laid out below it. It is a `Panel` whose border is `SimpleBorder.Thin.WithCornerRadius(8f).WithControlText()` |
@@ -383,6 +383,61 @@ A cell's padding is the table's `CellPadding` unless the control sets `TableCell
 case its own value is what the cell is measured with and arranged in - one cell can sit tighter or
 looser than the grid around it without a second table or a spacer. It is attached to the child for the
 same reason the cell is, and setting it back to null returns that cell to the table's padding.
+
+A cell names its tracks rather than counting them: `TableColumn` and `TableRow` take a
+`TableRowOrColumnSpec`, which is a position, the name of a track, or two names meaning the run from
+the first through the second. The name lives on the style:
+
+```csharp
+var table = new TableLayoutPanel
+{
+    ColumnStyles =
+    {
+        ColumnStyle.Absolute(160, "labels"),      // 160 px, and it answers to "labels"
+        ColumnStyle.Percent(100, "content"),
+    },
+    RowStyles =
+    {
+        new RowStyle(SizeType.AutoSize) { Name = "header" },   // the object-initialiser spelling
+        RowStyle.Percent(100, "body"),
+    },
+    Controls =
+    {
+        new Label("Name") { TableColumn = "labels", TableRow = "header" },
+        new Label("everything") { TableColumn = "labels content", TableRow = "body" },
+    },
+};
+```
+
+| Text assigned to `TableColumn` / `TableRow` | Kind | Means |
+| --- | --- | --- |
+| `2` | `Index` | The third track, as it always did |
+| `"content"` | `Name` | The first track whose `Name` is `content` |
+| `"labels content"` | `Range` | Every track from the one named `labels` through the one named `content` |
+| `"a b c"`, `""`, `"   "` | `Invalid` | Laid out as track 0, and still reported as invalid |
+
+Text is trimmed and split on whitespace, so one token is a name and two are a range. Whitespace, and
+not a dash, is the separator so that a dash stays legal inside a name - `"header-left"` is one track -
+which means a name with a space in it can be sized but never referenced.
+
+Names are resolved by the table **when it lays out**, against the styles it has at that moment, so a
+cell follows its track through a reorder, an insert above it, or a track that was named before it
+existed - no assignment to the cell is needed and nothing is locked to the index it resolved to the
+first time. Names are compared ordinally and the first match wins, so two tracks with one name means
+the earlier one. A name nothing has yet, a range with a missing end, and an invalid value all resolve
+to track 0 for that pass and are retried on the next one, which is how a name starts working the
+moment a style with that name is added.
+
+`GetCellPosition` and `GetCellSpan` are the resolved answer, so a named cell's position is worth
+reading rather than assuming; `GetCellColumn` and `GetCellRow` read back the spec that was assigned.
+A span can come from either a range or `TableColumnSpan`, and the one assigned most recently is the
+one the table arranges - assigning the span drops the range's end. `Name` is part of a style's value
+equality, so assigning a sequence that differs only in a name is a rename the table applies rather
+than an assignment it drops as saying nothing new.
+
+Reading a spec back as an `int` gives the index for an index spec and `-1` for a name or a range, so
+a name cannot pass for a position by accident; `child.TableColumn == 2` compiles and means "was this
+cell given the index 2", not "did it land in column 2".
 
 Input is plain method calls, so any backend can drive it:
 
@@ -985,7 +1040,7 @@ are arranged differently on purpose, and the reasons are below the table.
 | `Label.WrapText` | `Invalidate()`, then `RequestLayout()`, guarded on the value held. Before the sweep it was a bare auto-property: a change neither re-measured nor repainted |
 | `Control.Width`/`Height`/`Left`/`Top` as a percentage or `auto` | `Parent?.PerformLayout()` immediately, then `Invalidate()` |
 | `Control.Border` | `Invalidate()`, then its own `PerformLayout()` when the insets changed |
-| `TableLayoutPanel` cell, span and padding | `parent.PerformLayout(); parent.Invalidate();` |
+| `TableLayoutPanel` cell (position, name or range), span and padding | `parent.PerformLayout(); parent.Invalidate();` |
 | `Expander`, `Toast` | `Parent?.PerformLayout()` when their own size changed |
 | `SplitContainer.SplitterDistance` | the per-control arrange queue (`UiHost.RequestLayout(control)`), deferred |
 | `Control.Font` (and a theme font change) | a synchronous whole-tree pass from `UpdateLayoutAfterAppearanceChange` |

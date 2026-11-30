@@ -430,7 +430,7 @@ public sealed class TableBaselineAlignmentTests : HeadlessTestBase
 
     /// <summary>A row of fixed-width columns.</summary>
     private static ColumnStyle[] Columns(params float[] widths) =>
-        widths.Select(ColumnStyle.Absolute).ToArray();
+        widths.Select(width => ColumnStyle.Absolute(width)).ToArray();
 
     /// <summary>
     /// A flagged row of a 12 pt cell carrying <paramref name="dock"/>, a 20 pt label and a 16 pt one.

@@ -101,12 +101,71 @@ public class TableLayoutPanel : Panel
     }
 
     /// <summary>
-    /// The cell a child was given, or (0, 0) where it has never been given one.
+    /// Sets the row and column a child occupies, each of them a position, a track name, or two names
+    /// meaning the run between them.
     /// </summary>
+    /// <remarks>
+    /// The same call as the other overload, for a cell that names its tracks, and the one to use from
+    /// a language version that cannot see the extension properties. A name is resolved against the
+    /// styles this table has when it lays out, so it is not looked up here - see
+    /// <see cref="GetCellPosition"/> for the track it lands in.
+    /// </remarks>
+    /// <param name="control">The child.</param>
+    /// <param name="column">The column, by position, name, or range of names.</param>
+    /// <param name="row">The row, by position, name, or range of names.</param>
+    public void SetCellPosition(Control control, TableRowOrColumnSpec column, TableRowOrColumnSpec row)
+    {
+        ArgumentNullException.ThrowIfNull(control);
+        TableLayoutPanelExtensions.SetCell(control, column, row);
+    }
+
+    /// <summary>
+    /// The column a child was given, as the spec it was given rather than the track it lands in.
+    /// </summary>
+    /// <remarks>
+    /// A name is answered by <see cref="GetCellPosition"/> against the current styles, because that
+    /// is the answer that moves when they change; this is the request itself, for a caller that has
+    /// to hand it back or compare it.
+    /// </remarks>
+    /// <param name="control">The child.</param>
+    /// <returns>The column spec, or the first column where the child has never been given one.</returns>
+    public TableRowOrColumnSpec GetCellColumn(Control control)
+    {
+        ArgumentNullException.ThrowIfNull(control);
+        return TableLayoutPanelExtensions.GetCell(control).Column;
+    }
+
+    /// <summary>
+    /// The row a child was given, as the spec it was given rather than the track it lands in.
+    /// </summary>
+    /// <param name="control">The child.</param>
+    /// <returns>The row spec, or the first row where the child has never been given one.</returns>
+    public TableRowOrColumnSpec GetCellRow(Control control)
+    {
+        ArgumentNullException.ThrowIfNull(control);
+        return TableLayoutPanelExtensions.GetCell(control).Row;
+    }
+
+    /// <summary>
+    /// The cell a child occupies now, or (0, 0) where it has never been given one.
+    /// </summary>
+    /// <remarks>
+    /// A fresh answer every time it is asked: a name in the child's cell is looked up in this table's
+    /// current styles, so reordering them, inserting a track above a named one, or adding the track
+    /// the name refers to moves the child on the next pass. A name no style has, and an unreadable
+    /// spec, answer track 0 - which is the first track the table has, and is what lets a name that is
+    /// added later start working without the assignment being repeated. A position past the last
+    /// track is clamped into the table when the child is arranged.
+    /// </remarks>
+    /// <param name="control">The child.</param>
+    /// <returns>The column and row the child's cell resolves to.</returns>
     public (int Column, int Row) GetCellPosition(Control control)
     {
         ArgumentNullException.ThrowIfNull(control);
-        return TableLayoutPanelExtensions.GetCell(control);
+
+        var (column, row) = TableLayoutPanelExtensions.GetCell(control);
+
+        return (column.Resolve(_columnStyles).Index, row.Resolve(_rowStyles).Index);
     }
 
     /// <summary>
@@ -114,7 +173,9 @@ public class TableLayoutPanel : Panel
     /// </summary>
     /// <remarks>
     /// Attached to the control for the same reason the position is: it is a fact about the child, and
-    /// a span that would run past the last track stops at it rather than throwing.
+    /// a span that would run past the last track stops at it rather than throwing. Setting this
+    /// replaces the extent a range in the child's cell asked for, and assigning a range afterwards
+    /// replaces it back - whichever was assigned most recently is the one the table arranges.
     /// </remarks>
     public void SetCellSpan(Control control, int columnSpan, int rowSpan)
     {
@@ -125,10 +186,33 @@ public class TableLayoutPanel : Panel
     /// <summary>
     /// The span a child was given, one track each way where it has never been given one.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A range in the child's cell is answered here rather than read as a stored number: the run from
+    /// the start track through the end track is the span, worked out against the current styles, so
+    /// it follows a reorder exactly as the position does. Assigning
+    /// <c>TableColumnSpan</c>/<c>TableRowSpan</c> - or <see cref="SetCellSpan"/> - replaces it, and
+    /// assigning a range afterwards replaces that back, which is what makes the more recent of the
+    /// two the extent.
+    /// </para>
+    /// <para>
+    /// A range whose end resolves to the start track or before it is one track, never a negative
+    /// span, and a range with an end that does not exist is the whole cell resolving to track 0 for
+    /// that pass.
+    /// </para>
+    /// </remarks>
+    /// <param name="control">The child.</param>
+    /// <returns>The number of columns and rows the child's cell covers.</returns>
     public (int ColumnSpan, int RowSpan) GetCellSpan(Control control)
     {
         ArgumentNullException.ThrowIfNull(control);
-        return TableLayoutPanelExtensions.GetSpan(control);
+
+        var (column, row) = TableLayoutPanelExtensions.GetCell(control);
+        var (columnSpan, rowSpan) = TableLayoutPanelExtensions.GetSpan(control);
+
+        return (
+            column.IsRange ? column.Resolve(_columnStyles).Count : columnSpan,
+            row.IsRange ? row.Resolve(_rowStyles).Count : rowSpan);
     }
 
     /// <summary>
@@ -137,7 +221,7 @@ public class TableLayoutPanel : Panel
     /// </summary>
     /// <remarks>
     /// Attached to the control for the same reason the position is, and reachable without C# 14 for
-    /// the same reason <see cref="SetCellPosition"/> is.
+    /// the same reason <see cref="SetCellPosition(Control, int, int)"/> is.
     /// </remarks>
     public void SetCellPadding(Control control, Thickness? padding)
     {

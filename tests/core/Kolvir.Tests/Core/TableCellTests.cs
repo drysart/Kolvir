@@ -51,8 +51,8 @@ public sealed class TableCellTests
         table.Controls.Add(child);
 
         Assert.AreEqual((0, 0), table.GetCellPosition(child));
-        Assert.AreEqual(0, child.TableColumn);
-        Assert.AreEqual(0, child.TableRow);
+        Assert.AreEqual(TableRowOrColumnSpec.At(0), child.TableColumn);
+        Assert.AreEqual(TableRowOrColumnSpec.At(0), child.TableRow);
     }
 
     [TestMethod]
@@ -142,7 +142,7 @@ public sealed class TableCellTests
         // A table that had a map of children would still answer here, and would hold the child
         // alive for as long as it existed. The position is the control's, so it answers itself.
         Assert.AreEqual((1, 0), table.GetCellPosition(child));
-        Assert.AreEqual(1, child.TableColumn);
+        Assert.AreEqual(TableRowOrColumnSpec.At(1), child.TableColumn);
     }
 
     [TestMethod]
