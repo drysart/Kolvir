@@ -990,11 +990,12 @@ are arranged differently on purpose, and the reasons are below the table.
 | `SplitContainer.SplitterDistance` | the per-control arrange queue (`UiHost.RequestLayout(control)`), deferred |
 | `Control.Font` (and a theme font change) | a synchronous whole-tree pass from `UpdateLayoutAfterAppearanceChange` |
 
-`MinimumSize` and `MaximumSize` are the two that gained an equality guard in that sweep. They are
-compared against the value they store rather than the argument, because both normalize on the way in:
-a floor of -5 is the empty floor they already hold and asks for nothing, while a cap of 0 after 100 is
-100 to unlimited and is a change. `Label.WrapText` gained both the guard and the invalidation it never
-had.
+The three that had no equality guard before the sweep are `MinimumSize`, `MaximumSize` and
+`Label.WrapText`. The two sizes compare against the value they store rather than the argument, because
+both normalize on the way in: a floor of -5 is the empty floor they already hold and asks for nothing,
+while a cap of 0 after 100 is 100 to unlimited and is a change. `WrapText` compares the value it
+holds, so the `false` it starts at is not a change. All three also gained the invalidation they never
+had, so a change to any of them now repaints as well as asking for the pass.
 
 The four paths that still escalate synchronously were inspected in the same sweep and deliberately
 left alone, because each is doing something other than asking for the pass the primitive describes:

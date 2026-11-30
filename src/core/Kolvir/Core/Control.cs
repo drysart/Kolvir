@@ -1566,7 +1566,8 @@ public class Control : IDisposable
     /// The value is normalized on the way in, so negative and zero are the same assignment. A
     /// normalized value equal to the current one is not a change and asks for nothing; any other
     /// changes what <see cref="Measure"/> answers, so assigning it repaints and asks for a layout
-    /// pass.
+    /// pass. A NaN is not a value worth passing: it compares unequal to itself, so it would repaint
+    /// and ask for a pass on every assignment.
     /// </remarks>
     public SKSize MinimumSize
     {
@@ -1593,7 +1594,9 @@ public class Control : IDisposable
     /// The value is normalized on the way in, so a width of zero or less is "unlimited" and assigning
     /// 0 after 100 is 100 to unlimited - a change, not a repeat. The comparison is against the
     /// normalized value, so -1 over 0 is not a change either. A value that differs changes what
-    /// <see cref="Measure"/> answers, so assigning it repaints and asks for a layout pass.
+    /// <see cref="Measure"/> answers, so assigning it repaints and asks for a layout pass. A NaN is
+    /// not a value worth passing: it compares unequal to itself, so it would repaint and ask for a
+    /// pass on every assignment.
     /// </remarks>
     public SKSize MaximumSize
     {
