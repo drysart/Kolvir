@@ -12,10 +12,13 @@ internal sealed class TableLayoutPage : DemoPage
     public TableLayoutPage(DemoUi shell) : base(shell) => Initialize(Build());
 
     /// <summary>
-    /// One of each sizing style, so the difference between them is visible rather than described:
-    /// column 0 is a fixed width, column 1 takes a percentage and column 2 sizes to its content,
-    /// and the three rows do the same. The cells are outlined so the tracks can be read off. The
-    /// bottom cell keeps its own padding rather than the table's, so the two are side by side.
+    /// One of each sizing style, with every track named, so the difference between them is visible
+    /// rather than described: column 0 is a fixed width, column 1 takes a percentage and column 2
+    /// sizes to its content, and the rows do the same. Every cell is placed by the name of the track
+    /// it belongs to rather than by its number, so reordering the columns or rows above would move
+    /// the cells with them, and the two bottom cells span a range of names instead of being given a
+    /// span. The cells are outlined so the tracks can be read off. The spanned cell keeps its own
+    /// padding rather than the table's, so the two are side by side.
     /// </summary>
     private Panel Build()
     {
@@ -29,48 +32,61 @@ internal sealed class TableLayoutPage : DemoPage
             CellPadding = new Thickness(8f),
             ColumnStyles =
                 {
-                    new ColumnStyle(SizeType.Absolute, 160f),
-                    new ColumnStyle(SizeType.Percent, 100f),
-                    new ColumnStyle(SizeType.AutoSize, 0f),
+                    ColumnStyle.Absolute(160f, "fixed"),
+                    ColumnStyle.Percent(100f, "flex"),
+                    ColumnStyle.AutoSize("content"),
                 },
             RowStyles =
                 {
-                    new RowStyle(SizeType.AutoSize, 0f),
-                    new RowStyle(SizeType.Percent, 100f),
-                    new RowStyle(SizeType.Absolute, 90f),
-                    new RowStyle(SizeType.Absolute, 58f),
+                    RowStyle.AutoSize("header"),
+                    RowStyle.Percent(100f, "body"),
+                    RowStyle.Absolute(90f, "fixed"),
+                    RowStyle.Absolute(58f, "spanned"),
+                    RowStyle.Absolute(62f, "note"),
                 },
             Controls =
                 {
-                    Cell("Absolute column\n160 px", 0, 0),
-                    Cell("Percent column\nall the space the other two leave", 1, 0),
-                    Cell("AutoSize column\nfollows its content", 2, 0),
-                    Cell("AutoSize row\nfollows its content", 0, 1),
-                    Cell("The percent row and the percent column absorb whatever the fixed and AutoSize tracks leave over, which is why this cell is the one that grows and shrinks with the window.", 1, 1),
-                    Cell("Drag the splitter, or resize the window, and only this column keeps its width.", 2, 1),
-                    Cell("Absolute row\n90 px", 0, 2),
-                    Cell("Percent row, percent column", 1, 2),
-                    Cell("AutoSize\nboth ways", 2, 2),
+                    Cell("Absolute column\n160 px, named fixed", "fixed", "header"),
+                    Cell("Percent column\nall the space the other two leave", "flex", "header"),
+                    Cell("AutoSize column\nfollows its content", "content", "header"),
+                    Cell("AutoSize row\nfollows its content", "fixed", "body"),
+                    Cell("The percent row and the percent column absorb whatever the fixed and AutoSize tracks leave over, which is why this cell is the one that grows and shrinks with the window.", "flex", "body"),
+                    Cell("Drag the splitter, or resize the window, and only this column keeps its width.", "content", "body"),
+                    Cell("Absolute row\n90 px", "fixed", "fixed"),
+                    Cell("Percent row, percent column", "flex", "fixed"),
+                    Cell("AutoSize\nboth ways", "content", "fixed"),
                     Cell(
-                        "One cell over all three columns: TableColumnSpan = 3, and this cell keeps its own TableCellPadding = 2 instead of the table's 8",
-                        0,
-                        3,
-                        columnSpan: 3,
+                        "One cell over all three columns, by the range of names \"fixed content\": no span is assigned, and this cell keeps its own TableCellPadding = 2 instead of the table's 8",
+                        "fixed content",
+                        "spanned",
                         cellPadding: new Thickness(2f)),
+                    Cell(
+                        "A fifth row, named note. This cell names it the same way, and the range above it grew by a name rather than by a number.",
+                        "fixed content",
+                        "note"),
                 },
         };
     }
 
-    private static Panel Cell(string caption, int column, int row, int columnSpan = 1, Thickness? cellPadding = null)
+    private static Panel Cell(
+        string caption,
+        TableRowOrColumnSpec column,
+        TableRowOrColumnSpec row,
+        int columnSpan = 1,
+        Thickness? cellPadding = null)
     {
         var cell = new SurfacePanel
         {
             Dock = XDock.Fill,
             Border = Framed(8f),
             Padding = new Thickness(10f),
+
+            // The span is written before the cell on purpose: assigning TableColumnSpan is the later
+            // instruction for the extent, so a range in TableColumn written after it is the one that
+            // decides how far the cell reaches. For these cells the span is 1 and the range wins.
+            TableColumnSpan = columnSpan,
             TableColumn = column,
             TableRow = row,
-            TableColumnSpan = columnSpan,
 
             // Unset is the table's 8 px; the one cell that sets it is the page's example of the
             // override, and its caption says so.

@@ -61,8 +61,8 @@ public sealed class ExtensionMemberTests
 
         var table = (TableLayoutPanel)mount.Root!;
 
-        Assert.AreEqual(1, table.TableColumn);
-        Assert.AreEqual(2, table.TableRow);
+        Assert.AreEqual(TableRowOrColumnSpec.At(1), table.TableColumn);
+        Assert.AreEqual(TableRowOrColumnSpec.At(2), table.TableRow);
         Assert.AreEqual(3, table.TableColumnSpan);
         Assert.AreEqual(4, table.TableRowSpan);
     }
