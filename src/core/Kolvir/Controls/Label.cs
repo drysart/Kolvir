@@ -8,6 +8,8 @@ namespace Kolvir;
 /// </summary>
 public class Label : Control
 {
+    private bool _wrapText;
+
     /// <summary>Creates a label with no text. It auto-sizes and uses partial selection.</summary>
     public Label()
     {
@@ -30,7 +32,26 @@ public class Label : Control
     public ContentAlignment TextAlign { get; set; } = ContentAlignment.MiddleLeft;
 
     /// <summary>When true the text wraps at the control's width.</summary>
-    public bool WrapText { get; set; }
+    /// <remarks>
+    /// Wrapping is what the text is measured at, so switching it changes the height the label answers
+    /// with at the room it is given. Assigning it repaints and asks for the layout pass that can give
+    /// the label that height; assigning the value it already holds does neither.
+    /// </remarks>
+    public bool WrapText
+    {
+        get => _wrapText;
+        set
+        {
+            if (_wrapText == value)
+            {
+                return;
+            }
+
+            _wrapText = value;
+            Invalidate();
+            RequestLayout();
+        }
+    }
 
     /// <inheritdoc />
     protected override bool MeasureIgnoresHeight => true;

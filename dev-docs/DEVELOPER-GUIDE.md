@@ -971,25 +971,60 @@ declares a property as one whose change invalidates a measurement and lets the f
 invalidation; Kolvir has no such table, and it cannot grow one without giving up the bare-property
 shape of its controls. So the knowledge lives in the setter, and the setter has to say so.
 
-The setters that already change a control's own desired size do not all do it this way. This is the
-record of what each does today; they are synchronous, and converting them is a separate decision:
+The setters that change a control's own desired size are listed here, with what each does today. Six of
+them still omitted the request when the primitive landed - they were found by the audit that produced
+it - and they were swept together: `Control.AutoSize`, `Control.Padding`, `Control.TextBoxSpec`,
+`Control.MinimumSize`, `Control.MaximumSize` and `Label.WrapText`. The synchronous ones that remain
+are arranged differently on purpose, and the reasons are below the table.
 
 | Setter | What it does |
 | --- | --- |
 | `Control.Text` | `Invalidate()`, then `RequestLayout()` - deferred, one pass per frame |
+| `Control.AutoSize`, `Padding`, `TextBoxSpec` | `Invalidate()`, then `RequestLayout()` - the same shape as `Text`. Before the sweep each stopped at `Invalidate()` |
+| `Control.MinimumSize`, `MaximumSize` | `Invalidate()`, then `RequestLayout()`, guarded on the normalized value. Before the sweep they only stored the value: no invalidation, no request, not even a repaint |
+| `Label.WrapText` | `Invalidate()`, then `RequestLayout()`, guarded on the value held. Before the sweep it was a bare auto-property: a change neither re-measured nor repainted |
 | `Control.Width`/`Height`/`Left`/`Top` as a percentage or `auto` | `Parent?.PerformLayout()` immediately, then `Invalidate()` |
 | `Control.Border` | `Invalidate()`, then its own `PerformLayout()` when the insets changed |
 | `TableLayoutPanel` cell, span and padding | `parent.PerformLayout(); parent.Invalidate();` |
 | `Expander`, `Toast` | `Parent?.PerformLayout()` when their own size changed |
 | `SplitContainer.SplitterDistance` | the per-control arrange queue (`UiHost.RequestLayout(control)`), deferred |
 | `Control.Font` (and a theme font change) | a synchronous whole-tree pass from `UpdateLayoutAfterAppearanceChange` |
-| `Control.AutoSize`, `Padding`, `TextBoxSpec` | `Invalidate()` only - the gap this section describes |
-| `Control.MinimumSize`, `MaximumSize` | nothing at all: they change what `Measure` answers and do not even repaint |
 
-New properties use `RequestLayout()`. The old ones are left as they are because each is synchronous
-today and a synchronous pass during a property assignment is a different bargain from a deferred one;
-moving them changes when `Bounds` is current, and that is worth doing once, deliberately, rather than
-as a side effect of adding the primitive.
+The three that had no equality guard before the sweep are `MinimumSize`, `MaximumSize` and
+`Label.WrapText`. The two sizes compare against the value they store rather than the argument, because
+both normalize on the way in: a floor of -5 is the empty floor they already hold and asks for nothing,
+while a cap of 0 after 100 is 100 to unlimited and is a change. `WrapText` compares the value it
+holds, so the `false` it starts at is not a change. All three also gained the invalidation they never
+had, so a change to any of them now repaints as well as asking for the pass.
+
+The four paths that still escalate synchronously were inspected in the same sweep and deliberately
+left alone, because each is doing something other than asking for the pass the primitive describes:
+
+- **A percentage or `auto` length** is resolved by the parent's pass, and the assignment is documented
+  and tested as taking effect immediately: after `child.Width = "50%"` the next read of `Bounds` is the
+  answer, without a frame in between. Deferring it would make `Bounds` stale until a paint, which is a
+  different bargain from the one those properties advertise. The call is also parent-only, so it does
+  not ask above the parent - a percentage inside an auto-sized container can still leave that
+  container at its old size until something else forces a pass. That gap is real and is left here
+  because closing it means changing the same documented immediacy.
+- **`TableLayoutPanel`'s cell, span and padding** make the same promise, and it is pinned by tests that
+  read `Bounds` straight after the assignment. It is the nearest of the four to the bug in this
+  section - it asks the parent and nothing above it, so a cell change inside an auto-sized table can
+  leave the table's own size stale - but converting it means moving that promise to deferred, which is
+  its own change rather than a side effect of this one.
+- **`Expander` and `Toast`** run inside a frame or immediately before they read the result: the
+  expander applies its fold progress on every animation frame, and a toast works out which edge to
+  slide in from out of the bounds the pass has just produced. Both change their own explicit size
+  rather than what they measure at, so the pass they want is the parent arranging its children, not a
+  re-measure of the tree.
+- **`SplitContainer.SplitterDistance`** is already deferred, on the per-control arrange queue - the
+  right shape for a control arranging its own children, and not the whole-tree measurement pass
+  `RequestLayout()` asks for.
+
+New properties use `RequestLayout()`. Anything that is still synchronous is so because a synchronous
+pass during a property assignment is a different bargain from a deferred one - moving one changes when
+`Bounds` is current, and that is worth doing deliberately, one property at a time, rather than as a
+side effect of adding a primitive.
 
 ### List box
 
