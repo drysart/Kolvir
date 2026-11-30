@@ -352,6 +352,42 @@ public sealed class TableBaselineAlignmentTests : HeadlessTestBase
         }
     }
 
+    [TestMethod]
+    public void AnAutoSizedRowHoldsThePaddingOfEveryCellInIt()
+    {
+        using (TestFont.Pin())
+        {
+            // A row's height is one number for all of its cells, so it cannot be computed from one
+            // cell's padding: every participant contributes the room its own cell keeps above and below
+            // its box, and the row is the tallest of those answers. Here the deepest top and bottom are
+            // the 12 pt caption's while the lowest baseline is the 20 pt value's, which is the pair of
+            // facts no single cell can supply on its own.
+            var table = AutoSized(Table());
+            var caption = Sized("caption", 12f);
+            caption.TableCellPadding = new Thickness(0f, 40f, 0f, 40f);
+            var value = Sized("value", 20f);
+
+            table.Add(caption, 0, 0);
+            table.Add(value, 1, 0);
+            table.RowStyles = [Flagged()];
+            table.ColumnStyles = Columns(120f, 120f);
+
+            var host = Host(table);
+
+            using var scene = HeadlessScene.Create(host, 400f, 200f);
+
+            // 40 px above, the 16 px 12 pt box, and 40 px below: the caption's own cell is the tallest
+            // thing in the row, and the row is its height rather than the 20 pt descent alone.
+            Assert.AreEqual(96f, table.Height, 0.01f);
+            Assert.AreEqual(40f, caption.Top, 0.01f, "the cell's own padding, with no shift to make");
+            Assert.AreEqual(56f, caption.Bounds.Bottom, 0.01f);
+            Assert.AreEqual(BaselineOf(caption), BaselineOf(value), 0.01f, "the two still share one line");
+            Assert.AreEqual(32f, value.Top, 0.01f, "the value comes down to the line the padding pushed the caption's to");
+            Assert.AreEqual(58f, value.Bounds.Bottom, 0.01f, "and both boxes are inside the row");
+            Assert.IsTrue(caption.Bounds.Bottom + 40f <= table.Height + 0.01f, "the deepest bottom padding fits");
+        }
+    }
+
     /// <summary>The first-line baseline of a control's text, in its parent's coordinates.</summary>
     private static float BaselineOf(Control control)
     {

@@ -81,6 +81,11 @@ public class TableLayoutPanel : Panel
     public int ColumnCount => _columnStyles.Count;
 
     /// <summary>Space inserted around every cell.</summary>
+    /// <remarks>
+    /// A child can keep its own spacing instead, for its own cell, with
+    /// <see cref="SetCellPadding"/>; a cell that never asked for one gets this. The default is four
+    /// pixels.
+    /// </remarks>
     public Thickness CellPadding { get; set; }
 
     /// <summary>Sets the row and column a child occupies.</summary>
@@ -124,6 +129,30 @@ public class TableLayoutPanel : Panel
     {
         ArgumentNullException.ThrowIfNull(control);
         return TableLayoutPanelExtensions.GetSpan(control);
+    }
+
+    /// <summary>
+    /// Sets the padding a child keeps inside its cell, or clears it with null so this table's
+    /// <see cref="CellPadding"/> applies to that cell again.
+    /// </summary>
+    /// <remarks>
+    /// Attached to the control for the same reason the position is, and reachable without C# 14 for
+    /// the same reason <see cref="SetCellPosition"/> is.
+    /// </remarks>
+    public void SetCellPadding(Control control, Thickness? padding)
+    {
+        ArgumentNullException.ThrowIfNull(control);
+        TableLayoutPanelExtensions.SetCellPadding(control, padding);
+    }
+
+    /// <summary>
+    /// The padding a child asked for in its cell, or null where it never asked for one and so takes
+    /// this table's <see cref="CellPadding"/>.
+    /// </summary>
+    public Thickness? GetCellPadding(Control control)
+    {
+        ArgumentNullException.ThrowIfNull(control);
+        return TableLayoutPanelExtensions.GetCellPadding(control);
     }
 
     /// <summary>Adds a child at a specific cell.</summary>
@@ -329,7 +358,10 @@ public class TableLayoutPanel : Panel
             if (TakesPartInBaseline(child, slot) &&
                 child.TryGetBaseline(bounds.Size, out float baseline))
             {
-                rowBaselines[slot.Row].Include(bounds.Top - slot.Inner.Top, baseline);
+                // Measured from the row's top edge, not from the cell's: two cells in one row line up
+                // on a line across the row, and a cell that keeps more space above its content than its
+                // neighbour does not get to draw that content lower than everybody else's.
+                rowBaselines[slot.Row].Include(bounds.Top - (content.Top + rowOffsets[slot.Row]), baseline);
 
                 _pendingBounds[pending++] = new PendingBound
                 {
@@ -348,7 +380,8 @@ public class TableLayoutPanel : Panel
         for (int i = 0; i < pending; i++)
         {
             ref var placed = ref _pendingBounds[i];
-            float shift = rowBaselines[placed.Row].ShiftFor(placed.Baseline);
+            float rowTop = content.Top + rowOffsets[placed.Row];
+            float shift = rowBaselines[placed.Row].ShiftFor(placed.Bounds.Top - rowTop + placed.Baseline);
             var bounds = placed.Bounds;
             placed.Child.SetArrangedBounds(
                 new SKRect(bounds.Left, bounds.Top + shift, bounds.Right, bounds.Bottom + shift));
@@ -378,7 +411,7 @@ public class TableLayoutPanel : Panel
 
     /// <summary>Where a cell puts its child, before any baseline moves it.</summary>
     /// <param name="child">The child in the cell.</param>
-    /// <param name="inner">The cell's box, after <see cref="CellPadding"/>.</param>
+    /// <param name="inner">The cell's box, after its padding.</param>
     /// <returns>The rectangle the child would be arranged at.</returns>
     private SKRect PlaceInCell(Control child, SKRect inner)
     {
@@ -417,7 +450,7 @@ public class TableLayoutPanel : Panel
         return bounds;
     }
 
-    /// <summary>The cell a child occupies, and the box <see cref="CellPadding"/> leaves inside it.</summary>
+    /// <summary>The cell a child occupies, and the box its padding leaves inside it.</summary>
     /// <param name="child">The child.</param>
     /// <param name="content">The table's content area.</param>
     /// <param name="columns">The column sizes.</param>
@@ -447,8 +480,17 @@ public class TableLayoutPanel : Panel
             content.Left + columnOffsets[lastColumn + 1],
             content.Top + rowOffsets[lastRow + 1]);
 
-        return new CellSlot(row, lastRow, Geometry.Deflate(cell, CellPadding));
+        // One child's cell, so this is the one place the child's own padding is the answer: the box
+        // it draws in is its cell deflated by what it asked for, and a span deflates the whole
+        // spanned box rather than each track in it.
+        return new CellSlot(row, lastRow, Geometry.Deflate(cell, PaddingOf(child)));
     }
+
+    /// <summary>
+    /// The padding a child's cell uses: what the child asked for, or this table's
+    /// <see cref="CellPadding"/> where it did not ask.
+    /// </summary>
+    private Thickness PaddingOf(Control child) => TableLayoutPanelExtensions.GetCellPadding(child) ?? CellPadding;
 
     /// <summary>Whether any row of this table asks for baseline alignment.</summary>
     /// <remarks>
@@ -495,6 +537,9 @@ public class TableLayoutPanel : Panel
 
         /// <summary>Its baseline, from the top of that box.</summary>
         public float Baseline;
+
+        /// <summary>The room its cell leaves below it.</summary>
+        public float Below;
     }
 
     /// <summary>A child's cell: the row it starts in, the row it ends in, and its padded box.</summary>
@@ -503,7 +548,7 @@ public class TableLayoutPanel : Panel
         /// <summary>Creates a slot.</summary>
         /// <param name="row">The row the cell starts in, clamped into the table.</param>
         /// <param name="lastRow">The row the cell ends in, which differs when it spans rows.</param>
-        /// <param name="inner">The box <see cref="CellPadding"/> leaves inside the cell.</param>
+        /// <param name="inner">The box the cell's padding leaves inside the cell.</param>
         public CellSlot(int row, int lastRow, SKRect inner)
         {
             Row = row;
@@ -580,7 +625,13 @@ public class TableLayoutPanel : Panel
                 continue;
             }
 
-            var desired = child.Measure(MeasureBasis(availableSize, known, columnStyles, column, lastColumn));
+            // One child, one cell: everything below that this child's own size asks for is asked for
+            // with the padding of this child's cell, not the table's. It is the same padding
+            // SlotOf will deflate the cell by when the child is arranged, which is what keeps a
+            // measured track from coming out a different size than the one arranged in it.
+            var padding = PaddingOf(child);
+
+            var desired = child.Measure(MeasureBasis(availableSize, known, columnStyles, column, lastColumn, padding));
 
             // A child that decided its own size cannot be made smaller by the track it is in: it draws at
             // the size it chose, so a track sized to the child's content alone comes out narrower than the
@@ -602,7 +653,7 @@ public class TableLayoutPanel : Panel
                     columnStyles,
                     column,
                     lastColumn,
-                    wantedWidth + margin.Horizontal + CellPadding.Horizontal);
+                    wantedWidth + margin.Horizontal + padding.Horizontal);
 
                 // The AutoSize column just grew, so the room the percentage columns share is smaller.
                 Array.Copy(columns, known, columns.Length);
@@ -611,12 +662,16 @@ public class TableLayoutPanel : Panel
 
             if (autoRow)
             {
+                // The row has to hold this child's content plus this child's padding. That is not the
+                // aggregate case: a second child in the row makes the same request with its own
+                // padding, and the row ends up at whichever is larger - which is the row holding
+                // every child rather than this one's answer to all of them.
                 GrowSpannedTracks(
                     rows,
                     rowStyles,
                     row,
                     lastRow,
-                    wantedHeight + margin.Vertical + CellPadding.Vertical);
+                    wantedHeight + margin.Vertical + padding.Vertical);
             }
         }
 
@@ -635,11 +690,21 @@ public class TableLayoutPanel : Panel
     /// Grows the rows that align baselines until each is tall enough for the row it will arrange.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// This is the measure half of <see cref="ArrangeOnBaselines"/>: the same rule, asked of the same
     /// cells at the same widths, so an AutoSize row that measured short cannot exist. Only an
     /// <see cref="SizeType.AutoSize"/> row is grown - the height of a fixed row is what its style
     /// says, and a cell that then overflows it is the same overflow a cell taller than the row already
     /// was.
+    /// </para>
+    /// <para>
+    /// The padding a cell is measured at is that cell's own, because a cell is measured on its own
+    /// account. The padding the row is grown by is not: a row's height is one number for every child
+    /// in it, so each participant contributes the room its own cell keeps above its box and below it,
+    /// and the row takes the tallest of those answers. With one padding shared by the table that is the
+    /// table's padding above and below the tallest descent, exactly as before; with a padding per cell
+    /// it is another aggregate, and the row still holds every cell in it.
+    /// </para>
     /// </remarks>
     /// <param name="rowStyles">The row tracks, by index.</param>
     /// <param name="columns">The column sizes, already distributed.</param>
@@ -692,8 +757,11 @@ public class TableLayoutPanel : Panel
                 span += columns[i];
             }
 
-            float width = MathF.Max(0f, span - CellPadding.Horizontal);
-            var available = new SKSize(width, MathF.Max(0f, rows[row] - CellPadding.Vertical));
+            // This cell's padding: the box the child is asked about is its cell deflated by it, which
+            // is the box it will be arranged in.
+            var padding = PaddingOf(child);
+            float width = MathF.Max(0f, span - padding.Horizontal);
+            var available = new SKSize(width, MathF.Max(0f, rows[row] - padding.Vertical));
             var desired = child.Measure(available);
 
             // The size the cell will be arranged at: a child that chose its own size keeps it, and one
@@ -709,20 +777,21 @@ public class TableLayoutPanel : Panel
                 continue;
             }
 
-            rowBaselines[row].Include(0f, baseline);
+            rowBaselines[row].Include(padding.Top, baseline);
 
             _baselineCells[planned++] = new BaselineCell
             {
                 Row = row,
                 Height = arrangedHeight,
                 Baseline = baseline,
+                Below = padding.Bottom,
             };
         }
 
         for (int i = 0; i < planned; i++)
         {
             ref var cell = ref _baselineCells[i];
-            rowBaselines[cell.Row].Reserve(cell.Baseline, cell.Height, 0f);
+            rowBaselines[cell.Row].Reserve(cell.Baseline, cell.Height, cell.Below);
         }
 
         for (int row = 0; row < rows.Length; row++)
@@ -732,12 +801,18 @@ public class TableLayoutPanel : Panel
                 continue;
             }
 
+            // Nothing is added here: the participants' own padding went in as the room above their
+            // boxes (Include) and below them (Reserve), so the tallest of those answers already reaches
+            // from the row's top edge to the deepest bottom padding in it. With one padding shared by
+            // the table this is the same number it always was - the table's padding above and below the
+            // tallest descent - and with a padding per cell it is still the answer that holds every
+            // cell, rather than one arbitrarily chosen cell's answer applied to all of them.
             GrowSpannedTracks(
                 rows,
                 rowStyles,
                 row,
                 row,
-                rowBaselines[row].NeededHeight + CellPadding.Vertical);
+                rowBaselines[row].NeededHeight);
         }
     }
 
@@ -791,19 +866,26 @@ public class TableLayoutPanel : Panel
         return tracks;
     }
 
-    /// <summary>The size to measure a child at: the tracks it spans.</summary>
+    /// <summary>The size to measure a child at: the tracks it spans, less that child's cell padding.</summary>
     /// <remarks>
     /// An AutoSize column is sized by the children in it, so measuring one of those against the column
     /// would be a circle: they still see the whole table. Every other child is measured at the width it
     /// is about to be given, which is what keeps its row's height honest and lets the control reuse the
     /// layout its measurement built when it is arranged.
     /// </remarks>
+    /// <param name="availableSize">The size the table was given.</param>
+    /// <param name="known">What each column would be if the table were laid out right now.</param>
+    /// <param name="columnStyles">The column tracks, by index.</param>
+    /// <param name="first">The first column the child spans.</param>
+    /// <param name="last">The last column the child spans.</param>
+    /// <param name="cellPadding">The padding of this child's cell.</param>
     private SKSize MeasureBasis(
         SKSize availableSize,
         float[] known,
         IList<ColumnStyle> columnStyles,
         int first,
-        int last)
+        int last,
+        Thickness cellPadding)
     {
         if (HasAutoSize(columnStyles, first, last) || !float.IsFinite(availableSize.Width))
         {
@@ -816,7 +898,8 @@ public class TableLayoutPanel : Panel
             width += known[i];
         }
 
-        return new SKSize(MathF.Max(0f, width - CellPadding.Horizontal), availableSize.Height);
+        // One child's cell again, so its own padding is what the width it is measured at loses.
+        return new SKSize(MathF.Max(0f, width - cellPadding.Horizontal), availableSize.Height);
     }
 
     private static bool HasAutoSize<T>(IList<T> styles, int first, int last)
