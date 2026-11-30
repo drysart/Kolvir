@@ -222,16 +222,42 @@ public class Panel : Control
     protected internal override float ChildScaleMultiplier => _scaleFactor;
 
     /// <summary>
-    /// An auto-sized panel measures its children, except for a child that has a size of its own: that
-    /// one contributes the size it was given. Measuring it would count a content size the child is
-    /// not going to be drawn at, and the panel would grow around it - or, for a child whose content
-    /// reports nothing to the layout, collapse instead.
+    /// An auto-sized panel is as large as the children it holds: the extent they occupy from its
+    /// content origin, not the sum of their sizes.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// A panel without a flow arranges its children where they asked to be, so its size is the extent
+    /// they occupy, not the sum of their sizes. Two children at the same <see cref="Control.Top"/> are
+    /// drawn on top of each other, and adding their heights would report room the panel never fills -
+    /// which is what made an auto-sized panel holding a gauge and a caption over its corner measure
+    /// taller than the gauge it draws. The other direction is the same error: two children at different
+    /// offsets are further apart than their sizes added up.
+    /// </para>
+    /// <para>
+    /// A child's position is the request it made - <see cref="Control.Left"/> and
+    /// <see cref="Control.Top"/> - never <see cref="Control.Bounds"/>, which is this panel's answer to
+    /// the last pass and can only ever grow. Its size is the number of pixels it asked for, or, when it
+    /// asked for <c>auto</c> - the request a measurement answers - or a share, the size it measures at.
+    /// </para>
+    /// <para>
+    /// A percentage or <c>auto</c> offset cannot be resolved before the layout that resolves it. A
+    /// share is resolved against the room the children are offered, because that is the closest thing
+    /// to the basis the arrange pass resolves it against, and only while that room is finite - an
+    /// unbounded basis answers nothing. <c>auto</c> contributes zero, which is exactly where the layout
+    /// pass puts it.
+    /// </para>
+    /// <para>
+    /// A docked child other than <see cref="DockStyle.Fill"/> takes an edge of the same content area
+    /// and the docking pass stacks them, so docked sizes still add up the way they always have; a
+    /// <see cref="DockStyle.Fill"/> child is the viewport itself and contributes nothing.
+    /// </para>
+    /// <para>
     /// The children are measured in their own, zoomed space: the room they are offered is this
     /// panel's content space divided by <see cref="ScaleFactor"/>, and what they ask for is turned
-    /// back into panel space on the way out. Dock-filling children are left out, and a scrollbar
-    /// that is always visible adds its unzoomed thickness on the axis it occupies.
+    /// back into panel space on the way out. A scrollbar that is always visible adds its unzoomed
+    /// thickness on the axis it occupies.
+    /// </para>
     /// </remarks>
     protected override SKSize MeasureContent(SKSize availableSize)
     {
@@ -245,8 +271,12 @@ public class Panel : Control
             ? availableSize
             : new SKSize(availableSize.Width / scale, availableSize.Height / scale);
 
-        float width = 0f;
-        float height = 0f;
+        // The free children's rectangles, unioned from the content origin, and the space the docked
+        // ones take along the edges they claim.
+        float freeWidth = 0f;
+        float freeHeight = 0f;
+        float dockWidth = 0f;
+        float dockHeight = 0f;
 
         foreach (var child in Controls)
         {
@@ -255,13 +285,37 @@ public class Panel : Control
                 continue;
             }
 
-            // A child that was given a size is drawn at that size, so that is what it asks the panel
-            // to hold. One that never was is still free to be fitted to the room, and a measurement
-            // is the only answer available for it.
-            var childSize = !child.AutoSize && child.HasOwnSize ? child.Size : child.Measure(childSpace);
-            width = MathF.Max(width, childSize.Width + child.Margin.Horizontal);
-            height += childSize.Height + child.Margin.Vertical;
+            // Only a number of pixels is a size of the child's own: it is drawn at that size, so that
+            // is what the panel has to hold. Each axis is answered on its own, so a child given a
+            // width and nothing else is as wide as it asked and as tall as it measures, and a child
+            // that asked for auto or a share is answered by the measurement.
+            bool ownWidth = child.HasOwnSize && !child.AutoSize && child.Width.IsAbsolute;
+            bool ownHeight = child.HasOwnSize && !child.AutoSize && child.Height.IsAbsolute;
+
+            var measured = ownWidth && ownHeight ? SKSize.Empty : child.Measure(childSpace);
+            var childSize = new SKSize(
+                ownWidth ? child.Width.Value : measured.Width,
+                ownHeight ? child.Height.Value : measured.Height);
+
+            if (child.Dock != DockStyle.None)
+            {
+                // Docked children are pinned to an edge of this content area rather than placed by an
+                // offset, and the docking pass stacks them, so their sizes add along the axis they
+                // consume. That is the arrangement, not a flow of free children.
+                dockWidth = MathF.Max(dockWidth, childSize.Width + child.Margin.Horizontal);
+                dockHeight += childSize.Height + child.Margin.Vertical;
+                continue;
+            }
+
+            float left = OffsetOf(child.Left, childSpace.Width);
+            float top = OffsetOf(child.Top, childSpace.Height);
+
+            freeWidth = MathF.Max(freeWidth, left + childSize.Width + child.Margin.Right);
+            freeHeight = MathF.Max(freeHeight, top + childSize.Height + child.Margin.Bottom);
         }
+
+        float width = MathF.Max(freeWidth, dockWidth);
+        float height = freeHeight + dockHeight;
 
         if (scale != 1f)
         {
@@ -282,6 +336,24 @@ public class Panel : Control
 
         return new SKSize(width, height);
     }
+
+    /// <summary>
+    /// The distance an offset request puts a child from the content origin, for a measurement.
+    /// </summary>
+    /// <param name="request">The <see cref="Control.Left"/> or <see cref="Control.Top"/> request.</param>
+    /// <param name="basis">The room the children are offered along that axis.</param>
+    /// <remarks>
+    /// <c>auto</c> is the start of the content area, which is where the layout pass puts it, so it
+    /// contributes nothing. A share is resolved against the room the children are offered, the same
+    /// way the arrange pass resolves it against the area it arranged them in - but only while that
+    /// room is finite, because a share of an unbounded basis is not a number to add to anything.
+    /// </remarks>
+    private static float OffsetOf(ControlLength request, float basis) =>
+        request.IsAbsolute
+            ? request.Value
+            : request.IsPercent && float.IsFinite(basis)
+                ? basis * request.Value / 100f
+                : 0f;
 
     /// <summary>Arranges the docked children and then the scrollable content.</summary>
     protected override void OnLayout()

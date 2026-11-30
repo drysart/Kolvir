@@ -632,6 +632,17 @@ only the container can resolve, are answered by measuring. An arrangement is the
 decision about the last pass, so a container that measured it would be measuring itself, and a run
 arranged tall once could never come back down.
 
+A stack adds its children's sizes up because it places them one after another. A `Panel` has no
+flow: it arranges its children where they asked to be, so its size is the extent they occupy, not
+the sum of their sizes. Two children at `Top = 0` are drawn on top of each other and measure as the
+taller one - a gauge with a caption over its corner is as tall as the gauge - while two children at
+different offsets are as far apart as the furthest one reaches, which is more than their sizes added
+together. Each child contributes the rectangle its `Left`/`Top` request and its size describe, with
+its `Margin`; a share is resolved against the room the children are offered, and `auto` - which the
+layout pass puts at the start of the content area - contributes the origin. `Dock = Fill` children
+are the viewport rather than content, so they ask for nothing; other docked children take an edge of
+the same area and still add up the way they always have.
+
 ### Wrap panel
 
 `WrapPanel` lays its children out along one axis and starts a new line whenever the next one

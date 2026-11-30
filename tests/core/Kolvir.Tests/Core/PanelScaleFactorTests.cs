@@ -45,9 +45,10 @@ public sealed class PanelScaleFactorTests : HeadlessTestBase
         Assert.AreSame(fill, panel.HitTest(new SKPoint(150f, 150f)), "the panel itself is under the point");
         Assert.AreEqual(new SKPoint(20f, 15f), fixedChild.ClientToHost(new SKPoint(10f, 5f)));
 
-        // Measure is unchanged too: the fixed child is 20 x 10 and the panel keeps its 8 px padding.
+        // Measure holds the room the child occupies, not just its size: the fixed child sits at 10,10
+        // and is 20 x 10, so the extent runs to 30,20 and the panel adds its 8 px padding.
         var desired = panel.Measure(new SKSize(400f, 400f));
-        Assert.AreEqual(new SKSize(36f, 26f), desired);
+        Assert.AreEqual(new SKSize(46f, 36f), desired);
     }
 
     [TestMethod]
