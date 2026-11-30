@@ -686,6 +686,13 @@ public class TableLayoutPanel : Panel
     /// differs - with <paramref name="forMeasure"/> the percent tracks are replaced by their content
     /// minimums once every child has been asked.
     /// </para>
+    /// <para>
+    /// What a child asks its track to hold is its measurement, or the number of pixels it asked for
+    /// when that is larger - and never the rectangle in its <see cref="Control.Bounds"/>, because that
+    /// rectangle is this table's answer to the request rather than a fact about the child. A track
+    /// measured from its own previous answer can only grow, so a table arranged tall once would report
+    /// that height for the rest of its life.
+    /// </para>
     /// </remarks>
     /// <param name="availableSize">The room the table was offered; not necessarily finite.</param>
     /// <param name="forMeasure">
@@ -783,15 +790,24 @@ public class TableLayoutPanel : Panel
 
             var desired = child.Measure(MeasureBasis(availableSize, known, columnStyles, column, lastColumn, padding));
 
-            // A child that decided its own size cannot be made smaller by the track it is in: it draws at
-            // the size it chose, so a track sized to the child's content alone comes out narrower than the
-            // child and lets it draw over the next track.
-            float wantedWidth = child.HasOwnSize
-                ? MathF.Max(desired.Width, child.Bounds.Width)
+            // A child that asked for a size in pixels cannot be made smaller by the track it is in: it
+            // draws at the size it asked for, so a track sized to the child's content alone comes out
+            // narrower than the child and lets it draw over the next track.
+            //
+            // The request is what is read, never Bounds: the rectangle in Bounds is this table's
+            // answer to the request, and a track measured from its own previous answer can only grow.
+            // Only a number of pixels is a size of the child's own here - auto is the request that the
+            // measurement answers, and a share is resolved against the layout this pass is computing -
+            // so those two contribute what the child measured at and nothing else.
+            ControlLength askedWidth = child.HasOwnSize ? child.Width : ControlLength.Auto;
+            ControlLength askedHeight = child.HasOwnSize ? child.Height : ControlLength.Auto;
+
+            float wantedWidth = askedWidth.IsAbsolute
+                ? MathF.Max(desired.Width, askedWidth.Value)
                 : desired.Width;
 
-            float wantedHeight = child.HasOwnSize
-                ? MathF.Max(desired.Height, child.Bounds.Height)
+            float wantedHeight = askedHeight.IsAbsolute
+                ? MathF.Max(desired.Height, askedHeight.Value)
                 : desired.Height;
 
             var margin = child.Margin;
@@ -1108,6 +1124,9 @@ public class TableLayoutPanel : Panel
     /// between the AutoSize tracks it covers instead of loading the whole of it onto the first. With a
     /// span of one track - the ordinary case - that is the same as sizing that track to the child.
     /// Absolute and percent tracks keep their sizes: content cannot claim them in a layout pass.
+    /// The room a child asks for is a measurement of what it holds or the number of pixels it asked
+    /// for, whichever is larger, so the child's own request is what a track is grown by and not the
+    /// rectangle the table arranged it into.
     /// </remarks>
     private static void GrowSpannedTracks<T>(float[] sizes, IList<T> styles, int first, int last, float required)
         where T : RowOrColumnStyle
