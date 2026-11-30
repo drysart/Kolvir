@@ -89,13 +89,15 @@ public static class TableLayoutPanelExtensions
     }
 
     /// <summary>
-    /// Sets how many tracks a control covers, replacing whatever a range in its cell said - which is
-    /// the last-write-wins half of the two ways of asking for an extent.
+    /// Sets how many tracks a control covers on both axes, replacing whatever a range in its cell
+    /// said - which is what <see cref="TableLayoutPanel.SetCellSpan"/> does, because it assigns both
+    /// extents.
     /// </summary>
     /// <remarks>
-    /// The range end is dropped rather than left beside the new span, so the two cannot disagree: a
-    /// cell is spanned by a range until a span is assigned, and by the span from then on. Assigning
-    /// a range after this puts the extent back in the range.
+    /// Both range ends are dropped rather than left beside the new spans, so the two cannot disagree:
+    /// a cell is spanned by a range until a span is assigned, and by the span from then on. Assigning
+    /// a range after this puts the extent back in the range. A caller that is setting one axis uses
+    /// <see cref="SetColumnSpan"/> or <see cref="SetRowSpan"/>, which leave the other axis alone.
     /// </remarks>
     internal static void SetSpan(Control control, int columnSpan, int rowSpan)
     {
@@ -103,6 +105,35 @@ public static class TableLayoutPanelExtensions
         cell.ColumnSpan = Math.Max(1, columnSpan);
         cell.RowSpan = Math.Max(1, rowSpan);
         cell.Column = cell.Column.WithoutEnd();
+        cell.Row = cell.Row.WithoutEnd();
+        InvalidateParent(control);
+    }
+
+    /// <summary>
+    /// Sets how many columns a control covers, replacing only the column range's extent.
+    /// </summary>
+    /// <remarks>
+    /// The row is not touched at all, range end included: a row span is about rows, and a call that
+    /// never mentioned rows must not be able to lose the extent a row named.
+    /// </remarks>
+    internal static void SetColumnSpan(Control control, int columnSpan)
+    {
+        var cell = Cells.GetOrCreateValue(control);
+        cell.ColumnSpan = Math.Max(1, columnSpan);
+        cell.Column = cell.Column.WithoutEnd();
+        InvalidateParent(control);
+    }
+
+    /// <summary>
+    /// Sets how many rows a control covers, replacing only the row range's extent.
+    /// </summary>
+    /// <remarks>
+    /// The column is left alone for the reason <see cref="SetColumnSpan"/> gives, the other way round.
+    /// </remarks>
+    internal static void SetRowSpan(Control control, int rowSpan)
+    {
+        var cell = Cells.GetOrCreateValue(control);
+        cell.RowSpan = Math.Max(1, rowSpan);
         cell.Row = cell.Row.WithoutEnd();
         InvalidateParent(control);
     }
@@ -151,32 +182,43 @@ public static class TableLayoutPanelExtensions
         }
 
         /// <summary>
-        /// How many columns this control covers, counting the one its <c>TableColumn</c> names.
-        /// One unless set; a span that would run past the last column stops at it.
+        /// How many columns the control was given, counting the one its <c>TableColumn</c> names -
+        /// one unless set. A span that would run past the last column stops at it.
         /// </summary>
         /// <remarks>
-        /// Setting this replaces the extent a range in <c>TableColumn</c> asked for: whichever of the
-        /// two was assigned most recently defines how far the cell reaches. Assigning a range
+        /// <para>
+        /// This is the span that was assigned, not the extent the cell reaches: a range in
+        /// <c>TableColumn</c> answers here as one, and works out its own extent in
+        /// <see cref="TableLayoutPanel.GetCellSpan"/>, which is the number the table arranges. The
+        /// same rule as the position properties, which read back the spec rather than the track.
+        /// </para>
+        /// <para>
+        /// Setting this replaces the column extent a range in <c>TableColumn</c> asked for -
+        /// whichever of the two was assigned most recently defines how far the cell reaches - and
+        /// leaves the row, its range included, exactly as it was. Assigning a column range
         /// afterwards puts the extent back in the range.
+        /// </para>
         /// </remarks>
         public int TableColumnSpan
         {
             get => GetSpan(control).ColumnSpan;
-            set => SetSpan(control, value, GetSpan(control).RowSpan);
+            set => SetColumnSpan(control, value);
         }
 
         /// <summary>
-        /// How many rows this control covers, counting the one its <c>TableRow</c> names.
-        /// One unless set; a span that would run past the last row stops at it.
+        /// How many rows the control was given, counting the one its <c>TableRow</c> names - one
+        /// unless set. A span that would run past the last row stops at it.
         /// </summary>
         /// <remarks>
-        /// Setting this replaces the extent a range in <c>TableRow</c> asked for, for the reason
+        /// The stored span, not the extent: a range in <c>TableRow</c> answers one here and its own
+        /// count in <see cref="TableLayoutPanel.GetCellSpan"/>. Setting this replaces the row extent
+        /// a range asked for and leaves the column untouched, for the reasons
         /// <c>TableColumnSpan</c> gives.
         /// </remarks>
         public int TableRowSpan
         {
             get => GetSpan(control).RowSpan;
-            set => SetSpan(control, GetSpan(control).ColumnSpan, value);
+            set => SetRowSpan(control, value);
         }
 
         /// <summary>

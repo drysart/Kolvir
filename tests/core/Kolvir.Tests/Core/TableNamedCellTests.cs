@@ -264,6 +264,52 @@ public sealed class TableNamedCellTests : HeadlessTestBase
     }
 
     /// <summary>
+    /// A span on one axis says nothing about the other, so it must not take the other axis's range
+    /// with it: the extent a cell reaches on each axis is set by that axis alone.
+    /// </summary>
+    /// <remarks>
+    /// Both axes and both orders, because the bug this pins is a shared call that cleared both ends -
+    /// and the two properties were the two callers of it.
+    /// </remarks>
+    [TestMethod]
+    public void ASpanOnOneAxisLeavesTheRangeOnTheOtherAxisAlone()
+    {
+        using var table = NamedGrid();
+        using var byColumn = Cell("left right", "top");
+        using var byRow = Cell("left", "top bottom");
+        table.Controls.Add(byColumn);
+        table.Controls.Add(byRow);
+
+        using var scene = HeadlessScene.Create(table, 180f, 90f);
+        Assert.AreEqual((3, 1), table.GetCellSpan(byColumn), "three columns of range, one row");
+        Assert.AreEqual((1, 3), table.GetCellSpan(byRow), "one column, and the range from top through bottom");
+
+        // A row span is about rows, and a column span about columns: neither may reach the other axis.
+        byColumn.TableRowSpan = 2;
+        byRow.TableColumnSpan = 2;
+
+        Assert.AreEqual((3, 2), table.GetCellSpan(byColumn), "the row span did not drop the column range");
+        Assert.AreEqual(new SKRect(0f, 0f, 180f, 50f), byColumn.Bounds);
+
+        Assert.AreEqual((2, 3), table.GetCellSpan(byRow), "the column span did not drop the row range");
+        Assert.AreEqual(new SKRect(0f, 0f, 100f, 90f), byRow.Bounds);
+
+        Assert.AreEqual(
+            TableRowOrColumnSpec.Range("left", "right"),
+            table.GetCellColumn(byColumn),
+            "the column still names its range");
+        Assert.AreEqual(
+            TableRowOrColumnSpec.Range("top", "bottom"),
+            table.GetCellRow(byRow),
+            "and so does the row");
+
+        // The stored span and the effective one are different questions: the range answers the cell
+        // span, and the property still reports the span it was given.
+        Assert.AreEqual(1, byColumn.TableColumnSpan, "the property reads the assigned span, not the range");
+        Assert.AreEqual(3, table.GetCellSpan(byColumn).ColumnSpan, "while the table answers the range");
+    }
+
+    /// <summary>
     /// The factory's trailing name and the object initialiser are the same instruction, so a cell
     /// placed against one lands where the same cell against the other does.
     /// </summary>

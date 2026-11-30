@@ -89,9 +89,14 @@ public readonly record struct TableRowOrColumnSpec
     public TableRowOrColumnSpecKind Kind => _kind;
 
     /// <summary>
-    /// The track index of an <see cref="TableRowOrColumnSpecKind.Index"/> spec, and zero for every
-    /// other kind - which is what resolving one against the current styles answers instead.
+    /// The position stored in an <see cref="TableRowOrColumnSpecKind.Index"/> spec: meaningful for that
+    /// kind only, and zero for every other one.
     /// </summary>
+    /// <remarks>
+    /// A name or a range does not know where it will land until there are styles to look it up in, so
+    /// there is nothing to report here for one - <see cref="Resolve{T}"/> is what answers the track,
+    /// against the styles it is handed.
+    /// </remarks>
     public int Index => _index;
 
     /// <summary>The name of a name or a range, and null for every other kind.</summary>
@@ -149,8 +154,9 @@ public readonly record struct TableRowOrColumnSpec
     /// The text is trimmed and split on whitespace: one token is a name, two are a range from the
     /// first to the second, and three or more are invalid. A single token of digits is the exception,
     /// and is read as the position it spells, because that is the one form
-    /// <see cref="ToString"/> writes an index in and the pattern requires the two to agree - so a
-    /// track cannot be named with digits alone.
+    /// <see cref="ToString"/> writes an index in and the pattern requires the two to agree - so text
+    /// of digits alone always means a position, and a track with a numeric name has to be named with
+    /// <see cref="Named"/> instead.
     /// </para>
     /// <para>
     /// The separator is whitespace rather than a dash so that <c>"header-left"</c> is a name, which
