@@ -141,10 +141,18 @@ public class StackPanel : Panel
 
     /// <summary>
     /// An auto-sized stack is as long as the run of its children and as wide (or tall) as the widest
-    /// of them. A child that was given a size contributes that size rather than a measurement, which
-    /// is the size it is drawn at; one that never was is measured, because that is the only answer
-    /// available for it. Docked children are left out: they would fill the panel instead.
+    /// of them. A child that asked for a size in pixels contributes that size rather than a
+    /// measurement, which is the size it is drawn at; one that asked for anything else - <c>auto</c>, a
+    /// share, or nothing at all - is measured, because that is the only answer available for it. Docked
+    /// children are left out: they would fill the panel instead.
     /// </summary>
+    /// <remarks>
+    /// The request is what is read, never the rectangle this panel arranged the child into: an
+    /// arrangement is this panel's decision about the last pass, so a run measured from its own
+    /// previous answer can only grow, and a child arranged tall once would keep the stack tall after
+    /// its content had come back down. What an <c>auto</c> request means is precisely the measurement
+    /// this leaves it to, and a share can only be resolved against the room the panel has.
+    /// </remarks>
     protected override SKSize MeasureContent(SKSize availableSize)
     {
         bool vertical = Orientation == StackOrientation.Vertical;
@@ -166,18 +174,21 @@ public class StackPanel : Panel
                 continue;
             }
 
-            SKSize measured;
-            SKSize size;
-            if (!child.AutoSize && child.HasOwnSize)
-            {
-                size = child.Size;
-                measured = baselines ? child.Measure(availableSize) : size;
-            }
-            else
+            // Only a number of pixels is a size of the child's own. Each axis is answered on its own,
+            // so a field given a width and nothing else is still as wide as it asked and as tall as it
+            // measures.
+            bool ownWidth = child.HasOwnSize && !child.AutoSize && child.Width.IsAbsolute;
+            bool ownHeight = child.HasOwnSize && !child.AutoSize && child.Height.IsAbsolute;
+
+            SKSize measured = default;
+            if (baselines || !ownWidth || !ownHeight)
             {
                 measured = child.Measure(availableSize);
-                size = measured;
             }
+
+            var size = new SKSize(
+                ownWidth ? child.Width.Value : measured.Width,
+                ownHeight ? child.Height.Value : measured.Height);
             if (!first)
             {
                 length += Spacing;

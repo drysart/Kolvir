@@ -625,7 +625,12 @@ all arranged by their parent, and a percentage on one of them is not consulted.
 A container that sizes itself to its children - an `AutoSize` `Panel` or `StackPanel` - measures
 them: a child that was given a size contributes that size, and one that never was contributes what
 it measures at. So a fixed-size child is held at the size it was given rather than at its content,
-and a child with `AutoSize = true` decides the container's size itself.
+and a child with `AutoSize = true` decides the container's size itself. The size a child contributes
+is the one it *asked* for, never the rectangle the container arranged it into: a number of pixels is
+a size of the child's own, while `auto` - which asks to be sized to content - and a percentage, which
+only the container can resolve, are answered by measuring. An arrangement is the container's own
+decision about the last pass, so a container that measured it would be measuring itself, and a run
+arranged tall once could never come back down.
 
 ### Wrap panel
 
@@ -759,7 +764,9 @@ stack.Controls.Add(new Button("Centred") { HorizontalAlignment = Alignment.Cente
 - A child with `AutoSize = false` keeps the size it was given along the stack, which is how a run of
   fixed-height rows is built; it is still stretched across the stack unless it is aligned. An
   `AutoSize` stack measures such a child at that size, not at its content, so a fixed-size image does
-  not pull the stack out around its picture.
+  not pull the stack out around its picture. A size is a number of pixels, though: a child given only
+  `auto` or a percentage asked for something the stack has to measure or resolve, so it is measured
+  like any other child rather than reported at the length it was last arranged at.
 - `Margin` still applies: it separates one child from the next along the stack and insets it from
   the edges across it, so `Spacing` is for the gap and `Margin` for a per-child adjustment.
 - A docked child is not part of the run. It takes its edge of the panel the way a docked child of
