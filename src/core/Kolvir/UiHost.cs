@@ -223,8 +223,8 @@ public sealed class UiHost
     /// <para>
     /// It runs after <see cref="PerformLayout"/> has arranged the menu bar, the root and the
     /// overlays, and after the arrangements the last frame queued through
-    /// <see cref="RequestLayout"/> have run, so the tree a handler reads is the one the next paint
-    /// will draw. A pass that arranged nothing does not raise it, which is what makes a handler
+    /// <see cref="RequestLayout(Control)"/> have run, so the tree a handler reads is the one the
+    /// next paint will draw. A pass that arranged nothing does not raise it, which is what makes a handler
     /// that only cares about geometry free on a frame that changed nothing.
     /// </para>
     /// <para>
@@ -577,11 +577,9 @@ public sealed class UiHost
 
     /// <summary>Updates the logical client size and re-runs layout when it changed.</summary>
     /// <remarks>
-    /// The layout pass is deferred to the next frame rather than run here. A resize arrives as a
-    /// stream of sizes - a dragged edge sends one every few milliseconds - and each pass lays the
-    /// whole tree out again, so running one per size means the tree is laid out dozens of times for
-    /// frames nobody ever sees. Marking the frame dirty instead means every size that arrives before
-    /// the next paint costs a comparison, and the pass runs once, for the size that gets painted.
+    /// The layout pass is deferred to the next frame rather than run here, for the reason
+    /// <see cref="RequestLayout()"/> gives: a resize arrives as a stream of sizes and the tree needs
+    /// one pass for the size that gets painted.
     /// </remarks>
     public void SetClientSize(float width, float height)
     {
@@ -594,6 +592,31 @@ public sealed class UiHost
         }
 
         _clientSize = new SKSize(width, height);
+        RequestLayout();
+    }
+
+    /// <summary>
+    /// Marks the next frame as needing a whole-tree layout pass, and asks for that frame.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Deferred and coalesced on purpose, because the things that ask are streams rather than
+    /// events. A dragged window edge delivers a size every few milliseconds, and a text box assigns
+    /// its <see cref="Control.Text"/> once per keystroke; each pass lays the whole tree out again,
+    /// so running one per change means the tree is laid out dozens of times for frames nobody ever
+    /// sees. Marking the frame dirty instead means every change that arrives before the next paint
+    /// costs a flag, and the pass runs once, for the tree that is actually drawn.
+    /// </para>
+    /// <para>
+    /// The invalidate is the whole surface rather than one control's area, because a pass can move
+    /// anything: a control that narrowed by one character shifts every control beside it, and the
+    /// pixels they left behind are not part of any rectangle the control that changed knows about.
+    /// That is the same bargain <see cref="SetClientSize"/> makes for a resize, and it is why
+    /// <see cref="PartialUpdates"/> saves nothing on a frame like this one.
+    /// </para>
+    /// </remarks>
+    internal void RequestLayout()
+    {
         _layoutPending = true;
         Invalidate();
     }
@@ -629,8 +652,7 @@ public sealed class UiHost
                 bar.AttachHost(this);
             }
 
-            _layoutPending = true;
-            Invalidate();
+            RequestLayout();
         }
     }
 
