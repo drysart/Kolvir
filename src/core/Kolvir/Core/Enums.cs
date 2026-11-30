@@ -556,7 +556,10 @@ public enum SizeType
     /// </summary>
     Absolute = 0,
 
-    /// <summary>Uses a percentage of the available space.</summary>
+    /// <summary>
+    /// Takes a share of the room the other tracks leave, and only its content when the table is
+    /// being sized to its content. See <see cref="RowOrColumnStyle.Percent"/>.
+    /// </summary>
     Percent = 1,
 
     /// <summary>Sizes to the content of the cells in the row/column.</summary>

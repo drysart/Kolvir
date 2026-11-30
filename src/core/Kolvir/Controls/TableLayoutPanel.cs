@@ -10,6 +10,19 @@ namespace Kolvir;
 /// <see cref="SizeType.Percent"/> ones share the leftover space and
 /// <see cref="SizeType.AutoSize"/> ones fit their content.
 /// </summary>
+/// <remarks>
+/// <para>
+/// A <see cref="SizeType.Percent"/> track is a share of the room the other tracks leave when the
+/// table is laid out, and only the content it holds when the table is asked how big it is. The size
+/// the table reports is the sum of its tracks' minimums - an Absolute track's value, an AutoSize
+/// track's content, and a Percent track's content minimum, which is zero for a track with nothing in
+/// it. So a table of empty Percent rows above and below two content rows measures as tall as the two
+/// content rows and no taller, however much room it was offered, and the same table still splits a
+/// size it has been given into those rows as shares. A Percent track whose content is taller than
+/// its eventual share overflows it, exactly as it always has: the share is what the track is given,
+/// not a floor it can push past.
+/// </para>
+/// </remarks>
 public class TableLayoutPanel : Panel
 {
     private readonly List<RowStyle> _rowStyles = new();
@@ -340,7 +353,10 @@ public class TableLayoutPanel : Panel
     /// <inheritdoc />
     protected override SKSize MeasureContent(SKSize availableSize)
     {
-        var (columns, rows) = ComputeTrackSizes(availableSize);
+        // Sized to its content, so a percent track answers with what is in it rather than with a
+        // share of the room this measure was handed. The shares are still worked out, because a child
+        // in a percent cell has to be measured at the width it is about to be given.
+        var (columns, rows) = ComputeTrackSizes(availableSize, forMeasure: true);
 
         float width = 0f;
         float height = 0f;
@@ -360,8 +376,10 @@ public class TableLayoutPanel : Panel
     /// <inheritdoc />
     protected override void OnLayout()
     {
+        // Laying out, not measuring: the content rect is the size the table has, so a percent track
+        // takes its share of what the other tracks leave.
         var content = ContentRect;
-        var (columns, rows) = ComputeTrackSizes(new SKSize(content.Width, content.Height));
+        var (columns, rows) = ComputeTrackSizes(new SKSize(content.Width, content.Height), forMeasure: false);
 
         var columnOffsets = new float[columns.Length + 1];
         for (int i = 0; i < columns.Length; i++)
@@ -650,7 +668,32 @@ public class TableLayoutPanel : Panel
         public SKRect Inner { get; }
     }
 
-    private (float[] Columns, float[] Rows) ComputeTrackSizes(SKSize availableSize)
+    /// <summary>
+    /// The size of every track, for a measure or for a layout pass.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A layout pass wants the sizes the cells will be arranged in, which is where a percent track's
+    /// share comes from: the room the absolute and AutoSize tracks leave, split by the percentages.
+    /// A measure wants the least the table has to be, and there a percent track is only what is in
+    /// it - a share of the room it was offered is a claim on room it has not been given, and an
+    /// offer of infinite room would make that claim infinite.
+    /// </para>
+    /// <para>
+    /// The shares are worked out either way while the children are measured, because a child in a
+    /// percent cell is measured at the width it is about to be given: measured any wider, a wrapping
+    /// label reports too few lines and its row ends up shorter than the text. Only what is reported
+    /// differs - with <paramref name="forMeasure"/> the percent tracks are replaced by their content
+    /// minimums once every child has been asked.
+    /// </para>
+    /// </remarks>
+    /// <param name="availableSize">The room the table was offered; not necessarily finite.</param>
+    /// <param name="forMeasure">
+    /// True to answer with the content size the table asks for, false to answer with the sizes it
+    /// lays out at.
+    /// </param>
+    /// <returns>Each column's width and each row's height, by index.</returns>
+    private (float[] Columns, float[] Rows) ComputeTrackSizes(SKSize availableSize, bool forMeasure)
     {
         // A table can be given children and no styles at all, which is a table whose cells have not
         // been described rather than a table with no cells. Every cell a child asks for gets a track;
@@ -662,12 +705,23 @@ public class TableLayoutPanel : Panel
         var columns = new float[columnStyles.Count];
         var rows = new float[rowStyles.Count];
 
+        // What each track needs at least, which is what a measure answers with. Absolute tracks need
+        // their value; AutoSize and percent ones are grown from what is in them, and only a measure
+        // asks for the array - a layout pass has no use for it.
+        float[]? columnMinimums = forMeasure ? new float[columnStyles.Count] : null;
+        float[]? rowMinimums = forMeasure ? new float[rowStyles.Count] : null;
+
         for (int i = 0; i < columnStyles.Count; i++)
         {
             var style = columnStyles[i];
             if (style.SizeType == SizeType.Absolute)
             {
                 columns[i] = style.Value;
+
+                if (columnMinimums is not null)
+                {
+                    columnMinimums[i] = style.Value;
+                }
             }
         }
 
@@ -677,6 +731,11 @@ public class TableLayoutPanel : Panel
             if (style.SizeType == SizeType.Absolute)
             {
                 rows[i] = style.Value;
+
+                if (rowMinimums is not null)
+                {
+                    rowMinimums[i] = style.Value;
+                }
             }
         }
 
@@ -702,9 +761,16 @@ public class TableLayoutPanel : Panel
             int lastColumn = Math.Min(column + columnSpan, columns.Length) - 1;
             int lastRow = Math.Min(row + rowSpan, rows.Length) - 1;
 
-            bool autoColumn = HasAutoSize(columnStyles, column, lastColumn);
-            bool autoRow = HasAutoSize(rowStyles, row, lastRow);
-            if (!autoColumn && !autoRow)
+            bool autoColumn = HasSizeType(columnStyles, column, lastColumn, SizeType.AutoSize);
+            bool autoRow = HasSizeType(rowStyles, row, lastRow, SizeType.AutoSize);
+
+            // A percent track sizes nothing itself, but a measure has to ask what is in one: the
+            // table reports the least a percent track needs instead of a share of the room, and that
+            // minimum comes from the same measurement.
+            bool percentColumn = forMeasure && HasSizeType(columnStyles, column, lastColumn, SizeType.Percent);
+            bool percentRow = forMeasure && HasSizeType(rowStyles, row, lastRow, SizeType.Percent);
+
+            if (!autoColumn && !autoRow && !percentColumn && !percentRow)
             {
                 continue;
             }
@@ -757,6 +823,22 @@ public class TableLayoutPanel : Panel
                     lastRow,
                     wantedHeight + margin.Vertical + padding.Vertical);
             }
+
+            if (percentColumn)
+            {
+                // AutoSize tracks in the span take the cell's need first, in the minimums array as
+                // they do in the layout's; only what they leave is a percent track's to hold.
+                float required = wantedWidth + margin.Horizontal + padding.Horizontal;
+                GrowSpannedTracks(columnMinimums!, columnStyles, column, lastColumn, required);
+                GrowPercentMinimums(columnMinimums!, columnStyles, column, lastColumn, required);
+            }
+
+            if (percentRow)
+            {
+                float required = wantedHeight + margin.Vertical + padding.Vertical;
+                GrowSpannedTracks(rowMinimums!, rowStyles, row, lastRow, required);
+                GrowPercentMinimums(rowMinimums!, rowStyles, row, lastRow, required);
+            }
         }
 
         DistributePercent(columnStyles, columns, availableSize.Width);
@@ -767,6 +849,16 @@ public class TableLayoutPanel : Panel
         GrowRowsForBaselines(rowStyles, columns, rows);
 
         DistributePercent(rowStyles, rows, availableSize.Height);
+
+        if (forMeasure)
+        {
+            // A measure answers with the least the table needs, so a percent track's share is not
+            // part of it: the share is room the table has not been given. What is in the track is,
+            // and an empty track contributes nothing.
+            ApplyMinimums(columnStyles, columns, columnMinimums!);
+            ApplyMinimums(rowStyles, rows, rowMinimums!);
+        }
+
         return (columns, rows);
     }
 
@@ -952,10 +1044,18 @@ public class TableLayoutPanel : Panel
 
     /// <summary>The size to measure a child at: the tracks it spans, less that child's cell padding.</summary>
     /// <remarks>
+    /// <para>
     /// An AutoSize column is sized by the children in it, so measuring one of those against the column
     /// would be a circle: they still see the whole table. Every other child is measured at the width it
     /// is about to be given, which is what keeps its row's height honest and lets the control reuse the
     /// layout its measurement built when it is arranged.
+    /// </para>
+    /// <para>
+    /// The width a percent track contributes here is its provisional share, and it is a basis rather
+    /// than an answer: it is the width the child will be arranged at when the table has a size, and a
+    /// child measured any wider would report fewer lines than it draws. What the measure reports back
+    /// uses the track's content minimum instead - see <see cref="ComputeTrackSizes"/>.
+    /// </para>
     /// </remarks>
     /// <param name="availableSize">The size the table was given.</param>
     /// <param name="known">What each column would be if the table were laid out right now.</param>
@@ -971,7 +1071,7 @@ public class TableLayoutPanel : Panel
         int last,
         Thickness cellPadding)
     {
-        if (HasAutoSize(columnStyles, first, last) || !float.IsFinite(availableSize.Width))
+        if (HasSizeType(columnStyles, first, last, SizeType.AutoSize) || !float.IsFinite(availableSize.Width))
         {
             return availableSize;
         }
@@ -986,12 +1086,12 @@ public class TableLayoutPanel : Panel
         return new SKSize(MathF.Max(0f, width - cellPadding.Horizontal), availableSize.Height);
     }
 
-    private static bool HasAutoSize<T>(IList<T> styles, int first, int last)
+    private static bool HasSizeType<T>(IList<T> styles, int first, int last, SizeType sizeType)
         where T : RowOrColumnStyle
     {
         for (int i = first; i <= last; i++)
         {
-            if (styles[i].SizeType == SizeType.AutoSize)
+            if (styles[i].SizeType == sizeType)
             {
                 return true;
             }
@@ -1007,7 +1107,7 @@ public class TableLayoutPanel : Panel
     /// A child that spans tracks asks for room over the whole span, so the shortfall is shared equally
     /// between the AutoSize tracks it covers instead of loading the whole of it onto the first. With a
     /// span of one track - the ordinary case - that is the same as sizing that track to the child.
-    /// Absolute and percent tracks keep their sizes: content cannot claim them.
+    /// Absolute and percent tracks keep their sizes: content cannot claim them in a layout pass.
     /// </remarks>
     private static void GrowSpannedTracks<T>(float[] sizes, IList<T> styles, int first, int last, float required)
         where T : RowOrColumnStyle
@@ -1039,9 +1139,98 @@ public class TableLayoutPanel : Panel
         }
     }
 
+    /// <summary>
+    /// Grows the percent tracks of a span so its minimums together hold <paramref name="required"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The measure's counterpart of the percent half of <see cref="GrowSpannedTracks"/>, and it runs
+    /// after that function has grown the span's AutoSize tracks in the same minimums array. What is
+    /// left over is what a percent track has to be for the cell, so a cell's need ends up attributed
+    /// to the tracks that can hold it exactly once: an AutoSize track first, and only what that does
+    /// not cover to the percent tracks the cell also spans.
+    /// </para>
+    /// <para>
+    /// A percent track with nothing in it stays at zero, which is what makes an empty spacer ask for
+    /// no room. An Absolute track takes no part: its pixels are not content's to claim.
+    /// </para>
+    /// </remarks>
+    private static void GrowPercentMinimums<T>(float[] minimums, IList<T> styles, int first, int last, float required)
+        where T : RowOrColumnStyle
+    {
+        float spanned = 0f;
+        int percentTracks = 0;
+        for (int i = first; i <= last; i++)
+        {
+            spanned += minimums[i];
+            if (styles[i].SizeType == SizeType.Percent)
+            {
+                percentTracks++;
+            }
+        }
+
+        float missing = required - spanned;
+        if (missing <= 0f || percentTracks == 0)
+        {
+            return;
+        }
+
+        float share = missing / percentTracks;
+        for (int i = first; i <= last; i++)
+        {
+            if (styles[i].SizeType == SizeType.Percent)
+            {
+                minimums[i] += share;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Replaces each percent track's size with its content minimum, and keeps an AutoSize track from
+    /// measuring smaller than its share of a span it does not own outright.
+    /// </summary>
+    /// <remarks>
+    /// What a measure answers with: the tracks it has already sized - Absolute by its value and
+    /// AutoSize by its content - stay, and a percent track becomes the least its own content needs,
+    /// which is zero for one with nothing in it. An AutoSize track that shares a cell's span with a
+    /// percent one is the exception to "keep": a layout pass can load the whole of a span's need onto
+    /// the percent track, and a measure that took that size alone would report the cell's content as
+    /// narrower than it is once the percent share is replaced by the track's own minimum. The larger
+    /// of the two is the least the track holds.
+    /// </remarks>
+    private static void ApplyMinimums<T>(IList<T> styles, float[] sizes, float[] minimums)
+        where T : RowOrColumnStyle
+    {
+        for (int i = 0; i < styles.Count; i++)
+        {
+            if (styles[i].SizeType == SizeType.Percent)
+            {
+                sizes[i] = minimums[i];
+            }
+            else if (styles[i].SizeType == SizeType.AutoSize)
+            {
+                sizes[i] = MathF.Max(sizes[i], minimums[i]);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Splits <paramref name="available"/> between the percent tracks in proportion to their values.
+    /// </summary>
+    /// <remarks>
+    /// A non-finite basis distributes nothing: "the room the other tracks leave" is not a number when
+    /// there is no room, and answering infinity - or, for a zero percent, infinity times zero - would
+    /// put a size in the layout that nothing can be measured against. The tracks stay at zero, which
+    /// is what the child-measuring basis needs from them.
+    /// </remarks>
     private static void DistributePercent<T>(IList<T> styles, float[] sizes, float available)
         where T : RowOrColumnStyle
     {
+        if (!float.IsFinite(available))
+        {
+            return;
+        }
+
         float used = 0f;
         float totalPercent = 0f;
         for (int i = 0; i < styles.Count; i++)
