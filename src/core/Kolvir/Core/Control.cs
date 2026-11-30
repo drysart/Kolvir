@@ -1156,6 +1156,19 @@ public class Control : IDisposable
         var normalized = Geometry.Normalize(value);
         if (_bounds.Equals(normalized))
         {
+            // The box it already has, but the box is the room and not the answer: a container arranges
+            // its children in it, and a child that asked for more room because its text got longer does
+            // not move the container's box. Skipping the arrangement is what left the label at its old
+            // width.
+            //
+            // Not while this control is arranging, though: a control that assigns its own bounds from
+            // inside OnLayout would otherwise start the pass it is already in, and hand itself the same
+            // box again, for as long as the stack lasted. That pass is the one arranging it.
+            if (_layoutPasses == 0)
+            {
+                PerformLayout();
+            }
+
             return;
         }
 

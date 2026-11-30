@@ -125,6 +125,12 @@ public sealed class TextLayoutRequestTests : HeadlessTestBase
     /// A parent that is not allowed to widen still clips, and the fix is not a promise that it will
     /// not: the pass measures the label, learns it wants more room, and hands it the box it has.
     /// </summary>
+    /// <remarks>
+    /// This case used to assert the opposite - that the label kept its old box - and that was true
+    /// only because nothing had arranged it: the pass stopped at the panel, whose capped box did not
+    /// change, so the label was left at the width the first text had. A cap decides the panel's
+    /// width, and the panel is what clips; the label under it is arranged at what it measures.
+    /// </remarks>
     [TestMethod]
     public void AFixedWidthParentStillClipsTheLongerText()
     {
@@ -147,15 +153,225 @@ public sealed class TextLayoutRequestTests : HeadlessTestBase
 
         using var scene = HeadlessScene.Create(root, 600f, 200f);
 
-        float bounds = label.Bounds.Width;
+        Assert.AreEqual(10f, content.Bounds.Width, 0.01f, "the cap already decides the panel's width");
 
         label.Text = Wide;
         scene.Paint();
 
-        Assert.AreEqual(bounds, label.Bounds.Width, 0.01f, "the parent could not widen, so the label was not given more room");
+        Assert.AreEqual(10f, content.Bounds.Width, 0.01f, "a capped parent stays at its cap");
+
+        float needed = WidthOf(Wide);
+        Assert.AreEqual(
+            needed,
+            label.Bounds.Width,
+            0.01f,
+            "the label is arranged at the width it measures, and the panel is what clips it");
         Assert.IsTrue(
-            label.DesiredSize.Width > label.Bounds.Width,
-            $"the layout measured {label.DesiredSize.Width} and arranged {label.Bounds.Width}: the text is clipped, and that is the parent's answer");
+            label.Bounds.Width > content.Bounds.Width,
+            $"the label is {label.Bounds.Width} wide under a {content.Bounds.Width} wide panel, so the panel's clip is the limit rather than the label's box");
+    }
+
+    /// <summary>
+    /// A docked container is handed the same rectangle whatever its content wants, so a pass that only
+    /// followed rectangles never reached the label inside it.
+    /// </summary>
+    [TestMethod]
+    public void ADockedAutoSizedPanelArrangesItsLabelAgainWhenTheTextGrows()
+    {
+        using var font = TestFont.Pin();
+
+        var label = new Label(Narrow);
+        var strip = new Panel { AutoSize = true, Dock = DockStyle.Top, Padding = Thickness.Empty };
+        strip.Controls.Add(label);
+
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        root.Controls.Add(strip);
+
+        using var scene = HeadlessScene.Create(root, 600f, 200f);
+
+        float width = label.Bounds.Width;
+        float stripWidth = strip.Bounds.Width;
+        float stripHeight = strip.Bounds.Height;
+
+        label.Text = Wide;
+        scene.Paint();
+
+        AssertTheLabelGrew(label, width);
+        Assert.AreEqual(stripWidth, strip.Bounds.Width, 0.01f, "the docked strip is pinned to the parent's width, before and after");
+        Assert.AreEqual(stripHeight, strip.Bounds.Height, 0.01f, "and the text is the same height, so its box did not move at all");
+    }
+
+    /// <summary>A docked table keeps its parent's width, so its cells have to be arranged again too.</summary>
+    [TestMethod]
+    public void ADockedAutoSizedTableArrangesItsLabelAgainWhenTheTextGrows()
+    {
+        using var font = TestFont.Pin();
+
+        var label = new Label(Narrow);
+        var table = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Top };
+        table.ColumnStyles.Add(ColumnStyle.AutoSize());
+        table.RowStyles.Add(RowStyle.AutoSize());
+        table.Add(label, 0, 0);
+
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        root.Controls.Add(table);
+
+        using var scene = HeadlessScene.Create(root, 600f, 200f);
+
+        float width = label.Bounds.Width;
+        float tableWidth = table.Bounds.Width;
+        float tableHeight = table.Bounds.Height;
+
+        label.Text = Wide;
+        scene.Paint();
+
+        AssertTheLabelGrew(label, width);
+        Assert.AreEqual(tableWidth, table.Bounds.Width, 0.01f, "the docked table kept its box, so nothing above it asked for another arrangement");
+        Assert.AreEqual(tableHeight, table.Bounds.Height, 0.01f, "and its height did not move either");
+    }
+
+    /// <summary>
+    /// The same table with an auto-sized panel in the cell: two containers between the labelled
+    /// control and the rectangle that never changed.
+    /// </summary>
+    [TestMethod]
+    public void ADockedAutoSizedTableArrangesALabelInsideAPanelInItsCell()
+    {
+        using var font = TestFont.Pin();
+
+        var label = new Label(Narrow);
+        var cell = new Panel { AutoSize = true, Padding = Thickness.Empty };
+        cell.Controls.Add(label);
+
+        var table = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Top };
+        table.ColumnStyles.Add(ColumnStyle.AutoSize());
+        table.RowStyles.Add(RowStyle.AutoSize());
+        table.Add(cell, 0, 0);
+
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        root.Controls.Add(table);
+
+        using var scene = HeadlessScene.Create(root, 600f, 200f);
+
+        float width = label.Bounds.Width;
+        float cellWidth = cell.Bounds.Width;
+        float tableWidth = table.Bounds.Width;
+        float tableHeight = table.Bounds.Height;
+
+        label.Text = Wide;
+        scene.Paint();
+
+        AssertTheLabelGrew(label, width);
+        Assert.IsTrue(cell.Bounds.Width > cellWidth, $"the panel in the cell grew from {cellWidth} and its bounds are {cell.Bounds.Width}");
+        Assert.AreEqual(tableWidth, table.Bounds.Width, 0.01f, "the docked table kept its box");
+        Assert.AreEqual(tableHeight, table.Bounds.Height, 0.01f, "and its height did not move");
+    }
+
+    /// <summary>Two auto-sized panels between the label and the docked one it sits in.</summary>
+    [TestMethod]
+    public void TwoNestedAutoSizedPanelsBothGrowUnderADockedStrip()
+    {
+        using var font = TestFont.Pin();
+
+        var label = new Label(Narrow);
+        var inner = new Panel { AutoSize = true, Padding = Thickness.Empty };
+        inner.Controls.Add(label);
+
+        var strip = new Panel { AutoSize = true, Dock = DockStyle.Top, Padding = Thickness.Empty };
+        strip.Controls.Add(inner);
+
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        root.Controls.Add(strip);
+
+        using var scene = HeadlessScene.Create(root, 600f, 200f);
+
+        float width = label.Bounds.Width;
+        float innerWidth = inner.Bounds.Width;
+        float stripWidth = strip.Bounds.Width;
+        float stripHeight = strip.Bounds.Height;
+
+        label.Text = Wide;
+        scene.Paint();
+
+        AssertTheLabelGrew(label, width);
+        Assert.IsTrue(inner.Bounds.Width > innerWidth, $"the inner panel grew from {innerWidth} and its bounds are {inner.Bounds.Width}");
+        Assert.AreEqual(stripWidth, strip.Bounds.Width, 0.01f, "the docked strip kept its box");
+        Assert.AreEqual(stripHeight, strip.Bounds.Height, 0.01f, "and its height did not move");
+    }
+
+    /// <summary>
+    /// The rule is bounded: arranging on an unchanged box is not permission to move, and a frame that
+    /// arranges settles in one pass instead of asking for another.
+    /// </summary>
+    [TestMethod]
+    public void ADockedStripLeavesAnUnchangedChildAloneAndSettlesInOnePass()
+    {
+        using var font = TestFont.Pin();
+
+        var untouched = new Label(Narrow);
+        var changed = new Label(Narrow) { Left = 200f };
+
+        var strip = new Panel { AutoSize = true, Dock = DockStyle.Top, Padding = Thickness.Empty };
+        strip.Controls.Add(untouched);
+        strip.Controls.Add(changed);
+
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        root.Controls.Add(strip);
+
+        using var scene = HeadlessScene.Create(root, 600f, 200f);
+
+        var untouchedBounds = untouched.Bounds;
+        var changedBounds = changed.Bounds;
+
+        int passes = 0;
+        using var subscription = UiHost.AddLayoutCompletedHandler(host =>
+        {
+            if (ReferenceEquals(host, scene.Host))
+            {
+                passes++;
+            }
+        });
+
+        changed.Text = Wide;
+        scene.Paint();
+
+        Assert.AreEqual(untouchedBounds, untouched.Bounds, "nothing about the other child changed, so the pass left it where it was");
+        Assert.IsTrue(changed.Bounds.Width > changedBounds.Width, $"the changed child grew from {changedBounds.Width} and its bounds are {changed.Bounds.Width}");
+        Assert.AreEqual(1, passes, "the frame runs one pass, however many containers it arranges");
+
+        scene.Paint();
+
+        Assert.AreEqual(1, passes, "and an unchanged frame asks for nothing: the arrangement settled");
+        Assert.AreEqual(untouchedBounds, untouched.Bounds, "still nothing for the untouched child to answer");
+    }
+
+    /// <summary>
+    /// A control that assigns its own bounds from inside its own arrangement is the one case where
+    /// arranging on an unchanged box would call back into the pass that is already running.
+    /// </summary>
+    [TestMethod]
+    public void AControlThatArrangesItselfDoesNotReenterItsOwnLayout()
+    {
+        using var font = TestFont.Pin();
+
+        var label = new Label(Narrow);
+        var self = new SelfArrangingPanel { Padding = Thickness.Empty };
+        self.Controls.Add(label);
+
+        using var scene = HeadlessScene.Create(self, 600f, 200f);
+
+        int before = self.LayoutPasses;
+
+        label.Text = Wide;
+        scene.Paint();
+
+        Assert.IsTrue(
+            label.Bounds.Width > 0f,
+            "the child is arranged, so the pass did reach the panel's own arrangement");
+        Assert.AreEqual(
+            before + 1,
+            self.LayoutPasses,
+            "one pass for the frame: the assignment from inside the arrangement does not start another");
     }
 
     /// <summary>
@@ -278,10 +494,55 @@ public sealed class TextLayoutRequestTests : HeadlessTestBase
         return (HeadlessScene.Create(root, 600f, 200f), label, content);
     }
 
+    /// <summary>
+    /// The label ends up at the width it measures, and that width is more than it had.
+    /// </summary>
+    /// <remarks>
+    /// Both halves matter: a container that arranges its children again is what gets the label to
+    /// its measurement, and the growth is what makes the case about a text change rather than about
+    /// any arrangement at all.
+    /// </remarks>
+    private static void AssertTheLabelGrew(Label label, float width)
+    {
+        Assert.IsTrue(width > 0f, "the first pass sized the label to its text");
+
+        float needed = WidthOf(label.Text);
+
+        Assert.AreEqual(
+            needed,
+            label.Bounds.Width,
+            0.01f,
+            $"the label is arranged at the {needed} it measures, not at the {width} it was given before");
+        Assert.IsTrue(
+            label.Bounds.Width > width,
+            $"the label should have grown from {width} and its bounds are {label.Bounds}");
+    }
+
     /// <summary>The width a label showing <paramref name="text"/> measures at, in the pinned face.</summary>
     private static float WidthOf(string text)
     {
         using var probe = new Label(text);
         return probe.Measure(new SKSize(600f, 200f)).Width;
     }
+
+    /// <summary>
+    /// A panel that decides its own rectangle from inside its own arrangement, the way a popup's
+    /// dismiss catcher fills its host. Assigning the box it already holds is the shape that would
+    /// otherwise call back into the pass that is running.
+    /// </summary>
+    private sealed class SelfArrangingPanel : Panel
+    {
+        public int LayoutPasses { get; private set; }
+
+        protected override void OnLayout()
+        {
+            LayoutPasses++;
+
+            base.OnLayout();
+
+            Bounds = Bounds;
+        }
+    }
 }
+
+
