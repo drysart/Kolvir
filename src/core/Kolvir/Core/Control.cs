@@ -1002,6 +1002,12 @@ public class Control : IDisposable
             _text = value;
             OnTextChanged();
             Invalidate();
+
+            // The repaint above is this control's own; the layout pass it also needs is the tree's,
+            // and only a request can bring that about. Text decides the size of every control that
+            // sizes itself to its content, so a longer string is a wider control - and one that was
+            // never asked to measure again would go on clipping it.
+            RequestLayout();
         }
     }
 
@@ -2637,6 +2643,45 @@ public class Control : IDisposable
     }
 
     /// <summary>
+    /// Says that something about this control's size may have changed, so the tree is laid out again
+    /// before the next frame is painted.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Every setter that can change what its control measures at has to call this.</b> There is no
+    /// property-metadata system here - nothing like WPF's <c>AffectsMeasure</c> flag - so no property
+    /// can be declared as one whose change invalidates a measurement; the setter is where the
+    /// knowledge lives and the setter has to remember it. <see cref="Invalidate()"/> is not enough on
+    /// its own: it drops this control's remembered measurement and repaints it, but it asks nothing
+    /// above it to look at the control again. A whole-tree pass runs only when the host has one
+    /// pending, so a label whose text grew keeps the bounds the last pass gave it and clips.
+    /// </para>
+    /// <para>
+    /// The request is deferred rather than run here, and coalesced: <see cref="UiHost.RequestLayout()"/>
+    /// marks the next frame as needing the pass, so a stream of changes between two paints costs one
+    /// pass, for the tree that is actually drawn. Text is exactly that shape - a <see cref="TextBox"/>
+    /// assigns one per keystroke.
+    /// </para>
+    /// <para>
+    /// A tree with no host does nothing, and that is deliberate rather than a gap. Nothing is on
+    /// screen, so there is no frame to be laid out for, and there is no pass to defer to that would
+    /// not be a synchronous layout at a moment nothing asks for one. Attaching the tree lays it out -
+    /// the window assigns <see cref="UiHost.Root"/>, which runs a pass before the first frame - so a
+    /// request made in between is answered by the pass that arriving produces anyway.
+    /// </para>
+    /// </remarks>
+    internal void RequestLayout()
+    {
+        var root = this;
+        while (root._parent is { } parent)
+        {
+            root = parent;
+        }
+
+        root._host?.RequestLayout();
+    }
+
+    /// <summary>
     /// Re-runs layout from the top, because a font is the size of the text and a text-sized control
     /// has just changed its mind.
     /// </summary>
@@ -4022,9 +4067,15 @@ public class Control : IDisposable
 
     /// <summary>
     /// Called after <see cref="Text"/> changed. The default raises
-    /// <see cref="AddTextChangedHandler"/>, tells the host's selection to re-read its range and
-    /// re-runs layout, because text decides the size of a control that sizes itself to its content.
+    /// <see cref="AddTextChangedHandler"/>, tells the host's selection to re-read its range and lays
+    /// this control's own children out again.
     /// </summary>
+    /// <remarks>
+    /// The size the new text asks for is not settled here: this control measures itself, so a
+    /// container above it is what has to look at it again, and <see cref="RequestLayout()"/> is what
+    /// <see cref="Text"/> calls for that. Laying the children out is the half that belongs to this
+    /// control - a text box that wrapped one word fewer has to re-place what is inside it.
+    /// </remarks>
     protected virtual void OnTextChanged()
     {
         _textChanged?.Invoke(this);

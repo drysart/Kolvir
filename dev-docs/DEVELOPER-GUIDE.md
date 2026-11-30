@@ -942,6 +942,55 @@ for the size that is actually drawn. The consequence for a caller is that a size
 aimed at the tree that is about to be on screen, and `UiHost.PerformLayout` remains the way to ask
 for one immediately.
 
+### When the tree is laid out
+
+A whole-tree pass runs when the host has one pending, and nothing else runs one. `Control.Measure`
+remembers the size it answered inside a pass and is asked afresh when the next one starts, so a pass
+from the top re-measures everything - it is the pass itself that is scarce, not the measurement.
+
+That makes one rule the whole of what a property author has to remember:
+
+> **A setter that can change what its control measures at must call `RequestLayout()`.**
+
+`RequestLayout` walks to the root, and asks the host to mark its next frame as needing the pass. It
+is internal, deferred and coalesced: every change between two paints costs one flag and one pass, for
+the tree that is actually drawn. With no host there is nothing on screen to arrange and no frame to
+defer to, so it does nothing - attaching the tree lays it out, because the window assigns
+`UiHost.Root` and that runs a pass before the first frame.
+
+`Invalidate()` is not a substitute and never was. It drops this control's remembered measurement and
+repaints it, which is the half a control can do for itself; it asks nothing above the control to
+look at it again. Text is where that showed: `Label` sizes itself to its string, so a longer string is
+a wider control, and a label whose text grew kept the bounds the last pass gave it and clipped them -
+for as long as the application ran, if nothing else ever forced a pass. A status window whose time
+labels update every second is exactly that application, and it presented intermittently only because
+a resize or a newly added control incidentally fixed it.
+
+There is no property-metadata system here to do this for you. WPF has `AffectsMeasure`, which
+declares a property as one whose change invalidates a measurement and lets the framework dispatch the
+invalidation; Kolvir has no such table, and it cannot grow one without giving up the bare-property
+shape of its controls. So the knowledge lives in the setter, and the setter has to say so.
+
+The setters that already change a control's own desired size do not all do it this way. This is the
+record of what each does today; they are synchronous, and converting them is a separate decision:
+
+| Setter | What it does |
+| --- | --- |
+| `Control.Text` | `Invalidate()`, then `RequestLayout()` - deferred, one pass per frame |
+| `Control.Width`/`Height`/`Left`/`Top` as a percentage or `auto` | `Parent?.PerformLayout()` immediately, then `Invalidate()` |
+| `Control.Border` | `Invalidate()`, then its own `PerformLayout()` when the insets changed |
+| `TableLayoutPanel` cell, span and padding | `parent.PerformLayout(); parent.Invalidate();` |
+| `Expander`, `Toast` | `Parent?.PerformLayout()` when their own size changed |
+| `SplitContainer.SplitterDistance` | the per-control arrange queue (`UiHost.RequestLayout(control)`), deferred |
+| `Control.Font` (and a theme font change) | a synchronous whole-tree pass from `UpdateLayoutAfterAppearanceChange` |
+| `Control.AutoSize`, `Padding`, `TextBoxSpec` | `Invalidate()` only - the gap this section describes |
+| `Control.MinimumSize`, `MaximumSize` | nothing at all: they change what `Measure` answers and do not even repaint |
+
+New properties use `RequestLayout()`. The old ones are left as they are because each is synchronous
+today and a synchronous pass during a property assignment is a different bargain from a deferred one;
+moving them changes when `Bounds` is current, and that is worth doing once, deliberately, rather than
+as a side effect of adding the primitive.
+
 ### List box
 
 `ListBox` is the WinForms list box: a vertical list of rows with a selection, keyboard
