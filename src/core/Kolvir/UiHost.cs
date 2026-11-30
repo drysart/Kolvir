@@ -769,8 +769,12 @@ public sealed class UiHost
             {
                 var size = menuBar.Measure(new SKSize(_clientSize.Width, _clientSize.Height));
                 top = MathF.Min(size.Height, _clientSize.Height);
+
+                // Handing a control its rectangle is what arranges it, whether the rectangle is new or
+                // the one it already had: a bar whose own box is unchanged still has to arrange its
+                // items again when one of them grew. Asking for a second pass here would arrange them
+                // twice.
                 menuBar.SetArrangedBounds(new SKRect(0f, 0f, _clientSize.Width, top));
-                menuBar.PerformLayout();
                 arranged = true;
             }
 
@@ -787,7 +791,6 @@ public sealed class UiHost
             }
 
             _root.SetArrangedBounds(new SKRect(0f, top, _clientSize.Width, _clientSize.Height));
-            _root.PerformLayout();
 
             if (_overlays is not null)
             {

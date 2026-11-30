@@ -658,6 +658,18 @@ layout pass puts at the start of the content area - contributes the origin. `Doc
 are the viewport rather than content, so they ask for nothing; other docked children take an edge of
 the same area and still add up the way they always have.
 
+The rectangle a pass hands a container is the room, not the answer, so a container arranges its
+children in the box it is given on every pass, and being handed the same box again is not a reason
+to skip that. Elsewhere a pass follows rectangles and leaves a subtree alone when none of its boxes
+moved, which is what keeps adding one control to a big tree cheap; that rule is right for a leaf and
+wrong for a container, because the box is not what the container does with it. A `Dock = Top` strip
+stays as wide as its parent whatever its children ask for, and a table keeps the width it was given,
+so a label inside one can need more room after its text grows without moving any box above it - the
+container's arrangement is the only thing that can hand the label the box its text asks for. This
+costs one arrangement per container per pass instead of only for the subtrees that moved, which is
+the same order as the measurement the pass already does, and a control arranging itself is the one
+case that has to be left alone: it is already inside the pass that is arranging it.
+
 ### Wrap panel
 
 `WrapPanel` lays its children out along one axis and starts a new line whenever the next one
