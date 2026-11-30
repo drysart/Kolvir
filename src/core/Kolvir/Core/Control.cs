@@ -1285,6 +1285,10 @@ public class Control : IDisposable
 
             _padding = value;
             Invalidate();
+
+            // The content has just been given more or less room inside the same box, so the size this
+            // control measures at changed with it and the container above has to look again.
+            RequestLayout();
         }
     }
 
@@ -1527,6 +1531,10 @@ public class Control : IDisposable
     }
 
     /// <summary>When true, containers size the control to its <see cref="DesiredSize"/>.</summary>
+    /// <remarks>
+    /// Assigning it asks for a layout pass: whether the control is fitted to what it measures changed,
+    /// which is a decision only the container above can carry out.
+    /// </remarks>
     public bool AutoSize
     {
         get => _autoSize;
@@ -1539,6 +1547,7 @@ public class Control : IDisposable
 
             _autoSize = value;
             Invalidate();
+            RequestLayout();
         }
     }
 
@@ -1553,22 +1562,57 @@ public class Control : IDisposable
     /// The smallest size <see cref="Measure"/> will report. Negative values are read as zero, and
     /// the default is empty, so there is no floor until one is assigned.
     /// </summary>
+    /// <remarks>
+    /// The value is normalized on the way in, so negative and zero are the same assignment. A
+    /// normalized value equal to the current one is not a change and asks for nothing; any other
+    /// changes what <see cref="Measure"/> answers, so assigning it repaints and asks for a layout
+    /// pass.
+    /// </remarks>
     public SKSize MinimumSize
     {
         get => _minimumSize;
-        set => _minimumSize = new SKSize(MathF.Max(0f, value.Width), MathF.Max(0f, value.Height));
+        set
+        {
+            var normalized = new SKSize(MathF.Max(0f, value.Width), MathF.Max(0f, value.Height));
+            if (_minimumSize.Equals(normalized))
+            {
+                return;
+            }
+
+            _minimumSize = normalized;
+            Invalidate();
+            RequestLayout();
+        }
     }
 
     /// <summary>
     /// The largest size <see cref="Measure"/> will report. A width or height of zero or less means
     /// "no limit" rather than zero, which is why the default is an unlimited size.
     /// </summary>
+    /// <remarks>
+    /// The value is normalized on the way in, so a width of zero or less is "unlimited" and assigning
+    /// 0 after 100 is 100 to unlimited - a change, not a repeat. The comparison is against the
+    /// normalized value, so -1 over 0 is not a change either. A value that differs changes what
+    /// <see cref="Measure"/> answers, so assigning it repaints and asks for a layout pass.
+    /// </remarks>
     public SKSize MaximumSize
     {
         get => _maximumSize;
-        set => _maximumSize = new SKSize(
-            value.Width <= 0f ? float.PositiveInfinity : value.Width,
-            value.Height <= 0f ? float.PositiveInfinity : value.Height);
+        set
+        {
+            var normalized = new SKSize(
+                value.Width <= 0f ? float.PositiveInfinity : value.Width,
+                value.Height <= 0f ? float.PositiveInfinity : value.Height);
+
+            if (_maximumSize.Equals(normalized))
+            {
+                return;
+            }
+
+            _maximumSize = normalized;
+            Invalidate();
+            RequestLayout();
+        }
     }
 
     /// <summary>
@@ -1978,9 +2022,10 @@ public class Control : IDisposable
 
             _textBoxSpec = value;
 
-            // A trimmed box is a different height, so this is a layout invalidation and not only a
-            // repaint. Same path as Padding, which is the closest thing to it.
+            // A trimmed box is a different height, so this is a layout change and not only a repaint:
+            // the control repaints, and asks for the pass that can give it the room the new box needs.
             Invalidate();
+            RequestLayout();
         }
     }
 
