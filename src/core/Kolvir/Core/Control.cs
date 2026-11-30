@@ -68,6 +68,13 @@ public class Control : IDisposable
     private ControlLength? _topRequest;
     private ControlLength? _widthRequest;
     private ControlLength? _heightRequest;
+
+    // The box a number of pixels gave this control, when one did. A control given a size draws in that
+    // box and clips its content to it, so it is also the size it reports to a measure - which is why
+    // the request is kept even though it is applied to the bounds at once, and why it is a separate
+    // reading from _widthRequest, which holds only what a parent still has to answer.
+    private ControlLength? _givenWidth;
+    private ControlLength? _givenHeight;
     private bool _autoSize;
     private bool _focusable = true;
     private bool _selectable;
@@ -1023,7 +1030,10 @@ public class Control : IDisposable
             _topRequest = null;
             _widthRequest = null;
             _heightRequest = null;
+            _givenWidth = null;
+            _givenHeight = null;
             HasOwnSize = true;
+            InvalidateMeasure();
             ApplyBounds(value);
         }
     }
@@ -1053,9 +1063,15 @@ public class Control : IDisposable
         get => new(_bounds.Width, _bounds.Height);
         set
         {
+            // The rectangle below is the answer to the width and height, so a number recorded from an
+            // explicit Width or Height no longer describes what is drawn: exactly as the requests are
+            // dropped here, so is what a measure would otherwise report.
             _widthRequest = null;
             _heightRequest = null;
+            _givenWidth = null;
+            _givenHeight = null;
             HasOwnSize = true;
+            InvalidateMeasure();
             ApplyBounds(new SKRect(_bounds.Left, _bounds.Top, _bounds.Left + value.Width, _bounds.Top + value.Height));
         }
     }
@@ -1092,26 +1108,33 @@ public class Control : IDisposable
     /// <c>auto</c> for the width it measures at.
     /// </summary>
     /// <remarks>
-    /// A number is applied straight away, exactly as it always was. A percentage or <c>auto</c> is a
-    /// request: it is resolved by the parent's next layout pass, against the parent's content area,
-    /// so it keeps its share as the parent resizes. A container that decides a child's rectangle
-    /// itself - <see cref="Dock"/> on a <see cref="Panel"/>, a table cell, a splitter panel - wins,
-    /// the way an explicit width already did. Negative values are read as zero.
+    /// A number is applied straight away, exactly as it always was, and it is the box the control
+    /// draws in: the control clips its content to it, so it is also the width a measure reports. A
+    /// percentage or <c>auto</c> is a request: it is resolved by the parent's next layout pass,
+    /// against the parent's content area, so it keeps its share as the parent resizes. A container
+    /// that decides a child's rectangle itself - <see cref="Dock"/> on a <see cref="Panel"/>, a table
+    /// cell, a splitter panel - wins, the way an explicit width already did. Negative values are read
+    /// as zero.
     /// </remarks>
     public ControlLength Width
     {
         get => _widthRequest ?? ControlLength.Absolute(_bounds.Width);
-        set => RequestLength(ref _widthRequest, value, horizontal: true);
+        set => RequestLength(ref _widthRequest, ref _givenWidth, value, horizontal: true);
     }
 
     /// <summary>
     /// The height of the control: a number of pixels, a percentage of the parent's content height,
     /// or <c>auto</c> for the height it measures at. Negative values are read as zero.
     /// </summary>
+    /// <remarks>
+    /// A number is the box the control draws in, so it is also the height a measure reports; a
+    /// percentage or <c>auto</c> is answered by the layout or by the measurement, and never produces
+    /// a number of its own. See <see cref="Width"/> for the whole of the rule.
+    /// </remarks>
     public ControlLength Height
     {
         get => _heightRequest ?? ControlLength.Absolute(_bounds.Height);
-        set => RequestLength(ref _heightRequest, value, horizontal: false);
+        set => RequestLength(ref _heightRequest, ref _givenHeight, value, horizontal: false);
     }
 
     /// <summary>
@@ -1182,14 +1205,27 @@ public class Control : IDisposable
     /// A length along one axis: applied now when it is a number of pixels, and kept as a request for
     /// the parent's next layout pass when it is a percentage or <c>auto</c>.
     /// </summary>
-    private void RequestLength(ref ControlLength? request, ControlLength value, bool horizontal)
+    /// <param name="request">What the parent still has to answer, if anything.</param>
+    /// <param name="given">
+    /// The box a number of pixels gave this control, which a measure reports as its size.
+    /// </param>
+    /// <param name="value">The length that was assigned.</param>
+    /// <param name="horizontal">True for the width, false for the height.</param>
+    private void RequestLength(ref ControlLength? request, ref ControlLength? given, ControlLength value, bool horizontal)
     {
         // Asking for a size of your own - a number, a share or auto - is a decision about how this
         // control is sized, so a container that would otherwise fit it to the room it has leaves it be.
         HasOwnSize = true;
 
+        // What this control reports to a measure is part of what just changed.
+        InvalidateMeasure();
+
         if (value.Kind != ControlLengthKind.Absolute)
         {
+            // A percentage and auto leave the size to the parent, which is why they produce no number
+            // of their own for a measure to report: auto is answered by the measurement itself, and a
+            // share is answered by the layout.
+            given = null;
             Request(ref request, value);
             return;
         }
@@ -1197,10 +1233,21 @@ public class Control : IDisposable
         request = null;
 
         var length = MathF.Max(0f, value.Value);
+
+        // A number is the box this control draws in - it clips its content to it - so it is also the
+        // size it reports when it is measured. Kept after the bounds are applied, because a container
+        // is free to arrange the control into a different rectangle later.
+        given = ControlLength.Absolute(length);
+
         var bounds = _bounds;
         ApplyBounds(horizontal
             ? new SKRect(bounds.Left, bounds.Top, bounds.Left + length, bounds.Bottom)
             : new SKRect(bounds.Left, bounds.Top, bounds.Right, bounds.Top + length));
+
+        // The number is what the containers above are measured against as well - an AutoSize panel or
+        // a table's AutoSize track holds this control at it - so the tree has to look again, exactly
+        // as it does for every other setter that changes what a control measures at.
+        RequestLayout();
     }
 
     /// <summary>Keeps a request and asks the parent to answer it.</summary>
@@ -2839,8 +2886,22 @@ public class Control : IDisposable
     /// The result includes the border's insets and the padding, and excludes <see cref="Margin"/>.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// The insets are added back along with the padding, so a border makes a control larger rather
     /// than shrinking the content inside it.
+    /// </para>
+    /// <para>
+    /// <b>A control that has been given a size draws in that box and clips its content to it</b>, so
+    /// the size it reports on that axis is that box rather than its content: an explicit
+    /// <see cref="Width"/> or <see cref="Height"/> in pixels is the answer, whether it is larger than
+    /// the content or smaller. <see cref="MinimumSize"/> and <see cref="MaximumSize"/> still clamp it
+    /// last, so a floor or a ceiling beats an explicit size exactly as it always did.
+    /// </para>
+    /// <para>
+    /// <c>auto</c> - and a percentage - is a request only the layout can answer: it produces no
+    /// number of its own, so the content plus the chrome is what is reported, as it always was. A
+    /// control that was given no size at all behaves the same way.
+    /// </para>
     /// </remarks>
     public virtual SKSize Measure(SKSize availableSize)
     {
@@ -2866,8 +2927,8 @@ public class Control : IDisposable
 
         var content = MeasureContent(contentAvailable);
         var size = new SKSize(
-            Clamp(content.Width + chrome.Horizontal, MinimumSize.Width, MaximumSize.Width),
-            Clamp(content.Height + chrome.Vertical, MinimumSize.Height, MaximumSize.Height));
+            Clamp(Given(content.Width + chrome.Horizontal, _givenWidth), MinimumSize.Width, MaximumSize.Width),
+            Clamp(Given(content.Height + chrome.Vertical, _givenHeight), MinimumSize.Height, MaximumSize.Height));
 
         DesiredSize = size;
         _measureEpoch = LayoutEpoch;
@@ -2876,6 +2937,13 @@ public class Control : IDisposable
         _measureResult = size;
         return size;
     }
+
+    /// <summary>
+    /// What a measure answers with along one axis: the box this control was given in pixels, or the
+    /// size its content came to when it was given no number.
+    /// </summary>
+    private static float Given(float content, ControlLength? given) =>
+        given is { IsAbsolute: true } box ? box.Value : content;
 
     /// <summary>
     /// The pass whose measurements are being remembered, raised once per frame so a remembered size

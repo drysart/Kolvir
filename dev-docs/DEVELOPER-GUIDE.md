@@ -608,6 +608,15 @@ own size, so a control sized that way is not measured on its account - which is 
 text out costs a whole text layout. `DesiredSize` is written by a measurement, so a control whose
 lengths the parent settles alone keeps the last size it measured at.
 
+What that measurement answers for such a control is the box it was given: **a control given a width
+or a height in pixels draws in that box and clips its content to it, so the size it reports is that
+box**. A `Panel` given `Height = 47` reports 47 whether what is inside it comes to 20 or to 75, and a
+table's `AutoSize` row holds the 47. `MinimumSize` and `MaximumSize` still clamp it last, so a floor
+or a ceiling beats an explicit size exactly as it beats a content size; and `auto` - like a
+percentage - is a request that only the layout can answer, so it produces no number of its own and
+the control reports its content plus its chrome as it always did. A control that was given no size at
+all behaves the same way.
+
 Reading a `ControlLength` as a number gives the number for an absolute value and `NaN` for the rest,
 so a share can never be mistaken for a pixel count by arithmetic. `Kind` and the `IsAbsolute`/
 `IsPercent`/`IsAuto`/`IsValid` predicates are how a parent decides what to do with one - a control
@@ -1085,6 +1094,7 @@ are arranged differently on purpose, and the reasons are below the table.
 | `Control.MinimumSize`, `MaximumSize` | `Invalidate()`, then `RequestLayout()`, guarded on the normalized value. Before the sweep they only stored the value: no invalidation, no request, not even a repaint |
 | `Label.WrapText` | `Invalidate()`, then `RequestLayout()`, guarded on the value held. Before the sweep it was a bare auto-property: a change neither re-measured nor repainted |
 | `Control.Width`/`Height`/`Left`/`Top` as a percentage or `auto` | `Parent?.PerformLayout()` immediately, then `Invalidate()` |
+| `Control.Width`/`Height` as a number | the bounds are applied at once, then `RequestLayout()` - deferred. The number is also the size a measure answers with, so the containers above have to look again |
 | `Control.Border` | `Invalidate()`, then its own `PerformLayout()` when the insets changed |
 | `TableLayoutPanel` cell (position, name or range), span and padding | `parent.PerformLayout(); parent.Invalidate();` |
 | `Expander`, `Toast` | `Parent?.PerformLayout()` when their own size changed |
@@ -1115,9 +1125,10 @@ left alone, because each is doing something other than asking for the pass the p
   its own change rather than a side effect of this one.
 - **`Expander` and `Toast`** run inside a frame or immediately before they read the result: the
   expander applies its fold progress on every animation frame, and a toast works out which edge to
-  slide in from out of the bounds the pass has just produced. Both change their own explicit size
-  rather than what they measure at, so the pass they want is the parent arranging its children, not a
-  re-measure of the tree.
+  slide in from out of the bounds the pass has just produced. Both change their own explicit size,
+  which is also the size they now measure at, and they ask for the parent's pass themselves rather
+  than waiting for the primitive: the expander folds sections that sit under it, so the parent has to
+  re-place its children before anything is read.
 - **`SplitContainer.SplitterDistance`** is already deferred, on the per-control arrange queue - the
   right shape for a control arranging its own children, and not the whole-tree measurement pass
   `RequestLayout()` asks for.
