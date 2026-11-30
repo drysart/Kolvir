@@ -121,11 +121,12 @@ public sealed class OwnSizeMeasureTests : HeadlessTestBase
     }
 
     /// <summary>
-    /// The larger of the two wins, exactly as before: a child that asked for less than its content
-    /// still needs the room its content takes.
+    /// A child that asked for fewer pixels than its content needs still grows the row by the pixels it
+    /// asked for - and no further. Its content is clipped to the box it was given, so 20 is what it
+    /// reports and 20 is what the row holds.
     /// </summary>
     [TestMethod]
-    public void AnAbsoluteHeightShorterThanTheContentMeasuresTheContent()
+    public void AnAbsoluteHeightShorterThanTheContentMeasuresTheBoxItWasGiven()
     {
         var box = new Panel { Width = 10f, Height = 20f, Padding = Thickness.Empty };
         box.Controls.Add(new Panel { Width = 10f, Height = 60f, Padding = Thickness.Empty });
@@ -137,10 +138,10 @@ public sealed class OwnSizeMeasureTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(table, 200f, 300f);
 
         Assert.AreEqual(
-            60f,
+            20f,
             table.Measure(new SKSize(200f, 300f)).Height,
             0.01f,
-            "the child asked for 20 px but holds 60, and the row has to hold the 60");
+            "the child asked for 20 px and clips its 60 px of content to it, so the row holds the 20");
     }
 
     // ---- StackPanel ----
