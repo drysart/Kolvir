@@ -16,6 +16,10 @@ internal sealed class SurfacePanel : Panel
 {
     public SurfacePanel()
     {
+        // The sample's cards have always inset their contents by 8 px, so the class says so rather
+        // than taking it from the base type, which now has no padding of its own.
+        Padding = new Thickness(8f);
+
         // The sample's cards were laid out with the frame sharing the gutter rather than reserving
         // room for it, so the card declares a frame that takes none: reserving a pixel would have
         // moved the contents of every page by one.

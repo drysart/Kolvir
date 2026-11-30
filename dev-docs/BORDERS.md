@@ -528,8 +528,9 @@ Chosen while writing this down, and worth disagreeing with now rather than later
 13. **`Padding`'s setter is left alone.** It repaints and does not lay out, which was already the
     case, and this change does not need it: the controls compensate their padding at construction, so
     the content lands where it did. Making it lay out would be a fix in its own right, and it is not a
-    safe one — `Panel`'s constructor assigns `Padding` before it has created the scroll helper its
-    `OnLayout` uses, so a layout pass there throws. `Font`'s setter already routes through
+        safe one — a container that assigns `Padding` before it has created the scroll helper its
+        `OnLayout` uses throws on the layout pass (`Panel`'s constructor used to do exactly that, before
+        its default padding was removed). `Font`'s setter already routes through
     `UpdateLayoutAfterAppearanceChange`, which is what a caption band measured from the font needs.
 
 Settled in phase 2:

@@ -243,6 +243,66 @@ public sealed class PanelExtentMeasureTests : HeadlessTestBase
             "the row holds the panel, and the panel measures the gauge the caption is drawn over");
     }
 
+    /// <summary>
+    /// A panel has no padding unless one is assigned, so a child at an offset measures its extent
+    /// with no inset at all. The 8 px default used to add 16 px to every auto-sized panel here.
+    /// </summary>
+    [TestMethod]
+    public void APanelWithNoPaddingMeasuresItsChildrenWithNoInset()
+    {
+        var child = new FixedControl(new SKSize(20f, 10f))
+        {
+            Bounds = new SKRect(10f, 10f, 30f, 20f),
+        };
+
+        var panel = new Panel { AutoSize = true };
+
+        Assert.AreEqual(Thickness.Empty, panel.Padding, "a panel brings no padding of its own");
+        panel.Controls.Add(child);
+
+        var measured = panel.Measure(Roomy);
+
+        Assert.AreEqual(30f, measured.Width, 0.01f, "the extent runs to the child's right edge, with no inset");
+        Assert.AreEqual(20f, measured.Height, 0.01f, "and to its bottom edge");
+    }
+
+    /// <summary>
+    /// The reported symptom: an auto-sized panel around a gauge-sized child measured 58.25 where
+    /// the child measured 42.25, and the missing 16 px was the old default padding.
+    /// </summary>
+    [TestMethod]
+    public void AnAutoSizedPanelHoldingAGaugeSizedChildMeasuresTheChildHeight()
+    {
+        var child = new FixedControl(new SKSize(42.25f, 42.25f));
+        var panel = new Panel { AutoSize = true };
+        panel.Controls.Add(child);
+
+        var measured = panel.Measure(Roomy);
+
+        Assert.AreEqual(42.25f, measured.Height, 0.01f, "the panel is the gauge's height, not 16 px more");
+        Assert.AreEqual(42.25f, measured.Width, 0.01f, "and the width carries no inset either");
+    }
+
+    /// <summary>
+    /// The rule itself did not change: a panel that assigns a padding is measured with it.
+    /// </summary>
+    [TestMethod]
+    public void AssigningPaddingStillMeasuresWithIt()
+    {
+        var child = new FixedControl(new SKSize(42.25f, 42.25f));
+        var panel = new Panel
+        {
+            AutoSize = true,
+            Padding = new Thickness(8f),
+        };
+        panel.Controls.Add(child);
+
+        var measured = panel.Measure(Roomy);
+
+        Assert.AreEqual(58.25f, measured.Height, 0.01f, "8 px on each side is room the panel still holds");
+        Assert.AreEqual(58.25f, measured.Width, 0.01f, "and the width with it");
+    }
+
     /// <summary>A control of a size of its own, which is what a measurement answers around.</summary>
     private sealed class FixedControl(SKSize size) : Control
     {

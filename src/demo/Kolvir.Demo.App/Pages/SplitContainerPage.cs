@@ -64,6 +64,13 @@ internal sealed class SplitContainerPage : DemoPage
             TextAlign = ContentAlignment.TopLeft,
         });
 
+        // A split container's panes are plain panels, and the page has always laid them out with an
+        // 8 px inset. A panel no longer brings one of its own, so the page assigns it here.
+        foreach (var pane in new[] { split.Panel1, split.Panel2, nested.Panel1, nested.Panel2 })
+        {
+            pane.Padding = new Thickness(8f);
+        }
+
         split.Panel2.Controls.Add(nested);
 
         section.Controls.Add(FixedPanelRow(split, Report));
