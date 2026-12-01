@@ -1,8 +1,9 @@
 # Running the HDR probe on hardware
 
 Two commands. The first takes the GPU number this machine could not take; the second puts the picture on
-the real panel and asks **one question** about it — the A/B gradient pair — while re-checking everything
-that passed last time.
+the real panel. Both of the questions it was built to ask have now been answered by you — the A/B
+gradient verdict and whether the extended region bands — and this page records what came back, what is by
+construction rather than a defect, and how to re-run it if anything needs a second look.
 
 Requirements: a checkout of this branch and the **.NET 10 SDK**. Nothing else — SkiaSharp's native library
 already contains the 10-bit and half-float paths, so there is no new native dependency. (Section 6 of
@@ -125,40 +126,41 @@ If a call fails, the harness prints the method and the `HRESULT` and **stays in 
 returning `0x887A0004` (`DXGI_ERROR_UNSUPPORTED`) means this display mode cannot present PQ: switch
 Windows HDR on and press `H` again.
 
-### The questions to answer
+### The questions — both now answered
 
-Press `H` (to HDR), **wait for the settle watch to finish**, and look at two places.
+Press `H` to switch modes and look at the two places the last run was about. Both came back:
 
-**1. The smooth ramp, above white.** Section 4.3 of `RESULTS.md` measures a step roughly every five pixels
-in the extended region (5.02 px per 10-bit PQ code on a ramp that is linear in light), and on your panel
-10-bit PQ is the only HDR present path — scRGB answered `0x0`. Whether that quantisation is *visible* is
-the one thing the number cannot say:
+**1. The smooth ramp above white — answered: no visible banding.** You reported the smooth ramp as
+smooth, with the banding confined to the "DISCRETE" bar beside it. Two things that are **by
+construction** and not defects, recorded here so a later reader does not mistake them:
 
-> **Above SDR white, does the smooth ramp look smooth, or can you see bands?**
+- the **"DISCRETE" bar** is a stepped reference — 48 discrete multiples, drawn so there is a visible
+  example of what a step looks like;
+- the **smooth ramp looks like bar A** ("the darker part is all in the first 20 %") **because it is
+  defined as a ramp linear in light**. Half the light arrives at half its length, so the perceptual
+  mid-grey lands at 10 % of the bar. It is the bar that tests *banding* — a long smooth ramp crossing
+  white a tenth of the way across — and it is **not** the gradient-interpolation test. That test is
+  A vs B vs D below, and its verdict is in §9.4 of `RESULTS.md`.
 
-If it bands, the mitigation in the report (dither at present, ±0.5 code) is not optional, and your answer
-decides whether it ships as part of the change or as a follow-up.
-
-**2. Bars A–D.** Your answer on A and B is recorded in §9.4 — you read B as the smooth one with a 50 %
-grey middle, and A as reaching mid-grey in the first 10–20 %. That is exactly the predicted 21.6 %, and it
-is the finding the recommendation is built on. The window now shows **four** bars, because the obvious fix
-turned out not to work:
+**2. Bars A–D — answered: B, and D reproduces B.** You read B as the smooth one with a 50 % grey middle,
+and A as reaching mid-grey in its first 10–20 %. That is exactly the predicted 21.6 %, and it is the
+finding the recommendation is built on. The window shows **four** bars because the obvious fix turned out
+not to work:
 
 | Bar | What it is | Midpoint |
 |---|---|---|
 | A | `SKColor` gradient in the linear surface — interpolates in light | 0.5015 |
 | B | sRGB interpolation, per pixel — what today's pipeline does | 0.2156 |
-| C | the same, via `CreateLinearGradient`'s colour-space argument (sRGB) | **0.5015** — unchanged, the argument does not do it |
+| C | the same, via `CreateLinearGradient`'s colour-space argument (sRGB) | **0.5015** — unchanged; the argument does not do it |
 | D | sRGB interpolation by pre-interpolated stops, drawn as a shader | **0.2157** — matches B |
 
-You do not have to judge A and B again. If you want, glance at **C and D**: D should look like B (the
-fix), and C should look like A (the fix that does not work). Nothing else is needed.
+Glance at C and D if you like: **D should look like B** (that is the fix), **C should look like A** (that
+is the fix that does not work). Nothing else is needed.
 
-If you want to report more, these are the useful extras:
+If you want to report more, these are still useful:
 
-1. Whether the **stepped bar** beside the smooth ramp still looks obviously stepped.
-2. Whether the **adapter/output table** found your G8, and which LUID and output it named.
-3. Whether the **two ladder rows still merge at 4.00×**, and whether they still merge in the same place.
+1. Whether the **adapter/output table** found your G8, and which LUID and output it named.
+2. Whether the **two ladder rows still merge at 4.00×**, and whether they still merge in the same place.
 
 ### Screenshots, and what to send back
 

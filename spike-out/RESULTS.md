@@ -15,6 +15,57 @@ directories and nothing else.
 
 ---
 
+## The decision, and what it rests on
+
+**Use `RgbaF16`, linear transfer, Rec.2020 primaries, tagged, as the working surface on every tier.**
+**Interpolate gradients in sRGB by default** — by expanding stops, not by an API argument — with linear
+available as an opt-in. **Negotiate the present format** through `CheckColorSpaceSupport` in the order
+scRGB → HDR10 PQ → 8-bit sRGB, and **clamp the tone map against a measured headroom** rather than a
+constant.
+
+Each element, and the one measurement that carries it:
+
+| Element of the decision | The measurement it rests on | Where |
+|---|---|---|
+| `RgbaF16` linear Rec.2020, tagged | **SDR fidelity:** mean **0.2755** codes per page, worst non-animation page **74** codes (`svg-icons`, `colour-picker`); the page that moves most in aggregate is a 60 %-opacity gradient composite, i.e. translucent blending being done correctly rather than loss | §3 |
+| — does it kill performance? | **GPU fill 1.36×** at 4K and **1.40×** at 1080p, page draw **1.05×** at 1080p and **0.91×** at 4K, on an RTX 5090 at 200 frames per cell with median and p95 — under the 1.5× threshold this spike set in advance | §7.1 |
+| — does it break ordinary `SKColor` controls? | **The SDR control strip is indistinguishable between HDR and SDR modes on calibrated hardware**, and mid-greys do not move — criterion 2, checked by eye on the only real panel here | §9.1.1 |
+| — does anything above white survive? | P2 carries **9.994×** while P0 clamps at **1.000×**; a 50% scrim leaves **0.498** of a 4× bar under P2 against **0.027** under PQ | §4.1, §4.2 |
+| Gradients interpolated in sRGB by default, by 17-stop expansion | **The verdict went against linear interpolation**: the user read B as the smooth one with a 50% grey middle and A as reaching mid-grey in its first 10–20%, which is the predicted **21.6%**. The API's colour-space argument does **not** fix it (bar C measures **0.5015**, identical to A); **17 pre-interpolated stops do** (**0.2157** against B's **0.2156**) at a worst-case cost of **2 codes** | §9.4, §4.1.1 |
+| Present as a negotiated ladder | **The panel answered and it went against the guess:** colour space 10 (**scRGB**) `0x0`, colour space 12 (**HDR10 PQ**) `0x1` — so HDR10 is the rung real hardware gives, and scRGB stays first only where a chain allows it | §9.5 |
+| — and PQ banding, if that is the rung | Measured at source as **5.02 px per code** above white, worst run 9 px, and **judged acceptable by eye on the panel** — so dithering stays in the recommendation as cheap insurance (±0.5 code), not as a requirement | §4.3, §9.6 |
+| Capability as measured headroom, not a constant | **≈2.0× SDR white (≈406 nits), one stop**, merging at 4.00× in both rows, against a 1000-nit marketing figure and two `GetDesc1` values — a constant would have been wrong by 2.5× | §9.2 |
+| The memory bill, stated once | 4K per window: **158.2 MiB** for P0/P1 → **316.4 MiB** for P2/P3, three swap-chain buffers plus the retained texture plus one offscreen surface | §5 |
+| The deliverable bill, stated once | **Zero.** The AOT payload is byte-identical to `develop` (**36,321,261** bytes, `libSkiaSharp.dll` 12,903,776) — no new native dependency, nothing to ship | §6 |
+
+Three things did not survive contact with hardware and are recorded because they changed the answer:
+**P1 was disqualified** by its blend operator (a 50% scrim leaves **0.027** of the bar, §4.2); **P3 was
+disqualified** because an untagged surface locks a control developer out of tagging, whatever its
+fidelity numbers say; and **the present format could not be chosen on paper** — the F16 end-to-end path
+this report first preferred is not presentable on the display that mattered (§9.5).
+
+---
+
+## What remains unverifiable, after this week's hardware run
+
+The list below started as "what would ship untested" (§2.2 keeps the full version). One week of real
+hardware closed part of it:
+
+| Item | Status now |
+|---|---|
+| DXGI HDR presentation on a real panel | **Closed.** Both modes presented on an RTX 5090 + QD-OLED G8: `ResizeBuffers` to `R10G10B10A2_UNORM`, `SetColorSpace1`, `SetHDRMetaData`, four-second settle watch, PNG per toggle (§9) |
+| Average-brightness limiting / ABL | **Measured, and simple on that panel.** Both ladder rows merged at 4.00×, so between 11.6% and 21.8% window coverage the mapping behaves as a flat clip (§9.2) |
+| GPU fill-rate cost of each format | **Taken**, hardware, 200 frames per cell, median and p95 (§7.1) |
+| Whether PQ's extended-region quantisation is visible | **Judged by eye: no banding on the smooth ramp**, banding only on the deliberately stepped bar (§9.6) |
+| **The compositor's tone-mapping operator** | **Still unverifiable.** Windows tone-maps HDR into the display's range and, with a calibration profile installed as on this machine, may do so twice over. The operator is unknown and not ours; the ladder measures its effect empirically rather than reading the profile (§9.2) |
+| **scRGB present path on hardware** | **Still unverifiable here** — not because it is untested code, but because the only real HDR panel refused it (`CheckColorSpaceSupport(10) = 0x0`). Its memory cost is arithmetic, its banding advantage is measured at source (§4.3) |
+| **macOS EDR presentation** | **Still unverifiable.** The API exists and Kolvir has a layer colour-space slot, but the only macOS machine available reports EDR headroom **1.000** |
+| **Linux/Wayland colour management** | **Still unverifiable.** No stable protocol, no GTK4 support, and the only reachable Linux GPU is llvmpipe with no `VK_EXT_swapchain_colorspace` |
+| **Windows GL and Linux GL at all** | **Still unverifiable.** No tier measured; those matrix rows are inference (§2) |
+| **Headroom on any other panel** | **Open by nature.** Every number in §9 is one display: 2.0×, one stop, flat-clip ABL. A mini-LED or a different OLED mode will differ, which is the argument for reading it at start-up rather than shipping these values |
+
+---
+
 ## 0. What was measured, where, and what could not be
 
 | | |
@@ -45,14 +96,16 @@ measurement instead of from an assumed 1000 nits, and the scene carries a **two-
 so the panel's small-window and sustained ceilings can be reported as four numbers rather than as
 impressions. Section 9 is what that has said so far, and what it changed.
 
-**Two hand-over runs have happened on real hardware** (RTX 5090 + Samsung Odyssey QD-OLED G8, Windows
+**Three hand-over runs have happened on real hardware** (RTX 5090 + Samsung Odyssey QD-OLED G8, Windows
 HDR Calibration run). The first exposed a broken output lookup and a colour-space poll printing `-1`;
 both are fixed and the fixes are in section 9.3. The second — a settle-state run — **measured the
 panel's effective headroom at ≈2.0× SDR white (≈406 nits, one stop)** from the ladder, and returned four
 visual checks of which three passed: the SDR control strip reads the same in HDR and SDR (**criterion 2,
 confirmed on calibrated hardware**), mid-greys do not shift, and the backdrop blur is correct. The
 gradient check failed because the scene had been built stepped; section 4.3 restores a genuinely smooth
-light-linear ramp and measures the banding instead of asking about it.
+light-linear ramp and measures the banding instead of asking about it. The third run answered the two
+remaining questions: **the A/B taste verdict** (§9.4) and **whether the extended region visibly bands**
+(§9.6 — it does not, so dithering is insurance rather than a requirement).
 
 **The "cannot go HDR" path was proved too.** Windows on this machine returns `S_OK` for
 `SetColorSpace1(RGB_FULL_G2084_NONE_P2020)` on a display with no headroom, so the interesting branch —
@@ -146,8 +199,9 @@ row was arrived at.
 
 ### 2.2 What would ship untested
 
-This is a deliverable in its own right. None of the following can be validated on any machine we have,
-and the user can only manually test on a real Windows HDR display:
+This is a deliverable in its own right. The current status of every item is the "What remains
+unverifiable" table at the top of this document, updated after the hardware runs; what follows is the
+reasoning behind each one.
 
 1. **DXGI HDR presentation on a real panel** — `SetColorSpace1`, `SetHDRMetaData`, and whether the
    compositor honours a `R10G10B10A2_UNORM` flip chain. Everything above white is unverified visually
@@ -432,13 +486,16 @@ Three things follow, and the third is the one that matters:
 **The 5-px-per-code figure is the live case on the measured panel, not a hypothetical.** The panel
 answered the present-format question (§9.5) and said **scRGB is not presentable**: colour space 10 returned
 `0x0` while HDR10 returned `0x1`. So on that machine 10-bit PQ is the only HDR present path, and the
-5.02 px-per-code quantisation above white is what a user of it will actually see. That makes a mitigation
-part of the recommendation rather than an option:
+5.02 px-per-code quantisation above white is what a user of it will actually see. **It was then judged by
+eye and found invisible at this scale** (§9.6), which is why the mitigation below is offered as cheap
+insurance rather than as a requirement:
 
-- **Dither when converting to PQ.** A ±0.5-code ordered dither (or error-diffusion at present) is the
-  standard answer and costs a few instructions per pixel; it turns a plateau into noise that the eye
-  integrates, at the price of a slight grain. **The measurement above is the un-dithered case** — the
-  harness converts with no dither so the quantisation is visible as a number rather than averaged away.
+- **Dither when converting to PQ if it is free to do so.** A ±0.5-code ordered dither (or error-diffusion
+  at present) costs a few instructions per pixel and turns a plateau into noise the eye integrates, at the
+  price of slight grain. On the measured panel the **un-dithered** path was acceptable by eye, so this is
+  protection for panels that are less forgiving — not a fix for an observed defect. **The measurement above
+  is the un-dithered case**: the harness converts with no dither so the quantisation is visible as a
+  number rather than averaged away.
 - **Nothing else changes**: the working space is still float and still does not quantise (third row of the
   table), so the dither is a property of the present conversion only.
 
@@ -661,9 +718,9 @@ which shifts every pixel of every existing page by a code, is a wire format bein
      8 bytes per pixel in the chain instead of 4 (82.9 MiB → 165.8 MiB of swap chain at 4K, section 5).
   2. **`R10G10B10A2_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`** (HDR10 PQ) — **the rung real
      hardware gives.** The G8 measured in section 9.5 answered `0x0` for scRGB and `0x1` for HDR10, so the
-     better rung was simply unavailable on the one real HDR panel this spike could test. On this rung,
-     **dither at present** (±0.5 code) so the 5.02 px-per-code quantisation above white does not become
-     visible banding; the harness's own numbers are the un-dithered case.
+     better rung was simply unavailable on the one real HDR panel this spike could test. Dither at present
+     (±0.5 code) as **cheap insurance**: the panel showed no visible banding without it (section 9.6), so
+     this guards displays less forgiving than that one rather than fixing an observed defect.
   3. **The 8-bit sRGB chain** — what four of the six tiers get anyway, and what every HDR-incapable display
      gets regardless.
   Metal takes `MTLPixelFormat.RGBA16Float` + an extended-linear layer colour space, which is rung 1.
@@ -967,18 +1024,34 @@ This is the same "ask, do not assume" argument as everything else in this report
 own guess: the assumption was that a modern QD-OLED would take scRGB, and asking the swap chain said
 otherwise.
 
-### 9.6 What is still worth a pair of eyes
+### 9.6 The last question, answered: the ramp does not band, and the ramp is not the test
 
-One question remains, and it is now the last one:
+The question was whether the extended region's quantisation is *visible*, which no pixels-per-code figure
+can say. The answer, from the panel:
 
-> **Above SDR white, does the smooth ramp look smooth, or can you see bands?**
+> **No visible banding on the "SMOOTH RAMP" bar.** Banding is visible on the "DISCRETE" bar, and the
+> smooth gradient "does look like the A interpolated in light bar — the darker part is all in the first
+> 20% of the bar."
 
-The source-side number predicts a step roughly every five pixels in the extended region (section 4.3:
-5.02 px per PQ code on a light-linear ramp), and whether that is visible at 203-nit reference white on a
-QD-OLED is exactly what a pixels-per-code figure cannot say. It is the one place where the measured
-quantisation and its perceptibility could disagree, and a single sentence from the panel settles it.
+Three records, one of them a correction to this document:
 
-Recorded here when it arrives.
+1. **The 5.02 px-per-code figure is real at the sample level and not visible at this scale on a QD-OLED.**
+   So dithering is **downgraded from a requirement to cheap insurance**: ±0.5 code at present costs a few
+   instructions and protects panels that are less forgiving than this one, but **the un-dithered PQ path
+   was judged acceptable by eye on real hardware** and the recommendation no longer claims dithering is
+   necessary. §4.3 is amended to say so.
+2. **The banding on the "DISCRETE" bar is by construction.** It is a stepped reference — 48 discrete
+   multiples — drawn so there is a visible example of what a step looks like. It is not a defect and not a
+   measurement of the pipeline.
+3. **The smooth ramp looking like bar A is also by construction, and this document had not said so.**
+   That bar is defined as a ramp **linear in light**, which is precisely why it carries the perceptual
+   front-loading the user describes: half the light is reached in the first half of its *length*, and the
+   perceptual mid-grey arrives at 10% of the bar. It exists as the **banding vehicle** — a long, smooth,
+   quantisation-sensitive ramp that crosses white a tenth of the way across — and it is **not** the
+   interpolation test. The interpolation test is A vs B vs D in §4.1.1, and its verdict is in §9.4.
+
+That closes every question this spike opened. What it cannot close is in the list at the top of this
+document.
 
 ---
 
