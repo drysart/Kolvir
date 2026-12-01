@@ -248,6 +248,11 @@ scrimmed, and a backdrop blur over the blobs. **Pictures:**
 **Tone map for the pictures: Reinhard, `L/(1+L)` on linear light per channel**, then sRGB encode and
 round — the same operator for all four, so the four pictures differ only where the stored light differs.
 
+One note so the pictures are not misread: the gradient band's **left half is an ordinary `SKColor`
+gradient** and its **right half is sixteen discrete steps** from 1× to 10× SDR white, because those are
+the only values whose brightness is known. Stepping in the right half is the scene, not a pipeline; the
+pipeline question there is whether the steps are distinguishable at all.
+
 ### 4.1 Raw values, in multiples of SDR white
 
 | Sample | P0 | P1 | P2 | P3 |
