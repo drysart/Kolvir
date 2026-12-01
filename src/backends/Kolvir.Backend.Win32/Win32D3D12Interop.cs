@@ -147,6 +147,12 @@ internal static unsafe class D3D12
     internal static bool IsAvailable => CreateDeviceEntry != IntPtr.Zero && CreateFactoryEntry != IntPtr.Zero;
 
     /// <summary><c>DXGI_ADAPTER_DESC1</c>: only the name and the flags are read.</summary>
+    /// <remarks>
+    /// <c>AdapterLuid</c> is a <c>LUID</c> - <c>DWORD LowPart; LONG HighPart</c> - so each half is four
+    /// bytes. Declaring the low half wider pushes the high half and <c>Flags</c> four bytes past where
+    /// DXGI writes them and the structure's own size does not change, because the surplus is taken out of
+    /// the trailing padding: a size check cannot see this, an offset check can.
+    /// </remarks>
     [StructLayout(LayoutKind.Sequential)]
     internal struct DxgiAdapterDesc1
     {
@@ -158,8 +164,8 @@ internal static unsafe class D3D12
         public nuint DedicatedVideoMemory;
         public nuint DedicatedSystemMemory;
         public nuint SharedSystemMemory;
-        public long AdapterLuidLow;
-        public uint AdapterLuidHigh;
+        public uint AdapterLuidLow;
+        public int AdapterLuidHigh;
         public uint Flags;
     }
 
