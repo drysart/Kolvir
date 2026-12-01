@@ -1,6 +1,6 @@
 # HDR working space spike — measured results
 
-Run 2026-12-01 14:47:54 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
+Run 2026-12-01 16:38:06 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 ## 4. Memory per window
 
@@ -54,24 +54,36 @@ The adapter is identified below so these numbers cannot be mistaken for another 
 - device: **Microsoft Basic Render Driver — software (WARP), LUID 0x0000000200005816, DXGI_ADAPTER_FLAG 0x4, key 1414-8c-0**.
 - **This is WARP, not a GPU.** The machine had no hardware adapter, so every pixel below was rasterised on the CPU. Format support is still measured correctly; the *times* are not a GPU measurement and only the ratios between formats are worth reading.
 
-| Scene | Size | Format | Draw ms/frame | Submit ms/frame | Total ms/frame | Frames/s | vs P0 |
+| Scene | Size | Format | Draw median ms | Total median ms | Total p95 ms | Frames/s | vs P0 |
 |---|---|---|---|---|---|---|---|
-| fill-heavy | 1920x1080 | P0 | 0.24 | 4.43 | 4.67 | 214.2 | 1.00x |
-| fill-heavy | 1920x1080 | P1 | 0.14 | 6.38 | 6.52 | 153.4 | 1.40x |
-| fill-heavy | 1920x1080 | P2 | 0.20 | 12.91 | 13.10 | 76.3 | 2.81x |
-| fill-heavy | 1920x1080 | P3 | 0.18 | 12.43 | 12.61 | 79.3 | 2.70x |
-| page | 1920x1080 | P0 | 0.09 | 2.29 | 2.38 | 420.1 | 1.00x |
-| page | 1920x1080 | P1 | 0.17 | 12.43 | 12.60 | 79.3 | 5.30x |
-| page | 1920x1080 | P2 | 0.16 | 8.99 | 9.15 | 109.3 | 3.84x |
-| page | 1920x1080 | P3 | 0.16 | 2.94 | 3.10 | 322.9 | 1.30x |
-| fill-heavy | 3840x2160 | P0 | 0.19 | 17.11 | 17.31 | 57.8 | 1.00x |
-| fill-heavy | 3840x2160 | P1 | 0.20 | 18.93 | 19.12 | 52.3 | 1.10x |
-| fill-heavy | 3840x2160 | P2 | 0.21 | 51.86 | 52.07 | 19.2 | 3.01x |
-| fill-heavy | 3840x2160 | P3 | 0.20 | 49.66 | 49.86 | 20.1 | 2.88x |
-| page | 3840x2160 | P0 | 0.15 | 7.15 | 7.29 | 137.2 | 1.00x |
-| page | 3840x2160 | P1 | 0.17 | 46.56 | 46.73 | 21.4 | 6.41x |
-| page | 3840x2160 | P2 | 0.16 | 32.77 | 32.93 | 30.4 | 4.52x |
-| page | 3840x2160 | P3 | 0.17 | 9.95 | 10.11 | 98.9 | 1.39x |
+| fill-heavy | 1920x1080 | P0 | 0.139 | 4.301 | 5.047 | 233 | 1.00x |
 
-Draw is recording and flushing the frame; submit is waiting for the device to finish it, which on WARP is where the rasterisation happens. The `vs P0` column is total time divided by P0's total time for the same scene and size.
+(fill-heavy 1920x1080: submit median 4.162 ms, p95/median 1.17.)
+
+| fill-heavy | 1920x1080 | P1 | 0.123 | 4.757 | 5.505 | 210 | 1.11x |
+| fill-heavy | 1920x1080 | P2 | 0.179 | 13.002 | 14.453 | 77 | 3.02x |
+| fill-heavy | 1920x1080 | P3 | 0.182 | 12.982 | 13.977 | 77 | 3.02x |
+| page | 1920x1080 | P0 | 0.106 | 2.279 | 2.761 | 439 | 1.00x |
+
+(page 1920x1080: submit median 2.172 ms, p95/median 1.21.)
+
+| page | 1920x1080 | P1 | 0.172 | 12.254 | 15.324 | 82 | 5.38x |
+| page | 1920x1080 | P2 | 0.163 | 8.652 | 10.099 | 116 | 3.80x |
+| page | 1920x1080 | P3 | 0.117 | 2.923 | 3.383 | 342 | 1.28x |
+| fill-heavy | 3840x2160 | P0 | 0.189 | 15.526 | 17.731 | 64 | 1.00x |
+
+(fill-heavy 3840x2160: submit median 15.337 ms, p95/median 1.14.)
+
+| fill-heavy | 3840x2160 | P1 | 0.195 | 18.801 | 21.395 | 53 | 1.21x |
+| fill-heavy | 3840x2160 | P2 | 0.189 | 49.719 | 54.979 | 20 | 3.20x |
+| fill-heavy | 3840x2160 | P3 | 0.187 | 49.897 | 56.416 | 20 | 3.21x |
+| page | 3840x2160 | P0 | 0.174 | 7.604 | 8.240 | 132 | 1.00x |
+
+(page 3840x2160: submit median 7.429 ms, p95/median 1.08.)
+
+| page | 3840x2160 | P1 | 0.165 | 47.597 | 51.636 | 21 | 6.26x |
+| page | 3840x2160 | P2 | 0.180 | 36.564 | 39.067 | 27 | 4.81x |
+| page | 3840x2160 | P3 | 0.164 | 10.409 | 11.315 | 96 | 1.37x |
+
+Draw is recording and flushing the frame; total is draw plus waiting for the device to finish it. `200` frames per cell after 2 warm-up frames, synchronous submit between frames. The median is what `vs P0` is computed from, and the p95 is there so a reader can see how much of the difference is spread rather than shift: when the median is a fraction of a millisecond, a ratio inside a few tens of percent is not a result. The submit median for P0 in each cell is printed under the table.
 

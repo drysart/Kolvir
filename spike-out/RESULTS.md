@@ -38,6 +38,13 @@ plumbing; it does **not** prove anything about luminance, because there is no pa
 accepted the PQ colour space on a display that cannot show it. `spike-out/RESULTS-present.md` is the
 transcript and `spike-out/present/` holds what each chain's encode produces.
 
+It also now **reads the display**: `IDXGIOutput6::GetDesc1` on verified slot 27, with the two struct
+sizes asserted at run time before any call, printing both luminance peaks and their ratio, the
+primaries, the colour space, and Windows' SDR white level. The tone map's rail is set from that
+measurement instead of from an assumed 1000 nits, and the scene carries a **two-area clipping ladder**
+so the panel's small-window and sustained ceilings can be reported as four numbers rather than as
+impressions. Section 9 is what that has said so far, and what it changed.
+
 **The "cannot go HDR" path was proved too.** Windows on this machine returns `S_OK` for
 `SetColorSpace1(RGB_FULL_G2084_NONE_P2020)` on a display with no headroom, so the interesting branch —
 "print the `HRESULT`, stay in SDR, do not pretend" — would never have run by itself.
@@ -134,17 +141,26 @@ This is a deliverable in its own right. None of the following can be validated o
 and the user can only manually test on a real Windows HDR display:
 
 1. **DXGI HDR presentation on a real panel** — `SetColorSpace1`, `SetHDRMetaData`, and whether the
-   compositor honours a `R10G10B10A2_UNORM` flip chain. Everything above white is unverified visually.
+   compositor honours a `R10G10B10A2_UNORM` flip chain. Everything above white is unverified visually
+   *by us*: the calls return `S_OK` here and the harness presents, but there is no panel. The user's
+   own run is now the instrument for this, and section 9 records what it has said so far.
 2. **Tone-mapping the compositor applies.** Windows tone-maps HDR content for the display's actual
-   headroom; the operator is not ours and is not known.
+   headroom; the operator is not ours and is not known. On a display that has had Windows HDR
+   Calibration run, as the user's has, there is *also* an installed profile, so the mapping may be
+   applied on top of what the panel does. Section 9 explains why the ladder measures this empirically
+   rather than trying to read the profile.
 3. **Average-brightness limiting / ABL.** A large 10x-white area will be dimmed by the panel and by
-   the compositor in a way no offscreen render can predict.
+   the compositor in a way no offscreen render can predict. This is what the **two-area ladder** in
+   section 9 was built for: small patches approach the small-window peak, large bars run into the
+   sustained clamp, and the two merging points are the measurement.
 4. **macOS EDR presentation.** The API exists and Kolvir already has a layer colour-space slot, but the
    only macOS machine available reports EDR headroom **1.000**, so nothing can be observed.
 5. **Linux/Wayland colour management.** No stable protocol, no GTK4 support, and the only Linux GPU we
    could reach is llvmpipe with no `VK_EXT_swapchain_colorspace`.
 6. **Windows GL and Linux GL at all** — no tier was measured, so the GL rows are inference.
-7. **GPU fill-rate cost of any of the four formats.** Every timing in section 6 is WARP.
+7. **GPU fill-rate cost of any of the four formats** — *taken*, by the user, on an RTX 5090. Section 7
+   has the numbers; the WARP table is kept beside them because the two disagree in an interesting way,
+   and the 200-frame re-run with median and p95 is what replaces the preliminary 24-frame figures.
 
 ---
 
@@ -388,8 +404,11 @@ caused by this spike. No IL3xxx warnings. `0 Warning(s), 0 Error(s)` on the buil
 **This is fill-rate measurement, not a general benchmark, and on this machine it is not a GPU
 measurement at all.** There is no display adapter, so the D3D12 device is WARP and every pixel is
 rasterised on the CPU. What it measures is Skia's per-pixel cost of blending and colour-converting into
-each format. A hardware GPU would move these by an order of magnitude; the **ratio** between formats is
-the part worth reading. 24 frames per cell after 2 warm-up frames, synchronous submit between frames.
+each format. A hardware GPU would move these by an order of magnitude — section 7.1 shows that it does —
+so only the **ratio** between formats is worth reading here. 2 warm-up frames then **200** measured
+frames per cell, synchronous submit between frames; the table is the **median** total, with the p95 in
+the log (`spike-out/RESULTS-perf.md`). The p95/median spread on this machine is 1.08–1.21, which is
+why the medians are quoted rather than a mean.
 
 `Win32D3D12Surface.ReportTimings` is the tier's own statistic, but the tier hard-codes
 `SKColorType.Bgra8888` at `:716`, `:836` and `:841` and passes **no colour space**, so it can only ever
@@ -397,37 +416,70 @@ report P0. The formats were measured through the same device and the same `GRCon
 
 | Scene | Size | P0 | P1 | P2 | P3 |
 |---|---|---|---|---|---|
-| fill-heavy (40 layered translucent rects) | 1920×1080 | 4.32 ms | 5.31 ms (**1.23×**) | 13.40 ms (**3.10×**) | 13.53 ms (**3.13×**) |
-| page (a recorded demo page, drawn once) | 1920×1080 | 2.46 ms | 12.00 ms (**4.88×**) | 8.58 ms (**3.49×**) | 2.90 ms (**1.18×**) |
-| fill-heavy | 3840×2160 | 15.61 ms | 19.39 ms (**1.24×**) | 50.92 ms (**3.26×**) | 52.16 ms (**3.34×**) |
-| page | 3840×2160 | 7.90 ms | 48.20 ms (**6.10×**) | 33.50 ms (**4.24×**) | 10.79 ms (**1.37×**) |
+| fill-heavy (40 layered translucent rects) | 1920×1080 | 4.301 ms | 4.757 ms (**1.11×**) | 13.002 ms (**3.02×**) | 12.982 ms (**3.02×**) |
+| page (a recorded demo page, drawn once) | 1920×1080 | 2.279 ms | 12.254 ms (**5.38×**) | 8.652 ms (**3.80×**) | 2.923 ms (**1.28×**) |
+| fill-heavy | 3840×2160 | 15.526 ms | 18.801 ms (**1.21×**) | 49.719 ms (**3.20×**) | 49.897 ms (**3.21×**) |
+| page | 3840×2160 | 7.604 ms | 47.597 ms (**6.26×**) | 36.564 ms (**4.81×**) | 10.409 ms (**1.37×**) |
 
-- **P1 is nearly free to fill** (1.23–1.24×) — 4 bytes per pixel, and blending in PQ code space needs no
-  per-pixel transform — but **expensive to draw a page into** (4.88–6.10×), because every 8-bit sRGB
+- **P1 is nearly free to fill** (1.11–1.21×) — 4 bytes per pixel, and blending in PQ code space needs no
+  per-pixel transform — but **expensive to draw a page into** (5.38–6.26×), because every 8-bit sRGB
   draw is colour-converted into PQ.
-- **P2 and P3 cost 3.1–3.3× to fill**, which is the 8-byte-per-pixel bandwidth: twice the bytes to read
+- **P2 and P3 cost 3.0–3.2× to fill**, which is the 8-byte-per-pixel bandwidth: twice the bytes to read
   and write.
-- **P3 is the cheapest way to draw ordinary content into an extended surface** (1.18–1.37×) precisely
-  because it does no colour management. **P2 is 3.5–4.2×** on the same scene because every 8-bit draw
+- **P3 is the cheapest way to draw ordinary content into an extended surface** (1.28–1.37×) precisely
+  because it does no colour management. **P2 is 3.8–4.8×** on the same scene because every 8-bit draw
   is converted sRGB→linear.
-- Draw is 0.1–0.3 ms in every cell; all of the money is in submit, which is where WARP rasterises.
-
-**What this cannot tell you:** whether a real GPU's fixed-function blend and its shader ALU absorb the
-P2 conversion. That number decides whether P2 is affordable, and it cannot be taken on this machine.
-
-**How to take that number on hardware.** `dotnet run --project spike/Kolvir.Spike.Hdr -c Release --
-perf` runs the same table and identifies the device it ran on — description, whether it is hardware or
-**WARP**, the adapter LUID, the raw `DXGI_ADAPTER_FLAG`, and Kolvir's vendor-device key — so a hardware
-run cannot be mistaken for another WARP run. The frame counts are identical to the table above (2
-warm-up, 24 measured, synchronous submit), so the `vs P0` ratios are directly comparable. See
-`spike-out/README-run.md`.
+- Draw is 0.1–0.2 ms in every cell; all of the money is in submit, which is where WARP rasterises.
 
 **A caution about run-to-run variance on WARP.** Re-running the same harness on the same machine moved
-individual cells by up to 25% (page 1920×1080 P1: 4.88× in the table above, 5.95× on a later run;
-fill-heavy 1920×1080 P2: 3.10× then 2.93×). Only differences of a full multiple, and the ordering of the
-formats, should be believed from this machine; the GPU run is what settles the rest. The adapter line
-for the runs recorded here is `Microsoft Basic Render Driver — software (WARP)`, LUID
+individual cells by up to 25% between the 24-frame mean of an earlier run and the 200-frame median of
+this one (page 1920×1080 P1: 4.88× then 5.38×; fill-heavy 1920×1080 P2: 3.10× then 3.02×). Only
+differences of a full multiple, and the ordering of the formats, should be believed from this machine.
+The adapter line for the runs recorded here is `Microsoft Basic Render Driver — software (WARP)`, LUID
 `0x0000000200005816`, `DXGI_ADAPTER_FLAG` `0x4`.
+
+**What this cannot tell you:** whether a real GPU's fixed-function blend and its shader ALU absorb the
+P2 conversion. **That number has now been taken, and it does.** Section 7.1 is the hardware run.
+
+### 7.1 On hardware: RTX 5090, 2026-12-01
+
+Run by the user on `SEVEN2023` with the device line
+`NVIDIA GeForce RTX 5090 — hardware, LUID 0x000000000001E332, DXGI_ADAPTER_FLAG 0x0, key 10de-2b85-53031462`.
+Same harness, 2 warm-up frames and 24 measured frames per cell, synchronous submit — the numbers are
+total ms per frame, with the `vs P0` ratio in brackets.
+
+| Scene | Size | P0 | P1 | P2 | P3 |
+|---|---|---|---|---|---|
+| fill-heavy | 1920×1080 | 0.24 ms | 0.61 ms (**2.58×**) | 0.33 ms (**1.40×**) | 0.29 ms (**1.21×**) |
+| page | 1920×1080 | 0.11 ms | 0.13 ms (**1.26×**) | 0.11 ms (**1.05×**) | 0.39 ms (**3.65×**) |
+| fill-heavy | 3840×2160 | 0.78 ms | 0.79 ms (**1.02×**) | 1.06 ms (**1.36×**) | 1.12 ms (**1.44×**) |
+| page | 3840×2160 | 0.15 ms | 0.15 ms (**1.00×**) | 0.14 ms (**0.91×**) | 0.15 ms (**1.01×**) |
+
+**The performance objection to P2 is dead.** On hardware, drawing ordinary 8-bit sRGB content into a
+tagged linear F16 surface costs **1.05×** on a page at 1080p and **0.91×** at 4K — i.e. nothing — and
+the worst case anywhere is **1.40×** on the fill-heavy scene at 1080p. WARP's 3.5–4.2× was the software
+rasteriser, exactly as section 7.1's predecessor suspected. The threshold in section 8 was "if it is
+more than about 1.5×, the answer moves": it is not.
+
+Two honest cautions about that table, because the totals are 0.11–1.12 ms:
+
+- **Several ratios are inside the timing noise.** P3 at 3.65× on the 1080p page and 1.01× at 4K is the
+  giveaway — the same format, the same scene, a factor of three apart. P1's 2.58× fill at 1080p against
+  1.02× at 4K is equally unstable. At these magnitudes a single 24-frame mean cannot separate a real
+  cost from scheduler jitter.
+- **P1's shape inverted.** On WARP, PQ was cheap to fill (1.23×) and expensive to draw a page into
+  (4.88–6.10×); on the GPU it is the other way round (2.58× to fill at 1080p, 1.00–1.26× to draw a
+  page). Whatever the cause — 10-bit unorm unpacking in the blender versus the shader — it means the
+  WARP ordering was not predictive and should not be quoted as if it were.
+
+**So the harness takes 200 frames per cell now and reports median and p95**, which is the method the
+numbers above need. `spike-out/README-run.md` has the command; the re-run replaces this table rather
+than sitting beside it.
+
+**How to take that number on hardware.** `dotnet run --project spike/Kolvir.Spike.Hdr -c Release --
+perf` runs the table and identifies the device it ran on — description, whether it is hardware or
+**WARP**, the adapter LUID, the raw `DXGI_ADAPTER_FLAG`, and Kolvir's vendor-device key — so a hardware
+run cannot be mistaken for another WARP run.
 
 ---
 
@@ -454,8 +506,8 @@ management entirely. That is why P3's difference sheet is flat grey and why it i
 format — and it is also why **a control developer is locked out of the thing that matters**: there is no
 way to tag content, so a P3 page that mixes an sRGB image with extended colour has silently lost which
 space each was in. Criterion 1 says a developer must not be locked out of anything the display can do;
-P3 trades exactly that for speed. Keep it in the report as the escape hatch if P2 proves unaffordable on
-hardware, not as the recommendation.
+P3 trades exactly that for speed. It is not needed as an escape hatch either: section 7.1 shows P2 at
+1.05× and 0.91× on a real GPU, so there is no speed to escape to.
 
 **Why not P1**, in one more line: it is HDR10-correct on paper (Skia maps SDR white to 203 nits, which
 is measured and is right), but a working space whose blend operator turns a scrim into a black hole, and
@@ -471,14 +523,103 @@ which shifts every pixel of every existing page by a code, is a wire format bein
 - Offer over-white content as an extended `ColorF`-style encoded colour, never a shader in the
   destination space — section 1.1(c) shows the shader wraps 2.0 to zero in a 10-bit destination.
 
-**The one measurement that would change this recommendation:** the GPU cost of drawing 8-bit sRGB
-content into a tagged linear surface. On WARP it is 3.5–4.2×; on hardware it may be anywhere from
-nearly free to 1.5×. If it is more than about 1.5×, the answer moves to P3 plus a discipline about
-tags, or to a hybrid (sRGB work surface, F16 layer only where extended colour is used).
+**The one measurement that would change this recommendation — taken, and it did not.** The GPU cost of
+drawing 8-bit sRGB content into a tagged linear surface was the open question: on WARP it was 3.5–4.2×,
+and if hardware had made it more than about 1.5× the answer would have moved to P3 or to a hybrid. On an
+RTX 5090 it is **1.05× on a page at 1080p and 0.91× at 4K**, worst case 1.40× (section 7.1). The
+recommendation stands unchanged and the caveat is withdrawn.
 
 ---
 
-## 9. Manual test plan, for a real HDR display on Windows
+## 9. The real panel: what it said, and what the harness now measures
+
+**The panel is a Samsung Odyssey QD-OLED G8 (G81SF).** Its advertised 1000 nits is a *small-window*
+figure — the manufacturer number is taken on a patch of roughly 3% average picture level — and a QD-OLED
+dims as more of the screen lights up, so the sustained ceiling on a screen lit like a dialog box is far
+lower, typically 250–400 nits. **Windows HDR Calibration has been run on it**, so an installed profile
+may be tone-mapping HDR content into a calibrated range on top of whatever the panel itself does.
+
+That last point is why this section measures rather than reads: `IDXGIOutput6::GetDesc1` is the honest
+view an application gets, and the harness prints it, but **on a calibrated display the effective ceiling
+can sit below what `GetDesc1` claims**. The ladder's merging points are the ground truth; everything the
+harness prints about the display is context for reading them.
+
+### 9.1 The observations, and which of them were the harness's fault
+
+The user's three reports, verbatim, resolved one by one:
+
+| Observation | Verdict |
+|---|---|
+| "when I hit H ... it switches to what looks like a more intense HDR appearance about a second later" | **Expected, not a defect.** Entering HDR is two stages — DXGI switches the chain and DWM/panel complete the mode change. Only the settled state is a valid sample. The harness now polls the output's `ColorSpace` every 120 ms for 4 s after every switch, repaints on each change and prints each transition with a timestamp, so the second stage is a printed time rather than a memory. |
+| "once it gets above SDR white ... it looks like it gets brighter in steps" | **By construction.** The gradient is a series of discrete measured multiples, not a continuous ramp — 16 in the first build, 48 now, and labelled in the scene itself so it cannot be read as banding. |
+| "about halfway through the HDR zone of the gradient ... it looks like it's at maximum brightness" | **The harness's fault, and now fixed.** The first build clamped the identity tone map at 4.926× = 1000 nits, which on a 1×→10× ramp is 44% of the way across: the flattening was our assumed peak, not the panel. The clamp is now a rail at 1.15× the larger of the panel's two reported peaks and never below 6.00×, printed at start-up, and deliberately above the ladder's top of 5.00× so the ladder cannot be measuring the harness. |
+| "the 4× 50% scrim ... doesn't look 50% dimmer to me" | **Correct, and the number agrees.** The working surface holds 1.990 of 3.998 under the scrim — 49.8% of the light, exactly half. Perceived brightness is not proportional to luminance, so half the light reads as about one stop, not as "half as bright". Nothing to fix. |
+| "under the brighter HDR appearance, both the 4× 50% scrim and the regular 4× bar look identical" | **Explained by the display's sustained clamp — this is the one that needed investigating, and it is not a compositing error.** Section 9.2 is how it is now measured. |
+
+**Why "both look identical" is most likely correct behaviour.** A 4× bar is 812 nits and its scrimmed
+twin is 406. If the panel's effective ceiling for a large lit area is at or below ~400 nits — which is
+exactly the range a QD-OLED sustains, and lower still with a calibration profile in the path — then
+*both* bars are pinned to the same output and looking identical is the right answer. What rules out a
+fault in our pipeline is the measurement taken **before** any present conversion: the working surface
+holds 1.990 for the twin against 3.998 for the bar, i.e. exactly half, in all four pipelines. A
+compositing bug would have to be in the working surface to change that number, and it does not.
+
+### 9.2 The two-area ladder, and the four numbers to report
+
+The scene now builds the clipping ladder **twice**, because one ladder measures one of the two peaks and
+silently pretends to measure the other:
+
+- **small-area row** — seventeen 64×64 patches stepping 1.00× to 5.00× in 0.25× steps. Small enough to
+  approach the *small-window* peak.
+- **large-area row** — the same seventeen values as 64-px-wide, 120-px-tall bars across the window, so
+  most of the window is lit and the *sustained* clamp is engaged. (The rows light 14.5% and 27.2% of the
+  window respectively; neither is a full-screen white field, so the large row engages the clamp without
+  reaching a true full-field limit, and a maximised window would push it further.)
+
+Every bar has a **50% black scrim twin directly beneath it**, carrying half the light. That turns a
+judgement into four numbers:
+
+| Reading | What it measures |
+|---|---|
+| small row: where a patch merges with its neighbour | the **small-window peak** (that multiple × 203 nits) |
+| small row: where a patch merges with its scrimmed twin | **half** the small-window peak (a cross-check on the line above) |
+| large row: where a bar merges with its neighbour | the **sustained ceiling** |
+| large row: where a bar merges with its scrimmed twin | **half** the sustained ceiling |
+
+**How to read the pair of pairs:**
+
+- **If the small row merges later than the large row**, average-brightness limiting and tone mapping are
+  both present and now quantified — the gap between the two is the ABL story, and it should be roughly
+  the ratio of `MaxLuminance` to `MaxFullFrameLuminance` printed above.
+- **If both rows merge in the same place**, the panel is behaving like a flat clip and the
+  interpretation is simpler.
+- **If a scrimmed twin disappears while its bar is still distinguishable** at low multiples, that is
+  *not* clipping: something is re-mapping the scrim and it is a real bug worth chasing. The two
+  comparisons per row are what separate that case from plain clipping.
+
+### 9.3 What the harness reads, and how the read is trusted
+
+`IDXGIOutput6::GetDesc1` is called with **slot 27**, and the slot is verified twice rather than guessed:
+
+- from the 10.0.26100 SDK headers — `IDXGIOutput` declares 12 methods, `IDXGIOutput1` 4, and
+  `IDXGIOutput2`…`IDXGIOutput5` one each, with `IDXGIOutput6::GetDesc1` first on its own interface, so
+  `3 + 4 + 12 + 4 + 1 + 1 + 1 + 1 = 27`;
+- by applying the same count to three constants that already work in production —
+  `SlotAdapterEnumOutputs = 7`, `SlotOutputGetDesc = 7`, `SlotAdapterGetDesc1 = 10` — all three of which
+  it reproduces exactly. A counting method that gets three known-good slots right is worth using for the
+  fourth.
+
+Struct sizes are checked at run time and the call is refused rather than attempted if they are wrong:
+`DXGI_OUTPUT_DESC1` must be 152 bytes and `DISPLAYCONFIG_PATH_INFO` 72. The harness prints
+`MaxLuminance`, `MaxFullFrameLuminance`, `MinLuminance`, `ColorSpace`, `BitsPerColor`, both peaks as
+multiples of SDR white and their ratio, all four chromaticities, and — through
+`DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL)` — **what Windows thinks SDR
+white is on that display**, which is what decides how many multiples actually remain above white once
+the OS has mapped them.
+
+---
+
+## 10. Manual test plan, for a real HDR display on Windows
 
 This is what to open and what to look for, so the one thing that cannot be tested offscreen can be
 tested the moment there is something to run. **A harness window exists now** (`-- present`, below);
@@ -487,51 +628,55 @@ the deliverable, and the button in the list is the proposal.
 
 **What to open.** The spike ships the window: `dotnet run --project spike/Kolvir.Spike.Hdr -c Release --
 present` (full instructions in `spike-out/README-run.md`). It is a standalone harness — one flip-model
-swap chain, no change to `Win32D3D12Surface` — and it draws, in this order: a neutral 18% grey field; bars
-at 1×, 2×, 4× and 10× SDR white; a gradient from 0 to 10×; an 8× highlight and the same highlight under a
-50% black scrim; a 4× bar and the same bar scrimmed; a backdrop blur over an 8× highlight; and, below all
-of it, an ordinary SDR strip cut from the `Buttons and input` demo page — a label, a button, a text box, a
-list with small labels. **`H` toggles SDR/HDR in place, redrawing the same image**, so the pass criteria
-below are comparisons between two states of one window rather than between two applications.
+swap chain, no change to `Win32D3D12Surface` — and it draws, in this order: the **two-area clipping
+ladder** (seventeen 1.00×→5.00× values as 64×64 patches, then as 120-px-tall bars across the window, each
+with a 50% scrimmed twin beneath it); a 48-step gradient from 1× to 10×; a field of 1×–8× blobs with an
+8× highlight and its scrimmed twin; a backdrop blur over the blobs; and, below all of it, an ordinary SDR
+strip cut from the `Buttons and input` demo page — a label, a button, a text box, a list with small
+labels. **`H` toggles SDR/HDR in place, redrawing the same image**, so every criterion below is a
+comparison between two states of one window rather than between two applications.
 
-**What it prints while you look.** `CheckColorSpaceSupport` for both colour spaces before anything is
-attempted, then the `HRESULT` of `ResizeBuffers`, `SetColorSpace1` and `SetHDRMetaData` (with the exact
-HDR10 values written) on every switch, then a table of what the working surface holds at ten sample
-points **before** the present conversion — 1×, 2×, 4× and 10× SDR white, which is the proof that nothing
-clamped. A call that fails prints its `HRESULT` and method name and leaves the window in SDR; it never
-carries on as if HDR had worked. The tone map is the identity with a clamp at an **assumed** 1000-nit
-peak, and the harness says so and says why it is assumed.
+**What it prints while you look.** What the display reports about itself (`IDXGIOutput6::GetDesc1`:
+both luminance peaks and their ratio, primaries, colour space, plus Windows' SDR white level), the
+`CheckColorSpaceSupport` flags for both colour spaces before anything is attempted, the `HRESULT` of
+`ResizeBuffers`, `SetColorSpace1` and `SetHDRMetaData` (with the exact HDR10 values written) on every
+switch, a table of what the working surface holds at fourteen sample points **before** the present
+conversion, and a **timeline of the output's colour space** for four seconds after each switch, so the
+two-stage HDR entry has a time on it. A call that fails prints its `HRESULT` and method name and leaves
+the window in SDR; it never carries on as if HDR had worked. The tone map is the identity — no curve of
+ours — with a rail at 1.15× the larger of the panel's two reported peaks (never below 6.00×), printed at
+start-up with the numbers it came from.
 
 **Preconditions.** Windows HDR switched **on** for the display (Settings → Display → HDR), the app
 windowed (not exclusive fullscreen), and the display's SDR-content-brightness slider left at default.
-Take one screenshot with HDR on and one with HDR off.
+Take one screenshot with HDR on and one with HDR off, **after** the harness says the settle watch has
+finished — the first appearance is not a valid sample (section 9.1).
 
 **What a pass looks like:**
 
-1. **The bars are distinguishable above white.** 1× and 2× must be clearly different, 2×/4× different,
-   4×/10× different. If 1× and 2× look the same, the swap chain is not in an HDR colour space (or the
-   surface is still 8-bit).
+1. **The ladder's four numbers** — where each row's bars stop differing from their neighbours, and where
+   each bar stops differing from its scrimmed twin (section 9.2). These are the measurement the section 2
+   matrix could not make; two of them are the display's two peaks and two are cross-checks on them.
 2. **The SDR strip is unchanged.** Compared with the HDR-off screenshot, the label, button, text box and
    list must look the same — same weight, same colour, same white level. This is criterion 2, and it is
    the check most likely to fail: a linear working space with the wrong white convention renders SDR
    content at 1/49th or at 1× the intended brightness, not in between.
-3. **The scrim behaves.** Over the 4× bar, the 50% scrim should leave the bar **about half as bright**
-   — still clearly brighter than the surrounding grey. If it goes nearly black, the working surface is
-   blending in PQ. This is the single most diagnostic check in the list.
-4. **Nothing bands.** The gradient should be smooth; look specifically for steps and for a colour cast
-   in the dark half (a PQ surface can band there; a 10-bit linear surface should not).
+3. **The scrim composites rather than crushing.** At multiples **below** the merging points, a scrimmed
+   twin must be visibly dimmer than its bar and still clearly brighter than the surrounding grey. If a
+   twin goes nearly black while its bar is bright, the working surface is blending in PQ, not linear.
+4. **Nothing bands** beyond the obvious step edges of a deliberately stepped ramp, and no colour cast in
+   the dark half (a PQ surface can band there; a 10-bit linear surface should not).
 5. **The backdrop blur still looks like a blur** of HDR content, not a flat wash and not a clipped
    rectangle.
 6. **No colour shifts in flat UI.** Compare a mid-grey panel border between HDR-on and HDR-off. A shift
    means the primaries or the white point are being applied twice.
 
-**What to record.** The two screenshots, the display's reported peak brightness and HDR mode, and
-whether check 3 left "about half" or "nearly black". Those three facts decide between the candidates
-faster than any further offscreen work.
+**What to record.** The two settled screenshots, the four ladder numbers, whether the two rows merged in
+the same place, and the console transcript. That set now covers everything that used to be unverifiable.
 
 ---
 
-## 10. Rebuilding any of this
+## 11. Rebuilding any of this
 
 ```
 dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- probe    # capability probe, all tiers

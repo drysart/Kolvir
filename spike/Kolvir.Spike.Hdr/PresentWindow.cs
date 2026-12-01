@@ -27,8 +27,8 @@ internal static unsafe class PresentWindow
 {
     // ---------- the scene ----------
 
-    private const int SceneWidth = HdrScene.Width;
-    private const int SceneHeight = HdrScene.Height;
+    private const int SceneWidth = LadderScene.Width;
+    private const int SceneHeight = LadderScene.Height;
     private const int StripHeight = 200;
     private const int WindowWidth = SceneWidth;
     private const int WindowHeight = SceneHeight + StripHeight;
@@ -155,8 +155,16 @@ internal static unsafe class PresentWindow
         private SKImage? _source;
         private D3D12Probe.Device? _device;
         private Pipeline? _sdrSurface;
+        private DisplayInfo.Panel? _panel;
+        private double _clamp = AssumedPeakNits / ReferenceWhiteNits;
+        private int _toggles;
+        private System.Diagnostics.Stopwatch? _watch;
+        private int _watchColorSpace = -1;
         private bool _hdr;
         private bool _presented;
+
+        /// <summary>The identity tone map's clamp, in multiples of SDR white.</summary>
+        private double ClampMultiple => _clamp;
 
         internal bool Start()
         {
@@ -165,11 +173,49 @@ internal static unsafe class PresentWindow
 
             return CreateWindow()
                 && CreateDevice()
+                && ReadDisplay()
                 && CreateSwapChain()
                 && QueryColorSpaceSupport()
                 && CreateContext()
                 && CreateBarrierList()
                 && BuildSource();
+        }
+
+        /// <summary>
+        /// Asks the display what it can do, and takes the tone map's clamp from the answer instead of assuming
+        /// 1000 nits.
+        /// </summary>
+        private bool ReadDisplay()
+        {
+            _panel = DisplayInfo.Probe(_device!.Adapter, _device.Luid, _hwnd, log);
+
+            DisplayInfo.Report(_panel, log);
+
+            // The clamp is a rail above the panel's own limit rather than a tone curve: 1.15x the reported
+            // small-patch peak, and never below 6x so that it cannot become the thing the ladder measures.
+            // With a 1000-nit panel that is 5.7x, i.e. above the ladder's top of 5.00x.
+            _clamp = _panel.ClampMultiple;
+
+            Say(log, $"- Identity tone map clamp: **{_clamp:F2}x SDR white** "
+                + $"({_clamp * ReferenceWhiteNits:F0} nits) - "
+                + (_panel is { Available: true, MaxLuminance: > 0 }
+                    ? $"the larger of the panel's two reported peaks "
+                        + $"({Math.Max(_panel.MaxLuminance, _panel.MaxFullFrameLuminance):F0} nits) times 1.15."
+                    : "the harness default, because no plausible panel peak was reported."));
+            Say(log, "  The rail is deliberately above both of the panel's numbers and above the ladder's top of 5.00x: "
+                + "if it were not, the ladder would be measuring this harness instead of the display. Where the ladder "
+                + "or the gradient flattens should therefore be the panel, and the printed peaks are what to compare "
+                + "the reported merging points against.");
+            Say(log, "");
+
+            var (smallArea, largeArea) = LadderScene.LitAreaPercent();
+            Say(log, $"- The small-area row lights {smallArea:F1}% of the window and the large-area row {largeArea:F1}%. "
+                + "Neither is a full-screen white field, so the large row engages the panel's sustained clamp but does "
+                + "not reach a true full-field limit; a maximised window would push it further.");
+            Say(log, "");
+
+            DisplayInfo.PollColorSpace(_panel, log, "before any switch");
+            return true;
         }
 
         private bool BuildSource()
@@ -443,17 +489,33 @@ internal static unsafe class PresentWindow
                 return;
             }
 
-            // Rec.2020 primaries and D65 white in the 1/50000 units DXGI_HDR_METADATA_HDR10 defines.
+            // Rec.2020 primaries and D65 white in the 1/50000 units DXGI_HDR_METADATA_HDR10 defines. The
+            // luminances are the panel's own reported values when it answered, so what the display is told
+            // matches what the display said.
+            uint peak = _panel is { Available: true } panel && panel.MaxLuminance is > 0 and <= 10000
+                ? (uint)Math.Round(panel.MaxLuminance)
+                : (uint)AssumedPeakNits;
+
             var metadata = new Hdr10Metadata
             {
                 RedX = 35400, RedY = 14600,
                 GreenX = 8500, GreenY = 39850,
                 BlueX = 6550, BlueY = 2300,
                 WhiteX = 15635, WhiteY = 16450,
-                MaxMasteringLuminance = (uint)AssumedPeakNits,
-                MinMasteringLuminance = 50, // 0.005 nits, in 1/10000-nit units
-                MaxContentLightLevel = (ushort)AssumedPeakNits,
-                MaxFrameAverageLightLevel = (ushort)maxFall,
+                MaxMasteringLuminance = peak,
+                MinMasteringLuminance = _panel is { Available: true } minimum && minimum.MinLuminance > 0
+                    ? (uint)Math.Max(1, Math.Round(minimum.MinLuminance * 10000))
+                    : 50,
+
+                // MaxCLL is the brightest pixel, so it is the peak; MaxFALL is the frame average, which the panel's
+                // own full-field figure is a better stand-in for than the peak is.
+                MaxContentLightLevel = (ushort)peak,
+                MaxFrameAverageLightLevel = (ushort)Math.Clamp(
+                    _panel is { Available: true } full && full.MaxFullFrameLuminance > 0
+                        ? Math.Round(full.MaxFullFrameLuminance)
+                        : 400,
+                    1,
+                    65535),
             };
 
             var set = (delegate* unmanaged[Stdcall]<IntPtr, int, uint, Hdr10Metadata*, int>)Slot(_swapChain4, SlotSwapChain4SetHdrMetaData);
@@ -540,25 +602,29 @@ internal static unsafe class PresentWindow
         {
             Say(log, "");
             Say(log, $"The scene is drawn once into an `RgbaF16` surface tagged **linear / Rec.2020**, clamped at "
-                + $"{PeakMultiple:F3}x SDR white ({AssumedPeakNits:F0} nits), and that one image is presented through "
-                + "both chains. The conversion at present is Skia's own colour management: linear Rec.2020 to "
-                + "PQ/Rec.2020 for the HDR chain, linear Rec.2020 to sRGB (with the Rec.2020-to-sRGB primaries "
-                + "matrix) for the SDR chain.");
+                + $"{ClampMultiple:F2}x SDR white ({ClampMultiple * ReferenceWhiteNits:F0} nits), and that one image is "
+                + "presented through both chains. The conversion at present is Skia's own colour management: linear "
+                + "Rec.2020 to PQ/Rec.2020 for the HDR chain, linear Rec.2020 to sRGB (with the Rec.2020-to-sRGB "
+                + "primaries matrix) for the SDR chain.");
             Say(log, "");
             Say(log, $"- **Reference white: {ReferenceWhiteNits:F0} nits.** BT.2408's HDR10 reference white, and the "
                 + "value step 1.2 measured Skia using: an sRGB white lands at PQ code 593 = 203 cd/m2.");
-            Say(log, $"- **Peak luminance assumed: {AssumedPeakNits:F0} nits, and it is an assumption.** It is the "
-                + "clamp of the identity tone map and the value written to `MaxMasteringLuminance`. It is *not* read "
-                + "from the panel: that needs `IDXGIOutput6::GetDesc1`, whose vtable slot could not be verified on "
-                + "the machine this harness was built on, and a wrong slot would crash it on yours. No tone curve is "
-                + "applied, so the only thing this number changes is where the clamp sits - every bar's absolute "
-                + "value is fixed by the reference white alone (1x = 203 nits, 10x = 2030 nits).");
+            Say(log, $"- **The tone map is the identity**, and its clamp is **{ClampMultiple:F2}x** "
+                + $"({ClampMultiple * ReferenceWhiteNits:F0} nits): "
+                + (_panel is { Available: true, MaxLuminance: > 0 }
+                    ? $"the larger of the panel's two reported peaks times 1.15."
+                    : "the harness default, because no plausible panel peak was reported.")
+                + " No curve is applied, so a bar's absolute value is fixed by the reference white alone "
+                + "(1x = 203 nits, 10x = 2030 nits).");
+            Say(log, "  The clamp sits *above* the panel's own limit on purpose, and above the ladder's top of 5.00x, so "
+                + "that where the ladder or the gradient flattens is the display rather than this harness. If the "
+                + "reported peak is wrong, the flattening point moves with it - which is why the peak is printed above.");
             Say(log, "");
         }
 
         /// <summary>
-        /// Builds the presented image: the HDR scene over a strip of a real Kolvir demo page, both composited
-        /// in linear Rec.2020 and clamped at the assumed peak.
+        /// Builds the presented image: the ladder scene over a strip of a real Kolvir demo page, both composited
+        /// in linear Rec.2020 and clamped at the rail above the panel's peak.
         /// </summary>
         private SKImage? BuildSourceImage()
         {
@@ -576,7 +642,7 @@ internal static unsafe class PresentWindow
             var canvas = surface.Canvas;
             canvas.Clear(new SKColor(0, 0, 0));
 
-            HdrScene.PaintScene(linear, canvas);
+            LadderScene.Paint(linear, canvas);
 
             using (var strip = BuildControlStrip())
             {
@@ -604,7 +670,7 @@ internal static unsafe class PresentWindow
             ClampToPeak(bitmap);
 
             Say(log, $"- Source image built: {WindowWidth}x{WindowHeight} `RgbaF16` linear/Rec.2020, clamped at "
-                + $"{PeakMultiple:F3}x SDR white.");
+                + $"{ClampMultiple:F2}x SDR white.");
 
             return SKImage.FromPixelCopy(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes);
         }
@@ -664,7 +730,7 @@ internal static unsafe class PresentWindow
 
         private void ClampToPeak(SKBitmap bitmap)
         {
-            float peak = (float)PeakMultiple;
+            float peak = (float)ClampMultiple;
             var half = (Half*)bitmap.GetPixels();
 
             for (int index = 0; index < WindowWidth * WindowHeight * 4; index += 4)
@@ -698,14 +764,18 @@ internal static unsafe class PresentWindow
 
             (string Name, int X, int Y)[] samples =
             [
-                ("1x bar", 110, 145),
-                ("2x bar", 270, 145),
-                ("4x bar", 430, 145),
-                ("10x bar", 590, 145),
-                ("8x highlight", 150, 395),
-                ("8x highlight under 50% scrim", 390, 395),
-                ("4x bar under 50% scrim", 750, 395),
-                ("scene backdrop", 1000, 60),
+                ("small ladder 1.00x bar", LadderScene.ColumnCenter(LadderScene.IndexOf(1.00)), LadderScene.SmallBarY),
+                ("small ladder 1.00x twin", LadderScene.ColumnCenter(LadderScene.IndexOf(1.00)), LadderScene.SmallTwinY),
+                ("small ladder 2.00x bar", LadderScene.ColumnCenter(LadderScene.IndexOf(2.00)), LadderScene.SmallBarY),
+                ("small ladder 2.00x twin", LadderScene.ColumnCenter(LadderScene.IndexOf(2.00)), LadderScene.SmallTwinY),
+                ("small ladder 4.00x bar", LadderScene.ColumnCenter(LadderScene.IndexOf(4.00)), LadderScene.SmallBarY),
+                ("small ladder 4.00x twin", LadderScene.ColumnCenter(LadderScene.IndexOf(4.00)), LadderScene.SmallTwinY),
+                ("large ladder 4.00x bar", LadderScene.ColumnCenter(LadderScene.IndexOf(4.00)), LadderScene.LargeBarY),
+                ("large ladder 4.00x twin", LadderScene.ColumnCenter(LadderScene.IndexOf(4.00)), LadderScene.LargeTwinY),
+                ("gradient, middle", 600, 583),
+                ("8x highlight", 990, 690),
+                ("8x highlight under 50% scrim", 1130, 690),
+                ("scene backdrop", 24 + 4, 630),
                 ("control strip: list row text", 100, SceneHeight + 120),
                 ("control strip: white panel", 900, SceneHeight + 40),
             ];
@@ -733,53 +803,55 @@ internal static unsafe class PresentWindow
         /// </summary>
         private void DumpPresentImages()
         {
+            string directory = Path.Combine(Program.OutDirectory, "present");
+
+            if (WriteEncode(directory, "present-scene-sdr", hdr: false) is { } sdrPath)
+            {
+                Say(log, $"- `{sdrPath}`: the 8-bit chain's encode, exactly what the SDR present path draws.");
+            }
+
+            if (WriteEncode(directory, "present-scene-hdr-reinhard", hdr: true, ToneMap.Reinhard) is { } hdrPath)
+            {
+                Say(log, $"- `{hdrPath}`: the 10-bit PQ encode decoded back through a Reinhard tone map for viewing.");
+            }
+
+            if (WriteEncode(directory, "present-scene-hdr-clamped", hdr: true, ToneMap.Clamp) is { } clampPath)
+            {
+                Say(log, $"- `{clampPath}`: the same PQ encode decoded back and clamped, i.e. what an SDR viewer of an "
+                    + "HDR signal sees.");
+            }
+
+            Say(log, "PNG cannot carry HDR, so the two HDR ones are what that chain's pixels mean, not what a panel shows. "
+                + "**Every `H` also writes a pair**, `toggle-<n>-<mode>.png`, in the same directory.");
+            Say(log, "");
+        }
+
+        private string? WriteEncode(string directory, string stem, bool hdr, ToneMap toneMap = ToneMap.Clamp)
+        {
             if (_source is null)
             {
-                return;
+                return null;
             }
 
-            string directory = Path.Combine(Program.OutDirectory, "present");
             Directory.CreateDirectory(directory);
 
+            Pipeline target = hdr ? Pipelines.Get(PipelineId.P1) : _sdrSurface!;
             var sampling = new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None);
 
-            using (var sdr = SKSurface.Create(_sdrSurface!.Info(WindowWidth, WindowHeight)))
-            {
-                if (sdr is not null)
-                {
-                    sdr.Canvas.DrawImage(_source, 0, 0, sampling, null);
-                    sdr.Canvas.Flush();
+            using var surface = SKSurface.Create(target.Info(WindowWidth, WindowHeight));
 
-                    using var bitmap = PixelReader.ToSrgb8(_sdrSurface, sdr);
-                    DemoSweep.Save(bitmap, Path.Combine(directory, "present-scene-sdr.png"));
-                }
+            if (surface is null)
+            {
+                return null;
             }
 
-            var pq = Pipelines.Get(PipelineId.P1);
+            surface.Canvas.DrawImage(_source, 0, 0, sampling, null);
+            surface.Canvas.Flush();
 
-            using (var hdr = SKSurface.Create(pq.Info(WindowWidth, WindowHeight)))
-            {
-                if (hdr is not null)
-                {
-                    hdr.Canvas.DrawImage(_source, 0, 0, sampling, null);
-                    hdr.Canvas.Flush();
-
-                    using (var reinhard = PixelReader.ToSrgb8(pq, hdr, ToneMap.Reinhard))
-                    {
-                        DemoSweep.Save(reinhard, Path.Combine(directory, "present-scene-hdr-reinhard.png"));
-                    }
-
-                    using (var clamped = PixelReader.ToSrgb8(pq, hdr, ToneMap.Clamp))
-                    {
-                        DemoSweep.Save(clamped, Path.Combine(directory, "present-scene-hdr-clamped.png"));
-                    }
-                }
-            }
-
-            Say(log, $"- Present images written to `spike-out/present/`: `present-scene-sdr.png` is the 8-bit "
-                + "chain's encode; `present-scene-hdr-clamped.png` and `present-scene-hdr-reinhard.png` are the "
-                + "10-bit PQ encode decoded back for viewing, clamp and Reinhard respectively. PNG cannot carry "
-                + "HDR, so the HDR ones are what that chain's pixels mean, not what the panel shows.");
+            using var bitmap = PixelReader.ToSrgb8(target, surface, toneMap);
+            string path = Path.Combine(directory, stem + ".png");
+            DemoSweep.Save(bitmap, path);
+            return path;
         }
 
         // ---------- frames ----------
@@ -916,7 +988,72 @@ internal static unsafe class PresentWindow
             }
 
             Frame();
+
+            _toggles++;
+
+            if (WriteEncode(
+                Path.Combine(Program.OutDirectory, "present"),
+                $"toggle-{_toggles:00}-{(_hdr ? "hdr" : "sdr")}",
+                _hdr,
+                ToneMap.Reinhard) is { } written)
+            {
+                Say(log, $"  - wrote `{written}` (the {(_hdr ? "PQ" : "sRGB")} encode, decoded back for viewing).");
+            }
+
+            // Watch the output for four seconds: the colour space it reports is what changes when Windows and
+            // the panel finish switching, and that is the difference between the first and second appearance.
+            _watch = System.Diagnostics.Stopwatch.StartNew();
+            _watchColorSpace = DisplayInfo.ReadColorSpace(_panel!);
+
+            if (SelfTest)
+            {
+                // The message loop never runs in self-test mode, so step the watch by hand to show it working.
+                Thread.Sleep(250);
+                WatchStep();
+                Thread.Sleep(250);
+                WatchStep();
+            }
+            else
+            {
+                SetTimer(_hwnd, WatchTimerId, 120, IntPtr.Zero);
+            }
+
+            Say(log, $"  - watching the display's reported colour space for 4 s (currently "
+                + $"{(_panel is null ? "unknown" : _panel.ColorSpaceName(_watchColorSpace))}); every change is printed "
+                + "and the window is repainted, so the settled state is the one to judge.");
             Say(log, "");
+        }
+
+        /// <summary>
+        /// One 120 ms step of the settle watch: prints any colour-space change with a timestamp and repaints, so
+        /// "it goes brighter a second later" has a time and a cause attached to it.
+        /// </summary>
+        private void WatchStep()
+        {
+            if (_panel is null || _watch is null)
+            {
+                KillTimer(_hwnd, WatchTimerId);
+                return;
+            }
+
+            int colorSpace = DisplayInfo.ReadColorSpace(_panel);
+
+            if (colorSpace >= 0 && colorSpace != _watchColorSpace)
+            {
+                Say(log, $"  - {_watch.Elapsed.TotalSeconds:F1}s after the switch the display reports "
+                    + $"{_panel.ColorSpaceName(colorSpace)} (was {_panel.ColorSpaceName(_watchColorSpace)}).");
+                _watchColorSpace = colorSpace;
+            }
+
+            InvalidateRect(_hwnd, IntPtr.Zero, false);
+
+            if (_watch.Elapsed.TotalSeconds >= 4.0)
+            {
+                KillTimer(_hwnd, WatchTimerId);
+                _watch = null;
+                Say(log, $"  - settle watch finished; the display reports {_panel.ColorSpaceName(_watchColorSpace)}.");
+                Say(log, "");
+            }
         }
 
         private void EnterHdr()
@@ -1000,6 +1137,15 @@ internal static unsafe class PresentWindow
                     Frame();
                     return IntPtr.Zero;
 
+                case 0x0113: // WM_TIMER
+                    if ((long)wParam == WatchTimerId)
+                    {
+                        WatchStep();
+                        return IntPtr.Zero;
+                    }
+
+                    break;
+
                 case 0x0100: // WM_KEYDOWN
                     switch ((long)wParam)
                     {
@@ -1051,6 +1197,9 @@ internal static unsafe class PresentWindow
     /// is exactly what makes the compiler refuse <c>sizeof</c> on it.
     /// </summary>
     private const uint WndClassExSize = 80;
+
+    /// <summary>The timer the settle watch uses, and the interval it was asked for.</summary>
+    private const int WatchTimerId = 1;
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate IntPtr WndProcDelegate(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
@@ -1181,6 +1330,15 @@ internal static unsafe class PresentWindow
 
     [DllImport("user32.dll")]
     private static extern bool ValidateRect(IntPtr hwnd, IntPtr rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetTimer(IntPtr hwnd, int id, uint interval, IntPtr callback);
+
+    [DllImport("user32.dll")]
+    private static extern bool KillTimer(IntPtr hwnd, int id);
 
     [DllImport("user32.dll")]
     private static extern bool AdjustWindowRect(ref Rect rect, uint style, bool menu);

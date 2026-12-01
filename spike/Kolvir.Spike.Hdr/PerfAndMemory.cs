@@ -243,7 +243,7 @@ internal static class PerfAndMemory
             page = SKImage.FromBitmap(bitmap);
         }
 
-        log.AppendLine("| Scene | Size | Format | Draw ms/frame | Submit ms/frame | Total ms/frame | Frames/s | vs P0 |");
+        log.AppendLine("| Scene | Size | Format | Draw median ms | Total median ms | Total p95 ms | Frames/s | vs P0 |");
         log.AppendLine("|---|---|---|---|---|---|---|---|");
 
         double[] baselines = new double[4];
@@ -296,7 +296,9 @@ internal static class PerfAndMemory
                         continue;
                     }
 
-                    // Two warm-up frames, then the measured ones.
+                    // Two warm-up frames, then the measured ones. 200 frames, because the totals are a
+                    // fraction of a millisecond on a real GPU and a 24-frame mean is inside the noise:
+                    // the median and the 95th percentile are what the ratios are computed from.
                     for (var frame = 0; frame < 2; frame++)
                     {
                         PaintFrame(surface.Canvas, pipeline, page, sceneName, width, height);
@@ -306,9 +308,9 @@ internal static class PerfAndMemory
                     context.Submit(synchronous: true);
                     Thread.Sleep(20);
 
-                    const int Frames = 24;
-                    long drawTicks = 0;
-                    long submitTicks = 0;
+                    const int Frames = 200;
+                    var drawMs = new double[Frames];
+                    var totalMs = new double[Frames];
 
                     for (var frame = 0; frame < Frames; frame++)
                     {
@@ -319,27 +321,37 @@ internal static class PerfAndMemory
                         context.Submit(synchronous: true);
                         long submitted = Stopwatch.GetTimestamp();
 
-                        drawTicks += drawn - started;
-                        submitTicks += submitted - drawn;
+                        drawMs[frame] = Ticks(drawn - started);
+                        totalMs[frame] = Ticks(submitted - started);
                     }
 
-                    double drawMs = Ticks(drawTicks) / Frames;
-                    double submitMs = Ticks(submitTicks) / Frames;
-                    double totalMs = drawMs + submitMs;
+                    double drawMedian = Median(drawMs);
+                    double median = Median(totalMs);
+                    double p95 = Percentile(totalMs, 0.95);
+                    double submitMedian = median - drawMedian;
 
                     if (pipeline.Id == PipelineId.P0)
                     {
-                        baselines[sceneIndex] = totalMs;
+                        baselines[sceneIndex] = median;
                     }
 
-                    double ratio = baselines[sceneIndex] > 0 ? totalMs / baselines[sceneIndex] : 1.0;
+                    double ratio = baselines[sceneIndex] > 0 ? median / baselines[sceneIndex] : 1.0;
 
                     log.AppendLine($"| {sceneName} | {width}x{height} | {pipeline.Id} | "
-                        + $"{drawMs.ToString("F2", CultureInfo.InvariantCulture)} | "
-                        + $"{submitMs.ToString("F2", CultureInfo.InvariantCulture)} | "
-                        + $"{totalMs.ToString("F2", CultureInfo.InvariantCulture)} | "
-                        + $"{(totalMs > 0 ? (1000.0 / totalMs).ToString("F1", CultureInfo.InvariantCulture) : "-")} | "
+                        + $"{drawMedian.ToString("F3", CultureInfo.InvariantCulture)} | "
+                        + $"{median.ToString("F3", CultureInfo.InvariantCulture)} | "
+                        + $"{p95.ToString("F3", CultureInfo.InvariantCulture)} | "
+                        + $"{(median > 0 ? (1000.0 / median).ToString("F0", CultureInfo.InvariantCulture) : "-")} | "
                         + $"{ratio.ToString("F2", CultureInfo.InvariantCulture)}x |");
+
+                    if (pipeline.Id == PipelineId.P0)
+                    {
+                        log.AppendLine();
+                        log.AppendLine($"({sceneName} {width}x{height}: submit median "
+                            + $"{submitMedian.ToString("F3", CultureInfo.InvariantCulture)} ms, p95/median "
+                            + $"{(median > 0 ? (p95 / median).ToString("F2", CultureInfo.InvariantCulture) : "-")}.)");
+                        log.AppendLine();
+                    }
                 }
                 finally
                 {
@@ -349,9 +361,11 @@ internal static class PerfAndMemory
         }
 
         log.AppendLine();
-        log.AppendLine("Draw is recording and flushing the frame; submit is waiting for the device to finish it, "
-            + "which on WARP is where the rasterisation happens. The `vs P0` column is total time divided by "
-            + "P0's total time for the same scene and size.");
+        log.AppendLine("Draw is recording and flushing the frame; total is draw plus waiting for the device to finish it. "
+            + "`200` frames per cell after 2 warm-up frames, synchronous submit between frames. The median is what "
+            + "`vs P0` is computed from, and the p95 is there so a reader can see how much of the difference is spread "
+            + "rather than shift: when the median is a fraction of a millisecond, a ratio inside a few tens of percent "
+            + "is not a result. The submit median for P0 in each cell is printed under the table.");
         log.AppendLine();
 
         page?.Dispose();
@@ -389,4 +403,26 @@ internal static class PerfAndMemory
     }
 
     private static double Ticks(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+
+    /// <summary>The middle value: half the frames were faster than this, which a mean cannot tell you.</summary>
+    private static double Median(double[] values)
+    {
+        var sorted = (double[])values.Clone();
+        Array.Sort(sorted);
+        int middle = sorted.Length / 2;
+
+        return sorted.Length % 2 == 1
+            ? sorted[middle]
+            : (sorted[middle - 1] + sorted[middle]) / 2.0;
+    }
+
+    /// <summary>The value 95% of the frames came in under, which is where the stutter lives.</summary>
+    private static double Percentile(double[] values, double fraction)
+    {
+        var sorted = (double[])values.Clone();
+        Array.Sort(sorted);
+        int index = (int)Math.Ceiling(fraction * sorted.Length) - 1;
+
+        return sorted[Math.Clamp(index, 0, sorted.Length - 1)];
+    }
 }
