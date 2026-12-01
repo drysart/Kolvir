@@ -1,0 +1,1216 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using SkiaSharp;
+
+namespace Kolvir.Spike.Hdr;
+
+/// <summary>
+/// <c>-- present</c>: one window, one flip-model swap chain, and the same scene presented twice - once
+/// as an 8-bit sRGB chain and once as a 10-bit PQ/Rec.2020 chain - so the two states can be compared by
+/// eye on a display that actually has headroom.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The scene is drawn once into an <c>RgbaF16</c> surface tagged <b>linear / Rec.2020</b>, which is the
+/// working space this spike recommends. That one image is then presented through each chain's colour
+/// space, so exactly one conversion happens at present: linear Rec.2020 to PQ/Rec.2020 for the HDR
+/// chain, linear Rec.2020 to sRGB for the SDR chain. The operator is the identity with a clamp at the
+/// assumed peak - no tone curve of ours - so what is on screen is the pipeline.
+/// </para>
+/// <para>
+/// Everything about the present path is printed as it happens: the swap chain description, the
+/// <c>CheckColorSpaceSupport</c> flags, the <c>HRESULT</c> of every call that can fail, and the values
+/// written to <c>SetHDRMetaData</c>. A machine that cannot go HDR stays in SDR and says why.
+/// </para>
+/// </remarks>
+internal static unsafe class PresentWindow
+{
+    // ---------- the scene ----------
+
+    private const int SceneWidth = HdrScene.Width;
+    private const int SceneHeight = HdrScene.Height;
+    private const int StripHeight = 200;
+    private const int WindowWidth = SceneWidth;
+    private const int WindowHeight = SceneHeight + StripHeight;
+
+    /// <summary>The band of the demo page used as the SDR control strip: a search box, buttons and list rows.</summary>
+    private const int StripSourceTop = 110;
+
+    /// <summary>BT.2408 HDR10 reference white. Step 1.2 measured Skia's own mapping at PQ code 593 = 203 cd/m2.</summary>
+    private const double ReferenceWhiteNits = 203.0;
+
+    /// <summary>
+    /// The peak the identity tone map clamps at. Assumed rather than queried - see the note printed at
+    /// start-up and section 9 of RESULTS.md - because the only DXGI call that reports it lives on
+    /// <c>IDXGIOutput6</c>, whose vtable slot could not be verified on the machine this was built on,
+    /// and a wrong slot would crash the harness on the machine it is meant to run on.
+    /// </summary>
+    private const double AssumedPeakNits = 1000.0;
+
+    private static double PeakMultiple => AssumedPeakNits / ReferenceWhiteNits;
+
+    // ---------- dxgi / d3d12 constants ----------
+
+    private const int DxgiFormatBgra8Unorm = 87;
+    private const int DxgiFormatR10G10B10A2Unorm = 24;
+
+    private const int ColorSpaceRgbFullG22NoneP709 = 0;
+    private const int ColorSpaceRgbFullG2084NoneP2020 = 12;
+
+    private const uint SwapChainColorSpaceSupportPresent = 1;
+    private const uint SwapChainColorSpaceSupportOverlay = 2;
+
+    private const int D3D12ResourceStatePresent = 0;
+    private const int D3D12ResourceStateRenderTarget = 4;
+
+    private const int BufferCount = 3;
+    private const int SwapEffectFlipDiscard = 4;
+    private const int ScalingStretch = 0;
+    private const uint UsageRenderTargetOutput = 0x20;
+
+    // ---------- vtable slots ----------
+
+    private const int SlotQueryInterface = 0;
+    private const int SlotRelease = 2;
+
+    private const int SlotSwapChainPresent = 8;
+    private const int SlotSwapChainGetBuffer = 9;
+    private const int SlotSwapChainResizeBuffers = 13;
+    private const int SlotFactory2CreateSwapChainForHwnd = 15;
+
+    private const int SlotSwapChain3GetCurrentBackBufferIndex = 36;
+    private const int SlotSwapChain3CheckColorSpaceSupport = 37;
+    private const int SlotSwapChain3SetColorSpace1 = 38;
+
+    private const int SlotSwapChain4SetHdrMetaData = 40;
+
+    private const int SlotDeviceCreateCommandAllocator = 9;
+    private const int SlotDeviceCreateCommandList = 12;
+
+    /// <summary>
+    /// <c>ID3D12CommandQueue::ExecuteCommandLists</c>. Index 2 on the interface, so slot 10: the two
+    /// <c>UpdateTileMappings</c>/<c>CopyTileMappings</c> entries come first, and a list that forgets them
+    /// lands on <c>CopyTileMappings</c> and takes the process down.
+    /// </summary>
+    private const int SlotCommandQueueExecuteCommandLists = 10;
+
+    private const int SlotCommandAllocatorReset = 8;
+    private const int SlotCommandListClose = 9;
+    private const int SlotCommandListReset = 10;
+    private const int SlotCommandListResourceBarrier = 26;
+
+    private static readonly Guid Factory2Interface = new("50C83A1C-E072-4C48-87B0-3630FA36A6D0");
+    private static readonly Guid SwapChain3Interface = new("94D99BDB-F1F8-4AB0-B236-7DA0170EDAB1");
+    private static readonly Guid SwapChain4Interface = new("3D585D5A-BD4A-489E-B1F4-3DBCB6452FFB");
+    private static readonly Guid ResourceInterface = new("696442BE-A72E-4059-BC79-5B5C98040FAD");
+    private static readonly Guid CommandAllocatorInterface = new("6102DEE4-AF59-4B09-B999-B44D73F09B24");
+    private static readonly Guid GraphicsCommandListInterface = new("5B160D0F-AC1B-4185-8BA8-B3AE42A5A455");
+
+    // ---------- entry point ----------
+
+    internal static void Run(StringBuilder log)
+    {
+        using var presenter = new Presenter(log);
+
+        if (presenter.Start() && presenter.Interactive)
+        {
+            presenter.MessageLoop();
+        }
+    }
+
+    /// <summary>
+    /// <c>KOLVIR_SPIKE_PRESENT_SELFTEST=1</c> presents SDR, attempts HDR, returns to SDR and exits instead of
+    /// waiting for a key press. It exists so the harness can be proved on a machine with no HDR display and
+    /// no one watching it happen.
+    /// </summary>
+    private static bool SelfTest { get; } =
+        Environment.GetEnvironmentVariable("KOLVIR_SPIKE_PRESENT_SELFTEST") == "1";
+
+    private static void Say(StringBuilder log, string text)
+    {
+        Console.WriteLine(text);
+        log.AppendLine(text);
+    }
+
+    // ---------- the session ----------
+
+    private sealed unsafe class Presenter(StringBuilder log) : IDisposable
+    {
+        private WndProcDelegate? _windowProcedure;
+        private IntPtr _hwnd;
+        private IntPtr _swapChain;
+        private IntPtr _swapChain3;
+        private IntPtr _swapChain4;
+        private IntPtr _allocator;
+        private IntPtr _commandList;
+        private GRContext? _context;
+        private SKImage? _source;
+        private D3D12Probe.Device? _device;
+        private Pipeline? _sdrSurface;
+        private bool _hdr;
+        private bool _presented;
+
+        internal bool Start()
+        {
+            Say(log, "## `-- present` - minimal HDR present window");
+            Say(log, "");
+
+            return CreateWindow()
+                && CreateDevice()
+                && CreateSwapChain()
+                && QueryColorSpaceSupport()
+                && CreateContext()
+                && CreateBarrierList()
+                && BuildSource();
+        }
+
+        private bool BuildSource()
+        {
+            ExplainOperator();
+
+            _source = BuildSourceImage();
+
+            if (_source is null)
+            {
+                return false;
+            }
+
+            using var srgb = SKColorSpace.CreateSrgb();
+            _sdrSurface = new Pipeline(PipelineId.P0, "Bgra8888 / sRGB", SKColorType.Bgra8888, srgb, 4, "sRGB, tagged");
+
+            PrintSourceSamples(_source);
+            DumpPresentImages();
+
+            _hdr = false;
+            Frame();
+
+            Say(log, "");
+            Say(log, "Press **H** in the window to switch between SDR and HDR presentation; **Esc** or the close "
+                + "button quits. The scene is byte-identical in both states - only the present path changes.");
+            Say(log, "");
+
+            if (SelfTest)
+            {
+                Say(log, "**Self-test mode** (`KOLVIR_SPIKE_PRESENT_SELFTEST=1`): presenting SDR, attempting HDR, "
+                    + "returning to SDR, then exiting instead of waiting for a key.");
+                Say(log, "");
+
+                ToggleMode();
+                ToggleMode();
+
+                Say(log, "Self-test complete: every mode that could be entered was presented and the window is "
+                    + "closing. Nothing above was hidden - a mode that could not be entered printed why.");
+            }
+
+            return true;
+        }
+
+        internal bool Interactive => !SelfTest;
+
+        // ---------- window ----------
+
+        private bool CreateWindow()
+        {
+            IntPtr module = GetModuleHandle(null);
+
+            _windowProcedure = WindowProcedure;
+            IntPtr procedure = Marshal.GetFunctionPointerForDelegate(_windowProcedure);
+
+            var wndClass = new WndClassEx
+            {
+                Size = WndClassExSize,
+                Style = 0x0020 | 0x0002, // CS_OWNDC | CS_HREDRAW
+                WndProc = procedure,
+                Instance = module,
+                Cursor = LoadCursor(IntPtr.Zero, 32512),
+                ClassName = "KolvirSpikeHdrWindow",
+            };
+
+            ushort atom = RegisterClassEx(ref wndClass);
+
+            if (atom == 0 && Marshal.GetLastWin32Error() != 1410)
+            {
+                Say(log, $"- `RegisterClassEx` failed: 0x{Marshal.GetLastWin32Error():X8}");
+                return false;
+            }
+
+            var rect = new Rect { Right = WindowWidth, Bottom = WindowHeight };
+
+            // A fixed size: the swap chain is created for exactly this client area, and resizing would
+            // mean re-creating buffers mid-experiment for no gain.
+            AdjustWindowRect(ref rect, WindowStyle, false);
+
+            _hwnd = CreateWindowEx(
+                0,
+                "KolvirSpikeHdrWindow",
+                "Kolvir HDR present probe - press H to toggle SDR / HDR",
+                WindowStyle,
+                80,
+                40,
+                rect.Right - rect.Left,
+                rect.Bottom - rect.Top,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                module,
+                IntPtr.Zero);
+
+            if (_hwnd == IntPtr.Zero)
+            {
+                Say(log, $"- `CreateWindowEx` failed: 0x{Marshal.GetLastWin32Error():X8}");
+                return false;
+            }
+
+            ShowWindow(_hwnd, 5);
+            SetForegroundWindow(_hwnd);
+            UpdateWindow(_hwnd);
+
+            Say(log, $"- Window: {WindowWidth}x{WindowHeight} client, hwnd 0x{_hwnd:X}.");
+            return true;
+        }
+
+        // ---------- device ----------
+
+        private bool CreateDevice()
+        {
+            _device = D3D12Probe.CreateDevice(allowSoftware: true, hwnd: _hwnd);
+
+            if (_device is null)
+            {
+                Say(log, $"- **No D3D12 device could be created**: {D3D12Probe.LastFailure}");
+                return false;
+            }
+
+            Say(log, $"- Device: **{_device.Describe()}**.");
+
+            if (!_device.Hardware)
+            {
+                Say(log, "- **This is WARP**: the format, the colour space and every `HRESULT` below are real, but "
+                    + "nothing here proves how a GPU would present it.");
+            }
+
+            return true;
+        }
+
+        // ---------- swap chain ----------
+
+        private bool CreateSwapChain()
+        {
+            IntPtr factory1 = D3D12Probe.CreateFactory1(out int factoryResult);
+
+            if (factory1 == IntPtr.Zero)
+            {
+                Say(log, $"- `IDXGIFactory1` could not be created: 0x{factoryResult:X8}");
+                return false;
+            }
+
+            try
+            {
+                int hr = QueryInterface(factory1, Factory2Interface, out IntPtr factory2);
+
+                if (hr < 0 || factory2 == IntPtr.Zero)
+                {
+                    Say(log, $"- `IDXGIFactory2` is not available: `QueryInterface` = 0x{hr:X8}");
+                    return false;
+                }
+
+                try
+                {
+                    var description = new SwapChainDesc1
+                    {
+                        Width = WindowWidth,
+                        Height = WindowHeight,
+                        Format = DxgiFormatBgra8Unorm,
+                        Stereo = 0,
+                        SampleDesc = new SampleDesc { Count = 1, Quality = 0 },
+                        BufferUsage = UsageRenderTargetOutput,
+                        BufferCount = BufferCount,
+                        Scaling = ScalingStretch,
+                        SwapEffect = SwapEffectFlipDiscard,
+                        Flags = 0,
+                    };
+
+                    var create = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, SwapChainDesc1*, IntPtr, IntPtr, IntPtr*, int>)Slot(factory2, SlotFactory2CreateSwapChainForHwnd);
+
+                    IntPtr chain = IntPtr.Zero;
+                    hr = create(factory2, _device!.Queue, _hwnd, &description, IntPtr.Zero, IntPtr.Zero, &chain);
+
+                    Say(log, $"- `IDXGIFactory2::CreateSwapChainForHwnd` -> 0x{hr:X8} (format B8G8R8A8_UNORM, "
+                        + $"{BufferCount} buffers, FLIP_DISCARD, scaling STRETCH, {WindowWidth}x{WindowHeight}).");
+
+                    if (hr < 0 || chain == IntPtr.Zero)
+                    {
+                        Say(log, "  **The flip-model swap chain could not be created, so there is nothing to present.**");
+                        return false;
+                    }
+
+                    _swapChain = chain;
+
+                    QueryInterface(_swapChain, SwapChain3Interface, out _swapChain3);
+
+                    if (_swapChain3 == IntPtr.Zero)
+                    {
+                        Say(log, "- **`IDXGISwapChain3` is not available**, so `CheckColorSpaceSupport` and "
+                            + "`SetColorSpace1` cannot be called and the HDR half of this harness cannot run.");
+                        return false;
+                    }
+
+                    // IDXGISwapChain4 carries SetHDRMetaData. Its absence is a result, not a failure.
+                    QueryInterface(_swapChain, SwapChain4Interface, out _swapChain4);
+
+                    Say(log, _swapChain4 == IntPtr.Zero
+                        ? "- `IDXGISwapChain4` is **not available**: `SetHDRMetaData` cannot be called, so the chain "
+                            + "will carry no HDR10 mastering metadata."
+                        : "- `IDXGISwapChain4` is available: `SetHDRMetaData` will be called with the values below.");
+
+                    return true;
+                }
+                finally
+                {
+                    Release(factory2);
+                }
+            }
+            finally
+            {
+                Release(factory1);
+            }
+        }
+
+        private bool QueryColorSpaceSupport()
+        {
+            uint p709 = CheckColorSpaceSupport(ColorSpaceRgbFullG22NoneP709);
+            uint p2020 = CheckColorSpaceSupport(ColorSpaceRgbFullG2084NoneP2020);
+
+            Say(log, "");
+            Say(log, "| `DXGI_COLOR_SPACE_TYPE` | `CheckColorSpaceSupport` flags | present? | overlay? |");
+            Say(log, "|---|---|---|---|");
+            Say(log, $"| 0 - `RGB_FULL_G22_NONE_P709` | 0x{p709:X} | "
+                + $"{(p709 & SwapChainColorSpaceSupportPresent) != 0} | {(p709 & SwapChainColorSpaceSupportOverlay) != 0} |");
+            Say(log, $"| 12 - `RGB_FULL_G2084_NONE_P2020` | 0x{p2020:X} | "
+                + $"{(p2020 & SwapChainColorSpaceSupportPresent) != 0} | {(p2020 & SwapChainColorSpaceSupportOverlay) != 0} |");
+            Say(log, "");
+
+            if ((p2020 & SwapChainColorSpaceSupportPresent) == 0)
+            {
+                Say(log, "**This display, in its current mode, does not report that it can present PQ/Rec.2020.** The "
+                    + "HDR attempt below is made anyway so its `HRESULT` is recorded, and the window stays in SDR if "
+                    + "it fails. On an HDR display with HDR switched on in Windows Settings, the present bit for "
+                    + "colour space 12 is the one that must be set.");
+                Say(log, "");
+            }
+
+            return true;
+        }
+
+        private uint CheckColorSpaceSupport(int colorSpace)
+        {
+            var check = (delegate* unmanaged[Stdcall]<IntPtr, int, uint*, int>)Slot(_swapChain3, SlotSwapChain3CheckColorSpaceSupport);
+            uint flags = 0;
+            int hr = check(_swapChain3, colorSpace, &flags);
+
+            if (hr < 0)
+            {
+                Say(log, $"- `IDXGISwapChain3::CheckColorSpaceSupport({colorSpace})` -> 0x{hr:X8}");
+                return 0;
+            }
+
+            return flags;
+        }
+
+        private int SetColorSpace(int colorSpace)
+        {
+            var set = (delegate* unmanaged[Stdcall]<IntPtr, int, int>)Slot(_swapChain3, SlotSwapChain3SetColorSpace1);
+            return set(_swapChain3, colorSpace);
+        }
+
+        private int ResizeBuffers(int format)
+        {
+            var resize = (delegate* unmanaged[Stdcall]<IntPtr, uint, uint, uint, int, uint, int>)Slot(_swapChain, SlotSwapChainResizeBuffers);
+            return resize(_swapChain, BufferCount, WindowWidth, WindowHeight, format, 0);
+        }
+
+        private void SetHdrMetaData(uint maxFall)
+        {
+            if (_swapChain4 == IntPtr.Zero)
+            {
+                return;
+            }
+
+            // Rec.2020 primaries and D65 white in the 1/50000 units DXGI_HDR_METADATA_HDR10 defines.
+            var metadata = new Hdr10Metadata
+            {
+                RedX = 35400, RedY = 14600,
+                GreenX = 8500, GreenY = 39850,
+                BlueX = 6550, BlueY = 2300,
+                WhiteX = 15635, WhiteY = 16450,
+                MaxMasteringLuminance = (uint)AssumedPeakNits,
+                MinMasteringLuminance = 50, // 0.005 nits, in 1/10000-nit units
+                MaxContentLightLevel = (ushort)AssumedPeakNits,
+                MaxFrameAverageLightLevel = (ushort)maxFall,
+            };
+
+            var set = (delegate* unmanaged[Stdcall]<IntPtr, int, uint, Hdr10Metadata*, int>)Slot(_swapChain4, SlotSwapChain4SetHdrMetaData);
+            int hr = set(_swapChain4, 1 /* DXGI_HDR_METADATA_TYPE_HDR10 */, (uint)sizeof(Hdr10Metadata), &metadata);
+
+            Say(log, $"- `IDXGISwapChain4::SetHDRMetaData(HDR10, {sizeof(Hdr10Metadata)} bytes)` -> 0x{hr:X8}; values: "
+                + $"R({metadata.RedX},{metadata.RedY}) G({metadata.GreenX},{metadata.GreenY}) "
+                + $"B({metadata.BlueX},{metadata.BlueY}) WP({metadata.WhiteX},{metadata.WhiteY}) "
+                + $"MaxML {metadata.MaxMasteringLuminance} nits, MinML {metadata.MinMasteringLuminance}/10000 nits, "
+                + $"MaxCLL {metadata.MaxContentLightLevel}, MaxFALL {metadata.MaxFrameAverageLightLevel}.");
+        }
+
+        // ---------- skia ----------
+
+        private bool CreateContext()
+        {
+            try
+            {
+                _context = GRContext.CreateDirect3D(new GRD3DBackendContext
+                {
+                    Device = _device!.D3D12Device,
+                    Queue = _device.Queue,
+                    Adapter = _device.Adapter,
+                });
+            }
+            catch (Exception exception)
+            {
+                Say(log, $"- `GRContext.CreateDirect3D` threw `{exception.GetType().Name}: {exception.Message}`");
+                return false;
+            }
+
+            if (_context is null)
+            {
+                Say(log, "- `GRContext.CreateDirect3D` returned **null**: no Skia surface can be drawn on this device.");
+                return false;
+            }
+
+            Say(log, "- `GRContext.CreateDirect3D` succeeded.");
+            return true;
+        }
+
+        private bool CreateBarrierList()
+        {
+            // A barrier-only command list, used to put the back buffer back into PRESENT before the chain
+            // sees it. Best effort: if either call refuses, the window still presents and says so.
+            var createAllocator = (delegate* unmanaged[Stdcall]<IntPtr, int, Guid*, IntPtr*, int>)Slot(_device!.D3D12Device, SlotDeviceCreateCommandAllocator);
+
+            Guid allocatorId = CommandAllocatorInterface;
+            IntPtr allocator = IntPtr.Zero;
+            int hr = createAllocator(_device.D3D12Device, 0 /* D3D12_COMMAND_LIST_TYPE_DIRECT */, &allocatorId, &allocator);
+
+            if (hr < 0 || allocator == IntPtr.Zero)
+            {
+                Say(log, $"- Barrier command list unavailable (`CreateCommandAllocator` = 0x{hr:X8}); the present path "
+                    + "will rely on the backend's own state transitions.");
+                return true;
+            }
+
+            _allocator = allocator;
+
+            var createList = (delegate* unmanaged[Stdcall]<IntPtr, uint, int, IntPtr, IntPtr, Guid*, IntPtr*, int>)Slot(_device.D3D12Device, SlotDeviceCreateCommandList);
+            Guid listId = GraphicsCommandListInterface;
+            IntPtr list = IntPtr.Zero;
+            hr = createList(_device.D3D12Device, 0, 0, _allocator, IntPtr.Zero, &listId, &list);
+
+            if (hr < 0 || list == IntPtr.Zero)
+            {
+                Say(log, $"- Barrier command list unavailable (`CreateCommandList` = 0x{hr:X8}); the present path "
+                    + "will rely on the backend's own state transitions.");
+                Release(ref _allocator);
+                return true;
+            }
+
+            _commandList = list;
+
+            // A list is created open; close it so it can be Reset per frame.
+            ((delegate* unmanaged[Stdcall]<IntPtr, int>)Slot(_commandList, SlotCommandListClose))(_commandList);
+
+            Say(log, "- A barrier-only command list is available: the back buffer is transitioned to PRESENT each frame.");
+            return true;
+        }
+
+        private void ExplainOperator()
+        {
+            Say(log, "");
+            Say(log, $"The scene is drawn once into an `RgbaF16` surface tagged **linear / Rec.2020**, clamped at "
+                + $"{PeakMultiple:F3}x SDR white ({AssumedPeakNits:F0} nits), and that one image is presented through "
+                + "both chains. The conversion at present is Skia's own colour management: linear Rec.2020 to "
+                + "PQ/Rec.2020 for the HDR chain, linear Rec.2020 to sRGB (with the Rec.2020-to-sRGB primaries "
+                + "matrix) for the SDR chain.");
+            Say(log, "");
+            Say(log, $"- **Reference white: {ReferenceWhiteNits:F0} nits.** BT.2408's HDR10 reference white, and the "
+                + "value step 1.2 measured Skia using: an sRGB white lands at PQ code 593 = 203 cd/m2.");
+            Say(log, $"- **Peak luminance assumed: {AssumedPeakNits:F0} nits, and it is an assumption.** It is the "
+                + "clamp of the identity tone map and the value written to `MaxMasteringLuminance`. It is *not* read "
+                + "from the panel: that needs `IDXGIOutput6::GetDesc1`, whose vtable slot could not be verified on "
+                + "the machine this harness was built on, and a wrong slot would crash it on yours. No tone curve is "
+                + "applied, so the only thing this number changes is where the clamp sits - every bar's absolute "
+                + "value is fixed by the reference white alone (1x = 203 nits, 10x = 2030 nits).");
+            Say(log, "");
+        }
+
+        /// <summary>
+        /// Builds the presented image: the HDR scene over a strip of a real Kolvir demo page, both composited
+        /// in linear Rec.2020 and clamped at the assumed peak.
+        /// </summary>
+        private SKImage? BuildSourceImage()
+        {
+            var linear = Pipelines.Get(PipelineId.P2);
+
+            using var surface = SKSurface.Create(linear.Info(WindowWidth, WindowHeight));
+
+            if (surface is null)
+            {
+                Say(log, "- **`SKSurface.Create` refused an `RgbaF16` linear/Rec.2020 surface**, so there is nothing "
+                    + "to present.");
+                return null;
+            }
+
+            var canvas = surface.Canvas;
+            canvas.Clear(new SKColor(0, 0, 0));
+
+            HdrScene.PaintScene(linear, canvas);
+
+            using (var strip = BuildControlStrip())
+            {
+                if (strip is null)
+                {
+                    Say(log, "- **The SDR control strip could not be rendered**, so the window would not check criterion 2.");
+                    return null;
+                }
+
+                var sampling = new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None);
+                canvas.DrawImage(strip, new SKRect(0, SceneHeight, WindowWidth, WindowHeight), sampling, null);
+            }
+
+            canvas.Flush();
+
+            using var snapshot = surface.Snapshot();
+            using var bitmap = new SKBitmap(linear.Info(WindowWidth, WindowHeight));
+
+            if (!snapshot.ReadPixels(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes, 0, 0))
+            {
+                Say(log, "- **The linear source surface could not be read back.**");
+                return null;
+            }
+
+            ClampToPeak(bitmap);
+
+            Say(log, $"- Source image built: {WindowWidth}x{WindowHeight} `RgbaF16` linear/Rec.2020, clamped at "
+                + $"{PeakMultiple:F3}x SDR white.");
+
+            return SKImage.FromPixelCopy(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes);
+        }
+
+        /// <summary>
+        /// The bottom strip: a band of a real demo page, drawn through Kolvir's own page and control
+        /// painting, tagged sRGB so Skia converts it into the working space like any other 8-bit content.
+        /// </summary>
+        private SKImage? BuildControlStrip()
+        {
+            int index = -1;
+
+            for (var candidate = 0; candidate < DemoSweep.Pages.Count; candidate++)
+            {
+                if (DemoSweep.Pages[candidate].Title.Contains("Buttons and input", StringComparison.OrdinalIgnoreCase))
+                {
+                    index = candidate;
+                    break;
+                }
+            }
+
+            if (index < 0)
+            {
+                Say(log, "- the `Buttons and input` demo page was not found in the page table");
+                return null;
+            }
+
+            using var page = DemoSweep.RenderPage(index, Pipelines.Get(PipelineId.P0), menuOpen: false);
+
+            if (page is null || page.Width < WindowWidth || page.Height < StripSourceTop + StripHeight)
+            {
+                Say(log, $"- the demo page came back {page?.Width}x{page?.Height}, too small for the strip");
+                return null;
+            }
+
+            // The page is Bgra8888 with no colour space. Tagging the copy sRGB is what makes the conversion
+            // into the linear working space the same one ordinary 8-bit content goes through.
+            using var srgb = SKColorSpace.CreateSrgb();
+
+            var tagged = new SKImageInfo(WindowWidth, StripHeight, SKColorType.Bgra8888, SKAlphaType.Premul, srgb);
+            using var strip = new SKBitmap(tagged);
+
+            byte* source = (byte*)page.GetPixels();
+            byte* destination = (byte*)strip.GetPixels();
+
+            for (var row = 0; row < StripHeight; row++)
+            {
+                Buffer.MemoryCopy(
+                    source + ((StripSourceTop + row) * page.RowBytes),
+                    destination + (row * strip.RowBytes),
+                    strip.RowBytes,
+                    WindowWidth * 4);
+            }
+
+            return SKImage.FromPixelCopy(tagged, strip.GetPixels(), strip.RowBytes);
+        }
+
+        private void ClampToPeak(SKBitmap bitmap)
+        {
+            float peak = (float)PeakMultiple;
+            var half = (Half*)bitmap.GetPixels();
+
+            for (int index = 0; index < WindowWidth * WindowHeight * 4; index += 4)
+            {
+                for (var channel = 0; channel < 3; channel++)
+                {
+                    float value = (float)half[index + channel];
+
+                    if (float.IsNaN(value) || value < 0f)
+                    {
+                        half[index + channel] = (Half)0f;
+                    }
+                    else if (value > peak)
+                    {
+                        half[index + channel] = (Half)peak;
+                    }
+                }
+            }
+        }
+
+        private void PrintSourceSamples(SKImage image)
+        {
+            var linear = Pipelines.Get(PipelineId.P2);
+
+            using var bitmap = new SKBitmap(linear.Info(WindowWidth, WindowHeight));
+
+            if (!image.ReadPixels(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes, 0, 0))
+            {
+                return;
+            }
+
+            (string Name, int X, int Y)[] samples =
+            [
+                ("1x bar", 110, 145),
+                ("2x bar", 270, 145),
+                ("4x bar", 430, 145),
+                ("10x bar", 590, 145),
+                ("8x highlight", 150, 395),
+                ("8x highlight under 50% scrim", 390, 395),
+                ("4x bar under 50% scrim", 750, 395),
+                ("scene backdrop", 1000, 60),
+                ("control strip: list row text", 100, SceneHeight + 120),
+                ("control strip: white panel", 900, SceneHeight + 40),
+            ];
+
+            Say(log, "What the presented image holds, before any present conversion. 1.0 is SDR white, so a "
+                + "working space with headroom is the only reason these can be above 1:");
+            Say(log, "");
+            Say(log, "| Sample point | Linear (multiples of SDR white) | Stored F16 |");
+            Say(log, "|---|---|---|");
+
+            foreach (var (name, x, y) in samples)
+            {
+                var (r, g, b) = PixelReader.Linear(linear, bitmap, x, y);
+                Say(log, $"| {name} | ({r:F4}, {g:F4}, {b:F4}) | {PixelReader.DescribeRaw(linear, bitmap, x, y)} |");
+            }
+
+            Say(log, "");
+        }
+
+        /// <summary>
+        /// Writes what each present path produces, as PNGs: the SDR encode exactly as the 8-bit chain gets
+        /// it, and the 10-bit PQ encode decoded back through a Reinhard tone map so it can be looked at
+        /// without an HDR display. The swap chain's own buffers cannot be read back, so this is the same
+        /// conversion applied to a surface of the same format and colour space, one step before present.
+        /// </summary>
+        private void DumpPresentImages()
+        {
+            if (_source is null)
+            {
+                return;
+            }
+
+            string directory = Path.Combine(Program.OutDirectory, "present");
+            Directory.CreateDirectory(directory);
+
+            var sampling = new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None);
+
+            using (var sdr = SKSurface.Create(_sdrSurface!.Info(WindowWidth, WindowHeight)))
+            {
+                if (sdr is not null)
+                {
+                    sdr.Canvas.DrawImage(_source, 0, 0, sampling, null);
+                    sdr.Canvas.Flush();
+
+                    using var bitmap = PixelReader.ToSrgb8(_sdrSurface, sdr);
+                    DemoSweep.Save(bitmap, Path.Combine(directory, "present-scene-sdr.png"));
+                }
+            }
+
+            var pq = Pipelines.Get(PipelineId.P1);
+
+            using (var hdr = SKSurface.Create(pq.Info(WindowWidth, WindowHeight)))
+            {
+                if (hdr is not null)
+                {
+                    hdr.Canvas.DrawImage(_source, 0, 0, sampling, null);
+                    hdr.Canvas.Flush();
+
+                    using (var reinhard = PixelReader.ToSrgb8(pq, hdr, ToneMap.Reinhard))
+                    {
+                        DemoSweep.Save(reinhard, Path.Combine(directory, "present-scene-hdr-reinhard.png"));
+                    }
+
+                    using (var clamped = PixelReader.ToSrgb8(pq, hdr, ToneMap.Clamp))
+                    {
+                        DemoSweep.Save(clamped, Path.Combine(directory, "present-scene-hdr-clamped.png"));
+                    }
+                }
+            }
+
+            Say(log, $"- Present images written to `spike-out/present/`: `present-scene-sdr.png` is the 8-bit "
+                + "chain's encode; `present-scene-hdr-clamped.png` and `present-scene-hdr-reinhard.png` are the "
+                + "10-bit PQ encode decoded back for viewing, clamp and Reinhard respectively. PNG cannot carry "
+                + "HDR, so the HDR ones are what that chain's pixels mean, not what the panel shows.");
+        }
+
+        // ---------- frames ----------
+
+        private void Frame()
+        {
+            if (_context is null || _source is null || _swapChain3 == IntPtr.Zero)
+            {
+                return;
+            }
+
+            var getIndex = (delegate* unmanaged[Stdcall]<IntPtr, uint>)Slot(_swapChain3, SlotSwapChain3GetCurrentBackBufferIndex);
+            uint index = getIndex(_swapChain3);
+
+            var getBuffer = (delegate* unmanaged[Stdcall]<IntPtr, uint, Guid*, IntPtr*, int>)Slot(_swapChain, SlotSwapChainGetBuffer);
+            Guid resourceId = ResourceInterface;
+            IntPtr buffer = IntPtr.Zero;
+            int hr = getBuffer(_swapChain, index, &resourceId, &buffer);
+
+            if (hr < 0 || buffer == IntPtr.Zero)
+            {
+                Say(log, $"- **`IDXGISwapChain::GetBuffer({index})` failed: 0x{hr:X8}**");
+                return;
+            }
+
+            Pipeline surface = _hdr ? Pipelines.Get(PipelineId.P1) : _sdrSurface!;
+
+            try
+            {
+                using var info = new GRD3DTextureResourceInfo
+                {
+                    Resource = buffer,
+
+                    // D3D12_RESOURCE_STATE_PRESENT is 0, which is also COMMON: the state a swap-chain buffer
+                    // is handed to the application in.
+                    ResourceState = D3D12ResourceStatePresent,
+                    Format = (uint)(_hdr ? DxgiFormatR10G10B10A2Unorm : DxgiFormatBgra8Unorm),
+                    SampleCount = 1,
+                    LevelCount = 1,
+                };
+
+                using var target = new GRBackendRenderTarget(WindowWidth, WindowHeight, info);
+
+                // The render-target overload takes no sample count, and the colour space is the last argument:
+                // that is the only way a colour space reaches a GPU surface.
+                using var skiaSurface = SKSurface.Create(_context, target, GRSurfaceOrigin.TopLeft, surface.ColorType, surface.ColorSpace);
+
+                if (skiaSurface is null)
+                {
+                    Say(log, $"- **Skia refused a surface over the swap-chain buffer** ({surface.ColorType}"
+                        + $"{(_hdr ? ", PQ/Rec.2020" : ", sRGB")}).");
+                    return;
+                }
+
+                var canvas = skiaSurface.Canvas;
+                canvas.Clear(new SKColor(0, 0, 0));
+                canvas.DrawImage(_source, 0, 0, new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None), null);
+                canvas.Flush();
+
+                _context.Flush();
+                _context.Submit(synchronous: true);
+            }
+            finally
+            {
+                BarrierToPresent(buffer);
+                Release(buffer);
+            }
+
+            var present = (delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)Slot(_swapChain, SlotSwapChainPresent);
+            hr = present(_swapChain, 1, 0);
+
+            if (hr < 0)
+            {
+                Say(log, $"- **`IDXGISwapChain::Present(1, 0)` failed: 0x{hr:X8}** in {(_hdr ? "HDR" : "SDR")} mode.");
+                _presented = false;
+                return;
+            }
+
+            if (!_presented)
+            {
+                _presented = true;
+                Say(log, $"- First `Present(1, 0)` succeeded in **{(_hdr ? "HDR" : "SDR")}** mode "
+                    + $"({(_hdr ? "R10G10B10A2_UNORM, PQ/Rec.2020" : "B8G8R8A8_UNORM, sRGB")}).");
+            }
+        }
+
+        private void BarrierToPresent(IntPtr resource)
+        {
+            if (_commandList == IntPtr.Zero)
+            {
+                return;
+            }
+
+            var resetAllocator = (delegate* unmanaged[Stdcall]<IntPtr, int>)Slot(_allocator, SlotCommandAllocatorReset);
+            resetAllocator(_allocator);
+
+            var resetList = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)Slot(_commandList, SlotCommandListReset);
+            resetList(_commandList, _allocator, IntPtr.Zero);
+
+            var barrier = new ResourceBarrier
+            {
+                Type = 0, // D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+                Flags = 0,
+                Resource = resource,
+                Subresource = uint.MaxValue,
+                StateBefore = D3D12ResourceStateRenderTarget,
+                StateAfter = D3D12ResourceStatePresent,
+            };
+
+            var record = (delegate* unmanaged[Stdcall]<IntPtr, uint, ResourceBarrier*, void>)Slot(_commandList, SlotCommandListResourceBarrier);
+            record(_commandList, 1, &barrier);
+
+            ((delegate* unmanaged[Stdcall]<IntPtr, int>)Slot(_commandList, SlotCommandListClose))(_commandList);
+
+            IntPtr list = _commandList;
+            var execute = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, void>)Slot(_device!.Queue, SlotCommandQueueExecuteCommandLists);
+            execute(_device.Queue, 1, &list);
+        }
+
+        // ---------- modes ----------
+
+        private void ToggleMode()
+        {
+            Say(log, "");
+
+            if (_hdr)
+            {
+                Say(log, "- Switching to **SDR**: `B8G8R8A8_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709`.");
+                RestoreSdr();
+            }
+            else
+            {
+                EnterHdr();
+            }
+
+            Frame();
+            Say(log, "");
+        }
+
+        private void EnterHdr()
+        {
+            Say(log, "- Switching to **HDR**: `R10G10B10A2_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`.");
+
+            int hr = ResizeBuffers(DxgiFormatR10G10B10A2Unorm);
+            Say(log, $"  - `IDXGISwapChain::ResizeBuffers({BufferCount}, {WindowWidth}, {WindowHeight}, R10G10B10A2_UNORM, 0)` -> 0x{hr:X8}");
+
+            if (hr < 0)
+            {
+                Say(log, "  - **Staying in SDR**: the chain cannot be re-created in a 10-bit format.");
+                RestoreSdr();
+                return;
+            }
+
+            hr = SetColorSpace(ColorSpaceRgbFullG2084NoneP2020);
+            Say(log, $"  - `IDXGISwapChain3::SetColorSpace1(RGB_FULL_G2084_NONE_P2020)` -> 0x{hr:X8}");
+
+            if (hr < 0)
+            {
+                Say(log, "  - **Staying in SDR**: `SetColorSpace1` refused the PQ/Rec.2020 colour space."
+                    + (hr == unchecked((int)0x887A0004)
+                        ? " `DXGI_ERROR_UNSUPPORTED` means this display mode cannot present it: switch Windows HDR on "
+                            + "for this monitor and press H again."
+                        : " The window has not changed colour space."));
+                RestoreSdr();
+                return;
+            }
+
+            SetHdrMetaData(maxFall: 400);
+
+            _hdr = true;
+            Say(log, "  - **HDR mode active**: the chain is 10-bit and tagged PQ/Rec.2020.");
+        }
+
+        private void RestoreSdr()
+        {
+            int hr = ResizeBuffers(DxgiFormatBgra8Unorm);
+            Say(log, $"  - `IDXGISwapChain::ResizeBuffers({BufferCount}, {WindowWidth}, {WindowHeight}, B8G8R8A8_UNORM, 0)` -> 0x{hr:X8}");
+
+            hr = SetColorSpace(ColorSpaceRgbFullG22NoneP709);
+            Say(log, $"  - `IDXGISwapChain3::SetColorSpace1(RGB_FULL_G22_NONE_P709)` -> 0x{hr:X8}");
+
+            _hdr = false;
+        }
+
+        // ---------- message loop ----------
+
+        internal void MessageLoop()
+        {
+            while (GetMessage(out Message message, IntPtr.Zero, 0, 0) > 0)
+            {
+                TranslateMessage(ref message);
+                DispatchMessage(ref message);
+            }
+        }
+
+        private IntPtr WindowProcedure(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam)
+        {
+            switch (message)
+            {
+                case 0x0010: // WM_CLOSE
+                    DestroyWindow(hwnd);
+                    return IntPtr.Zero;
+
+                case 0x0002: // WM_DESTROY
+                    PostQuitMessage(0);
+                    return IntPtr.Zero;
+
+                case 0x000F: // WM_PAINT
+                    ValidateRect(hwnd, IntPtr.Zero);
+                    Frame();
+                    return IntPtr.Zero;
+
+                case 0x0100: // WM_KEYDOWN
+                    switch ((long)wParam)
+                    {
+                        case 0x48: // H
+                            ToggleMode();
+                            return IntPtr.Zero;
+
+                        case 0x1B: // Esc
+                            DestroyWindow(hwnd);
+                            return IntPtr.Zero;
+                    }
+
+                    break;
+            }
+
+            return DefWindowProc(hwnd, message, wParam, lParam);
+        }
+
+        public void Dispose()
+        {
+            if (_hwnd != IntPtr.Zero)
+            {
+                DestroyWindow(_hwnd);
+                _hwnd = IntPtr.Zero;
+            }
+
+            _source?.Dispose();
+            _context?.Dispose();
+
+            Release(ref _commandList);
+            Release(ref _allocator);
+            Release(ref _swapChain4);
+            Release(ref _swapChain3);
+            Release(ref _swapChain);
+            _device?.Dispose();
+        }
+    }
+
+    // ---------- window plumbing ----------
+
+    private const uint WsOverlappedWindow = 0x00CF0000;
+    private const uint WsThickFrame = 0x00040000;
+    private const uint WsMaximizeBox = 0x00010000;
+
+    private const uint WindowStyle = WsOverlappedWindow & ~WsThickFrame & ~WsMaximizeBox;
+
+    /// <summary>
+    /// <c>sizeof(WNDCLASSEXW)</c> on x64. Written out because the struct carries marshalled strings, which
+    /// is exactly what makes the compiler refuse <c>sizeof</c> on it.
+    /// </summary>
+    private const uint WndClassExSize = 80;
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate IntPtr WndProcDelegate(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WndClassEx
+    {
+        public uint Size;
+        public uint Style;
+        public IntPtr WndProc;
+        public int ClsExtra;
+        public int WndExtra;
+        public IntPtr Instance;
+        public IntPtr Icon;
+        public IntPtr Cursor;
+        public IntPtr Background;
+        public string? MenuName;
+        public string ClassName;
+        public IntPtr IconSmall;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Message
+    {
+        public IntPtr Hwnd;
+        public uint Value;
+        public IntPtr WParam;
+        public IntPtr LParam;
+        public uint Time;
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SampleDesc
+    {
+        public uint Count;
+        public uint Quality;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SwapChainDesc1
+    {
+        public uint Width;
+        public uint Height;
+        public int Format;
+        public int Stereo;
+        public SampleDesc SampleDesc;
+        public uint BufferUsage;
+        public uint BufferCount;
+        public int Scaling;
+        public int SwapEffect;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Hdr10Metadata
+    {
+        public ushort RedX;
+        public ushort RedY;
+        public ushort GreenX;
+        public ushort GreenY;
+        public ushort BlueX;
+        public ushort BlueY;
+        public ushort WhiteX;
+        public ushort WhiteY;
+        public uint MaxMasteringLuminance;
+        public uint MinMasteringLuminance;
+        public ushort MaxContentLightLevel;
+        public ushort MaxFrameAverageLightLevel;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ResourceBarrier
+    {
+        public int Type;
+        public uint Flags;
+        public IntPtr Resource;
+        public uint Subresource;
+        public int StateBefore;
+        public int StateAfter;
+
+        /// <summary>Padding to the native 32 bytes: the transition union is pointer-aligned and 24 long.</summary>
+        public int Padding;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ushort RegisterClassEx(ref WndClassEx wndClass);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWindowEx(
+        uint extendedStyle,
+        string className,
+        string windowName,
+        uint style,
+        int x,
+        int y,
+        int width,
+        int height,
+        IntPtr parent,
+        IntPtr menu,
+        IntPtr instance,
+        IntPtr parameter);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hwnd, int command);
+
+    [DllImport("user32.dll")]
+    private static extern bool UpdateWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr DefWindowProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool ValidateRect(IntPtr hwnd, IntPtr rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool AdjustWindowRect(ref Rect rect, uint style, bool menu);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr LoadCursor(IntPtr instance, int cursor);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetMessage(out Message message, IntPtr hwnd, uint minimum, uint maximum);
+
+    [DllImport("user32.dll")]
+    private static extern bool TranslateMessage(ref Message message);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr DispatchMessage(ref Message message);
+
+    [DllImport("user32.dll")]
+    private static extern void PostQuitMessage(int exitCode);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandle(string? module);
+
+    // ---------- com helpers ----------
+
+    private static IntPtr Slot(IntPtr instance, int index) => (*(IntPtr**)instance)[index];
+
+    private static int QueryInterface(IntPtr instance, Guid interfaceId, out IntPtr result)
+    {
+        var query = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)Slot(instance, SlotQueryInterface);
+        IntPtr local = IntPtr.Zero;
+        int hr = query(instance, &interfaceId, &local);
+        result = hr >= 0 ? local : IntPtr.Zero;
+        return hr;
+    }
+
+    private static void Release(IntPtr instance)
+    {
+        if (instance != IntPtr.Zero)
+        {
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint>)Slot(instance, SlotRelease))(instance);
+        }
+    }
+
+    private static void Release(ref IntPtr instance)
+    {
+        Release(instance);
+        instance = IntPtr.Zero;
+    }
+}

@@ -206,7 +206,7 @@ internal static class HdrScene
     /// written is the same multiple of SDR white in all four pipelines, and every ordinary element -
     /// the background, the scrim, the backdrop - is an ordinary SKColor.
     /// </summary>
-    private static void PaintScene(Pipeline pipeline, SKCanvas canvas)
+    internal static void PaintScene(Pipeline pipeline, SKCanvas canvas)
     {
         // A neutral 18% grey, so both the bars and a scrim have something to sit on.
         using (var background = new SKPaint { Color = new SKColor(120, 120, 120) })

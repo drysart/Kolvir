@@ -16,7 +16,7 @@ internal static class Program
     {
         if (args.Length == 0)
         {
-            Console.WriteLine("usage: Kolvir.Spike.Hdr <probe|demo|hdr|memory|perf|all>");
+            Console.WriteLine("usage: Kolvir.Spike.Hdr <probe|demo|hdr|memory|perf|present|all>");
             return 2;
         }
 
@@ -58,6 +58,10 @@ internal static class Program
                     PerfAndMemory.Run(log, includePerf: true);
                     break;
 
+                case "present":
+                    PresentWindow.Run(log);
+                    break;
+
                 default:
                     Console.WriteLine($"unknown step '{step}'");
                     return 2;
@@ -90,9 +94,9 @@ internal static class Program
             return overridden;
         }
 
-        // The harness lives in <repo>/spike/Kolvir.Spike.Hdr/, so the deliverable directory is two
-        // levels up from the assembly's own build output.
+        // The harness lives in <repo>/spike/Kolvir.Spike.Hdr/, so the deliverable directory is five
+        // levels up from the assembly's own build output: net10.0-windows, Release, bin, the project, spike.
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        return Path.Combine(directory.Parent?.Parent?.Parent?.Parent?.FullName ?? Environment.CurrentDirectory, "spike-out");
+        return Path.Combine(directory.Parent?.Parent?.Parent?.Parent?.Parent?.FullName ?? Environment.CurrentDirectory, "spike-out");
     }
 }

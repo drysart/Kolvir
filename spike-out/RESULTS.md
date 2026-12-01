@@ -22,12 +22,21 @@ directories and nothing else.
 | Machine | Windows 11 VM, **Hyper-V guest** — `Microsoft Hyper-V Video` and `Microsoft Remote Display Adapter` only, no hardware display adapter |
 | SkiaSharp | 4.154.0 (`libSkiaSharp.dll` 12,903,776 bytes, the one that ships) |
 | .NET | 10.0.14 runtime, 10.0.403 SDK |
-| D3D12 | **WARP only.** Kolvir refuses software adapters by design; the probe turns the refusal off (`KOLVIR_D3D12_ALLOW_SOFTWARE`). Format support is device-independent, timings are not. |
+| D3D12 | **WARP only.** Kolvir refuses software adapters by design; the probe turns the refusal off. The `-- present` harness tries hardware first and only falls back to WARP, and names which it got. Format support is device-independent, timings are not. |
 | Vulkan | Windows: **no ICD at all** — `vkCreateInstance` returns `VK_ERROR_INCOMPATIBLE_DRIVER` (-9) and the loader offers only 4 extensions, none of them `VK_KHR_surface`. Measured instead on `linux2`: llvmpipe (LLVM 21.1.8), Vulkan 1.4.335 |
 | Metal | `macvm`: Apple Paravirtual device, macOS 27.2 arm64, measured offscreen |
 | GL | **Not measured anywhere.** `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers` has no subkeys, so no vendor OpenGL ICD is registered and the only OpenGL on this machine is the Microsoft GDI Generic renderer (OpenGL 1.1, no framebuffer objects). The Linux host has no display server and no compiler; Xvfb is not installed and installing it was the one provisioning step that was out of scope. The GL row below is a code read. |
 
 Three states are used throughout: **measured**, **code read**, and **not verifiable anywhere we have**.
+
+**The present path was exercised, not just described.** `-- present` creates a real flip-model swap
+chain on a real window, wraps the back buffer with Skia, draws the scene, transitions the buffer to
+`PRESENT` and calls `Present`. On this machine it does that in **both** modes: `ResizeBuffers` to
+`R10G10B10A2_UNORM` and `SetColorSpace1(RGB_FULL_G2084_NONE_P2020)` both return `S_OK`, and
+`SetHDRMetaData` returns `S_OK` for the 28-byte HDR10 block. That proves the calls and the picture
+plumbing; it does **not** prove anything about luminance, because there is no panel here and Windows
+accepted the PQ colour space on a display that cannot show it. `spike-out/RESULTS-present.md` is the
+transcript and `spike-out/present/` holds what each chain's encode produces.
 
 ---
 
@@ -398,6 +407,20 @@ report P0. The formats were measured through the same device and the same `GRCon
 **What this cannot tell you:** whether a real GPU's fixed-function blend and its shader ALU absorb the
 P2 conversion. That number decides whether P2 is affordable, and it cannot be taken on this machine.
 
+**How to take that number on hardware.** `dotnet run --project spike/Kolvir.Spike.Hdr -c Release --
+perf` runs the same table and identifies the device it ran on — description, whether it is hardware or
+**WARP**, the adapter LUID, the raw `DXGI_ADAPTER_FLAG`, and Kolvir's vendor-device key — so a hardware
+run cannot be mistaken for another WARP run. The frame counts are identical to the table above (2
+warm-up, 24 measured, synchronous submit), so the `vs P0` ratios are directly comparable. See
+`spike-out/README-run.md`.
+
+**A caution about run-to-run variance on WARP.** Re-running the same harness on the same machine moved
+individual cells by up to 25% (page 1920×1080 P1: 4.88× in the table above, 5.95× on a later run;
+fill-heavy 1920×1080 P2: 3.10× then 2.93×). Only differences of a full multiple, and the ordering of the
+formats, should be believed from this machine; the GPU run is what settles the rest. The adapter line
+for the runs recorded here is `Microsoft Basic Render Driver — software (WARP)`, LUID
+`0x0000000200005816`, `DXGI_ADAPTER_FLAG` `0x4`.
+
 ---
 
 ## 8. Recommendation
@@ -450,14 +473,26 @@ tags, or to a hybrid (sRGB work surface, F16 layer only where extended colour is
 ## 9. Manual test plan, for a real HDR display on Windows
 
 This is what to open and what to look for, so the one thing that cannot be tested offscreen can be
-tested the moment there is something to run. **There is no shippable control for this yet** — the
-honest version of this section is "the scene exists as a PNG-producing harness, and a real page is the
-next step". The named control below is the proposal.
+tested the moment there is something to run. **A harness window exists now** (`-- present`, below);
+what does **not** exist yet is a real Kolvir page doing this, so the window is the experiment rather than
+the deliverable, and the button in the list is the proposal.
 
-**What to open.** A page that draws, in this order: a neutral 18% grey field; bars at 1×, 2×, 4× and 10×
-SDR white; a gradient from 0 to 10×; an 8× highlight and the same highlight under a 50% black scrim; a
-4× bar and the same bar scrimmed; a backdrop blur over an 8× highlight; and, beside all of it, an
-ordinary SDR control strip — a label, a button, a text box, a list with small labels.
+**What to open.** The spike ships the window: `dotnet run --project spike/Kolvir.Spike.Hdr -c Release --
+present` (full instructions in `spike-out/README-run.md`). It is a standalone harness — one flip-model
+swap chain, no change to `Win32D3D12Surface` — and it draws, in this order: a neutral 18% grey field; bars
+at 1×, 2×, 4× and 10× SDR white; a gradient from 0 to 10×; an 8× highlight and the same highlight under a
+50% black scrim; a 4× bar and the same bar scrimmed; a backdrop blur over an 8× highlight; and, below all
+of it, an ordinary SDR strip cut from the `Buttons and input` demo page — a label, a button, a text box, a
+list with small labels. **`H` toggles SDR/HDR in place, redrawing the same image**, so the pass criteria
+below are comparisons between two states of one window rather than between two applications.
+
+**What it prints while you look.** `CheckColorSpaceSupport` for both colour spaces before anything is
+attempted, then the `HRESULT` of `ResizeBuffers`, `SetColorSpace1` and `SetHDRMetaData` (with the exact
+HDR10 values written) on every switch, then a table of what the working surface holds at ten sample
+points **before** the present conversion — 1×, 2×, 4× and 10× SDR white, which is the proof that nothing
+clamped. A call that fails prints its `HRESULT` and method name and leaves the window in SDR; it never
+carries on as if HDR had worked. The tone map is the identity with a clamp at an **assumed** 1000-nit
+peak, and the harness says so and says why it is assumed.
 
 **Preconditions.** Windows HDR switched **on** for the display (Settings → Display → HDR), the app
 windowed (not exclusive fullscreen), and the display's SDR-content-brightness slider left at default.
@@ -496,8 +531,11 @@ dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- demo     # 76 pages ×
 dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- crops    # the crop and difference sheets
 dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- hdr      # the HDR scene
 dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- memory   # the memory table
-dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- perf     # memory + fill cost
+dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- perf     # memory + fill cost + the adapter it ran on
+dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- present  # the HDR present window (H toggles)
 ```
+
+`spike-out/README-run.md` is the one-page version for a machine with a GPU and an HDR panel.
 
 `Pipelines.EnableP3 = false` is the single switch that removes the fourth candidate.
 

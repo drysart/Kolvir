@@ -1,6 +1,6 @@
 # HDR working space spike — measured results
 
-Run 2026-12-01 12:31:22 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
+Run 2026-12-01 14:47:54 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 ## 4. Memory per window
 
@@ -47,30 +47,31 @@ P2 and P3 hold twice P0's bytes: **331,776,000 vs 165,888,000** at this size, a 
 
 ## 6. Performance
 
-**This is fill-rate measurement, not a general benchmark**, and on this machine it is not even a GPU measurement: there is no display adapter, so the D3D12 device is WARP and every pixel is rasterised on the CPU. What it measures is Skia's per-pixel cost of blending and converting into each format. A hardware GPU would move these numbers by an order of magnitude; the *ratio* between formats is the part worth reading.
+**This is fill-rate measurement, not a general benchmark.** Two scenes: **fill-heavy** is 40 large translucent rectangles over each other, the worst case for bandwidth because every pixel is read and written repeatedly; **page** is a recorded demo page drawn once as an image, which is what a real frame mostly is. Two warm-up frames then 24 measured frames per cell, synchronous submit between frames, at 1920x1080 and 3840x2160.
 
-Two scenes: **fill-heavy** is 40 large translucent rectangles over each other, which is the worst case for bandwidth because every pixel is read and written repeatedly; **page** is a recorded demo page drawn once as an image, which is what a real frame mostly is.
+The adapter is identified below so these numbers cannot be mistaken for another machine's. A hardware adapter is always tried before WARP.
 
-- device: **Microsoft Basic Render Driver** (WARP).
+- device: **Microsoft Basic Render Driver — software (WARP), LUID 0x0000000200005816, DXGI_ADAPTER_FLAG 0x4, key 1414-8c-0**.
+- **This is WARP, not a GPU.** The machine had no hardware adapter, so every pixel below was rasterised on the CPU. Format support is still measured correctly; the *times* are not a GPU measurement and only the ratios between formats are worth reading.
 
 | Scene | Size | Format | Draw ms/frame | Submit ms/frame | Total ms/frame | Frames/s | vs P0 |
 |---|---|---|---|---|---|---|---|
-| fill-heavy | 1920x1080 | P0 | 0.14 | 4.18 | 4.32 | 231.5 | 1.00x |
-| fill-heavy | 1920x1080 | P1 | 0.26 | 5.05 | 5.31 | 188.3 | 1.23x |
-| fill-heavy | 1920x1080 | P2 | 0.23 | 13.17 | 13.40 | 74.6 | 3.10x |
-| fill-heavy | 1920x1080 | P3 | 0.22 | 13.31 | 13.53 | 73.9 | 3.13x |
-| page | 1920x1080 | P0 | 0.10 | 2.36 | 2.46 | 406.8 | 1.00x |
-| page | 1920x1080 | P1 | 0.17 | 11.83 | 12.00 | 83.4 | 4.88x |
-| page | 1920x1080 | P2 | 0.17 | 8.41 | 8.58 | 116.6 | 3.49x |
-| page | 1920x1080 | P3 | 0.11 | 2.80 | 2.90 | 344.3 | 1.18x |
-| fill-heavy | 3840x2160 | P0 | 0.20 | 15.41 | 15.61 | 64.1 | 1.00x |
-| fill-heavy | 3840x2160 | P1 | 0.24 | 19.15 | 19.39 | 51.6 | 1.24x |
-| fill-heavy | 3840x2160 | P2 | 0.21 | 50.72 | 50.92 | 19.6 | 3.26x |
-| fill-heavy | 3840x2160 | P3 | 0.20 | 51.95 | 52.16 | 19.2 | 3.34x |
-| page | 3840x2160 | P0 | 0.18 | 7.72 | 7.90 | 126.6 | 1.00x |
-| page | 3840x2160 | P1 | 0.18 | 48.02 | 48.20 | 20.7 | 6.10x |
-| page | 3840x2160 | P2 | 0.17 | 33.33 | 33.50 | 29.9 | 4.24x |
-| page | 3840x2160 | P3 | 0.21 | 10.58 | 10.79 | 92.7 | 1.37x |
+| fill-heavy | 1920x1080 | P0 | 0.24 | 4.43 | 4.67 | 214.2 | 1.00x |
+| fill-heavy | 1920x1080 | P1 | 0.14 | 6.38 | 6.52 | 153.4 | 1.40x |
+| fill-heavy | 1920x1080 | P2 | 0.20 | 12.91 | 13.10 | 76.3 | 2.81x |
+| fill-heavy | 1920x1080 | P3 | 0.18 | 12.43 | 12.61 | 79.3 | 2.70x |
+| page | 1920x1080 | P0 | 0.09 | 2.29 | 2.38 | 420.1 | 1.00x |
+| page | 1920x1080 | P1 | 0.17 | 12.43 | 12.60 | 79.3 | 5.30x |
+| page | 1920x1080 | P2 | 0.16 | 8.99 | 9.15 | 109.3 | 3.84x |
+| page | 1920x1080 | P3 | 0.16 | 2.94 | 3.10 | 322.9 | 1.30x |
+| fill-heavy | 3840x2160 | P0 | 0.19 | 17.11 | 17.31 | 57.8 | 1.00x |
+| fill-heavy | 3840x2160 | P1 | 0.20 | 18.93 | 19.12 | 52.3 | 1.10x |
+| fill-heavy | 3840x2160 | P2 | 0.21 | 51.86 | 52.07 | 19.2 | 3.01x |
+| fill-heavy | 3840x2160 | P3 | 0.20 | 49.66 | 49.86 | 20.1 | 2.88x |
+| page | 3840x2160 | P0 | 0.15 | 7.15 | 7.29 | 137.2 | 1.00x |
+| page | 3840x2160 | P1 | 0.17 | 46.56 | 46.73 | 21.4 | 6.41x |
+| page | 3840x2160 | P2 | 0.16 | 32.77 | 32.93 | 30.4 | 4.52x |
+| page | 3840x2160 | P3 | 0.17 | 9.95 | 10.11 | 98.9 | 1.39x |
 
 Draw is recording and flushing the frame; submit is waiting for the device to finish it, which on WARP is where the rasterisation happens. The `vs P0` column is total time divided by P0's total time for the same scene and size.
 

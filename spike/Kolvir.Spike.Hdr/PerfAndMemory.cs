@@ -194,15 +194,14 @@ internal static class PerfAndMemory
     {
         log.AppendLine("## 6. Performance");
         log.AppendLine();
-        log.AppendLine("**This is fill-rate measurement, not a general benchmark**, and on this machine it is not "
-            + "even a GPU measurement: there is no display adapter, so the D3D12 device is WARP and every "
-            + "pixel is rasterised on the CPU. What it measures is Skia's per-pixel cost of blending and "
-            + "converting into each format. A hardware GPU would move these numbers by an order of "
-            + "magnitude; the *ratio* between formats is the part worth reading.");
+        log.AppendLine("**This is fill-rate measurement, not a general benchmark.** Two scenes: **fill-heavy** is "
+            + "40 large translucent rectangles over each other, the worst case for bandwidth because every pixel "
+            + "is read and written repeatedly; **page** is a recorded demo page drawn once as an image, which is "
+            + "what a real frame mostly is. Two warm-up frames then 24 measured frames per cell, synchronous "
+            + "submit between frames, at 1920x1080 and 3840x2160.");
         log.AppendLine();
-        log.AppendLine("Two scenes: **fill-heavy** is 40 large translucent rectangles over each other, which is "
-            + "the worst case for bandwidth because every pixel is read and written repeatedly; **page** is a "
-            + "recorded demo page drawn once as an image, which is what a real frame mostly is.");
+        log.AppendLine("The adapter is identified below so these numbers cannot be mistaken for another machine's. "
+            + "A hardware adapter is always tried before WARP.");
         log.AppendLine();
 
         using var device = D3D12Probe.CreateDevice(allowSoftware: true);
@@ -228,7 +227,12 @@ internal static class PerfAndMemory
             return;
         }
 
-        log.AppendLine($"- device: **{device.Renderer}** (WARP).");
+        log.AppendLine($"- device: **{device.Describe()}**.");
+        log.AppendLine(device.Hardware
+            ? "- This is a hardware adapter, so the times below are GPU times and the ratios are the fill-rate answer."
+            : "- **This is WARP, not a GPU.** The machine had no hardware adapter, so every pixel below was "
+                + "rasterised on the CPU. Format support is still measured correctly; the *times* are not a GPU "
+                + "measurement and only the ratios between formats are worth reading.");
         log.AppendLine();
 
         // One page image, rasterised once, that every format draws.

@@ -40,6 +40,28 @@ internal static class D3D12Probe
 
         public required string Renderer { get; init; }
 
+        /// <summary>True when the adapter is a real GPU rather than a CPU rasteriser.</summary>
+        public required bool Hardware { get; init; }
+
+        /// <summary>The adapter's <c>DXGI_ADAPTER_DESC1.Flags</c>, so a reader can see why it was called software.</summary>
+        public required uint AdapterFlags { get; init; }
+
+        /// <summary>The adapter's LUID, which is what a driver settings panel names it by.</summary>
+        public required long LuidLow { get; init; }
+
+        public required uint LuidHigh { get; init; }
+
+        /// <summary>Kolvir's vendor/device/subsystem key for the adapter.</summary>
+        public required string AdapterKey { get; init; }
+
+        /// <summary>The LUID as the 64-bit value DXGI defines it as.</summary>
+        public ulong Luid => ((ulong)LuidHigh << 32) | (uint)LuidLow;
+
+        /// <summary>One line that identifies the device well enough to paste into a report.</summary>
+        public string Describe() =>
+            $"{Renderer} — {(Hardware ? "hardware" : "software (WARP)")}, LUID 0x{Luid:X16}, "
+            + $"DXGI_ADAPTER_FLAG 0x{AdapterFlags:X}, key {AdapterKey}";
+
         public void Dispose()
         {
             try
@@ -64,17 +86,10 @@ internal static class D3D12Probe
         DiagnoseAdapters(log);
 
         Device? device;
-        bool software = false;
 
         try
         {
-            device = CreateDevice(allowSoftware: false);
-
-            if (device is null)
-            {
-                software = true;
-                device = CreateDevice(allowSoftware: true);
-            }
+            device = CreateDevice(allowSoftware: true);
         }
         catch (Exception exception)
         {
@@ -92,14 +107,14 @@ internal static class D3D12Probe
 
         using (device)
         {
-            log.AppendLine($"- Device: **{device.Renderer}** (adapter 0x{device.Adapter:X}, device 0x{device.D3D12Device:X}).");
-            log.AppendLine(software
-                ? "- **Measured on WARP.** This machine is a Hyper-V guest with no hardware display adapter "
+            log.AppendLine($"- Device: **{device.Describe()}**.");
+            log.AppendLine(device.Hardware
+                ? "- Measured on a hardware adapter."
+                : "- **Measured on WARP.** This machine is a Hyper-V guest with no hardware display adapter "
                     + "(`Microsoft Hyper-V Video` only), so the hardware adapter list is empty and the only "
                     + "D3D12 device is the software rasteriser. Format support and Skia's acceptance of a "
                     + "tagged surface are device-independent questions; the timings in step 6 are not, and "
-                    + "they say so."
-                : "- Measured on a hardware adapter.");
+                    + "they say so.");
 
             GRContext? context;
 
@@ -217,58 +232,143 @@ internal static class D3D12Probe
         }
     }
 
-    internal static Device? CreateDevice(bool allowSoftware)
+    internal static Device? CreateDevice(bool allowSoftware, IntPtr hwnd = default)
     {
-        var assembly = Assembly.Load("Kolvir.Backend.Win32");
+        // Hardware first, always. The switch below only decides what happens when there is none, so a
+        // machine with a GPU can never be talked into WARP by a stale environment variable.
+        SetSoftwareAllowed(false);
 
-        // Production refuses WARP because it draws on the CPU and is slower than the DIB path it
-        // exists to replace. This machine is a Hyper-V guest with no hardware adapter at all, so the
-        // only D3D12 device available is WARP. The format and colour-space questions asked below are
-        // answered identically by either device; a timing taken on WARP would not be a GPU timing,
-        // and the report says so wherever timings appear.
-        if (allowSoftware)
+        var device = TryCreateDevice(hwnd, out string failure);
+
+        if (device is not null)
         {
-            var interop = assembly.GetType("Kolvir.Backend.Win32.D3D12")
-                ?? throw new InvalidOperationException("Kolvir.Backend.Win32.D3D12 not found");
-
-            interop.GetProperty("AllowSoftwareAdapter", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!
-                .SetValue(null, true);
+            return device;
         }
 
+        if (!allowSoftware)
+        {
+            LastFailure = failure;
+            return null;
+        }
+
+        SetSoftwareAllowed(true);
+        device = TryCreateDevice(hwnd, out failure);
+
+        LastFailure = device is null ? failure : string.Empty;
+        return device;
+    }
+
+    /// <summary>The <c>IDXGIFactory1</c> Kolvir's own interop creates, for callers that need a swap chain.</summary>
+    internal static IntPtr CreateFactory1(out int result)
+    {
+        const BindingFlags Flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+        var interop = Assembly.Load("Kolvir.Backend.Win32").GetType("Kolvir.Backend.Win32.D3D12")
+            ?? throw new InvalidOperationException("Kolvir.Backend.Win32.D3D12 not found");
+
+        object?[] arguments = [0];
+        IntPtr factory = (IntPtr)interop.GetMethod("CreateFactory1", Flags)!.Invoke(null, arguments)!;
+        result = (int)arguments[0]!;
+        return factory;
+    }
+
+    private static void SetSoftwareAllowed(bool allowed)
+    {
+        var interop = Assembly.Load("Kolvir.Backend.Win32").GetType("Kolvir.Backend.Win32.D3D12")
+            ?? throw new InvalidOperationException("Kolvir.Backend.Win32.D3D12 not found");
+
+        interop.GetProperty("AllowSoftwareAdapter", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!
+            .SetValue(null, allowed);
+    }
+
+    private static Device? TryCreateDevice(IntPtr hwnd, out string failure)
+    {
+        var assembly = Assembly.Load("Kolvir.Backend.Win32");
         var type = assembly.GetType("Kolvir.Backend.Win32.Win32D3D12Device")
             ?? throw new InvalidOperationException("Kolvir.Backend.Win32.Win32D3D12Device not found");
 
         var tryCreate = type.GetMethod("TryCreate", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("Win32D3D12Device.TryCreate not found");
 
-        // A null HWND makes the adapter choice fall through to the first hardware adapter: the code
-        // only uses the handle to ask which display the window is on.
-        object?[] arguments = [IntPtr.Zero, null, null];
+        // The handle is only used to ask which display the window is on, so that the adapter that drives
+        // it is the one chosen. Zero falls through to the first hardware adapter.
+        object?[] arguments = [hwnd, null, null];
         var result = tryCreate.Invoke(null, arguments);
 
         if (result is null)
         {
-            LastFailure = $"{arguments[2]}";
+            failure = $"{arguments[2]}";
             return null;
         }
 
-        string Property(string name) =>
-            type.GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(result)?.ToString()
+        failure = string.Empty;
+
+        const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+        IntPtr Pointer(string name) => (IntPtr)(type.GetProperty(name, Instance)?.GetValue(result)
+            ?? throw new InvalidOperationException($"property {name} not found"));
+
+        string Property(string name, object target) =>
+            type.GetProperty(name, Instance)?.GetValue(target)?.ToString()
             ?? throw new InvalidOperationException($"property {name} not found");
 
-        IntPtr Pointer(string name) => (IntPtr)(type.GetProperty(
-            name,
-            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(result)
-            ?? throw new InvalidOperationException($"property {name} not found"));
+        IntPtr adapter = Pointer("Adapter");
+
+        // The LUID and the flags live on the adapter description, which the interop reads for any
+        // adapter, so the same call answers for the one that was chosen.
+        (bool Hardware, uint Flags, long LuidLow, uint LuidHigh) = ReadAdapterDescription(assembly, adapter);
 
         return new Device
         {
             Owner = result,
             D3D12Device = Pointer("Device"),
             Queue = Pointer("Queue"),
-            Adapter = Pointer("Adapter"),
-            Renderer = Property("Renderer"),
+            Adapter = adapter,
+            Renderer = Property("Renderer", result),
+            AdapterKey = Property("AdapterKey", result),
+            Hardware = Hardware,
+            AdapterFlags = Flags,
+            LuidLow = LuidLow,
+            LuidHigh = LuidHigh,
         };
+    }
+
+    private static (bool Hardware, uint Flags, long LuidLow, uint LuidHigh) ReadAdapterDescription(
+        Assembly assembly,
+        IntPtr adapter)
+    {
+        const BindingFlags Flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+        var interop = assembly.GetType("Kolvir.Backend.Win32.D3D12")!;
+        var getAdapterDesc = interop.GetMethod("GetAdapterDesc1", Flags)!;
+        var descriptionType = getAdapterDesc.GetParameters()[1].ParameterType.GetElementType()!;
+
+        object?[] arguments = [adapter, Activator.CreateInstance(descriptionType)];
+        bool described = (bool)getAdapterDesc.Invoke(null, arguments)!;
+
+        if (!described)
+        {
+            return (false, 0, 0, 0);
+        }
+
+        object description = arguments[1]!;
+        uint adapterFlags = (uint)descriptionType.GetField("Flags")!.GetValue(description)!;
+        long luidLow = (long)descriptionType.GetField("AdapterLuidLow")!.GetValue(description)!;
+        uint luidHigh = (uint)descriptionType.GetField("AdapterLuidHigh")!.GetValue(description)!;
+
+        // The interop's own IsSoftwareAdapter short-circuits on AllowSoftwareAdapter, which is exactly
+        // the flag enabling software turns on - asking it here would call WARP hardware. The test is
+        // repeated instead: the software flag, or the Basic Render Driver, which reports no flag at all.
+        var describe = interop.GetMethods(Flags).Single(method =>
+            method.Name == "Describe"
+            && method.GetParameters() is [{ ParameterType.Name: "DxgiAdapterDesc1" }]);
+
+        string renderer = (string)describe.Invoke(null, [description])!;
+
+        bool software = (adapterFlags & 2) != 0
+            || renderer.StartsWith("Microsoft Basic Render", StringComparison.OrdinalIgnoreCase);
+
+        return (!software, adapterFlags, luidLow, luidHigh);
     }
 
     private static void ProbeTexture(StringBuilder log, Device device, GRContext context, Pipeline pipeline)
