@@ -572,19 +572,20 @@ internal static unsafe class DisplayInfo
             + $"selected by {choice.Rule}.");
         log.AppendLine();
 
-        // The interop Kolvir ships declares DXGI_ADAPTER_DESC1 four bytes too long, which shifts two fields by one
-        // slot each. It is worth printing both readings whenever they differ, because everything downstream that
-        // matches a display path by LUID depends on which one is right.
+        // The interop Kolvir ships declares `long AdapterLuidLow` where the SDK's LUID is two 4-byte fields,
+        // which shifts AdapterLuidHigh and Flags four bytes later without changing the structure's size (the
+        // extra bytes fit inside the trailing padding). It is worth printing both readings whenever they
+        // differ, because everything downstream that matches a display path by LUID depends on which is right.
         if (choice.Chosen.AdapterLuid != deviceLuid)
         {
             log.AppendLine($"- **The device layer and `DXGI_ADAPTER_DESC1` disagree about this adapter's LUID**: it "
                 + $"reported `0x{deviceLuid:X16}`, and reading the structure directly gives `0x{choice.Chosen.AdapterLuid:X16}` "
                 + $"(flags `0x{choice.Chosen.AdapterFlags:X}`). `DxgiAdapterDesc1` in "
                 + "`src/backends/Kolvir.Backend.Win32/Win32D3D12Interop.cs` declares `long AdapterLuidLow` + "
-                + "`uint AdapterLuidHigh` + `uint Flags`, which is 316 bytes where the SDK's structure is 312: its "
-                + "`AdapterLuidHigh` therefore lands on the real `Flags`, and its `Flags` reads four bytes DXGI never "
-                + "writes. The 64-bit `AdapterLuidLow` still holds the whole LUID, which is why the low half has "
-                + "always looked right. This probe uses the direct reading; the display-config match below needs it.");
+                + "`uint AdapterLuidHigh` + `uint Flags`, which puts `AdapterLuidHigh` at offset 304 (the real "
+                + "`Flags`) and `Flags` at 308 (four bytes DXGI never writes). Both layouts are 312 bytes, so a "
+                + "size check passes - the shift is invisible. This probe uses the direct reading; the "
+                + "display-config match below needs it.");
             log.AppendLine();
         }
 

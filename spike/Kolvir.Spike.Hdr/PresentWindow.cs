@@ -55,6 +55,13 @@ internal static unsafe class PresentWindow
     private const int DxgiFormatR10G10B10A2Unorm = 24;
 
     private const int ColorSpaceRgbFullG22NoneP709 = 0;
+
+    /// <summary>
+    /// <c>DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709</c>: scRGB. Linear transfer, Rec.709 primaries, negatible -
+    /// the colour space an <c>R16G16B16A16_FLOAT</c> chain uses, and the alternative present path to HDR10.
+    /// </summary>
+    private const int ColorSpaceRgbFullG10NoneP709 = 10;
+
     private const int ColorSpaceRgbFullG2084NoneP2020 = 12;
 
     private const uint SwapChainColorSpaceSupportPresent = 1;
@@ -436,6 +443,7 @@ internal static unsafe class PresentWindow
         private bool QueryColorSpaceSupport()
         {
             uint p709 = CheckColorSpaceSupport(ColorSpaceRgbFullG22NoneP709);
+            uint scrgb = CheckColorSpaceSupport(ColorSpaceRgbFullG10NoneP709);
             uint p2020 = CheckColorSpaceSupport(ColorSpaceRgbFullG2084NoneP2020);
 
             Say(log, "");
@@ -443,9 +451,24 @@ internal static unsafe class PresentWindow
             Say(log, "|---|---|---|---|");
             Say(log, $"| 0 - `RGB_FULL_G22_NONE_P709` | 0x{p709:X} | "
                 + $"{(p709 & SwapChainColorSpaceSupportPresent) != 0} | {(p709 & SwapChainColorSpaceSupportOverlay) != 0} |");
+            Say(log, $"| 10 - `RGB_FULL_G10_NONE_P709` (scRGB, needs an F16 chain) | 0x{scrgb:X} | "
+                + $"{(scrgb & SwapChainColorSpaceSupportPresent) != 0} | {(scrgb & SwapChainColorSpaceSupportOverlay) != 0} |");
             Say(log, $"| 12 - `RGB_FULL_G2084_NONE_P2020` | 0x{p2020:X} | "
                 + $"{(p2020 & SwapChainColorSpaceSupportPresent) != 0} | {(p2020 & SwapChainColorSpaceSupportOverlay) != 0} |");
             Say(log, "");
+
+            // scRGB is the other HDR present path and it is worth knowing whether this machine has it, because it
+            // carries the extended range with no transfer function to quantise it and needs no conversion from an
+            // F16 linear working surface. This harness still presents HDR10 - that is the format the 10-bit
+            // candidate is about - so the flag is reported, and what follows is not a measurement of scRGB.
+            Say(log, (scrgb & SwapChainColorSpaceSupportPresent) != 0
+                ? "- **scRGB is available too** (`RGB_FULL_G10_NONE_P709` with an `R16G16B16A16_FLOAT` chain). It has "
+                    + "no PQ quantisation (section 4.3 of `RESULTS.md` is a property of HDR10, not of HDR), and an "
+                    + "F16 linear working surface goes into it with no conversion at all. This harness does not switch "
+                    + "to it — HDR10 is the format being measured — so the flag above is support, not a measurement."
+                : "- **scRGB is not reported as presentable in this mode** (`RGB_FULL_G10_NONE_P709`), so HDR10 is the "
+                    + "only HDR path here. That is a result, not a failure: the flag is a property of the mode, not of "
+                    + "the code.");
 
             if ((p2020 & SwapChainColorSpaceSupportPresent) == 0)
             {

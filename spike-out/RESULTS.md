@@ -397,6 +397,32 @@ Three things follow, and the third is the one that matters:
    per-column step of 0.00868, so no two columns can collide. If a working space has to carry headroom,
    the only one of these encodings that carries it without quantising it is P2.
 
+**The 5-px-per-code figure is a property of the HDR10 present format, not of HDR presentation.** Windows
+offers a second, PQ-free path on the same D3D12 chain: an `R16G16B16A16_FLOAT` swap chain with
+`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` — **scRGB**. It is float end to end, so it has no transfer
+function to quantise the extended region at all, and the banding table's third row is what it would look
+like: no two adjacent columns ever share a value. Two further consequences make it the natural partner for
+a `RgbaF16` working space:
+
+- **There is no conversion at present.** The working surface is already linear F16; scRGB is linear F16 in
+  Rec.709/Rec.2020-compatible primaries, so present is a copy (or, where the swap chain allows it, the same
+  pixels) rather than a per-frame PQ encode of the whole window. P1's present path converts every pixel
+  every frame; this one does not have to.
+- **It costs 8 bytes per pixel rather than 4** in the swap chain — the memory table in section 5 already
+  predicts that: at 4K it is the difference between 82.9 MiB of swap chain and 165.8 MiB.
+
+So the HDR10/QP path and scRGB should be treated as two present options behind the same working space,
+chosen by what the display and the swap chain support, exactly as section 8 suggests — and the banding
+argument above is an argument about which present format to prefer when both are available, not about
+whether headroom can be carried cleanly. It is worth saying plainly because it is the one measurement in
+this section that could be read as a limit on HDR itself rather than on one way of transporting it.
+
+The hand-over window now asks the question instead of leaving it as a suggestion: `CheckColorSpaceSupport`
+is called for colour space **0, 10 and 12** and the three flags are printed together, so whether scRGB is
+available on the panel is a reading rather than an assumption. (On the WARP box here colour space 10
+reports `0x0` — not presentable — which is what a software adapter should say. The harness still presents
+HDR10, so the flag is support, not a measurement of scRGB.)
+
 The rail matters here too: the ramp is clamped at the printed rail (6.00× on that machine), which is
 why the last 40% of the bar is one flat value. That flattening is the harness, is labelled on the bar,
 and is above every merging point section 9 measured.
@@ -585,9 +611,13 @@ which shifts every pixel of every existing page by a code, is a wire format bein
 **Suggested shape of the change, when someone builds it:**
 
 - Working surface: `RgbaF16` tagged linear Rec.2020, on every tier. Present converts once, at the end.
-- Present format per tier: `R10G10B10A2_UNORM` + `IDXGISwapChain3::SetColorSpace1` on D3D12 (HDR10),
-  `MTLPixelFormat.RGBA16Float` + an extended-linear layer colour space on Metal, **8-bit sRGB
-  everywhere else** — which is four of the six tiers, and is why the working space has to be uniform.
+- Present format per tier: `R10G10B10A2_UNORM` + `IDXGISwapChain3::SetColorSpace1` on D3D12 (HDR10) —
+  or, where the chain supports it, **`R16G16B16A16_FLOAT` + `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`
+  (scRGB)**, which is float end to end, needs no per-frame PQ encode of the working surface, and carries
+  the extended range without the 5-px-per-code quantisation section 4.3 measures, at 8 bytes per pixel in
+  the chain instead of 4. Metal takes `MTLPixelFormat.RGBA16Float` + an extended-linear layer colour
+  space, which is the same idea. **8-bit sRGB everywhere else** — which is four of the six tiers, and is
+  why the working space has to be uniform.
 - Keep the 8-bit path behind one switch. It is the fallback on four tiers and on every HDR-incapable display.
 - Offer over-white content as an extended `ColorF`-style encoded colour, never a shader in the
   destination space — section 1.1(c) shows the shader wraps 2.0 to zero in a 10-bit destination.
@@ -758,20 +788,53 @@ part because they are what a real implementation would have to do:
 this machine's adapter as LUID `0x0000000200005816` with `Flags 0x4`; reading `DXGI_ADAPTER_DESC1`
 directly gives LUID `0x0000000000005816` with `Flags 0x2` (`DXGI_ADAPTER_FLAG_SOFTWARE`, which is right
 for WARP). The cause is a mis-declared structure in
-`src/backends/Kolvir.Backend.Win32/Win32D3D12Interop.cs`:
+`src/backends/Kolvir.Backend.Win32/Win32D3D12Interop.cs`, and the defect is an **offset shift of four
+bytes**, not a size change:
 
 ```csharp
-public long AdapterLuidLow;   // 8 bytes, but LUID is two 4-byte fields
-public uint AdapterLuidHigh;  // lands on the real Flags
-public uint Flags;            // four bytes DXGI never writes
+public long AdapterLuidLow;   // 8 bytes where the SDK's LUID is two 4-byte fields
+public uint AdapterLuidHigh;  // therefore sits at 304, which is the real Flags
+public uint Flags;            // therefore sits at 308, which DXGI never writes
 ```
 
-The SDK's structure is **312 bytes** and this declaration is **316**, so `AdapterLuidHigh` reads the
-real `Flags` and `Flags` reads unwritten padding. Everything that matches a display path by LUID, and
-`IsSoftwareAdapter`'s decision about whether an adapter is acceptable, is reading memory the OS never
-wrote. It is not in the spike's scope to change, and it is reported here because it was found by
-measurement and it affects the hand-over path directly: the harness now reads the structure with the
-correct layout and uses that LUID for the display-config match.
+Measured rather than reasoned from the declaration, by building both variants and printing `sizeof` and
+`Marshal.OffsetOf` for each:
+
+| Layout | `sizeof` | LUID low | LUID high | `Flags` |
+|---|---|---|---|---|
+| as shipped (`long` + `uint` + `uint`) | **312** | 296 | **304** | **308** |
+| the SDK's (`LUID` + `uint`) | **312** | 296 | 300 | **304** |
+
+**The size is 312 both ways** — the `long`'s extra four bytes fit inside the trailing padding, which is
+exactly why nobody noticed — so a size check would have passed. What differs is where two fields land:
+the shipped `AdapterLuidHigh` therefore reads the real `Flags`, and the shipped `Flags` reads the four
+bytes DXGI never writes. On this machine that is `0x4` from unwritten padding where the real value is
+`0x2`.
+
+**This is very likely what broke the previous run's display enumeration.** The earlier harness matched
+adapters by LUID, and the LUID it was given is `(realFlags << 32) | realLow` — a value that can only
+match a real adapter when both the true high word and the flags happen to be zero. A wrong LUID selects
+the wrong adapter (or none), and then asks that adapter for outputs it does not own, which is precisely
+the reported symptom: `IDXGIAdapter1::EnumOutputs` returning nothing on a machine with a working display.
+The new sweep shows the shape of it directly — on this box the display hangs off the adapter whose
+correct LUID is `0x0000000000005816`, and the interop's `0x0000000200005816` matches **no row of the
+adapter table at all**. So "a four-byte offset in the interop's adapter description broke display
+enumeration" is the accurate sentence; "the display could not be asked" was one layer too kind to
+ourselves.
+
+Two consequences beyond this harness, both of which outlive the spike:
+
+1. **`IsSoftwareAdapter` is reading padding, not `Flags`.** Kolvir's refusal of software adapters — the
+   rule that decides whether an adapter is acceptable at all — is evaluated on memory DXGI never writes.
+   On this box it read `0x4` where the true value is `0x2`, i.e. it would have called a WARP adapter
+   *not* software had the distinction mattered at that point. The `-- perf` device line inherits the same
+   wrong number.
+2. **Any future display-path match by LUID inherits the same four-byte shift**, as does anything else
+   reading `Flags`, `SubSysId` or any field at or after the LUID.
+
+It is not in the spike's scope to change — nothing under `src/` does — so it is reported here. The
+harness now reads the structure with the correct layout and uses **that** LUID for the display-config
+match.
 
 **What is still verified by construction rather than by guess:** `IDXGIOutput6::GetDesc1` is called with
 **slot 27**, checked twice —

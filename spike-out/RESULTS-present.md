@@ -1,10 +1,10 @@
 # HDR working space spike — measured results
 
-Run 2026-12-01 17:02:52 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
+Run 2026-12-01 17:07:33 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 ## `-- present` - minimal HDR present window
 
-- Window: 1200x1000 client, hwnd 0x290624.
+- Window: 1200x1000 client, hwnd 0x3D603BA.
 - Device: **Microsoft Basic Render Driver — software (WARP), LUID 0x0000000200005816, DXGI_ADAPTER_FLAG 0x4, key 1414-8c-0**.
 - **This is WARP**: the format, the colour space and every `HRESULT` below are real, but nothing here proves how a GPU would present it.
 - The window is on monitor **`\\.\DISPLAY17`**; outputs are matched against that name.
@@ -19,7 +19,7 @@ Run 2026-12-01 17:02:52 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 - Output used: `\\.\DISPLAY17` on adapter 0, selected by monitor name match (`\\.\DISPLAY17`).
 
-- **The device layer and `DXGI_ADAPTER_DESC1` disagree about this adapter's LUID**: it reported `0x0000000200005816`, and reading the structure directly gives `0x0000000000005816` (flags `0x2`). `DxgiAdapterDesc1` in `src/backends/Kolvir.Backend.Win32/Win32D3D12Interop.cs` declares `long AdapterLuidLow` + `uint AdapterLuidHigh` + `uint Flags`, which is 316 bytes where the SDK's structure is 312: its `AdapterLuidHigh` therefore lands on the real `Flags`, and its `Flags` reads four bytes DXGI never writes. The 64-bit `AdapterLuidLow` still holds the whole LUID, which is why the low half has always looked right. This probe uses the direct reading; the display-config match below needs it.
+- **The device layer and `DXGI_ADAPTER_DESC1` disagree about this adapter's LUID**: it reported `0x0000000200005816`, and reading the structure directly gives `0x0000000000005816` (flags `0x2`). `DxgiAdapterDesc1` in `src/backends/Kolvir.Backend.Win32/Win32D3D12Interop.cs` declares `long AdapterLuidLow` + `uint AdapterLuidHigh` + `uint Flags`, which puts `AdapterLuidHigh` at offset 304 (the real `Flags`) and `Flags` at 308 (four bytes DXGI never writes). Both layouts are 312 bytes, so a size check passes - the shift is invisible. This probe uses the direct reading; the display-config match below needs it.
 
 | EDID (from the registry) | Model | Max luminance | Max frame average | Min luminance | EOTF |
 |---|---|---|---|---|---|
@@ -56,8 +56,10 @@ Run 2026-12-01 17:02:52 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 | `DXGI_COLOR_SPACE_TYPE` | `CheckColorSpaceSupport` flags | present? | overlay? |
 |---|---|---|---|
 | 0 - `RGB_FULL_G22_NONE_P709` | 0x1 | True | False |
+| 10 - `RGB_FULL_G10_NONE_P709` (scRGB, needs an F16 chain) | 0x0 | False | False |
 | 12 - `RGB_FULL_G2084_NONE_P2020` | 0x1 | True | False |
 
+- **scRGB is not reported as presentable in this mode** (`RGB_FULL_G10_NONE_P709`), so HDR10 is the only HDR path here. That is a result, not a failure: the flag is a property of the mode, not of the code.
 - `GRContext.CreateDirect3D` succeeded.
 - A barrier-only command list is available: the back buffer is transitioned to PRESENT each frame.
 

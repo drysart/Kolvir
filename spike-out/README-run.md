@@ -108,7 +108,8 @@ Three things, all of them because of what your run showed:
   so and says what it used instead.
 - **The tone-map rail** it chose, and where the number came from: 1.15× the larger reported peak, never
   below 6.00×.
-- **`CheckColorSpaceSupport`** for colour space 0 and colour space 12 before anything is attempted.
+- **`CheckColorSpaceSupport`** for colour space 0, **10 (scRGB)** and 12 before anything is attempted —
+  three rows, so whether the chain can present scRGB is a reading rather than an assumption.
 - On every `H`: the `HRESULT` of `ResizeBuffers`, `SetColorSpace1` and `SetHDRMetaData`, then a
   **four-second watch of the output's colour space** — a real `DXGI_COLOR_SPACE_TYPE` with its name on
   every sample, or the `HRESULT` of the failing call. If the output cannot be identified at all, it says
@@ -139,7 +140,10 @@ If you want to report more, these are the useful extras:
    8-bit sRGB both give one code per column, so no banding below white; above white the stored PQ has
    about five pixels per code, which is usually invisible but is measurable.)
 2. Whether the **adapter/output table** found your G8, and which LUID and output it named.
-3. Whether the **two ladder rows still merge at 4.00×**, and whether they still merge in the same place.
+3. Whether the **`CheckColorSpaceSupport`** row for colour space 10 (**scRGB**) says presentable. If it
+   does, your display can take an `R16G16B16A16_FLOAT` chain directly, which has no PQ quantisation and
+   needs no conversion from our working surface — worth knowing before anyone picks a present format.
+4. Whether the **two ladder rows still merge at 4.00×**, and whether they still merge in the same place.
 
 ### Screenshots, and what to send back
 
