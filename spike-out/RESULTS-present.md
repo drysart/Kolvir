@@ -1,12 +1,30 @@
 # HDR working space spike — measured results
 
-Run 2026-12-01 16:39:20 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
+Run 2026-12-01 17:02:52 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 ## `-- present` - minimal HDR present window
 
-- Window: 1200x1000 client, hwnd 0x1220798.
+- Window: 1200x1000 client, hwnd 0x290624.
 - Device: **Microsoft Basic Render Driver — software (WARP), LUID 0x0000000200005816, DXGI_ADAPTER_FLAG 0x4, key 1414-8c-0**.
 - **This is WARP**: the format, the colour space and every `HRESULT` below are real, but nothing here proves how a GPU would present it.
+- The window is on monitor **`\\.\DISPLAY17`**; outputs are matched against that name.
+
+| Adapter | Description | LUID | Vendor:Device | Outputs |
+|---|---|---|---|---|
+| 0 **(ours)** | Microsoft Basic Render Driver | `0x0000000000005816` | 1414:008C | `\\.\DISPLAY17` 1920x1080 at (0,0) attached |
+| 1 | Microsoft Basic Render Driver | `0x0000000000005756` | 1414:008C | **none** (`DXGI_ERROR_NOT_FOUND` on the first call) |
+| 2 | Microsoft Basic Render Driver | `0x000000001774E2F7` | 1414:008C | **none** (`DXGI_ERROR_NOT_FOUND` on the first call) |
+
+- 1 output(s) across every adapter; 1 of them were kept for matching. (`DXGI_ADAPTER_DESC1` laid out at 312 bytes; the SDK's is 312, and a mismatch here would misreport every LUID.)
+
+- Output used: `\\.\DISPLAY17` on adapter 0, selected by monitor name match (`\\.\DISPLAY17`).
+
+- **The device layer and `DXGI_ADAPTER_DESC1` disagree about this adapter's LUID**: it reported `0x0000000200005816`, and reading the structure directly gives `0x0000000000005816` (flags `0x2`). `DxgiAdapterDesc1` in `src/backends/Kolvir.Backend.Win32/Win32D3D12Interop.cs` declares `long AdapterLuidLow` + `uint AdapterLuidHigh` + `uint Flags`, which is 316 bytes where the SDK's structure is 312: its `AdapterLuidHigh` therefore lands on the real `Flags`, and its `Flags` reads four bytes DXGI never writes. The 64-bit `AdapterLuidLow` still holds the whole LUID, which is why the low half has always looked right. This probe uses the direct reading; the display-config match below needs it.
+
+| EDID (from the registry) | Model | Max luminance | Max frame average | Min luminance | EOTF |
+|---|---|---|---|---|---|
+| `MSH` | HyperVMonitor | no CTA-861 HDR block | - | - | - |
+
 | What the display reports (`IDXGIOutput6::GetDesc1`) | Value |
 |---|---|
 | Device | `\\.\DISPLAY17` |
@@ -25,12 +43,12 @@ Run 2026-12-01 16:39:20 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 - **`MaxLuminance` is 0.0 nits, which is not a plausible panel peak.** The clamp falls back to the harness default and the ladder's top is not where the panel ends.
 - **`ColorSpace` is not PQ/Rec.2020**, so Windows is not in HDR mode for this display right now. The PQ chain can still be created, but the panel will be showing an SDR-converted image: switch Windows HDR on before judging anything here.
 
-- Identity tone map clamp: **6.00x SDR white** (1218 nits) - the harness default, because no plausible panel peak was reported.
+- Identity tone map clamp: **6.00x SDR white** (1218 nits) - the harness default, because neither DXGI nor the EDID reported a plausible peak.
   The rail is deliberately above both of the panel's numbers and above the ladder's top of 5.00x: if it were not, the ladder would be measuring this harness instead of the display. Where the ladder or the gradient flattens should therefore be the panel, and the printed peaks are what to compare the reported merging points against.
 
-- The small-area row lights 14.5% of the window and the large-area row 27.2%. Neither is a full-screen white field, so the large row engages the panel's sustained clamp but does not reach a true full-field limit; a maximised window would push it further.
+- The small-area row lights 11.6% of the window and the large-area row 21.8%. The denominator is the whole window, control strip included, because average picture level is about the display rather than about the scene panel. Neither is a full-screen white field, so the large row engages the panel's sustained clamp but does not reach a true full-field limit; a maximised window would push it further.
 
-- Colour space of the output before any switch: **RGB_FULL_G22_NONE_P709 (SDR, the one a desktop normally reports)**, unchanged over 3 s of polling.
+- Colour space of the output before any switch: **RGB_FULL_G22_NONE_P709 (SDR, the one a desktop normally reports)**, unchanged over 3 s of polling (31 samples).
 
 - `IDXGIFactory2::CreateSwapChainForHwnd` -> 0x00000000 (format B8G8R8A8_UNORM, 3 buffers, FLIP_DISCARD, scaling STRETCH, 1200x1000).
 - `IDXGISwapChain4` is available: `SetHDRMetaData` will be called with the values below.
@@ -62,7 +80,11 @@ What the presented image holds, before any present conversion. 1.0 is SDR white,
 | small ladder 4.00x twin | (1.9902, 1.9902, 1.9902) | halves r=1.990234 g=1.990234 b=1.990234 a=1.000000 |
 | large ladder 4.00x bar | (3.9980, 3.9980, 3.9980) | halves r=3.998047 g=3.998047 b=3.998047 a=1.000000 |
 | large ladder 4.00x twin | (1.9902, 1.9902, 1.9902) | halves r=1.990234 g=1.990234 b=1.990234 a=1.000000 |
-| gradient, middle | (3.2415, 3.2380, 3.2382) | halves r=3.240234 g=3.238281 b=3.238281 a=1.000000 |
+| smooth ramp at 1.00x | (0.9991, 0.9990, 0.9985) | halves r=0.999023 g=0.999023 b=0.998535 a=1.000000 |
+| smooth ramp at 2.00x | (1.9981, 1.9981, 1.9970) | halves r=1.998047 g=1.998047 b=1.997070 a=1.000000 |
+| smooth ramp at 10.0x | (6.0000, 6.0000, 6.0000) | halves r=6.000000 g=6.000000 b=6.000000 a=1.000000 |
+| A/B: A midpoint (50%) | (0.5005, 0.5005, 0.5005) | halves r=0.500488 g=0.500488 b=0.500488 a=1.000000 |
+| A/B: B midpoint (50%) | (0.2147, 0.2147, 0.2147) | halves r=0.214722 g=0.214722 b=0.214722 a=1.000000 |
 | 8x highlight | (6.0834, 6.0096, 4.7196) | halves r=6.000000 g=6.000000 b=4.855469 a=1.000000 |
 | 8x highlight under 50% scrim | (3.9810, 3.3406, 2.2987) | halves r=3.697266 g=3.373047 b=2.417969 a=1.000000 |
 | scene backdrop | (0.1877, 0.1877, 0.1877) | halves r=0.187744 g=0.187744 b=0.187744 a=1.000000 |

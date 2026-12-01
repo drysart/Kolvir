@@ -160,6 +160,8 @@ internal static unsafe class PresentWindow
         private int _toggles;
         private System.Diagnostics.Stopwatch? _watch;
         private int _watchColorSpace = -1;
+
+        private bool _watchAvailable;
         private bool _hdr;
         private bool _presented;
 
@@ -198,20 +200,22 @@ internal static unsafe class PresentWindow
 
             Say(log, $"- Identity tone map clamp: **{_clamp:F2}x SDR white** "
                 + $"({_clamp * ReferenceWhiteNits:F0} nits) - "
-                + (_panel is { Available: true, MaxLuminance: > 0 }
-                    ? $"the larger of the panel's two reported peaks "
-                        + $"({Math.Max(_panel.MaxLuminance, _panel.MaxFullFrameLuminance):F0} nits) times 1.15."
-                    : "the harness default, because no plausible panel peak was reported."));
+                + (_panel.AdvertisedPeakNits > 0
+                    ? $"1.15x the peak from {_panel.AdvertisedPeakSource} ({_panel.AdvertisedPeakNits:F0} nits), "
+                        + $"with a floor of 6.00x."
+                    : "the harness default, because neither DXGI nor the EDID reported a plausible peak."));
             Say(log, "  The rail is deliberately above both of the panel's numbers and above the ladder's top of 5.00x: "
                 + "if it were not, the ladder would be measuring this harness instead of the display. Where the ladder "
                 + "or the gradient flattens should therefore be the panel, and the printed peaks are what to compare "
                 + "the reported merging points against.");
             Say(log, "");
 
-            var (smallArea, largeArea) = LadderScene.LitAreaPercent();
+            var (smallArea, largeArea) = LadderScene.LitAreaPercent(WindowWidth, WindowHeight);
             Say(log, $"- The small-area row lights {smallArea:F1}% of the window and the large-area row {largeArea:F1}%. "
-                + "Neither is a full-screen white field, so the large row engages the panel's sustained clamp but does "
-                + "not reach a true full-field limit; a maximised window would push it further.");
+                + "The denominator is the whole window, control strip included, because average picture level is about "
+                + "the display rather than about the scene panel. Neither is a full-screen white field, so the large "
+                + "row engages the panel's sustained clamp but does not reach a true full-field limit; a maximised "
+                + "window would push it further.");
             Say(log, "");
 
             DisplayInfo.PollColorSpace(_panel, log, "before any switch");
@@ -642,7 +646,7 @@ internal static unsafe class PresentWindow
             var canvas = surface.Canvas;
             canvas.Clear(new SKColor(0, 0, 0));
 
-            LadderScene.Paint(linear, canvas);
+            LadderScene.Paint(linear, canvas, _clamp);
 
             using (var strip = BuildControlStrip())
             {
@@ -772,10 +776,14 @@ internal static unsafe class PresentWindow
                 ("small ladder 4.00x twin", LadderScene.ColumnCenter(LadderScene.IndexOf(4.00)), LadderScene.SmallTwinY),
                 ("large ladder 4.00x bar", LadderScene.ColumnCenter(LadderScene.IndexOf(4.00)), LadderScene.LargeBarY),
                 ("large ladder 4.00x twin", LadderScene.ColumnCenter(LadderScene.IndexOf(4.00)), LadderScene.LargeTwinY),
-                ("gradient, middle", 600, 583),
-                ("8x highlight", 990, 690),
-                ("8x highlight under 50% scrim", 1130, 690),
-                ("scene backdrop", 24 + 4, 630),
+                ("smooth ramp at 1.00x", LadderScene.RampX(1.00), 562),
+                ("smooth ramp at 2.00x", LadderScene.RampX(2.00), 562),
+                ("smooth ramp at 10.0x", LadderScene.RampX(10.00) - 2, 562),
+                ("A/B: A midpoint (50%)", LadderScene.MidpointA.X, LadderScene.MidpointA.Y),
+                ("A/B: B midpoint (50%)", LadderScene.MidpointB.X, LadderScene.MidpointB.Y),
+                ("8x highlight", 990, 750),
+                ("8x highlight under 50% scrim", 1130, 750),
+                ("scene backdrop", 600, 700),
                 ("control strip: list row text", 100, SceneHeight + 120),
                 ("control strip: white panel", 900, SceneHeight + 40),
             ];
@@ -1003,7 +1011,10 @@ internal static unsafe class PresentWindow
             // Watch the output for four seconds: the colour space it reports is what changes when Windows and
             // the panel finish switching, and that is the difference between the first and second appearance.
             _watch = System.Diagnostics.Stopwatch.StartNew();
-            _watchColorSpace = DisplayInfo.ReadColorSpace(_panel!);
+
+            var opening = DisplayInfo.ReadColorSpace(_panel!);
+            _watchAvailable = opening.Ok;
+            _watchColorSpace = opening.Value;
 
             if (SelfTest)
             {
@@ -1013,14 +1024,18 @@ internal static unsafe class PresentWindow
                 Thread.Sleep(250);
                 WatchStep();
             }
-            else
+            else if (_watchAvailable)
             {
                 SetTimer(_hwnd, WatchTimerId, 120, IntPtr.Zero);
             }
 
-            Say(log, $"  - watching the display's reported colour space for 4 s (currently "
-                + $"{(_panel is null ? "unknown" : _panel.ColorSpaceName(_watchColorSpace))}); every change is printed "
-                + "and the window is repainted, so the settled state is the one to judge.");
+            Say(log, _watchAvailable
+                ? $"  - watching the display's reported colour space for 4 s (currently "
+                    + $"{_panel!.ColorSpaceName(_watchColorSpace)}); every change is printed and the window is "
+                    + "repainted, so the settled state is the one to judge."
+                : $"  - **no settle watch**: the output's colour space cannot be read — {opening.Because}. Nothing "
+                    + "is being watched, and no placeholder value is printed in place of a reading. The toggle "
+                    + "PNGs below are still written.");
             Say(log, "");
         }
 
@@ -1030,19 +1045,29 @@ internal static unsafe class PresentWindow
         /// </summary>
         private void WatchStep()
         {
-            if (_panel is null || _watch is null)
+            if (_panel is null || _watch is null || !_watchAvailable)
             {
                 KillTimer(_hwnd, WatchTimerId);
                 return;
             }
 
-            int colorSpace = DisplayInfo.ReadColorSpace(_panel);
+            var reading = DisplayInfo.ReadColorSpace(_panel);
 
-            if (colorSpace >= 0 && colorSpace != _watchColorSpace)
+            if (!reading.Ok)
+            {
+                KillTimer(_hwnd, WatchTimerId);
+                double stopped = _watch.Elapsed.TotalSeconds;
+                _watch = null;
+                Say(log, $"  - the settle watch stopped {stopped:F1}s in: {reading.Because}.");
+                Say(log, "");
+                return;
+            }
+
+            if (reading.Value != _watchColorSpace)
             {
                 Say(log, $"  - {_watch.Elapsed.TotalSeconds:F1}s after the switch the display reports "
-                    + $"{_panel.ColorSpaceName(colorSpace)} (was {_panel.ColorSpaceName(_watchColorSpace)}).");
-                _watchColorSpace = colorSpace;
+                    + $"{_panel.ColorSpaceName(reading.Value)} (was {_panel.ColorSpaceName(_watchColorSpace)}).");
+                _watchColorSpace = reading.Value;
             }
 
             InvalidateRect(_hwnd, IntPtr.Zero, false);

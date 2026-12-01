@@ -1,7 +1,8 @@
 # Running the HDR probe on hardware
 
 Two commands. The first takes the GPU number this machine could not take; the second puts the picture on
-the real panel and gives you **four numbers** to report instead of a set of impressions.
+the real panel and asks **one question** about it — the A/B gradient pair — while re-checking everything
+that passed last time.
 
 Requirements: a checkout of this branch and the **.NET 10 SDK**. Nothing else — SkiaSharp's native library
 already contains the 10-bit and half-float paths, so there is no new native dependency. (Section 6 of
@@ -33,7 +34,10 @@ fraction of a millisecond and a 24-frame mean is inside the noise. `vs P0` is co
 **It prints, in order:**
 
 1. one line naming the adapter — description, whether it is **hardware** or **software (WARP)**, the
-   adapter **LUID**, the raw `DXGI_ADAPTER_FLAG`, and Kolvir's own vendor-device key;
+   adapter **LUID**, the raw `DXGI_ADAPTER_FLAG`, and Kolvir's own vendor-device key. (One caveat, newly
+   found: `DxgiAdapterDesc1` in the interop declares the structure four bytes too long, so that line's
+   **LUID high half and flag can be wrong** — section 9.3. `-- present` prints the correctly-read LUID and
+   flag beside it, so if the two disagree, the present output is the one to believe.);
 2. the memory table (arithmetic per surface, plus a `QueryVideoMemoryInfo` measurement);
 3. the timings — **fill-heavy** (40 large layered translucent rectangles, the worst case for bandwidth)
    and **page** (a recorded demo page drawn once) at **1920×1080** and **3840×2160**, for P0–P3 — plus,
@@ -46,7 +50,7 @@ Roughly two to four minutes: 2 scenes × 2 sizes × 4 formats × 202 frames.
 
 ---
 
-## 2. The picture, and the four numbers
+## 2. The picture
 
 ```
 dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- present
@@ -55,37 +59,62 @@ dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- present
 A 1200×1000 window opens. It starts in **SDR**; press **H** to switch to HDR and **H** again to go back;
 **Esc** or the close button quits.
 
+### What changed since your last run
+
+Three things, all of them because of what your run showed:
+
+- **The gradient is a real ramp again.** It was 48 discrete multiples, which you correctly objected to —
+  it made "does it even have an SDR half anymore?" unanswerable. It is now **one bar, linear in light,
+  from 0 at the left edge to 10× SDR white at the right**, a different value in every one of its 1152
+  columns, crossing white one tenth of the way across. The stepped bar is still there underneath it,
+  labelled, so you can see what a deliberate step looks like next to whatever the pipeline does. The
+  vertical mark on the smooth bar is the harness rail (6.00×), above which the scene clamps on purpose.
+- **There is a new taste test: bars A and B.** Same black→white gradient twice. **A** is an ordinary
+  `SKColor` gradient drawn into the linear working surface, so it interpolates in *light* — that is what
+  P2 gives you for free, with no source change. **B** is the same two endpoints interpolated in sRGB
+  values first, which is what Kolvir does today. Their midpoints are printed: **A 0.5005, B 0.2147**, so
+  A is 2.33× brighter halfway across. See the question at the end.
+- **The display read was fixed.** Last run it could not find your panel at all (`EnumOutputs` returned
+  nothing) and then printed `DXGI_COLOR_SPACE_TYPE -1` while claiming to watch a colour space. Both are
+  fixed; section 2 below is what you will see instead.
+
 ### What is in the window
 
 - **The clipping ladder, built twice.** Seventeen values, 1.00× to 5.00× SDR white in 0.25× steps.
-  - **Small-area row:** each value as a 64×64 patch. This is where a QD-OLED approaches its *small-window*
-    peak, the number it advertises.
-  - **Large-area row:** the same seventeen values as 120-px-tall bars across the window, so most of the
-    window is lit. This is where the *sustained* ceiling shows, and on your panel it should be well below
-    the advertised peak.
-  - **Under every bar is the same bar under a 50% black scrim**, which carries half the light.
-- A 48-step gradient from 1× to 10× — stepped by construction, not banding.
+  - **Small-area row:** each value as a 64×64 patch, where a QD-OLED approaches its *small-window* peak.
+  - **Large-area row:** the same values as 120-px-tall bars, where the *sustained* ceiling shows.
+  - **Under every bar is the same bar under a 50% black scrim**, carrying half the light.
+  - You have already reported this: **both rows merged at 4.00×**, so the panel's effective ceiling for
+    those areas is ≈2.0× SDR white ≈406 nits. It stays in the scene so a different Windows HDR setting or
+    a second display can be compared — **nothing about it needs reporting again** unless it has moved.
+- **The smooth ramp and the stepped reference bar** (above).
+- **Bars A and B** (above).
 - A field of 1×–8× blobs, an 8× highlight and its scrimmed twin, and a backdrop blur over the left half.
 - An **ordinary SDR strip** along the bottom: a search text box, a list of small labels, three buttons and
-  a label, cut from the `Buttons and input` demo page and drawn through Kolvir's normal page painting. That
-  strip is criterion 2 — ordinary `SKColor` controls must look unchanged next to HDR content.
+  a label, drawn through Kolvir's normal page painting. That strip is criterion 2 — and on your last run
+  it passed.
 
 ### What it prints
 
-- **What the display reports**, from `IDXGIOutput6::GetDesc1`: `MaxLuminance` (small patch),
-  `MaxFullFrameLuminance`, `MinLuminance`, `ColorSpace`, `BitsPerColor`, all four chromaticities, and
-  Windows' **SDR white level** from `DisplayConfigGetDeviceInfo`. It also prints both peaks as multiples
-  of SDR white and the ratio between them — **that gap is your panel's average-brightness story**.
-- **The tone-map rail** it chose: 1.15× the larger of the two reported peaks, never below 6.00×. It is
-  printed with the numbers it came from, and it sits *above* the ladder's top so the ladder measures the
-  display rather than the harness.
+- **A table of every adapter and every output on it** — description, LUID, `VendorId:DeviceId`, and for
+  each adapter every output with its device name, size, position and whether it is attached. The window's
+  own monitor (`\\.\DISPLAY1` and so on) is named first, and the harness says **which rule** it used to
+  pick the output. If your panel still cannot be found, this table is why it could not be, in one glance.
+- **The display's numbers, each with its source**: `IDXGIOutput6::GetDesc1` (`MaxLuminance`,
+  `MaxFullFrameLuminance`, `MinLuminance`, `ColorSpace`, `BitsPerColor`, all four chromaticities), then
+  the **EDID** the monitor advertises — read straight from the registry, no DXGI involved — with
+  `desired_content_max_luminance`, `desired_content_max_frame_avg_luminance`, `min_luminance` and the
+  EOTFs it offers. Then Windows' **SDR white level** if reachable. Anything that could not be read says
+  so and says what it used instead.
+- **The tone-map rail** it chose, and where the number came from: 1.15× the larger reported peak, never
+  below 6.00×.
 - **`CheckColorSpaceSupport`** for colour space 0 and colour space 12 before anything is attempted.
-- On every `H`: the `HRESULT` of `ResizeBuffers`, `SetColorSpace1` and `SetHDRMetaData` (with the exact
-  HDR10 values written), then a **four-second watch of the output's colour space** — each change printed
-  with a timestamp and the window repainted. Entering HDR is a two-stage affair (DXGI, then the
-  compositor and panel); **only the settled state counts**, and the watch is what tells you it settled.
-- A table of what the working surface holds at fourteen sample points **before** the present conversion,
-  including every ladder value and its twin: the proof that nothing clamped on our side.
+- On every `H`: the `HRESULT` of `ResizeBuffers`, `SetColorSpace1` and `SetHDRMetaData`, then a
+  **four-second watch of the output's colour space** — a real `DXGI_COLOR_SPACE_TYPE` with its name on
+  every sample, or the `HRESULT` of the failing call. If the output cannot be identified at all, it says
+  that it is **not** watching instead of printing a placeholder.
+- A table of what the working surface holds at seventeen sample points **before** the present conversion,
+  including both A/B midpoints, the ramp at 1×/2×/10×, every ladder value and its twin.
 - A PNG per state in `spike-out/present/`: `toggle-01-hdr.png`, `toggle-02-sdr.png`, … — the encode for
   that state, decoded back through a Reinhard map so it can be viewed on an SDR screen. (PNG cannot carry
   HDR, so these are what the pipeline produced, not what your panel shows.)
@@ -94,33 +123,23 @@ If a call fails, the harness prints the method and the `HRESULT` and **stays in 
 returning `0x887A0004` (`DXGI_ERROR_UNSUPPORTED`) means this display mode cannot present PQ: switch
 Windows HDR on and press `H` again.
 
-### The four numbers to report
+### The one question to answer
 
-Wait until the console says the settle watch has finished, then read the two rows:
+Press `H` (to HDR), **wait for the settle watch to finish**, and look at bars **A** and **B** just below
+the middle of the window:
 
-1. **Small-area row, (a):** the multiple where a patch stops being distinguishable from the one above it
-   in value. That multiple × 203 is **the small-window peak**.
-2. **Small-area row, (b):** the multiple where a patch stops being distinguishable from its own scrimmed
-   twin directly below it. That should be about **half** the number in (1); if it is not, say so.
-3. **Large-area row, (a):** the same reading for the big bars — the **sustained ceiling**.
-4. **Large-area row, (b):** the same scrim comparison for the big bars.
+> **Which of A and B looks right, and does either look wrong?**
 
-Then one sentence that is worth more than everything else:
+That is the whole ask. Everything else in the run is a check that should pass, and did last time.
 
-> **Do the two rows merge at the same place?**
+If you want to report more, these are the useful extras:
 
-- **If the small row merges later** than the large row, average-brightness limiting and tone mapping are
-  both present and now quantified — the gap between them is the story, and it should be roughly the ratio
-  of the two peaks the harness printed.
-- **If they merge at the same place**, the display behaves like a flat clip and the interpretation is
-  simpler.
-
-A note on what to expect, so a surprise is legible: your display is a **QD-OLED G8**, whose 1000 nits is a
-small-window figure, and **Windows HDR Calibration has been run on it**, so Windows may already be
-tone-mapping HDR content into the calibrated range before the panel sees it. A sustained ceiling well
-under 1000 nits on the large row, and a knee rather than a hard edge, is the expected answer — not a
-fault. The ladder is the ground truth precisely because it does not need to know what the calibration app
-or the OSD did.
+1. Whether the **smooth ramp** now shows any banding across white or in the bright half — and whether the
+   stepped bar beside it still looks obviously stepped. (Measured expectation: below white, 10-bit PQ and
+   8-bit sRGB both give one code per column, so no banding below white; above white the stored PQ has
+   about five pixels per code, which is usually invisible but is measurable.)
+2. Whether the **adapter/output table** found your G8, and which LUID and output it named.
+3. Whether the **two ladder rows still merge at 4.00×**, and whether they still merge in the same place.
 
 ### Screenshots, and what to send back
 
@@ -130,13 +149,14 @@ Press `H`, **wait for the settle watch to finish**, then:
   **`kolvir-hdr-on.png`**.
 - Press `H` back to SDR, wait for its settle watch, snip the same rectangle → **`kolvir-hdr-off.png`**.
 
+A crop of just bar A and bar B, in both modes, would be ideal if it is easy.
+
 Send:
 
-1. both PNGs;
-2. `spike-out/RESULTS-present.md` — the full console transcript, written when the window closes;
-3. the **four numbers** and the one sentence about whether the rows merge together;
-4. anything that changed with Windows HDR switched off versus on (check 2), and whether the SDR strip
-   looked identical in both states.
+1. the answer to the A/B question — one sentence is enough;
+2. both PNGs;
+3. `spike-out/RESULTS-present.md` — the full console transcript, written when the window closes;
+4. anything that looks wrong, especially anything about the ramp or the adapter table.
 
 ---
 
@@ -144,15 +164,15 @@ Send:
 
 Taken from section 10 of `RESULTS.md`, in the order that matters:
 
-1. **The four ladder numbers exist** — you can read a merging point in each row. That is the measurement
-   the offscreen work could not make.
+1. **Bar A looks acceptable or bar B looks right** — that is the question the recommendation is waiting on.
 2. **The SDR strip is unchanged** between HDR and SDR — same text weight, same colours, same white level.
-   This is the check most likely to fail, and it is criterion 2.
+   **Already passed on your panel.** This is criterion 2.
 3. **A scrimmed twin is dimmer than its bar but not black**, below the merging points. If a twin goes
    nearly black while its bar is bright, the working surface is blending in PQ rather than linear.
-4. **No banding** beyond the deliberate step edges, and no colour cast in the dark half of the gradient.
-5. **The blur still looks like a blur** of bright content.
-6. **No colour shift in flat UI** between HDR and SDR.
+4. **No banding** on the smooth ramp below white, and none that is objectionable above it; the stepped
+   bar beside it should still be visibly stepped.
+5. **The blur still looks like a blur** of bright content. **Already passed.**
+6. **No colour shift in flat UI** between HDR and SDR — mid-greys included. **Already passed.**
 
 ---
 

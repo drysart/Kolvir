@@ -45,6 +45,15 @@ measurement instead of from an assumed 1000 nits, and the scene carries a **two-
 so the panel's small-window and sustained ceilings can be reported as four numbers rather than as
 impressions. Section 9 is what that has said so far, and what it changed.
 
+**Two hand-over runs have happened on real hardware** (RTX 5090 + Samsung Odyssey QD-OLED G8, Windows
+HDR Calibration run). The first exposed a broken output lookup and a colour-space poll printing `-1`;
+both are fixed and the fixes are in section 9.3. The second — a settle-state run — **measured the
+panel's effective headroom at ≈2.0× SDR white (≈406 nits, one stop)** from the ladder, and returned four
+visual checks of which three passed: the SDR control strip reads the same in HDR and SDR (**criterion 2,
+confirmed on calibrated hardware**), mid-greys do not shift, and the backdrop blur is correct. The
+gradient check failed because the scene had been built stepped; section 4.3 restores a genuinely smooth
+light-linear ramp and measures the banding instead of asking about it.
+
 **The "cannot go HDR" path was proved too.** Windows on this machine returns `S_OK` for
 `SetColorSpace1(RGB_FULL_G2084_NONE_P2020)` on a display with no headroom, so the interesting branch —
 "print the `HRESULT`, stay in SDR, do not pretend" — would never have run by itself.
@@ -272,19 +281,25 @@ code space.
 
 ## 4. HDR headroom: does anything above 1.0 survive?
 
-The scene is `spike-out/hdr/scene-*.png`: bars at 1×, 2×, 4× and 10× SDR white, a gradient that goes
-from 0 to 10×, an 8× highlight, the same highlight under a 50% black scrim, a 4× bar and the same bar
-scrimmed, and a backdrop blur over the blobs. **Pictures:**
+The offline scene is `spike-out/hdr/scene-*.png`: bars at 1×, 2×, 4× and 10× SDR white, a gradient that
+goes from 0 to 10×, an 8× highlight, the same highlight under a 50% black scrim, a 4× bar and the same
+bar scrimmed, and a backdrop blur over the blobs. **Pictures:**
 `spike-out/hdr/scene-reinhard-P0.png` … `-P3.png` (tone-mapped) and
 `spike-out/hdr/scene-clamped-P0.png` … `-P3.png` (what an SDR display does).
 
 **Tone map for the pictures: Reinhard, `L/(1+L)` on linear light per channel**, then sRGB encode and
 round — the same operator for all four, so the four pictures differ only where the stored light differs.
 
-One note so the pictures are not misread: the gradient band's **left half is an ordinary `SKColor`
-gradient** and its **right half is sixteen discrete steps** from 1× to 10× SDR white, because those are
-the only values whose brightness is known. Stepping in the right half is the scene, not a pipeline; the
-pipeline question there is whether the steps are distinguishable at all.
+The hand-over window (`-- present`, section 9) carries the same material plus two things this section
+needed and the first scene did not have: a **smooth ramp that is linear in light**, from 0 to 10× SDR
+white, one column per pixel, with the harness rail marked on it — and the **A/B gradient pair** of
+section 4.3, which is the only way to judge the taste cost of a linear working space side by side.
+
+One note so the offline pictures are not misread: that scene's gradient band's **left half is an
+ordinary `SKColor` gradient** and its **right half is sixteen discrete steps** from 1× to 10× SDR
+white, because those are the only values whose brightness is known. Stepping in the right half is the
+scene, not a pipeline; the pipeline question there is whether the steps are distinguishable at all. The
+hand-over window's ramp has no steps by construction (section 4.3), so banding there is the pipeline's.
 
 ### 4.1 Raw values, in multiples of SDR white
 
@@ -306,6 +321,23 @@ and P3 carry 1×…10× faithfully. The stored samples behind those numbers are 
 painted with ordinary `SKColor` stops interpolates **in the destination space**, so a linear working
 space produces a visibly brighter, smoother ramp. That is a *taste* change to every gradient in every
 app, and it happens on `SKColor` controls with no source change.
+
+### 4.1.1 The same change, measured on a purpose-built pair
+
+Section 4.3's A/B pair exists because the numbers above are from a scene that also carries stepped
+values, which muddies them. The hand-over window paints the same black→white gradient twice and prints
+both midpoints from the working surface:
+
+| | A: interpolated in light | B: interpolated in sRGB, converted | ratio |
+|---|---|---|---|
+| midpoint, linear multiples of SDR white | **0.5005** | **0.2147** | **2.33×** |
+| the same value, sRGB-encoded | 0.735 | 0.500 | — |
+
+A is what an ordinary `SKColor` gradient becomes in a linear working surface — no source change, no new
+API, just what Skia does when the destination is linear. B is what today's 8-bit sRGB pipeline produces.
+The midpoint is **2.33× brighter in light**, which is a little over one stop, and it is the largest
+non-correctness consequence of choosing P2. Whether that looks right or wrong is a taste decision and it
+is the one open question in section 9.4.
 
 ### 4.2 The scrim over a highlight — the number that separates the candidates
 
@@ -331,6 +363,43 @@ reason is that half of a PQ *code* is nowhere near half the light. 2.0 is confir
 fade, every antialiased edge in P1 is composited in a space where a 50% scrim is 20× too dark. It is
 the same defect the text crops show, and it is not fixable with a better conversion — it is what
 `Rgba1010102` blends in.
+
+### 4.3 Banding, on a ramp that is smooth in light
+
+The earlier scene's gradient was stepped by construction, which made the banding question unanswerable —
+the user asked exactly that ("does it even have an SDR half anymore?"), and the answer was no. The
+hand-over window now paints one **smooth** bar: 1152 columns, each a different value, linear in light
+from 0 at the left edge to 10× SDR white at the right, so it crosses white one tenth of the way across
+and spends nine tenths of its length in the extended region. The stepped bar sits underneath it,
+labelled, purely as the reference for what a step looks like.
+
+Banding is then a count, not an opinion: how many adjacent columns share an identical stored code.
+
+| Pipeline | Region | Codes across the ramp | Longest flat run | Mean width per code |
+|---|---|---|---|---|
+| **P0** `Bgra8888` sRGB | 0 → 1× white | 116 over 115 px | 1 px | 1.0 px |
+| **P0** | above white | **1** (clamped) | 1037 px | — |
+| **P1** `Rgba1010102` PQ | 0 → 1× white | 115 over 115 px | 1 px | 1.0 px |
+| **P1** | 1× → 6× white | 115 over 577 px | **9 px** | **5.02 px** |
+| **P2** `RgbaF16` linear | 0 → 6× white | no two adjacent columns share a value | 1 px | — |
+
+Three things follow, and the third is the one that matters:
+
+1. **Below white, 10-bit PQ is as good as 8-bit sRGB** — both give one code per column over the ramp's
+   SDR tenth, which is why P1's SDR fidelity was never the problem (section 3).
+2. **Above white, 10-bit PQ gives about five pixels per code** on a light-linear ramp, with a worst run
+   of nine. That is a real quantisation of the extended region: a ramp that climbs 1×→6× over 577 px
+   has only 115 distinguishable levels in it. It is not usually visible as banding — one PQ code is
+   roughly 0.2% of luminance — but it is 5× coarser than the same ramp below white, which is the
+   opposite of what "10-bit HDR has more precision" suggests, and it is a property of the transfer
+   function rather than of the bit depth.
+3. **Float has no such limit anywhere in the range**: F16's spacing at 4× white is 0.00195 against a
+   per-column step of 0.00868, so no two columns can collide. If a working space has to carry headroom,
+   the only one of these encodings that carries it without quantising it is P2.
+
+The rail matters here too: the ramp is clamped at the printed rail (6.00× on that machine), which is
+why the last 40% of the bar is one flat value. That flattening is the harness, is labelled on the bar,
+and is above every merging point section 9 measured.
 
 ---
 
@@ -529,6 +598,32 @@ and if hardware had made it more than about 1.5× the answer would have moved to
 RTX 5090 it is **1.05× on a page at 1080p and 0.91× at 4K**, worst case 1.40× (section 7.1). The
 recommendation stands unchanged and the caveat is withdrawn.
 
+### 8.1 What the real panel changes about *how* headroom is exposed
+
+Section 9 measured the first real panel in this spike: an Odyssey QD-OLED G8, whose effective ceiling for
+the areas the ladder lights is **≈2.0× SDR white, about 406 nits — one stop of headroom**, merging at
+4.00× in both the small-area and large-area rows. Three consequences for whatever ships:
+
+1. **Headroom is measured per display, never assumed.** 2.0× is a fifth of that panel's marketing figure
+   and well below both its `GetDesc1` values and its EDID block. A constant baked into the toolkit (1000
+   nits, 4.926×, "HDR is 10× white") would have been wrong by 2.5× on the very display the user is
+   judging this on, and wrong in the direction that clips content early. Whatever carries the working
+   surface's headroom to the tone mapper should be a number read from the display at start-up and
+   re-read when the display mode changes — with the ladder as the way to check it.
+2. **Two peaks are needed, not one.** The sector expects `MaxLuminance` (small patch) and
+   `MaxFullFrameLuminance` (sustained), and the gap between them is the panel's whole average-brightness
+   story; the harness prints both and clamps above both. The measured merge points came back identical
+   for the small and large rows, which on this panel means the mapping behaves as a flat clip between
+   11.6% and 21.8% window coverage — simpler than expected, and still not something to hard-code.
+3. **Clamping above the ceiling is not optional.** Because the panel's ceiling is only one stop above
+   white, content that ignores headroom does not merely fail to be brighter — it flattens a 4× bar onto
+   its 2× scrimmed twin, which is precisely what the user saw and what section 9.2 now measures instead
+   of arguing about.
+
+None of this changes the P2 recommendation: it changes the *contract* around it. The working space has
+to carry headroom that float holds without quantising (section 4.3), and the tone mapper has to clamp
+against a measured rail rather than a constant.
+
 ---
 
 ## 9. The real panel: what it said, and what the harness now measures
@@ -554,7 +649,7 @@ The user's three reports, verbatim, resolved one by one:
 | "once it gets above SDR white ... it looks like it gets brighter in steps" | **By construction.** The gradient is a series of discrete measured multiples, not a continuous ramp — 16 in the first build, 48 now, and labelled in the scene itself so it cannot be read as banding. |
 | "about halfway through the HDR zone of the gradient ... it looks like it's at maximum brightness" | **The harness's fault, and now fixed.** The first build clamped the identity tone map at 4.926× = 1000 nits, which on a 1×→10× ramp is 44% of the way across: the flattening was our assumed peak, not the panel. The clamp is now a rail at 1.15× the larger of the panel's two reported peaks and never below 6.00×, printed at start-up, and deliberately above the ladder's top of 5.00× so the ladder cannot be measuring the harness. |
 | "the 4× 50% scrim ... doesn't look 50% dimmer to me" | **Correct, and the number agrees.** The working surface holds 1.990 of 3.998 under the scrim — 49.8% of the light, exactly half. Perceived brightness is not proportional to luminance, so half the light reads as about one stop, not as "half as bright". Nothing to fix. |
-| "under the brighter HDR appearance, both the 4× 50% scrim and the regular 4× bar look identical" | **Explained by the display's sustained clamp — this is the one that needed investigating, and it is not a compositing error.** Section 9.2 is how it is now measured. |
+| "under the brighter HDR appearance, both the 4× 50% scrim and the regular 4× bar look identical" | **Explained by the display's sustained clamp — this is the one that needed investigating, and it is not a compositing error.** Section 9.2 is how it is measured, and it came back at 4.00×. |
 
 **Why "both look identical" is most likely correct behaviour.** A 4× bar is 812 nits and its scrimmed
 twin is 406. If the panel's effective ceiling for a large lit area is at or below ~400 nits — which is
@@ -564,17 +659,49 @@ fault in our pipeline is the measurement taken **before** any present conversion
 holds 1.990 for the twin against 3.998 for the bar, i.e. exactly half, in all four pipelines. A
 compositing bug would have to be in the working surface to change that number, and it does not.
 
+### 9.1.1 The four settle-state checks, as measured
+
+Run after the display settled, on the calibrated panel, with HDR on. These are the criteria the
+decision was set against, so they are recorded as pass/fail rather than as a plan:
+
+| Check | Result | What it establishes |
+|---|---|---|
+| SDR control strip looks the same in HDR mode and in SDR mode | **PASS** | **Criterion 2, on a real calibrated panel.** A strip built entirely from ordinary `SKColor` draws through the same scene, same source, and reads the same in both present paths. Ordinary controls need no source change and do not shift colour when the mode changes. |
+| Mid-greys identical between the two modes | **PASS** | Primaries and white point are applied once. A double conversion (working → PQ → panel → back, or sRGB tagging applied twice) would move mid-grey first and most visibly; it does not move at all. |
+| Backdrop blur over bright content reads correctly | **PASS** | The blur runs over the linear working surface and survives present conversion in both modes. A working space with a broken blend operator would smear this the way P1's scrim does (section 4.2). |
+| The gradient has steps | **FAIL, and it was the harness's** | The ramp had been replaced with 48 discrete multiples, so the banding question — and the "does it still have an SDR half?" question — could not be answered. Both are restored in section 4.3: a smooth light-linear ramp that crosses white one tenth of the way across, with the stepped bar kept beside it, labelled, as the reference. |
+
+Two of those checks are worth more than any number in this document: the control strip and the
+mid-greys are the two places where a colour-management mistake shows up **without** anybody needing to
+know what to look for, and both came back clean on the only hardware in this spike that has a real HDR
+panel and an installed calibration profile.
+
 ### 9.2 The two-area ladder, and the four numbers to report
 
-The scene now builds the clipping ladder **twice**, because one ladder measures one of the two peaks and
+> **Measured, 2026-12-01, on the user's machine (RTX 5090 + Odyssey G8).** Both rows merged at
+> **4.00×**. So:
+>
+> - a 4.00× bar is **812 nits** and its 50% twin is **406 nits**, and they became indistinguishable
+>   there — the display's effective ceiling for those areas is **at or below ≈406 nits = 2.0× SDR
+>   white**, which is **about one stop of headroom**;
+> - the two rows merged **at the same place** (small-area 14.5%…21.8% coverage vs large-area), so
+>   between those coverages the mapping behaves as a **flat clip** rather than a gradual ABL dim-down;
+> - that ceiling is **a fifth of the G8's 1000-nit marketing figure** and well below anything `GetDesc1`
+>   or the EDID would have claimed, which is the concrete argument in section 8.1 for a measured rail;
+> - the rail on that run was the harness floor of **6.00×** (the display read failed, section 9.3), and
+>   4.00× merged comfortably below it — which is what proves the harness was not the thing clamping.
+
+The scene builds the clipping ladder **twice**, because one ladder measures one of the two peaks and
 silently pretends to measure the other:
 
 - **small-area row** — seventeen 64×64 patches stepping 1.00× to 5.00× in 0.25× steps. Small enough to
   approach the *small-window* peak.
 - **large-area row** — the same seventeen values as 64-px-wide, 120-px-tall bars across the window, so
-  most of the window is lit and the *sustained* clamp is engaged. (The rows light 14.5% and 27.2% of the
-  window respectively; neither is a full-screen white field, so the large row engages the clamp without
-  reaching a true full-field limit, and a maximised window would push it further.)
+  most of the window is lit and the *sustained* clamp is engaged. (The rows light **11.6%** and
+  **21.8%** of the window respectively, counted against the whole window including the control strip as
+  average picture level requires; the earlier build divided by the scene panel alone and so printed
+  14.5%/27.2%. Neither is a full-screen white field, so the large row engages the clamp without reaching
+  a true full-field limit, and a maximised window would push it further.)
 
 Every bar has a **50% black scrim twin directly beneath it**, carrying half the light. That turns a
 judgement into four numbers:
@@ -599,7 +726,55 @@ judgement into four numbers:
 
 ### 9.3 What the harness reads, and how the read is trusted
 
-`IDXGIOutput6::GetDesc1` is called with **slot 27**, and the slot is verified twice rather than guessed:
+**The first hand-over run's display read failed, and both symptoms were its own fault.** It printed
+"`IDXGIAdapter1::EnumOutputs` returned no outputs" — so the panel was never asked — and then printed
+`watching the display's reported colour space for 4 s (currently DXGI_COLOR_SPACE_TYPE -1)`, which is a
+poll reporting a value that is not a colour space. Both are fixed, and the fixes are the interesting
+part because they are what a real implementation would have to do:
+
+- **Output discovery swept every adapter, not one.** The first version asked `EnumOutputs` only on the
+  adapter the device was created on, which is exactly where a display is least likely to be found on a
+  multi-adapter machine. The harness now enumerates `IDXGIFactory1::EnumAdapters1` (slot 12) to
+  exhaustion, and for each adapter prints its description, LUID, `VendorId`/`DeviceId` and **every**
+  output with its device name, size, position and attachment state — so a failure to find the display
+  is diagnosed by what *was* there rather than by what was missing. It then selects the output by
+  matching `MonitorFromWindow` → `GetMonitorInfo`'s `\\.\DISPLAYn` against `DXGI_OUTPUT_DESC.DeviceName`,
+  falling back to the monitor handle, then to our own adapter, then to anything — and **prints which
+  rule fired**, so a wrong choice cannot pass silently.
+- **The colour-space poll now fails visibly.** A read returns either a real `DXGI_COLOR_SPACE_TYPE` with
+  its name, or the `HRESULT` and its symbolic name (`DXGI_ERROR_DEVICE_REMOVED`, `E_ACCESSDENIED`, …).
+  When the output was never identified, it prints that there is no watch instead of pretending to run
+  one. `-1` can no longer be printed as if it were a reading.
+- **An EDID fallback that needs no DXGI at all.** The harness reads
+  `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\*\*\Device Parameters\EDID`, parses the base block for the
+  monitor name and the CTA-861 extension's **HDR Static Metadata Data Block** (extended tag `0x06`) for
+  `desired_content_max_luminance` (`code × 50` nits), `desired_content_max_frame_avg_luminance`,
+  `desired_content_min_luminance` (`max × (code/255)²`) and the offered EOTFs. Every luminance number in
+  the report is labelled with its **source** — DXGI, EDID, or the harness floor — because they are not
+  equally trustworthy: DXGI is what Windows currently believes, EDID is what the panel advertised at the
+  factory, and the floor is what the ladder runs with when nothing answers.
+
+**A real defect found in shipped code, by printing both readings at once.** The device layer reported
+this machine's adapter as LUID `0x0000000200005816` with `Flags 0x4`; reading `DXGI_ADAPTER_DESC1`
+directly gives LUID `0x0000000000005816` with `Flags 0x2` (`DXGI_ADAPTER_FLAG_SOFTWARE`, which is right
+for WARP). The cause is a mis-declared structure in
+`src/backends/Kolvir.Backend.Win32/Win32D3D12Interop.cs`:
+
+```csharp
+public long AdapterLuidLow;   // 8 bytes, but LUID is two 4-byte fields
+public uint AdapterLuidHigh;  // lands on the real Flags
+public uint Flags;            // four bytes DXGI never writes
+```
+
+The SDK's structure is **312 bytes** and this declaration is **316**, so `AdapterLuidHigh` reads the
+real `Flags` and `Flags` reads unwritten padding. Everything that matches a display path by LUID, and
+`IsSoftwareAdapter`'s decision about whether an adapter is acceptable, is reading memory the OS never
+wrote. It is not in the spike's scope to change, and it is reported here because it was found by
+measurement and it affects the hand-over path directly: the harness now reads the structure with the
+correct layout and uses that LUID for the display-config match.
+
+**What is still verified by construction rather than by guess:** `IDXGIOutput6::GetDesc1` is called with
+**slot 27**, checked twice —
 
 - from the 10.0.26100 SDK headers — `IDXGIOutput` declares 12 methods, `IDXGIOutput1` 4, and
   `IDXGIOutput2`…`IDXGIOutput5` one each, with `IDXGIOutput6::GetDesc1` first on its own interface, so
@@ -616,6 +791,19 @@ multiples of SDR white and their ratio, all four chromaticities, and — through
 `DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL)` — **what Windows thinks SDR
 white is on that display**, which is what decides how many multiples actually remain above white once
 the OS has mapped them.
+
+### 9.4 The one question that still needs eyes on the panel
+
+Everything numeric in this document is settled. One thing is not, and no measurement can settle it: the
+A/B pair of section 4.1.1. Bar **A** is an ordinary black→white `SKColor` gradient drawn into the linear
+working surface, so it interpolates in light; bar **B** is the same endpoints interpolated in sRGB-encoded
+values first, which is what today's pipeline produces. They sit adjacent in the window, in both present
+modes, with their midpoints printed (0.5005 vs 0.2147 — 2.33× apart).
+
+The question for the panel's owner is one sentence: **which of A and B looks right, and does either look
+wrong?** A whole class of apps is judged by that answer, because choosing P2 changes every gradient in
+every Kolvir application with no source change — the brightest, most visible consequence of the
+recommendation that is not a correctness argument.
 
 ---
 

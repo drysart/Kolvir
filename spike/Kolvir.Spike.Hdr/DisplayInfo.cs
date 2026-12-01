@@ -40,8 +40,16 @@ internal static unsafe class DisplayInfo
     private const int SlotAdapterEnumOutputs = 7;
     private const int SlotOutputGetDesc = 7;
 
+    /// <summary><c>IDXGIAdapter1::GetDesc1</c>: <c>IDXGIAdapter</c> is 3 + 4 + EnumOutputs/GetDesc/CheckInterfaceSupport.</summary>
+    private const int SlotAdapterGetDesc1 = 10;
+
+    /// <summary><c>IDXGIFactory1::EnumAdapters1</c>: <c>IDXGIObject</c> (7) + <c>IDXGIFactory</c> (5) + 1.</summary>
+    private const int SlotFactoryEnumAdapters1 = 12;
+
     /// <summary><c>IDXGIOutput6::GetDesc1</c>: 3 + 4 + 12 + 4 + 1 + 1 + 1 + 1.</summary>
     private const int SlotOutput6GetDesc1 = 27;
+
+    private const uint DxgiErrorNotFound = 0x887A0002;
 
     private const uint QdcOnlyActivePaths = 2;
     private const int DeviceInfoGetSdrWhiteLevel = 11;
@@ -55,13 +63,23 @@ internal static unsafe class DisplayInfo
     // ---------- results ----------
 
     /// <summary>What the panel answered, or why it could not be asked.</summary>
-    internal sealed class Panel
+    internal sealed record Panel
     {
         internal bool Available { get; init; }
 
         internal string Detail { get; init; } = string.Empty;
 
         internal string DeviceName { get; init; } = string.Empty;
+
+        /// <summary>The chosen output's adapter LUID, as <c>DXGI_ADAPTER_DESC1</c> actually defines it.</summary>
+        internal ulong AdapterLuid { get; init; }
+
+        /// <summary>The chosen output's adapter <c>Flags</c>.</summary>
+        internal uint AdapterFlags { get; init; }
+
+        internal string AdapterName { get; init; } = string.Empty;
+
+        internal int AdapterIndex { get; init; }
 
         internal float MinLuminance { get; init; }
 
@@ -97,22 +115,86 @@ internal static unsafe class DisplayInfo
         /// <summary>The <c>IDXGIOutput6</c>, kept so the colour space can be polled while the mode settles.</summary>
         internal IntPtr Interface { get; init; }
 
+        /// <summary>Every monitor's EDID the registry would give up, whether or not DXGI answered.</summary>
+        internal IReadOnlyList<EdidProbe.Monitor> Edid { get; init; } = [];
+
+        /// <summary>The display's advertised peak in nits: DXGI's if it answered, else the EDID's HDR block, else 0.</summary>
+        internal double AdvertisedPeakNits
+        {
+            get
+            {
+                if (MaxLuminance > 0 && MaxLuminance <= 10000)
+                {
+                    return Math.Max(MaxLuminance, MaxFullFrameLuminance);
+                }
+
+                double edid = 0;
+
+                foreach (var monitor in Edid)
+                {
+                    if (monitor.HasHdrBlock && monitor.MaxLuminanceNits > edid)
+                    {
+                        edid = monitor.MaxLuminanceNits;
+                    }
+                }
+
+                return edid;
+            }
+        }
+
+        /// <summary>
+        /// Where <see cref="AdvertisedPeakNits"/> came from, so no number in the report is unattributed.
+        /// </summary>
+        /// <remarks>
+        /// The three sources are not equally trustworthy and the report must not blur them: DXGI's
+        /// <c>GetDesc1</c> is what Windows currently believes, the EDID HDR block is what the display advertised at
+        /// the factory, and the harness default is neither — it is what the ladder runs with when nothing answered.
+        /// </remarks>
+        internal string AdvertisedPeakSource
+        {
+            get
+            {
+                if (MaxLuminance > 0 && MaxLuminance <= 10000)
+                {
+                    return "`IDXGIOutput6::GetDesc1`";
+                }
+
+                foreach (var monitor in Edid)
+                {
+                    if (monitor.HasHdrBlock && monitor.MaxLuminanceNits > 0)
+                    {
+                        return $"the EDID HDR block of `{monitor.PnpId}` {monitor.ModelName}";
+                    }
+                }
+
+                return "nothing - the harness default";
+            }
+        }
+
         /// <summary>
         /// The rail for the identity tone map: 1.15x the larger of the panel's two reported peaks, never below 6x.
         /// </summary>
         /// <remarks>
+        /// <para>
         /// The rail is built from the <b>larger</b> of <c>MaxLuminance</c> and <c>MaxFullFrameLuminance</c>, and it
         /// is deliberately above both. Clamping at the small-patch peak would put the rail below what a small
         /// patch can actually do, and then the small ladder would be measuring this harness rather than the
         /// display; clamping at the full-frame peak would do the same to the large ladder. Above both, every
         /// flattening in the scene is the panel's, and the two peaks are printed so the two clamps can be told
         /// apart afterwards.
+        /// </para>
+        /// <para>
+        /// When DXGI refuses, the EDID's advertised peak stands in, so the rail is still anchored to something the
+        /// display said rather than to a constant. On a 1000-nit panel either source gives the same 6.00x floor, and
+        /// the measured merge point came in at 4.00x — comfortably below the rail, which is what proves the rail was
+        /// never the thing that clamped.
+        /// </para>
         /// </remarks>
         internal double ClampMultiple
         {
             get
             {
-                double peak = Math.Max(MaxLuminance, MaxFullFrameLuminance);
+                double peak = AdvertisedPeakNits;
 
                 return Math.Max(6.0, peak > 0 && peak <= 10000 ? (peak / ReferenceWhiteNits) * 1.15 : 6.0);
             }
@@ -126,105 +208,114 @@ internal static unsafe class DisplayInfo
         };
     }
 
+    /// <summary>
+    /// One attempt at reading the output's colour space: the value, or the <c>HRESULT</c> that stopped it.
+    /// </summary>
+    /// <remarks>
+    /// The first version of this returned <c>-1</c> for both "the panel was never found" and "the call failed",
+    /// and the hand-over run printed <c>DXGI_COLOR_SPACE_TYPE -1</c> — a value that is not a colour space at all.
+    /// A read that cannot be distinguished from a reading of zero is worse than no read, so the failure now
+    /// carries its own <c>HRESULT</c> and the caller prints it instead of a fake enum.
+    /// </remarks>
+    internal readonly record struct ColorSpaceReading(bool Ok, int Value, int HResult, string Because)
+    {
+        internal static ColorSpaceReading Unavailable(string because) => new(false, 0, 0, because);
+    }
+
     // ---------- the probe ----------
 
     /// <summary>
     /// Finds the output driving <paramref name="hwnd"/> and reads everything it will say.
     /// </summary>
-    /// <param name="adapter">The <c>IDXGIAdapter1</c> the device was created on.</param>
-    /// <param name="adapterLuid">The adapter's LUID, for matching Windows' display configuration.</param>
+    /// <remarks>
+    /// The first version asked <c>EnumOutputs</c> only on the adapter the device was created on and gave up if it
+    /// said no. On the hand-over machine it said no, and the harness then reported that the panel could not be
+    /// asked — having only looked in one place. This version enumerates <b>every</b> adapter the factory offers,
+    /// prints what each one is and what it drives, and picks the output by the window's monitor name
+    /// (<c>\\.\DISPLAY1</c> against <c>DXGI_OUTPUT_DESC.DeviceName</c>) rather than by assuming adapter 0 output 0.
+    /// If nothing answers, the EDID in the registry still gives the panel's advertised peak.
+    /// </remarks>
+    /// <param name="adapter">The <c>IDXGIAdapter1</c> the device was created on, used when no factory will enumerate.</param>
+    /// <param name="adapterLuid">The adapter's LUID, to mark which row of the table is ours and for display config.</param>
     /// <param name="hwnd">The window, used to pick the monitor the window is on.</param>
     /// <param name="log">Where to report.</param>
     internal static Panel Probe(IntPtr adapter, ulong adapterLuid, IntPtr hwnd, StringBuilder log)
     {
+        var edid = EdidProbe.ReadAll(log);
+
         if (sizeof(OutputDesc1) != 152)
         {
-            return Unavailable(log, $"`sizeof(DXGI_OUTPUT_DESC1)` came out {sizeof(OutputDesc1)}, expected 152");
+            var sizeFailure = Unavailable(log, $"`sizeof(DXGI_OUTPUT_DESC1)` came out {sizeof(OutputDesc1)}, expected 152");
+            EdidProbe.Report(edid, log);
+            return sizeFailure with { Edid = edid };
         }
 
-        IntPtr nearest = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
-        IntPtr fallback = IntPtr.Zero;
-        IntPtr chosen = IntPtr.Zero;
+        (IntPtr windowMonitor, string windowMonitorName) = WindowMonitor(hwnd);
+        SayMonitor(windowMonitorName, log);
 
-        for (uint index = 0; index < 8; index++)
+        List<Candidate> candidates = Discover(D3D12Probe.CreateFactory1(out _), adapter, adapterLuid, log, edid);
+
+        Candidate? chosen = Pick(candidates, windowMonitor, windowMonitorName, adapterLuid, log);
+
+        if (chosen is null)
         {
-            var enumerate = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)Slot(adapter, SlotAdapterEnumOutputs);
-            IntPtr output = IntPtr.Zero;
-            int hr = enumerate(adapter, index, &output);
-
-            if (hr < 0 || output == IntPtr.Zero)
+            foreach (var candidate in candidates)
             {
-                break;
+                Release(candidate.Output);
             }
 
-            var getDesc = (delegate* unmanaged[Stdcall]<IntPtr, OutputDesc*, int>)Slot(output, SlotOutputGetDesc);
-            OutputDesc description;
-            hr = getDesc(output, &description);
+            var none = Unavailable(log, "no adapter enumerated an output, and `EnumOutputs` on the device's own "
+                + "adapter did not either");
+            EdidProbe.Report(edid, log);
+            return none with { Edid = edid };
+        }
 
-            if (hr < 0)
+        foreach (var candidate in candidates)
+        {
+            if (candidate.Output == chosen.Output)
             {
-                Release(output);
                 continue;
             }
 
-            bool isNearest = description.Monitor == nearest;
-
-            if (isNearest && chosen == IntPtr.Zero)
-            {
-                chosen = output;
-                continue;
-            }
-
-            if (fallback == IntPtr.Zero)
-            {
-                fallback = output;
-            }
-            else
-            {
-                Release(output);
-            }
-        }
-
-        if (chosen == IntPtr.Zero)
-        {
-            chosen = fallback;
-        }
-        else if (fallback != IntPtr.Zero)
-        {
-            Release(fallback);
-        }
-
-        if (chosen == IntPtr.Zero)
-        {
-            return Unavailable(log, "`IDXGIAdapter1::EnumOutputs` returned no outputs");
-        }
-
-        IntPtr output6 = IntPtr.Zero;
-        int qi = QueryInterface(chosen, Output6Interface, out output6);
-
-        if (qi < 0 || output6 == IntPtr.Zero)
-        {
-            Release(chosen);
-            return Unavailable(log, $"`IDXGIOutput6` not available: `QueryInterface` = 0x{qi:X8}");
+            Release(candidate.Output);
         }
 
         try
         {
+            IntPtr output6 = IntPtr.Zero;
+            int qi = QueryInterface(chosen.Output, Output6Interface, out output6);
+
+            if (qi < 0 || output6 == IntPtr.Zero)
+            {
+                var noInterface = Unavailable(log, $"`IDXGIOutput6` not available on `{chosen.DeviceName}`: "
+                    + $"`QueryInterface` = 0x{qi:X8} ({Name(qi)})");
+                EdidProbe.Report(edid, log);
+                return noInterface with { Edid = edid };
+            }
+
             var getDesc1 = (delegate* unmanaged[Stdcall]<IntPtr, OutputDesc1*, int>)Slot(output6, SlotOutput6GetDesc1);
             OutputDesc1 description;
             int hr = getDesc1(output6, &description);
 
             if (hr < 0)
             {
-                return Unavailable(log, $"`IDXGIOutput6::GetDesc1` = 0x{hr:X8}");
+                Release(output6);
+                var getDescFailed = Unavailable(log, $"`IDXGIOutput6::GetDesc1` = 0x{hr:X8} ({Name(hr)})");
+                EdidProbe.Report(edid, log);
+                return getDescFailed with { Edid = edid };
             }
 
-            (double sdrWhite, string sdrDetail) = ReadSdrWhiteLevel(adapterLuid, log);
+            (double sdrWhite, string sdrDetail) = ReadSdrWhiteLevel(chosen.AdapterLuid, log);
 
-            return new Panel
+            var panel = new Panel
             {
                 Available = true,
+                Detail = $"read from `{chosen.DeviceName}` on adapter {chosen.AdapterIndex}",
                 DeviceName = ReadDeviceName(&description),
+                AdapterLuid = chosen.AdapterLuid,
+                AdapterFlags = chosen.AdapterFlags,
+                AdapterName = chosen.AdapterName,
+                AdapterIndex = chosen.AdapterIndex,
                 MinLuminance = description.MinLuminance,
                 MaxLuminance = description.MaxLuminance,
                 MaxFullFrameLuminance = description.MaxFullFrameLuminance,
@@ -240,26 +331,298 @@ internal static unsafe class DisplayInfo
                 WhiteY = description.WhitePoint[1],
                 SdrWhiteNits = sdrWhite,
                 SdrWhiteDetail = sdrDetail,
+                Edid = edid,
 
                 // The caller keeps this alive for the life of the process; the panel object owns it.
                 Interface = output6,
             };
-        }
-        catch
-        {
-            Release(output6);
-            throw;
+
+            EdidProbe.Report(edid, log);
+            return panel;
         }
         finally
         {
-            Release(chosen);
+            Release(chosen.Output);
         }
+    }
+
+    /// <summary>One output found by the sweep, with the adapter it came from and enough to match it to a monitor.</summary>
+    private sealed class Candidate
+    {
+        internal int AdapterIndex { get; init; }
+
+        internal bool IsDeviceAdapter { get; init; }
+
+        internal IntPtr Output { get; init; }
+
+        internal string DeviceName { get; init; } = string.Empty;
+
+        internal IntPtr Monitor { get; init; }
+
+        internal Rect Rect { get; init; }
+
+        internal ulong AdapterLuid { get; set; }
+
+        internal uint AdapterFlags { get; set; }
+
+        internal string AdapterName { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// Sweeps every adapter and every output and prints the table, so a failure to find the display is diagnosed by
+    /// what was there rather than by what was missing.
+    /// </summary>
+    private static List<Candidate> Discover(
+        IntPtr factory,
+        IntPtr deviceAdapter,
+        ulong deviceLuid,
+        StringBuilder log,
+        IReadOnlyList<EdidProbe.Monitor> edid)
+    {
+        var candidates = new List<Candidate>();
+
+        if (factory == IntPtr.Zero)
+        {
+            log.AppendLine("- **`IDXGIFactory1` could not be created**, so no adapter could be enumerated. Falling "
+                + "back to `EnumOutputs` on the device's own adapter, which is where the first hand-over run looked.");
+            log.AppendLine();
+            EnumerateOutputs(deviceAdapter, 0, true, candidates, log, out _);
+            return candidates;
+        }
+
+        log.AppendLine("| Adapter | Description | LUID | Vendor:Device | Outputs |");
+        log.AppendLine("|---|---|---|---|---|");
+
+        var seen = 0;
+
+        for (int index = 0; index < 16; index++)
+        {
+            var enumerate = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)
+                Slot(factory, SlotFactoryEnumAdapters1);
+
+            IntPtr candidateAdapter = IntPtr.Zero;
+            int hr = enumerate(factory, (uint)index, &candidateAdapter);
+
+            if (hr == unchecked((int)DxgiErrorNotFound))
+            {
+                break;
+            }
+
+            if (hr < 0 || candidateAdapter == IntPtr.Zero)
+            {
+                log.AppendLine($"| (stopped at {index}) | `EnumAdapters1` = 0x{hr:X8} | - | - | {Name(hr)} |");
+                break;
+            }
+
+            var getDesc1 = (delegate* unmanaged[Stdcall]<IntPtr, AdapterDesc1*, int>)Slot(candidateAdapter, SlotAdapterGetDesc1);
+            AdapterDesc1 description;
+
+            if (getDesc1(candidateAdapter, &description) < 0)
+            {
+                log.AppendLine($"| {index} | (GetDesc1 failed) | - | - | - |");
+                Release(candidateAdapter);
+                continue;
+            }
+
+            string name = ReadFixedString(description.Description, 128);
+            ulong luid = (ulong)(uint)description.AdapterLuid.High << 32 | description.AdapterLuid.Low;
+
+            // The low half is compared too, because the interop's structure is mis-declared in a way that corrupts
+            // only the high half; without this the adapter Kolvir actually opened would not be marked.
+            bool isDevice = luid == deviceLuid || (uint)luid == (uint)deviceLuid;
+
+            int before = candidates.Count;
+            string outputs = EnumerateOutputs(candidateAdapter, index, isDevice, candidates, log, out _);
+
+            foreach (var candidate in candidates.Skip(before))
+            {
+                candidate.AdapterLuid = luid;
+                candidate.AdapterFlags = description.Flags;
+                candidate.AdapterName = name;
+            }
+
+            log.AppendLine($"| {index}{(isDevice ? " **(ours)**" : string.Empty)} | {name} | `0x{luid:X16}` | "
+                + $"{description.VendorId:X4}:{description.DeviceId:X4} | {outputs} |");
+
+            if (candidates.Count != before)
+            {
+                seen += candidates.Count - before;
+            }
+
+            Release(candidateAdapter);
+        }
+
+        log.AppendLine();
+        log.AppendLine($"- {seen} output(s) across every adapter; {candidates.Count} of them were kept for matching. "
+            + $"(`DXGI_ADAPTER_DESC1` laid out at {sizeof(AdapterDesc1)} bytes; the SDK's is 312, and a mismatch here "
+            + "would misreport every LUID.)");
+        log.AppendLine();
+
+        if (candidates.Count == 0 && edid.Count > 0)
+        {
+            log.AppendLine("- **Every adapter reported no outputs, so DXGI cannot see the display at all** — this is "
+                + "not the harness giving up after one look. The EDID fallback below is what stands in, and it is "
+                + "the display's own advertised figure rather than Windows'.");
+            log.AppendLine();
+        }
+
+        return candidates;
+    }
+
+    /// <summary>Enumerates one adapter's outputs, printing them and collecting the ones worth matching.</summary>
+    private static string EnumerateOutputs(
+        IntPtr adapter,
+        int adapterIndex,
+        bool isDeviceAdapter,
+        List<Candidate> candidates,
+        StringBuilder log,
+        out int count)
+    {
+        var parts = new List<string>();
+        count = 0;
+
+        for (uint index = 0; index < 8; index++)
+        {
+            var enumerate = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)Slot(adapter, SlotAdapterEnumOutputs);
+            IntPtr output = IntPtr.Zero;
+            int hr = enumerate(adapter, index, &output);
+
+            if (hr == unchecked((int)DxgiErrorNotFound))
+            {
+                break;
+            }
+
+            if (hr < 0 || output == IntPtr.Zero)
+            {
+                parts.Add($"`EnumOutputs({index})` = 0x{hr:X8} ({Name(hr)})");
+                break;
+            }
+
+            var getDesc = (delegate* unmanaged[Stdcall]<IntPtr, OutputDesc*, int>)Slot(output, SlotOutputGetDesc);
+            OutputDesc description;
+
+            if (getDesc(output, &description) < 0)
+            {
+                parts.Add($"output {index}: `GetDesc` failed");
+                Release(output);
+                continue;
+            }
+
+            string deviceName = ReadFixedString(description.DeviceName, 32);
+            var rect = description.DesktopCoordinates;
+
+            parts.Add($"`{deviceName}` {(rect.Right - rect.Left)}x{(rect.Bottom - rect.Top)} "
+                + $"at ({rect.Left},{rect.Top}) {(description.AttachedToDesktop != 0 ? "attached" : "detached")}");
+
+            candidates.Add(new Candidate
+            {
+                AdapterIndex = adapterIndex,
+                IsDeviceAdapter = isDeviceAdapter,
+                Output = output,
+                DeviceName = deviceName,
+                Monitor = description.Monitor,
+                Rect = rect,
+            });
+
+            count++;
+        }
+
+        return parts.Count == 0 ? "**none** (`DXGI_ERROR_NOT_FOUND` on the first call)" : string.Join("; ", parts);
+    }
+
+    /// <summary>
+    /// Picks the output driving the window: exact monitor name first, then the monitor handle, then our own
+    /// adapter, then anything at all — and prints which rule fired so the answer is never ambiguous.
+    /// </summary>
+    private static Candidate? Pick(List<Candidate> candidates, IntPtr windowMonitor, string windowMonitorName, ulong deviceLuid, StringBuilder log)
+    {
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        (Candidate? Chosen, string Rule) choice = (null, string.Empty);
+
+        var byName = candidates.FirstOrDefault(c => string.Equals(c.DeviceName, windowMonitorName, StringComparison.OrdinalIgnoreCase));
+
+        if (byName is not null)
+        {
+            choice = (byName, $"monitor name match (`{windowMonitorName}`)");
+        }
+        else
+        {
+            var byHandle = windowMonitor == IntPtr.Zero ? null : candidates.FirstOrDefault(c => c.Monitor == windowMonitor);
+
+            if (byHandle is not null)
+            {
+                choice = (byHandle, "monitor handle match");
+            }
+            else
+            {
+                var byAdapter = candidates.FirstOrDefault(static c => c.IsDeviceAdapter);
+
+                choice = byAdapter is not null
+                    ? (byAdapter, "first output on the adapter the device was created on - **no name or handle matched, "
+                        + "so this may be the wrong display**")
+                    : (candidates[0], "first output found on any adapter - **no name, handle or adapter matched**");
+            }
+        }
+
+        log.AppendLine($"- Output used: `{choice.Chosen!.DeviceName}` on adapter {choice.Chosen.AdapterIndex}, "
+            + $"selected by {choice.Rule}.");
+        log.AppendLine();
+
+        // The interop Kolvir ships declares DXGI_ADAPTER_DESC1 four bytes too long, which shifts two fields by one
+        // slot each. It is worth printing both readings whenever they differ, because everything downstream that
+        // matches a display path by LUID depends on which one is right.
+        if (choice.Chosen.AdapterLuid != deviceLuid)
+        {
+            log.AppendLine($"- **The device layer and `DXGI_ADAPTER_DESC1` disagree about this adapter's LUID**: it "
+                + $"reported `0x{deviceLuid:X16}`, and reading the structure directly gives `0x{choice.Chosen.AdapterLuid:X16}` "
+                + $"(flags `0x{choice.Chosen.AdapterFlags:X}`). `DxgiAdapterDesc1` in "
+                + "`src/backends/Kolvir.Backend.Win32/Win32D3D12Interop.cs` declares `long AdapterLuidLow` + "
+                + "`uint AdapterLuidHigh` + `uint Flags`, which is 316 bytes where the SDK's structure is 312: its "
+                + "`AdapterLuidHigh` therefore lands on the real `Flags`, and its `Flags` reads four bytes DXGI never "
+                + "writes. The 64-bit `AdapterLuidLow` still holds the whole LUID, which is why the low half has "
+                + "always looked right. This probe uses the direct reading; the display-config match below needs it.");
+            log.AppendLine();
+        }
+
+        return choice.Chosen;
+    }
+
+    /// <summary>The monitor the window is on, and its <c>\\.\DISPLAYn</c> name.</summary>
+    private static (IntPtr Handle, string Name) WindowMonitor(IntPtr hwnd)
+    {
+        IntPtr monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+
+        if (monitor == IntPtr.Zero)
+        {
+            return (IntPtr.Zero, string.Empty);
+        }
+
+        var info = new MonitorInfoEx { Size = (uint)Marshal.SizeOf<MonitorInfoEx>() };
+
+        if (GetMonitorInfo(monitor, ref info) == 0)
+        {
+            return (monitor, string.Empty);
+        }
+
+        return (monitor, info.DeviceName ?? string.Empty);
+    }
+
+    private static void SayMonitor(string name, StringBuilder log)
+    {
+        log.AppendLine(name.Length == 0
+            ? "- The window's monitor could not be named (`MonitorFromWindow` or `GetMonitorInfo` failed), so the "
+                + "output will be matched by handle or adapter instead."
+            : $"- The window is on monitor **`{name}`**; outputs are matched against that name.");
+        log.AppendLine();
     }
 
     private static Panel Unavailable(StringBuilder log, string detail)
     {
-        log.AppendLine($"- **The display could not be asked: {detail}.** The clamp stays at the harness default and "
-            + "the ladder therefore measures the display without a rail above it, but nothing below is from the panel.");
+        log.AppendLine($"- **The display's HDR description could not be read: {detail}.**");
         return new Panel { Available = false, Detail = detail };
     }
 
@@ -268,7 +631,13 @@ internal static unsafe class DisplayInfo
     {
         if (!panel.Available)
         {
-            log.AppendLine($"- Display: **not readable** ({panel.Detail}).");
+            log.AppendLine($"- The display's HDR description: **not readable** ({panel.Detail}).");
+            log.AppendLine($"- The advertised peak therefore comes from **{panel.AdvertisedPeakSource}**"
+                + (panel.AdvertisedPeakNits > 0 ? $", which says {panel.AdvertisedPeakNits:F0} nits." : "."));
+            log.AppendLine($"- The ladder's rail is **{panel.ClampMultiple:F2}x SDR white** "
+                + $"({panel.ClampMultiple * ReferenceWhiteNits:F0} nits). Everything below is still a real "
+                + "measurement of the display; only the attribution is weaker, and the ladder is what decides the "
+                + "effective ceiling regardless.");
             log.AppendLine();
             return;
         }
@@ -334,61 +703,83 @@ internal static unsafe class DisplayInfo
         log.AppendLine();
     }
 
-    /// <summary>One reading of the output's colour space, or -1 when the panel cannot be asked.</summary>
-    internal static int ReadColorSpace(Panel panel)
+    /// <summary>One reading of the output's colour space: the value, or the <c>HRESULT</c> that stopped it.</summary>
+    internal static ColorSpaceReading ReadColorSpace(Panel panel)
     {
         if (!panel.Available || panel.Interface == IntPtr.Zero)
         {
-            return -1;
+            return ColorSpaceReading.Unavailable(
+                "the output was never identified, so there is nothing to poll");
         }
 
         var getDesc1 = (delegate* unmanaged[Stdcall]<IntPtr, OutputDesc1*, int>)Slot(panel.Interface, SlotOutput6GetDesc1);
         OutputDesc1 probe;
+        int hr = getDesc1(panel.Interface, &probe);
 
-        return getDesc1(panel.Interface, &probe) < 0 ? -1 : probe.ColorSpace;
+        return hr < 0
+            ? new ColorSpaceReading(false, 0, hr, $"`IDXGIOutput6::GetDesc1` = 0x{hr:X8} ({Name(hr)})")
+            : new ColorSpaceReading(true, probe.ColorSpace, 0, string.Empty);
     }
 
     /// <summary>
     /// Polls the output's colour space for a few seconds and prints every change with a timestamp, so the
     /// "it goes brighter about a second later" observation becomes a measurement with a time on it.
     /// </summary>
+    /// <remarks>
+    /// When the read fails this prints the <c>HRESULT</c> and stops, instead of watching a placeholder and calling
+    /// it a watch. The earlier run printed <c>DXGI_COLOR_SPACE_TYPE -1</c> for four seconds while claiming to watch
+    /// a colour space, which told the user nothing true.
+    /// </remarks>
     internal static void PollColorSpace(Panel panel, StringBuilder log, string when, double seconds = 3.0)
     {
-        if (!panel.Available || panel.Interface == IntPtr.Zero)
+        var first = ReadColorSpace(panel);
+
+        if (!first.Ok)
         {
+            log.AppendLine($"- Colour space of the output {when}: **not read** — {first.Because}. No watch is running, "
+                + "because a poll that cannot read is not a poll.");
+            log.AppendLine();
             return;
         }
 
-        var getDesc1 = (delegate* unmanaged[Stdcall]<IntPtr, OutputDesc1*, int>)Slot(panel.Interface, SlotOutput6GetDesc1);
-
-        int current;
-        OutputDesc1 probe;
-        getDesc1(panel.Interface, &probe);
-        current = probe.ColorSpace;
+        int current = first.Value;
 
         var watch = System.Diagnostics.Stopwatch.StartNew();
         var changes = new List<string>();
         var started = current;
+        string failure = string.Empty;
 
         while (watch.Elapsed.TotalSeconds < seconds)
         {
             Thread.Sleep(100);
 
-            if (getDesc1(panel.Interface, &probe) < 0)
+            var reading = ReadColorSpace(panel);
+
+            if (!reading.Ok)
             {
+                failure = reading.Because;
                 break;
             }
 
-            if (probe.ColorSpace != current)
+            if (reading.Value != current)
             {
-                changes.Add($"{watch.Elapsed.TotalMilliseconds / 1000.0:F1}s: {current} -> {probe.ColorSpace}");
-                current = probe.ColorSpace;
+                changes.Add($"{watch.Elapsed.TotalMilliseconds / 1000.0:F1}s: {panel.ColorSpaceName(current)} -> "
+                    + $"{panel.ColorSpaceName(reading.Value)}");
+                current = reading.Value;
             }
+        }
+
+        if (failure.Length > 0)
+        {
+            log.AppendLine($"- Colour space of the output {when}: started at **{panel.ColorSpaceName(started)}**, then "
+                + $"the read failed after {watch.Elapsed.TotalSeconds:F1} s — {failure}.");
+            log.AppendLine();
+            return;
         }
 
         log.AppendLine(changes.Count == 0
             ? $"- Colour space of the output {when}: **{panel.ColorSpaceName(started)}**, unchanged over "
-                + $"{seconds:F0} s of polling."
+                + $"{seconds:F0} s of polling ({watch.Elapsed.TotalMilliseconds / 100.0:F0} samples)."
             : $"- Colour space of the output {when} (started at {panel.ColorSpaceName(started)}): "
                 + string.Join("; ", changes) + ".");
 
@@ -515,6 +906,39 @@ internal static unsafe class DisplayInfo
         public float MaxFullFrameLuminance;
     }
 
+    /// <summary>
+    /// <c>DXGI_ADAPTER_DESC1</c>: enough to name the adapter and match its LUID. Offsets are why it is written out
+    /// rather than read field-by-field through a pointer — <c>AdapterLuid</c> follows three <c>SIZE_T</c> fields, so
+    /// getting the alignment wrong would misreport every LUID and make "which adapter is ours" unanswerable.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AdapterDesc1
+    {
+        public fixed char Description[128];
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public UIntPtr DedicatedVideoMemory;
+        public UIntPtr DedicatedSystemMemory;
+        public UIntPtr SharedSystemMemory;
+        public Luid AdapterLuid;
+        public uint Flags;
+    }
+
+    /// <summary><c>MONITORINFOEX</c>, for the window monitor's <c>\\.\DISPLAYn</c> name.</summary>
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct MonitorInfoEx
+    {
+        public uint Size;
+        public Rect Monitor;
+        public Rect Work;
+        public uint Flags;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string DeviceName;
+    }
+
     /// <summary><c>LUID</c> is two 4-byte fields, so its alignment is 4 and not 8. Modelling it as a long moves
     /// every field after it.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -585,6 +1009,9 @@ internal static unsafe class DisplayInfo
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromWindow(IntPtr hwnd, int flags);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetMonitorInfoW")]
+    private static extern int GetMonitorInfo(IntPtr monitor, ref MonitorInfoEx info);
+
     [DllImport("user32.dll")]
     private static extern int GetDisplayConfigBufferSizes(uint flags, out uint pathCount, out uint modeCount);
 
@@ -612,6 +1039,33 @@ internal static unsafe class DisplayInfo
 
         return length == 0 ? "(unnamed)" : new string(name, 0, length);
     }
+
+    private static string ReadFixedString(char* value, int capacity)
+    {
+        var length = 0;
+
+        while (length < capacity && value[length] != '\0')
+        {
+            length++;
+        }
+
+        return length == 0 ? "(unnamed)" : new string(value, 0, length).Trim();
+    }
+
+    /// <summary>Names the diagnosis codes this probe can actually provoke, so a failure reads as a sentence.</summary>
+    private static string Name(int result) => (uint)result switch
+    {
+        0x00000000 => "S_OK",
+        unchecked((uint)DxgiErrorNotFound) => "DXGI_ERROR_NOT_FOUND",
+        0x887A0001 => "DXGI_ERROR_INVALID_CALL",
+        0x887A0004 => "DXGI_ERROR_UNSUPPORTED",
+        0x887A0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887A0022 => "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE",
+        0x80070005 => "E_ACCESSDENIED",
+        0x80004005 => "E_FAIL",
+        0x80070057 => "E_INVALIDARG",
+        _ => "unnamed",
+    };
 
     private static IntPtr Slot(IntPtr instance, int index) => (*(IntPtr**)instance)[index];
 

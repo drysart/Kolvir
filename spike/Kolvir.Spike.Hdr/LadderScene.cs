@@ -6,7 +6,7 @@ namespace Kolvir.Spike.Hdr;
 /// <summary>
 /// The scene the present window shows: the clipping ladder built <b>twice</b>, once with small patches and once
 /// with large bars, each stepping 1.00x to 5.00x SDR white in 0.25x steps with a 50% scrimmed twin under every
-/// bar - plus the gradient, a highlight pair and a backdrop blur.
+/// bar - plus a smooth linear-light ramp, the A/B gradient pair, a highlight pair and a backdrop blur.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -42,6 +42,9 @@ internal static class LadderScene
 
     internal const double Step = 0.25;
 
+    /// <summary>The top of the smooth ramp, in multiples of SDR white.</summary>
+    internal const double RampTopMultiple = 10.0;
+
     /// <summary>Reference white, so a multiple can be turned into nits in a caption.</summary>
     internal const double ReferenceWhiteNits = 203.0;
 
@@ -60,7 +63,25 @@ internal static class LadderScene
     private const int LargeTop = 268;
     private const int LargeHeight = 120;
 
-    private static readonly SKRectI GradientBand = new(24, 558, 1176, 608);
+    /// <summary>The smooth ramp: linear in light, from 0 at the left edge to 10x SDR white at the right.</summary>
+    private static readonly SKRect SmoothRamp = new(24, 548, 1176, 576);
+    /// <summary>The discrete-multiples bar, kept as the reference for what a step looks like.</summary>
+    private static readonly SKRect DiscreteRamp = new(24, 596, 1176, 610);
+
+    /// <summary>Taste pair A: black to white as an ordinary <c>SKColor</c> gradient in the working space.</summary>
+    private static readonly SKRect BarA = new(24, 630, 596, 682);
+
+    /// <summary>Taste pair B: the same endpoints interpolated in sRGB-encoded values, then converted.</summary>
+    private static readonly SKRect BarB = new(604, 630, 1176, 682);
+
+    /// <summary>Where bar A crosses 50%, for the console's sample table.</summary>
+    internal static (int X, int Y) MidpointA => ((int)(BarA.Left + (BarA.Width / 2)), (int)(BarA.Top + (BarA.Height / 2)));
+
+    /// <summary>Where bar B crosses 50%, for the console's sample table.</summary>
+    internal static (int X, int Y) MidpointB => ((int)(BarB.Left + (BarB.Width / 2)), (int)(BarB.Top + (BarB.Height / 2)));
+
+    /// <summary>Where the smooth ramp crosses a given multiple, for the console's sample table.</summary>
+    internal static int RampX(double multiple) => (int)Math.Round(SmoothRamp.Left + (SmoothRamp.Width * (multiple / RampTopMultiple)));
 
     internal static int Columns => (int)Math.Round((LastMultiple - FirstMultiple) / Step) + 1;
 
@@ -84,16 +105,21 @@ internal static class LadderScene
     /// The percentage of the window each row lights. Printed rather than asserted, so a reader can see that
     /// neither row is a full-screen white field - which is what a true sustained-limit test would need.
     /// </summary>
-    internal static (double Small, double Large) LitAreaPercent()
+    /// <remarks>
+    /// The denominator is the whole window, including the control strip below the scene, because average picture
+    /// level is about the display rather than about this paint routine. The first version divided by the scene
+    /// panel alone (1200x800) and so overstated both rows by a fifth.
+    /// </remarks>
+    internal static (double Small, double Large) LitAreaPercent(int windowWidth, int windowHeight)
     {
-        double window = Width * (double)Height;
+        double window = windowWidth * (double)windowHeight;
         double small = Columns * ColumnWidth * (SmallHeight * 2.0) / window * 100.0;
         double large = Columns * ColumnWidth * (LargeHeight * 2.0) / window * 100.0;
 
         return (small, large);
     }
 
-    internal static void Paint(Pipeline pipeline, SKCanvas canvas)
+    internal static void Paint(Pipeline pipeline, SKCanvas canvas, double clampMultiple)
     {
         using (var background = new SKPaint { Color = new SKColor(120, 120, 120) })
         {
@@ -140,58 +166,158 @@ internal static class LadderScene
             "(a) where a bar merges with its neighbour  =  sustained ceiling,  (b) where a bar merges with its scrimmed twin  =  half of that.",
             24, 522, SKTextAlign.Left, small, ink);
 
-        // ---------- the gradient ----------
+        // ---------- the smooth ramp, and the discrete bar as its reference ----------
 
         canvas.DrawText(
-            "gradient: 48 measured multiples from 1x to 10x, left to right, stepped by construction - not banding",
-            24, 552, SKTextAlign.Left, small, ink);
+            $"SMOOTH RAMP, linear in light: 0 at the left edge to {RampTopMultiple:F1}x SDR white at the right, one "
+            + $"column per pixel. The mark is the harness rail at {clampMultiple:F2}x. This is the banding test.",
+            24, 540, SKTextAlign.Left, small, ink);
 
-        const int Steps = 48;
-        float stepWidth = GradientBand.Width / (float)Steps;
+        PaintSmoothRamp(pipeline, canvas);
 
-        for (var step = 0; step < Steps; step++)
+        using (var railInk = new SKPaint { Color = new SKColor(20, 20, 20), IsAntialias = false, StrokeWidth = 2 })
         {
-            double multiple = Math.Pow(10.0, step / (double)(Steps - 1));
-            float left = GradientBand.Left + (step * stepWidth);
+            int railX = RampX(clampMultiple);
 
-            using var paint = HdrEncoder.Nits(pipeline, multiple);
-            canvas.DrawRect(new SKRect(left, GradientBand.Top, left + stepWidth + 1f, GradientBand.Bottom), paint);
+            if (railX > SmoothRamp.Left && railX < SmoothRamp.Right)
+            {
+                canvas.DrawLine(railX, SmoothRamp.Top - 3, railX, SmoothRamp.Bottom + 3, railInk);
+            }
         }
+
+        canvas.DrawText(
+            "DISCRETE bar below: the same range in 48 stepped values - what a step looks like, for reference.",
+            24, 592, SKTextAlign.Left, small, ink);
+
+        PaintDiscreteRamp(pipeline, canvas);
+
+        // ---------- the taste pair ----------
+
+        canvas.DrawText(
+            "A / B, the same black-to-white gradient twice: A interpolates in light (free in a linear surface), "
+            + "B interpolates in sRGB values first (what today's pipeline produces).",
+            24, 624, SKTextAlign.Left, small, ink);
+
+        PaintGradientPair(pipeline, canvas, small, lightInk);
+
+        canvas.DrawText("A  interpolated in light", 30, 674, SKTextAlign.Left, small, lightInk);
+        canvas.DrawText("B  interpolated in sRGB, then converted", 610, 674, SKTextAlign.Left, small, lightInk);
 
         // ---------- blobs, the highlight pair, and the backdrop blur ----------
 
         canvas.DrawText(
-            "1x to 8x blobs, an 8x highlight with its 50% scrimmed twin, and a backdrop blur over the left half",
-            24, 628, SKTextAlign.Left, small, ink);
+            "1x to 8x blobs, an 8x highlight and its 50% scrimmed twin, and a backdrop blur over the left half of "
+            + "this row",
+            24, 700, SKTextAlign.Left, small, ink);
+
+        // The labels sit on bright highlights, so they get a dark pill the way the ladder's values do.
+        using (var pill = new SKPaint { Color = new SKColor(0, 0, 0, 170), IsAntialias = true })
+        {
+            canvas.DrawRoundRect(new SKRect(946, 760, 990, 776), 3f, 3f, pill);
+            canvas.DrawRoundRect(new SKRect(1076, 760, 1152, 776), 3f, 3f, pill);
+        }
 
         for (var index = 0; index < 10; index++)
         {
             using var blob = HdrEncoder.Nits(pipeline, 1.0 + (index * 0.78), new SKColor(120, 200, 255));
-            canvas.DrawCircle(60 + (index * 88), 690 + ((index % 3) * 32), 34f, blob);
+            canvas.DrawCircle(60 + (index * 88), 750 + ((index % 3) * 14), 24f, blob);
         }
 
         using (var paint = HdrEncoder.Nits(pipeline, 8.0, new SKColor(255, 236, 200)))
         {
-            canvas.DrawRoundRect(new SKRect(936, 650, 1056, 736), 14f, 14f, paint);
-            canvas.DrawRoundRect(new SKRect(1072, 650, 1192, 736), 14f, 14f, paint);
+            canvas.DrawRoundRect(new SKRect(936, 712, 1056, 784), 14f, 14f, paint);
+            canvas.DrawRoundRect(new SKRect(1072, 712, 1192, 784), 14f, 14f, paint);
         }
 
         using (var scrim = HdrEncoder.Scrim(0.5f))
         {
-            canvas.DrawRoundRect(new SKRect(1072, 650, 1192, 736), 14f, 14f, scrim);
+            canvas.DrawRoundRect(new SKRect(1072, 712, 1192, 784), 14f, 14f, scrim);
         }
 
-        canvas.DrawText("8x", 942, 730, SKTextAlign.Left, small, lightInk);
-        canvas.DrawText("8x scrim", 1078, 730, SKTextAlign.Left, small, lightInk);
+        canvas.DrawText("8x", 950, 773, SKTextAlign.Left, small, lightInk);
+        canvas.DrawText("8x scrim", 1080, 773, SKTextAlign.Left, small, lightInk);
 
         using (var snapshot = canvas.Surface!.Snapshot())
         {
             canvas.Save();
-            canvas.ClipRect(new SKRect(24, 636, 596, 752));
+            canvas.ClipRect(new SKRect(24, 706, 596, 792));
 
             using var blurred = new SKPaint { ImageFilter = SKImageFilter.CreateBlur(12f, 12f) };
             canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None), blurred);
             canvas.Restore();
+        }
+    }
+
+
+    /// <summary>
+    /// A ramp that is linear in light, drawn one pixel column at a time. A shader cannot carry it: SkiaSharp's
+    /// gradient stops are 8-bit <c>SKColor</c>, which cannot express 10x SDR white at all, so the "smooth" version
+    /// has to be built from values rather than stops — and building it from values is also the only way to be sure
+    /// it is linear in light rather than merely looking gradual.
+    /// </summary>
+    private static void PaintSmoothRamp(Pipeline pipeline, SKCanvas canvas)
+    {
+        int width = (int)SmoothRamp.Width;
+
+        for (var column = 0; column < width; column++)
+        {
+            double multiple = RampTopMultiple * column / (width - 1.0);
+            float x = SmoothRamp.Left + column;
+
+            using var paint = HdrEncoder.Nits(pipeline, multiple);
+            canvas.DrawRect(new SKRect(x, SmoothRamp.Top, x + 1, SmoothRamp.Bottom), paint);
+        }
+    }
+
+    /// <summary>The stepped bar: the same range as the smooth ramp, in 48 discrete multiples.</summary>
+    private static void PaintDiscreteRamp(Pipeline pipeline, SKCanvas canvas)
+    {
+        const int Steps = 48;
+        float stepWidth = DiscreteRamp.Width / Steps;
+
+        for (var step = 0; step < Steps; step++)
+        {
+            double multiple = Math.Pow(RampTopMultiple, step / (double)(Steps - 1));
+            float left = DiscreteRamp.Left + (step * stepWidth);
+
+            using var paint = HdrEncoder.Nits(pipeline, multiple);
+            canvas.DrawRect(new SKRect(left, DiscreteRamp.Top, left + stepWidth + 1f, DiscreteRamp.Bottom), paint);
+        }
+    }
+
+    /// <summary>
+    /// The A/B pair, which is the one scene item that cannot be settled by a number: P2's largest non-correctness
+    /// consequence is that an ordinary gradient interpolates in the <b>destination</b> space, so in a linear working
+    /// surface every black-to-white gradient gets brighter through the middle than it is today.
+    /// </summary>
+    /// <remarks>
+    /// A is a real <c>SKShader</c> linear gradient over two <c>SKColor</c> stops drawn into the working surface, so
+    /// whatever Skia does with it is what an application would get for free. B is built by interpolating the
+    /// encoded value and converting afterwards, which is exactly what an 8-bit sRGB surface does today.
+    /// </remarks>
+    private static void PaintGradientPair(Pipeline pipeline, SKCanvas canvas, SKFont font, SKPaint lightInk)
+    {
+        using (var paint = new SKPaint())
+        {
+            paint.Shader = SKShader.CreateLinearGradient(
+                new SKPoint(BarA.Left, BarA.MidY),
+                new SKPoint(BarA.Right, BarA.MidY),
+                [SKColors.Black, SKColors.White],
+                null,
+                SKShaderTileMode.Clamp);
+
+            canvas.DrawRect(BarA, paint);
+        }
+
+        int width = (int)BarB.Width;
+
+        for (var column = 0; column < width; column++)
+        {
+            double encoded = column / (width - 1.0);
+            float x = BarB.Left + column;
+
+            using var paint = HdrEncoder.Nits(pipeline, ColorMath.SrgbToLinear(encoded));
+            canvas.DrawRect(new SKRect(x, BarB.Top, x + 1, BarB.Bottom), paint);
         }
     }
 
