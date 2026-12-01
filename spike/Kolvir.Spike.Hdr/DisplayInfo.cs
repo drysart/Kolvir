@@ -752,7 +752,7 @@ internal static unsafe class DisplayInfo
                 + $"{(panel.MonitorPnpId.Length > 0 ? $" (`{panel.MonitorPnpId}`)" : string.Empty)} | "
                 + $"{panel.MaxLuminance:F0} nits | {panel.MaxFullFrameLuminance:F0} nits | "
                 + $"{(ratio > 0 ? $"{ratio:P0}" : "-")} | {panel.BitsPerColor} | "
-                + $"{(panel.EdidMatch is { HasHdrBlock: true } hdr ? $"{hdr.MaxLuminanceNits:F0} nits" : "no HDR block")} | "
+                + $"{(panel.EdidMatch is { HasHdrBlock: true } hdr ? $"{hdr.MaxLuminanceNits:F0} nits" : "not found")} | "
                 + $"{(panel.EdidMatch is { HasHdrBlock: true } frame ? $"{frame.MaxFrameAverageNits:F0} nits" : "-")} | "
                 + $"{(panel.EdidMatch is { HasHdrBlock: true } low ? $"{low.MinLuminanceNits:F3} nits" : "-")} | "
                 + $"{(panel.EdidMatch is { HasHdrBlock: true } eotf ? $"{(eotf.SupportsPq ? "PQ" : "-")}{(eotf.SupportsHlg ? "+HLG" : string.Empty)}" : "-")} |");

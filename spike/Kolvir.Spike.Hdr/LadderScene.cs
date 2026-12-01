@@ -66,6 +66,30 @@ internal static class LadderScene
     /// <summary>Stops used by bar D. See section 4.1.2 for what each stop count costs.</summary>
     private const int EncodedStops = 17;
 
+    /// <summary>The blob row's geometry, shared by the painter, the labels and the ring forecast.</summary>
+    private const float BlobRadius = 18f;
+
+    private const int BlobFirstX = 44;
+
+    private const int BlobSpacing = 56;
+
+    private const int BlobTopY = 742;
+
+    internal static int BlobX(int index) => BlobFirstX + (index * BlobSpacing);
+
+    internal static int BlobY(int index) => BlobTopY + ((index % 3) * 10);
+
+    internal static double BlobMultiple(int index) => 1.0 + (index * 0.78);
+
+    /// <summary>One blob's centre and brightness, for anything that needs to predict where it will clip.</summary>
+    internal static IEnumerable<(int Index, int X, int Y, double Multiple)> Blobs()
+    {
+        for (var index = 0; index < 10; index++)
+        {
+            yield return (index, BlobX(index), BlobY(index), BlobMultiple(index));
+        }
+    }
+
     /// <summary>The smooth ramp: linear in light, from 0 at the left edge to 10x SDR white at the right.</summary>
     private static readonly SKRect SmoothRamp = new(24, 548, 1176, 576);
     /// <summary>The discrete-multiples bar, kept as the reference for what a step looks like.</summary>
@@ -149,6 +173,7 @@ internal static class LadderScene
         using var face = SKTypeface.FromFamilyName("Segoe UI");
         using var label = new SKFont(face, 12.5f);
         using var small = new SKFont(face, 10.5f);
+        using var tiny = new SKFont(face, 9.5f);
         using var ink = new SKPaint { Color = new SKColor(30, 30, 30), IsAntialias = true };
         using var lightInk = new SKPaint { Color = new SKColor(250, 250, 250), IsAntialias = true };
 
@@ -227,14 +252,23 @@ internal static class LadderScene
         // ---------- blobs, the highlight pair, and the backdrop blur ----------
 
         canvas.DrawText(
-            "1x to 8x blobs, an 8x highlight and its 50% scrimmed twin, and a backdrop blur over the left half of "
-            + "this row" + (blur ? string.Empty : " - **BLUR OFF** (press B)"),
+            "1x to 8x WHITE blobs (labelled), an 8x highlight and its 50% scrimmed twin, and a backdrop blur over "
+            + "the left half of this row" + (blur ? string.Empty : " - **BLUR OFF** (press B)"),
             24, 706, SKTextAlign.Left, small, ink);
 
         for (var index = 0; index < 10; index++)
         {
-            using var blob = HdrEncoder.Nits(pipeline, 1.0 + (index * 0.78), new SKColor(120, 200, 255));
-            canvas.DrawCircle(60 + (index * 88), 750 + ((index % 3) * 14), 24f, blob);
+            double multiple = 1.0 + (index * 0.78);
+
+            // White, not a hue: the label then means the peak the blob actually reaches, which is what the
+            // clip-contour prediction is stated in.
+            using var blob = HdrEncoder.Nits(pipeline, multiple);
+            canvas.DrawCircle(BlobX(index), BlobY(index), BlobRadius, blob);
+
+            // The brightness is labelled on every blob so a report of "which dots ring" is a number rather than a
+            // guess, and so the clip-contour prediction in RESULTS 9.7 can be checked against the picture.
+            canvas.DrawText(multiple.ToString("F1", CultureInfo.InvariantCulture) + "x",
+                BlobX(index), BlobY(index) + BlobRadius + 12, SKTextAlign.Center, tiny, ink);
         }
 
         using (var paint = HdrEncoder.Nits(pipeline, 8.0, new SKColor(255, 236, 200)))

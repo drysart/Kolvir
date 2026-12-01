@@ -215,6 +215,15 @@ internal static unsafe class PresentWindow
         /// <summary>Whether the backdrop blur is drawn at all; `B` toggles it, which discriminates a halo's origin.</summary>
         private bool _blur = true;
 
+        /// <summary>Which tone operator is applied at present: none (today) or a soft shoulder to the ceiling.</summary>
+        private PresentToneMode _toneMode = PresentToneMode.None;
+
+        /// <summary>The scene with the operator applied, or null when the operator is the identity.</summary>
+        private SKImage? _toned;
+
+        /// <summary>Exactly what the chain is handed: the toned scene, or the plain scene in hard-clip mode.</summary>
+        private SKImage? Presented => _toned ?? _source;
+
         /// <summary>The identity tone map's clamp, in multiples of SDR white.</summary>
         private double ClampMultiple => _clamp;
 
@@ -281,6 +290,7 @@ internal static unsafe class PresentWindow
         private bool BuildSource()
         {
             ExplainOperator();
+            PresentTone.Describe(PresentTone.Ceiling, line => Say(log, line));
 
             _source = BuildSourceImage();
 
@@ -295,6 +305,7 @@ internal static unsafe class PresentWindow
                 Pipelines.SrgbLinear, 8, "linear transfer, sRGB primaries, tagged");
 
             PrintSourceSamples(_source);
+            ForecastRings(_source);
             DumpPresentImages();
             BlurProbe.Write(Path.Combine(Program.OutDirectory, "present"), _clamp, log);
 
@@ -315,6 +326,13 @@ internal static unsafe class PresentWindow
 
                 ToggleMode();
                 ToggleMode();
+
+                Say(log, "");
+                Say(log, "**Tone-operator self-test**: exercising both modes on the presented image.");
+                Say(log, "");
+
+                ToggleTone();
+                ToggleTone();
 
                 Say(log, "Self-test complete: every mode that could be entered was presented and the window is "
                     + "closing. Nothing above was hidden - a mode that could not be entered printed why.");
@@ -707,7 +725,7 @@ internal static unsafe class PresentWindow
                     ? $"the larger of the panel's two reported peaks times 1.15."
                     : "the harness default, because no plausible panel peak was reported.")
                 + " No curve is applied, so a bar's absolute value is fixed by the reference white alone "
-                + "(1x = 203 nits, 10x = 2030 nits).");
+                + "(1x = 203 nits, 10x = 2030 nits). **`T` adds a curve at the measured ceiling - see below.**");
             Say(log, "  The clamp sits *above* the panel's own limit on purpose, and above the ladder's top of 5.00x, so "
                 + "that where the ladder or the gradient flattens is the display rather than this harness. If the "
                 + "reported peak is wrong, the flattening point moves with it - which is why the peak is printed above.");
@@ -851,8 +869,116 @@ internal static unsafe class PresentWindow
             }
         }
 
-        private void PrintSourceSamples(SKImage image)
+        /// <summary>
+        /// Predicts where each blurred blob crosses a set of candidate ceilings, as a fraction of the blob's own
+        /// radius — the table that turns an observed ring into a ceiling estimate for a panel we cannot query.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// The arithmetic this checks: a blur of a disc is <c>0.5 x core + 0.5 x field</c> at the disc's own edge,
+        /// so a bright dot crosses a display's clipping point somewhere in its fall-off, and where it crosses
+        /// depends on the dot's brightness and the display's ceiling rather than on the dot's shape. A panel
+        /// clipping at C therefore draws a ring at the radius where the blurred profile equals C: below C nothing
+        /// rings at all, and just above C the contour sits <i>inside</i> the dot.
+        /// </para>
+        /// <para>
+        /// The radius grows slowly with brightness because a fixed-radius blur is flat near the core, so a range of
+        /// blob brightnesses produces rings that all sit around the dot's own size. That is what makes this usable:
+        /// matching the whole row at once names the ceiling, so the ring geometry becomes a headroom reading
+        /// <b>for a panel DXGI would not describe</b>. It is an estimate from ring geometry, not a `GetDesc1`
+        /// measurement, and it is labelled that way in the report.
+        /// </para>
+        /// </remarks>
+        private void ForecastRings(SKImage image)
         {
+            var linear = Pipelines.Get(PipelineId.P2);
+
+            using var bitmap = new SKBitmap(linear.Info(_width, _height));
+
+            if (!image.ReadPixels(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes, 0, 0))
+            {
+                return;
+            }
+
+            double[] ceilings = [1.00, 1.50, 2.00, 2.25, 2.50, 3.00, 4.00];
+            const int BlobEdge = 18;
+
+            // Half the 56 px blob spacing: beyond this the neighbour contaminates the scan, so a crossing that is
+            // not found inside 27 px is reported as such rather than guessed at.
+            const int MaxScan = 27;
+
+            Say(log, "**Where each blurred blob crosses a candidate ceiling**, as a multiple of its own radius "
+                + $"(the dots are {BlobEdge} px). A panel clipping at C draws its ring where the blurred profile "
+                + "equals C, so a row that matches what is seen on a panel names that panel's ceiling: below it "
+                + "nothing rings, just above it the ring sits *inside* the dot, and further above it moves out.");
+            Say(log, "");
+            Say(log, $"| Blob | blurred core | {string.Join(" | ", ceilings.Select(c => $"{c:F2}x"))} |");
+            Say(log, "|---|---|" + string.Concat(ceilings.Select(_ => "---|")));
+
+            var observed = new Dictionary<string, int>();
+
+            foreach (var (index, x, y, multiple) in LadderScene.Blobs())
+            {
+                int px = (int)Math.Round(x * _scale);
+                int py = (int)Math.Round(y * _scale);
+
+                // Brightness on the brightest channel: the dots are white, but the field behind them is not.
+                var profile = new double[MaxScan + 1];
+
+                for (var radius = 0; radius <= MaxScan; radius++)
+                {
+                    int sx = Math.Min(bitmap.Width - 1, px + (int)Math.Round(radius * _scale));
+
+                    profile[radius] = Brightest(linear, bitmap, sx, py);
+                }
+
+                var cells = new List<string>();
+
+                foreach (double ceiling in ceilings)
+                {
+                    if (profile[0] < ceiling)
+                    {
+                        cells.Add("never");
+                        continue;
+                    }
+
+                    int crossing = -1;
+
+                    for (var radius = 1; radius <= MaxScan; radius++)
+                    {
+                        if (profile[radius] < ceiling)
+                        {
+                            crossing = radius;
+                            break;
+                        }
+                    }
+
+                    cells.Add(crossing < 0
+                        ? $">{MaxScan / (double)BlobEdge:F1} out"
+                        : $"{crossing / (double)BlobEdge:F2} ({(crossing < BlobEdge ? "in" : crossing == BlobEdge ? "edge" : "out")})");
+                }
+
+                Say(log, $"| {multiple:F1}x ({index + 1}) | {profile[0]:F2}x | {string.Join(" | ", cells)} |");
+            }
+
+            Say(log, "");
+            Say(log, "- `in` means the contour sits inside the dot, which is what a panel **just** above its ceiling "
+                + "draws for that blob; `out` means the ring is outside it. The observed pattern on the second "
+                + "monitor (no ring, no ring, faint ring smaller than the dot, noticeable ring possibly smaller, "
+                + "then rings around the dot's own size on the brightest three) is matched in the report against "
+                + "these rows.");
+            Say(log, "");
+        }
+
+        /// <summary>The brightest stored channel at a pixel, in multiples of SDR white.</summary>
+        private static double Brightest(Pipeline linear, SKBitmap bitmap, int x, int y)
+        {
+            var (r, g, b) = PixelReader.Linear(linear, bitmap, x, y);
+
+            return Math.Max(r, Math.Max(g, b));
+        }
+
+        private void PrintSourceSamples(SKImage image)        {
             var linear = Pipelines.Get(PipelineId.P2);
 
             using var bitmap = new SKBitmap(linear.Info(_width, _height));
@@ -939,7 +1065,7 @@ internal static unsafe class PresentWindow
 
         private string? WriteEncode(string directory, string stem, bool hdr, ToneMap toneMap = ToneMap.Clamp)
         {
-            if (_source is null)
+            if (Presented is null)
             {
                 return null;
             }
@@ -956,7 +1082,7 @@ internal static unsafe class PresentWindow
                 return null;
             }
 
-            surface.Canvas.DrawImage(_source, 0, 0, sampling, null);
+            surface.Canvas.DrawImage(Presented, 0, 0, sampling, null);
             surface.Canvas.Flush();
 
             using var bitmap = PixelReader.ToSrgb8(target, surface, toneMap);
@@ -1024,7 +1150,7 @@ internal static unsafe class PresentWindow
 
                 var canvas = skiaSurface.Canvas;
                 canvas.Clear(new SKColor(0, 0, 0));
-                canvas.DrawImage(_source, 0, 0, new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None), null);
+                canvas.DrawImage(Presented!, 0, 0, new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None), null);
                 canvas.Flush();
 
                 _context.Flush();
@@ -1549,12 +1675,99 @@ internal static unsafe class PresentWindow
                 return;
             }
 
+            RebuildTone();
+
             if (_context is not null)
             {
                 _context.Flush();
             }
 
             Frame();
+        }
+
+        /// <summary>
+        /// Applies the current tone operator to the scene. The result is what the chain is handed, so the capture
+        /// PNG shows the operator in force rather than the scene underneath it.
+        /// </summary>
+        private void RebuildTone()
+        {
+            _toned?.Dispose();
+            _toned = null;
+
+            if (_source is not null)
+            {
+                _toned = PresentTone.Apply(_source, Pipelines.Get(PipelineId.P2), _toneMode, PresentTone.Ceiling);
+            }
+        }
+
+        /// <summary>
+        /// Switches between no curve at all — what ships today, where the display's own clip is the hard clip — and a
+        /// soft shoulder to the measured ceiling. This is the experiment that shows why the capability query earns
+        /// its place: if a contour on smooth content disappears once the approach to the ceiling becomes a knee, the
+        /// contour was the display compressing content it should never have been handed, and a toolkit that measures
+        /// the ceiling can avoid provoking it.
+        /// </summary>
+        private void ToggleTone()
+        {
+            _toneMode = _toneMode == PresentToneMode.None ? PresentToneMode.Shoulder : PresentToneMode.None;
+
+            double ceiling = PresentTone.Ceiling;
+
+            Say(log, "");
+
+            if (_toneMode == PresentToneMode.Shoulder)
+            {
+                Say(log, $"- **Soft shoulder on** (`T`): identity below {PresentTone.ShoulderStart(ceiling):F2}x, "
+                    + $"exponential roll-off asymptotic at {ceiling:F2}x. **Nothing above the ceiling is clipped by "
+                    + "us and nothing reaches it either**, so a display that clips there has nothing to clip.");
+            }
+            else
+            {
+                Say(log, $"- **No curve** (`T`): identity everywhere, so values above {ceiling:F2}x are handed to the "
+                    + "display intact and **the display's own clip is the hard clip** - the plateau whose edge shows "
+                    + "up as a contour wherever smooth content crosses it. This is the build that produced the ring.");
+            }
+
+            RebuildTone();
+            VerifyTone(ceiling);
+            Capture(_toneMode == PresentToneMode.Shoulder ? "shoulder" : "no curve");
+        }
+
+        /// <summary>
+        /// Reads the same pixel out of the plain scene and the toned one and compares the second against the operator's
+        /// own arithmetic, so "the shoulder is on" is a measurement rather than a claim.
+        /// </summary>
+        private void VerifyTone(double ceiling)
+        {
+            var linear = Pipelines.Get(PipelineId.P2);
+            var (_, x, y, multiple) = LadderScene.Blobs().Last();
+
+            int px = Math.Min(_width - 1, (int)Math.Round(x * _scale));
+            int py = Math.Min(_height - 1, (int)Math.Round(y * _scale));
+
+            using var plain = new SKBitmap(linear.Info(_width, _height));
+            using var toned = new SKBitmap(linear.Info(_width, _height));
+
+            if (_source is null || Presented is null
+                || !_source.ReadPixels(plain.Info, plain.GetPixels(), plain.RowBytes, 0, 0)
+                || !Presented.ReadPixels(toned.Info, toned.GetPixels(), toned.RowBytes, 0, 0))
+            {
+                return;
+            }
+
+            double before = Brightest(linear, plain, px, py);
+            double after = Brightest(linear, toned, px, py);
+            double predicted = PresentTone.Map(before, ceiling, _toneMode);
+
+            Say(log, $"- **Check on the image that is presented**: the {multiple:F1}x blob's centre reads "
+                + $"{before:F4}x in the scene and **{after:F4}x in what the chain is handed**; the operator predicts "
+                + $"{predicted:F4}x for a value of {before:F4}x, and the difference is "
+                + $"**{Math.Abs(after - predicted) * 203.0:F3} nits** (half-float rounding). "
+                + (_toneMode == PresentToneMode.Shoulder
+                    ? $"Above the {PresentTone.ShoulderStart(ceiling):F2}x knee the shoulder rolls toward {ceiling:F2}x "
+                        + "and never reaches it."
+                    : $"No curve, so the value passes through: a display clipping at {ceiling:F2}x will flatten it to "
+                        + $"{PresentTone.Clipped(after, ceiling):F4}x, and the edge of that plateau is the contour."));
         }
 
         /// <summary>
@@ -1569,13 +1782,16 @@ internal static unsafe class PresentWindow
             _captures++;
 
             string monitor = (_monitorName.Length > 0 ? _monitorName : "monitor").Replace('\\', '_').Replace('.', '-');
-            string stem = $"capture-{_captures:00}-{monitor}-{_width}x{_height}-{(_rung == RungSdr ? "sdr" : _rung == RungScRgb ? "scrgb" : "pq")}";
+            string stem = $"capture-{_captures:00}-{monitor}-{_width}x{_height}-{(_rung == RungSdr ? "sdr" : _rung == RungScRgb ? "scrgb" : "pq")}"
+                + $"-{(_toneMode == PresentToneMode.Shoulder ? "shoulder" : "nocurve")}";
 
             if (WriteEncode(directory, stem, _rung != RungSdr) is { } path)
             {
-                Say(log, $"- wrote `{path}` ({trigger}): our pixels after the present conversion, at {_width}x{_height} "
-                    + $"on rung {_rung}. **If this PNG is clean and the panel is not, the artefact is downstream of us** - "
-                    + "the compositor or the display, not the working space.");
+                Say(log, $"- wrote `{path}` ({trigger}): our pixels after the present conversion and the tone "
+                    + $"operator, at {_width}x{_height} on rung {_rung}, tone map "
+                    + $"{(_toneMode == PresentToneMode.Shoulder ? "soft shoulder" : "no curve")} at "
+                    + $"{PresentTone.Ceiling:F2}x. **If this PNG is clean and the panel is not, the artefact is "
+                    + "downstream of us** - the compositor or the display, not the working space.");
             }
         }
 
@@ -1647,6 +1863,10 @@ internal static unsafe class PresentWindow
                             ToggleBlur();
                             return IntPtr.Zero;
 
+                        case 0x54: // T
+                            ToggleTone();
+                            return IntPtr.Zero;
+
                         case 0x1B: // Esc
                             DestroyWindow(hwnd);
                             return IntPtr.Zero;
@@ -1666,6 +1886,7 @@ internal static unsafe class PresentWindow
                 _hwnd = IntPtr.Zero;
             }
 
+            _toned?.Dispose();
             _source?.Dispose();
             _context?.Dispose();
 

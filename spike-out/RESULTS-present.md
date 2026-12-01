@@ -1,10 +1,10 @@
 # HDR working space spike — measured results
 
-Run 2026-12-01 18:13:47 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
+Run 2026-12-01 18:26:35 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 ## `-- present` - minimal HDR present window
 
-- Window: 1200x1000 client on `\\.\DISPLAY17`, hwnd 0xAB082C.
+- Window: 1200x1000 client on `\\.\DISPLAY17`, hwnd 0x212017E.
 - Device: **Microsoft Basic Render Driver — software (WARP), LUID 0x0000000200005816, DXGI_ADAPTER_FLAG 0x4, key 1414-8c-0**.
 - **This is WARP**: the format, the colour space and every `HRESULT` below are real, but nothing here proves how a GPU would present it.
 - The window is on monitor **`\\.\DISPLAY17`**; outputs are matched against that name.
@@ -21,9 +21,16 @@ Run 2026-12-01 18:13:47 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 - **The device layer and `DXGI_ADAPTER_DESC1` disagree about this adapter's LUID**: it reported `0x0000000200005816`, and reading the structure directly gives `0x0000000000005816` (flags `0x2`). `DxgiAdapterDesc1` in `src/backends/Kolvir.Backend.Win32/Win32D3D12Interop.cs` declares `long AdapterLuidLow` + `uint AdapterLuidHigh` + `uint Flags`, which puts `AdapterLuidHigh` at offset 304 (the real `Flags`) and `Flags` at 308 (four bytes DXGI never writes). Both layouts are 312 bytes, so a size check passes - the shift is invisible. This probe uses the direct reading; the display-config match below needs it.
 
-| EDID (from the registry) | Model | Max luminance | Max frame average | Min luminance | EOTF |
-|---|---|---|---|---|---|
-| `MSH` | HyperVMonitor | no CTA-861 HDR block | - | - | - |
+- **Parser self-check** (synthetic EDIDs, since no HDR display is attached to this machine): a 256-byte EDID with a CTA-861 HDR block parses as **1000 nits max, 400 nits frame average, extensions 1**; the same EDID truncated to 128 bytes parses as **no block - Windows stored only 128 bytes of EDID though it declares 1 extension block(s), so extension 1 - which is where a CTA-861 HDR block would be - is not in the registry**.
+
+| EDID (from the registry) | Model | Bytes | Extensions | Max luminance | Max frame average | Min luminance | EOTF |
+|---|---|---|---|---|---|---|---|
+| `MSH` | HyperVMonitor | 128 | 0 | not found | - | - | - |
+
+**"not found" above is a fact about the registry, not about the panel.** The CTA-861 HDR Static Metadata Data Block is what carries a display's advertised peak, and it lives in an EDID extension block. Where the block was not found, here is what the stored EDID actually said:
+- `MSH` HyperVMonitor: the base block declares no extensions at all, so there is nowhere for an HDR block to live.
+
+So the EDID path is **not yet trustworthy as an advertised-peak source** on those monitors, and the figures used for the rail everywhere in this report are `IDXGIOutput6::GetDesc1`'s, not these. Nothing above should be read as "the monitor claims no HDR": it is "the harness could not get at the block that says".
 
 | What the display reports (`IDXGIOutput6::GetDesc1`) | Value |
 |---|---|
@@ -53,7 +60,7 @@ Run 2026-12-01 18:13:47 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 | Monitor | Adapter | Friendly name | `MaxLum` | `MaxFullFrame` | ratio | bits | EDID max | EDID frame-avg | EDID min | EOTF |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **\\.\DISPLAY17** (this window) | 0 | Generic PnP Monitor (`Remote_Monitor`) | 0 nits | 0 nits | - | 8 | no HDR block | - | - | - |
+| **\\.\DISPLAY17** (this window) | 0 | Generic PnP Monitor (`Remote_Monitor`) | 0 nits | 0 nits | - | 8 | not found | - | - | - |
 
 - **Two panels, two ceilings.** The `MaxLum`/`MaxFullFrame` gap is each display's own average-brightness story, and the EDID column is what each display advertises — so a ladder reading on one monitor can be compared against the other's claims without assuming they are alike. Where a row says `no HDR block`, that display did not advertise HDR static metadata at all.
 
@@ -80,8 +87,29 @@ Run 2026-12-01 18:13:47 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 The scene is drawn once into an `RgbaF16` surface tagged **linear / Rec.2020**, clamped at 6.00x SDR white (1218 nits), and that one image is presented through both chains. The conversion at present is Skia's own colour management: linear Rec.2020 to PQ/Rec.2020 for the HDR chain, linear Rec.2020 to sRGB (with the Rec.2020-to-sRGB primaries matrix) for the SDR chain.
 
 - **Reference white: 203 nits.** BT.2408's HDR10 reference white, and the value step 1.2 measured Skia using: an sRGB white lands at PQ code 593 = 203 cd/m2.
-- **The tone map is the identity**, and its clamp is **6.00x** (1218 nits): the harness default, because no plausible panel peak was reported. No curve is applied, so a bar's absolute value is fixed by the reference white alone (1x = 203 nits, 10x = 2030 nits).
+- **The tone map is the identity**, and its clamp is **6.00x** (1218 nits): the harness default, because no plausible panel peak was reported. No curve is applied, so a bar's absolute value is fixed by the reference white alone (1x = 203 nits, 10x = 2030 nits). **`T` adds a curve at the measured ceiling - see below.**
   The clamp sits *above* the panel's own limit on purpose, and above the ladder's top of 5.00x, so that where the ladder or the gradient flattens is the display rather than this harness. If the reported peak is wrong, the flattening point moves with it - which is why the peak is printed above.
+
+## The tone-map experiment (`T`): no curve versus a soft shoulder, same ceiling
+
+- **Ceiling: 2.00x SDR white (406 nits)** - the measured ladder merge where available, not a constant. Override with `KOLVIR_SPIKE_CEILING` (e.g. `1.60`) to test the second panel's ring-geometry estimate.
+- **Shoulder starts at 1.00x** (one stop below the ceiling) and is asymptotic at 2.00x. Identity below 1.00x, slope 1 at the join, so nothing in the SDR range is touched: an sRGB white at 1.00x comes through at 1.00x in both modes.
+- **`T` toggles**, and the two modes differ in nothing else: same scene, same ceiling, same chain, same conversion. `T` off is what ships today - the image goes to the display uncurved, so **the display's own clip is the hard clip**, with its contour where smooth content crosses it. `T` on pre-shapes the approach so the display never has to clip at all.
+
+| Input (× SDR white) | No curve - today (`T` off) | A display clipping at the ceiling sees | Soft shoulder (`T` on) | Shoulder's cost |
+|---|---|---|---|---|
+| 0.28x | 0.280x | 0.280x | 0.280x | 0.000x |
+| 1.00x | 1.000x | 1.000x | 1.000x | 0.000x |
+| 1.25x | 1.250x | 1.250x | 1.221x | -0.029x |
+| 1.50x | 1.500x | 1.500x | 1.393x | -0.107x |
+| 2.00x | 2.000x | 2.000x | 1.632x | -0.368x |
+| 2.81x | 2.810x | 2.000x | 1.836x | -0.974x |
+| 4.10x | 4.100x | 2.000x | 1.955x | -2.145x |
+| 6.00x | 6.000x | 2.000x | 1.993x | -4.007x |
+| 8.00x | 8.000x | 2.000x | 1.999x | -6.001x |
+
+- Read the middle two columns together: today the values above 2.00x are handed over intact and the display flattens them at 2.00x, which is a plateau, and the edge of a plateau crossing a smooth gradient is the contour. The shoulder's column approaches the ceiling without reaching it, so there is no plateau and no contour to draw.
+- **The shoulder costs at most 0.368x (~75 nits) at the ceiling itself**, and nothing at all below the knee - the SDR control strip is untouched, which is criterion 2 of the spike measured rather than asserted.
 
 - Source image built: 1200x1000 `RgbaF16` linear/Rec.2020 at scale 1.000, clamped at 6.00x SDR white.
 What the presented image holds, before any present conversion. 1.0 is SDR white, so a working space with headroom is the only reason these can be above 1:
@@ -108,6 +136,23 @@ What the presented image holds, before any present conversion. 1.0 is SDR white,
 | scene backdrop | (0.1877, 0.1877, 0.1877) | halves r=0.187744 g=0.187744 b=0.187744 a=1.000000 |
 | control strip: list row text | (1.0003, 0.9995, 0.9995) | halves r=1.000000 g=0.999512 b=0.999512 a=1.000000 |
 | control strip: white panel | (0.0285, 0.1588, 0.8464) | halves r=0.106812 g=0.157593 b=0.772461 a=1.000000 |
+
+**Where each blurred blob crosses a candidate ceiling**, as a multiple of its own radius (the dots are 18 px). A panel clipping at C draws its ring where the blurred profile equals C, so a row that matches what is seen on a panel names that panel's ceiling: below it nothing rings, just above it the ring sits *inside* the dot, and further above it moves out.
+
+| Blob | blurred core | 1.00x | 1.50x | 2.00x | 2.25x | 2.50x | 3.00x | 4.00x |
+|---|---|---|---|---|---|---|---|---|
+| 1.0x (1) | 0.73x | never | never | never | never | never | never | never |
+| 1.8x (2) | 1.25x | 0.67 (in) | never | never | never | never | never | never |
+| 2.6x (3) | 1.78x | 1.06 (out) | 0.56 (in) | never | never | never | never | never |
+| 3.3x (4) | 2.31x | >1.5 out | 0.89 (in) | 0.50 (in) | 0.22 (in) | never | never | never |
+| 4.1x (5) | 2.81x | >1.5 out | 1.11 (out) | 0.78 (in) | 0.67 (in) | 0.44 (in) | never | never |
+| 4.9x (6) | 3.36x | >1.5 out | 1.22 (out) | 0.94 (in) | 0.83 (in) | 0.72 (in) | 0.44 (in) | never |
+| 5.7x (7) | 3.88x | >1.5 out | >1.5 out | 1.17 (out) | 1.00 (edge) | 0.89 (in) | 0.67 (in) | never |
+| 6.5x (8) | 4.38x | >1.5 out | >1.5 out | 1.28 (out) | 1.17 (out) | 1.06 (out) | 0.83 (in) | 0.39 (in) |
+| 7.2x (9) | 4.93x | >1.5 out | >1.5 out | 1.28 (out) | 1.22 (out) | 1.11 (out) | 0.94 (in) | 0.61 (in) |
+| 8.0x (10) | 5.45x | >1.5 out | 1.44 (out) | 1.28 (out) | 1.22 (out) | 1.11 (out) | 1.00 (edge) | 0.72 (in) |
+
+- `in` means the contour sits inside the dot, which is what a panel **just** above its ceiling draws for that blob; `out` means the ring is outside it. The observed pattern on the second monitor (no ring, no ring, faint ring smaller than the dot, noticeable ring possibly smaller, then rings around the dot's own size on the brightest three) is matched in the report against these rows.
 
 - `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\present-scene-sdr.png`: the 8-bit chain's encode, exactly what the SDR present path draws.
 - `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\present-scene-hdr-reinhard.png`: the 10-bit PQ encode decoded back through a Reinhard tone map for viewing.
@@ -165,7 +210,7 @@ Press **H** in the window to switch between SDR and HDR presentation; **B** turn
   - `SetColorSpace1(12)` -> 0x00000000
 - `IDXGISwapChain4::SetHDRMetaData(HDR10, 28 bytes)` -> 0x00000000; values: R(35400,14600) G(8500,39850) B(6550,2300) WP(15635,16450) MaxML 1000 nits, MinML 50/10000 nits, MaxCLL 1000, MaxFALL 400.
   - **rung 2 active**: the chain is 10-bit and tagged PQ/Rec.2020.
-- wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-01-__-_DISPLAY17-1200x1000-pq.png` (H #1): our pixels after the present conversion, at 1200x1000 on rung 2. **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
+- wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-01-__-_DISPLAY17-1200x1000-pq-nocurve.png` (H #1): our pixels after the present conversion and the tone operator, at 1200x1000 on rung 2, tone map no curve at 2.00x. **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
   - wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\toggle-01-hdr.png` (the PQ encode, decoded back for viewing).
   - watching the display's reported colour space for 4 s (currently RGB_FULL_G22_NONE_P709 (SDR, the one a desktop normally reports)); every change is printed and the window is repainted, so the settled state is the one to judge.
 
@@ -175,8 +220,19 @@ Press **H** in the window to switch between SDR and HDR presentation; **B** turn
   - `ResizeBuffers(3, 1200, 1000, B8G8R8A8_UNORM, 0)` -> 0x00000000
   - `SetColorSpace1(0)` -> 0x00000000
   - **rung 3 active**: 8-bit sRGB.
-- wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-02-__-_DISPLAY17-1200x1000-sdr.png` (H #2): our pixels after the present conversion, at 1200x1000 on rung 3. **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
+- wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-02-__-_DISPLAY17-1200x1000-sdr-nocurve.png` (H #2): our pixels after the present conversion and the tone operator, at 1200x1000 on rung 3, tone map no curve at 2.00x. **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
   - wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\toggle-02-sdr.png` (the sRGB encode, decoded back for viewing).
   - watching the display's reported colour space for 4 s (currently RGB_FULL_G22_NONE_P709 (SDR, the one a desktop normally reports)); every change is printed and the window is repainted, so the settled state is the one to judge.
 
+
+**Tone-operator self-test**: exercising both modes on the presented image.
+
+
+- **Soft shoulder on** (`T`): identity below 1.00x, exponential roll-off asymptotic at 2.00x. **Nothing above the ceiling is clipped by us and nothing reaches it either**, so a display that clips there has nothing to clip.
+- **Check on the image that is presented**: the 8.0x blob's centre reads 5.4531x in the scene and **1.9883x in what the chain is handed**; the operator predicts 1.9884x for a value of 5.4531x, and the difference is **0.015 nits** (half-float rounding). Above the 1.00x knee the shoulder rolls toward 2.00x and never reaches it.
+- wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-03-__-_DISPLAY17-1200x1000-sdr-shoulder.png` (shoulder): our pixels after the present conversion and the tone operator, at 1200x1000 on rung 3, tone map soft shoulder at 2.00x. **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
+
+- **No curve** (`T`): identity everywhere, so values above 2.00x are handed to the display intact and **the display's own clip is the hard clip** - the plateau whose edge shows up as a contour wherever smooth content crosses it. This is the build that produced the ring.
+- **Check on the image that is presented**: the 8.0x blob's centre reads 5.4531x in the scene and **5.4531x in what the chain is handed**; the operator predicts 5.4531x for a value of 5.4531x, and the difference is **0.000 nits** (half-float rounding). No curve, so the value passes through: a display clipping at 2.00x will flatten it to 2.0000x, and the edge of that plateau is the contour.
+- wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-04-__-_DISPLAY17-1200x1000-sdr-nocurve.png` (no curve): our pixels after the present conversion and the tone operator, at 1200x1000 on rung 3, tone map no curve at 2.00x. **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
 Self-test complete: every mode that could be entered was presented and the window is closing. Nothing above was hidden - a mode that could not be entered printed why.

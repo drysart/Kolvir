@@ -58,6 +58,7 @@ dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- present
 ```
 
 A 1200×1000 window opens. It starts in **SDR**; press **H** to switch to HDR and **H** again to go back;
+**B** turns the backdrop blur off and on; **T** switches the tone operator (no curve ↔ soft shoulder, §3);
 **Esc** or the close button quits.
 
 ### What changed since your last run
@@ -195,10 +196,10 @@ Run the same command and drag the window between the two monitors. New things in
     panel. Nothing we change in the working space will remove it.
   - **Ring vanishes with the blur off** → it is in the blur path, and the table below says whose edge it is.
 - **A capture PNG every time the window moves or you press `H`**:
-  `spike-out/present/capture-<n>-<monitor>-<size>-<rung>.png`. That is our pixels after the present
-  conversion, at that monitor and size. **If the capture is clean and the panel is not, the artefact is
-  downstream of us.** If you drag between the monitors without changing the window size, the two captures
-  should be byte-identical — that is worth knowing.
+  `spike-out/present/capture-<n>-<monitor>-<size>-<rung>-<tone>.png`. That is our pixels after the present
+  conversion and the tone operator, at that monitor and size. **If the capture is clean and the panel is
+  not, the artefact is downstream of us.** If you drag between the monitors without changing the window
+  size, the two captures should be byte-identical — that is worth knowing.
 - **A capability table for the monitor the window is now on**, printed on every move: all three colour
   spaces' `CheckColorSpaceSupport` flags, the rung in use, the chain format, the colour space we set and
   the colour space the output reports. If the chain is in PQ and that monitor says PQ is not presentable,
@@ -211,20 +212,87 @@ Run the same command and drag the window between the two monitors. New things in
   (monotonic through the edge, no dip, premultiplied and unpremultiplied identical), which is why the
   question is now "is the capture clean?" rather than "which filter is wrong?".
 
-### The three things to try
+### What you already answered, and what is left
 
-1. **Press `B`** on the second monitor with the window over the blob row. Does the dark ring survive with
-   the blur off? One word answers it.
-2. **Outside the harness**, on that monitor: set **sharpness to 0 / a neutral picture mode** and see if the
-   ring goes. Also worth a glance: whether the monitor is in an HDR mode when the window is dragged onto it
-  (Windows keeps per-display HDR state, and the console's table will say which colour space it reports).
-3. **Send the capture PNG** from that monitor — `capture-*.png` in `spike-out/present/`, the one whose name
-   contains the second monitor's name.
+**Two of the three questions are closed, and neither answer implicates Kolvir.** First, the blob row: no ring
+on the first two blobs, a faint one *smaller* than the dot on the third, noticeable-but-possibly-smaller on
+the fourth, then rings around the dot's own size on the brightest three that grow slowly. That is a ceiling
+drawn as a contour, and the arithmetic matches all seven blobs: with the second panel's `GetDesc1` peak of
+**430 nits = 2.12×**, a 4× blob's value at its own edge is **2.09×** — 1 % under the ceiling — which is
+exactly why that ring sits *near* the edge rather than clearly in or out. Second, the capture you sent back:
+measured as a profile through the blob row, **our own pixels are clean on that monitor** — monotonic through
+every edge, and the trough between two blobs reads ten codes *above* the background, not below it, which is
+what a plain blur must do and what a premultiplication fault would not. So: **the ring is produced after
+present, by the display, where our content crosses its ceiling.** `RESULTS.md` §9.7.1 has the numbers.
 
-And if you want to do the ladder on that panel too, the reading is the same as before: where the bars stop
-differing from their 50 % scrimmed twins, and where a bar stops differing from the one beside it. If it
-merges somewhere **other than 4.00×**, then ≈2.0× headroom is a property of the G8 rather than of Windows'
-mapping, which is the last open question in the report.
+Two things are genuinely still open, and the first is the one that matters for the design.
+
+**1. Does the ring go away with a soft shoulder? — `T`.** This is now the most valuable question in the
+spike, because the ring is a picture of a hard clamp. `T` switches between two tone maps that differ in
+nothing else — same scene, same ceiling, same chain:
+
+- **`T` off (what ships today):** no curve at all. Values above the ceiling go to the display intact, so
+  **the display's own clip is the hard clip**, with its edge where your blurred dots cross it.
+- **`T` on:** a soft shoulder that is identical below **1.00×** (half the ceiling), has slope 1 at the join,
+  and rolls off asymptotically toward **2.00×** without reaching it. Nothing is clipped, and nothing reaches
+  the ceiling, so a display clipping there has nothing to clip.
+
+Press `T` while looking at the blob row. **Does the ring survive?** If it goes — or weakens — that is the
+demonstration that a toolkit which measures the ceiling and shapes the approach to it stops a display's own
+compression from becoming visible. If it survives, press it again and try a lower ceiling:
+
+```
+set KOLVIR_SPIKE_CEILING=1.60
+dotnet run --project spike\Kolvir.Spike.Hdr -c Release -- present
+```
+
+The reason to try that: the ring geometry says the contour appears somewhere below 2.12× — a *knee* before
+the peak, not a clip at it — so a shoulder fitted to the peak may still leave content that the display
+compresses. The console prints the operator's parameters and, at each `T`, reads the presented image back
+and compares it against the operator's own arithmetic (it agrees to **0.015 nits**).
+
+**2. Inside the ring: flat, or still graded?** A clip gives a plateau inside the contour; a knee leaves the
+region inside still varying smoothly. One glance answers it, and it separates "the display clips at its
+peak" from "its curve bends before the peak" — which is what decides whether the shoulder should be fitted
+to `GetDesc1`'s number or below it.
+
+**Already available if you want them:** `B` turns the backdrop blur off (a ring that survives with the blur
+off is added after our pixels; on this machine the blur path itself measured clean in sixteen
+configurations), and every move or `H` writes `spike-out/present/capture-<n>-<monitor>-<size>-<rung>-<tone>.png`
+— our pixels after the present conversion and the tone operator. **A clean capture beside a dirty panel puts
+the artefact downstream of us.** The ladder reading on the second panel is also still worth taking, though
+it is now a confirmation rather than a discovery: `GetDesc1` already says 2.12× there.
+
+Two things outside the harness, five seconds each: set that monitor's **sharpness to neutral/0** (or a
+neutral picture mode) and see whether the ring survives, and note that the EDID table's "not found" is a
+fact about the registry, not about the panel — Windows stores only 128 bytes on many machines, and the
+console now says exactly that instead of implying your monitors make no HDR claim.
+
+If you want to describe the ring more precisely, these are the shapes worth distinguishing: **banding or
+posterised steps** in the blur, **blocky tiles**, **a dark ring or halo** at the source edge (what you
+described), **colour fringing**, or **flicker as it settles**.
+
+### Also new in this build
+
+- **A capability table for the monitor the window is on**, printed on every move: all three colour spaces'
+  `CheckColorSpaceSupport` flags, the rung in use, the chain format, the colour space we set and the colour
+  space the output reports. If the chain is in PQ and that monitor says PQ is not presentable, it now
+  **drops a rung** and says which one and why, instead of staying there.
+- **Both monitors' numbers side by side**, including each display's `MaxLuminance`,
+  `MaxFullFrameLuminance`, friendly name and EDID figures.
+- **A blur-halo table and figure**, `spike-out/present/blur-diagnostic.png`, with the stored F16 values
+  across a bright disc's edge in eight configurations — monotonic through the edge in all of them on this
+  machine, premultiplied identical to unpremultiplied, which is why the question above is about the display
+  rather than about a filter.
+- The window now **resizes the chain to its own client area** and re-renders the scene at that size, so
+  moving or resizing it does not leave the desktop stretching a fixed image.
+
+And if you want to do the ladder on the second panel too, the reading is the same as before: where the bars
+stop differing from their 50 % scrimmed twins, and where a bar stops differing from the one beside it. Its
+`GetDesc1` peak is 430 nits = **2.12×**, which predicts a merge at **≈4.25×** (the twin is half the bar, so
+they coincide once the bar is twice the ceiling). The first panel merged at 4.00× against a reported
+1.92×, which is that same arithmetic inside one ladder step — so a second panel at ≈4.25× would confirm its
+descriptor rather than contradict it.
 
 If you want to describe the ring more precisely, these are the shapes worth distinguishing — you have
 already named one, so this is only if it changes: **banding or posterised steps** in the blur, **blocky

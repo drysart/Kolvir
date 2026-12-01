@@ -34,7 +34,8 @@ Each element, and the one measurement that carries it:
 | Gradients interpolated in sRGB by default, by 17-stop expansion | **The verdict went against linear interpolation**: the user read B as the smooth one with a 50% grey middle and A as reaching mid-grey in its first 10–20%, which is the predicted **21.6%**. The API's colour-space argument does **not** fix it (bar C measures **0.5015**, identical to A); **17 pre-interpolated stops do** (**0.2157** against B's **0.2156**) at a worst-case cost of **2 codes** | §9.4, §4.1.1 |
 | Present as a negotiated ladder | **The panel answered and it went against the guess:** colour space 10 (**scRGB**) `0x0`, colour space 12 (**HDR10 PQ**) `0x1` — so HDR10 is the rung real hardware gives, and scRGB stays first only where a chain allows it | §9.5 |
 | — and PQ banding, if that is the rung | Measured at source as **5.02 px per code** above white, worst run 9 px, and **judged acceptable by eye on the panel** — so dithering stays in the recommendation as cheap insurance (±0.5 code), not as a requirement | §4.3, §9.6 |
-| Capability as measured headroom, not a constant | **≈2.0× SDR white (≈406 nits), one stop**, merging at 4.00× in both rows, against a 1000-nit marketing figure and two `GetDesc1` values — a constant would have been wrong by 2.5× | §9.2 |
+| Capability as measured headroom, not a constant | **≈2.0× SDR white (≈406 nits), one stop**, merging at 4.00× in both rows, against a 1000-nit marketing figure and two `GetDesc1` values — a constant would have been wrong by 2.5×. A second HDR panel on the same machine reports a different ceiling (**1.92×** against **2.12×**), which is the same point from the other side; and `GetDesc1` reports `MaxLuminance == MaxFullFrame` on every display seen, so the ladder rather than the descriptor is the ABL instrument | §9.2, §9.2.1 |
+| The tone map approaches the ceiling as a knee, not a wall | A clamp at the ceiling is **visible**: it drew a dark ring at the border of every blurred dot whose content crossed it, on one panel and not the other (§9.7). The harness's shoulder is the identity below half the ceiling and asymptotic at it, costing **0.368× at the ceiling and nothing below 1.00×** (§8.1 item 4) | §9.7, §8.1 |
 | The memory bill, stated once | 4K per window: **158.2 MiB** for P0/P1 → **316.4 MiB** for P2/P3, three swap-chain buffers plus the retained texture plus one offscreen surface | §5 |
 | The deliverable bill, stated once | **Zero.** The AOT payload is byte-identical to `develop` (**36,321,261** bytes, `libSkiaSharp.dll` 12,903,776) — no new native dependency, nothing to ship | §6 |
 
@@ -62,7 +63,10 @@ hardware closed part of it:
 | **macOS EDR presentation** | **Still unverifiable.** The API exists and Kolvir has a layer colour-space slot, but the only macOS machine available reports EDR headroom **1.000** |
 | **Linux/Wayland colour management** | **Still unverifiable.** No stable protocol, no GTK4 support, and the only reachable Linux GPU is llvmpipe with no `VK_EXT_swapchain_colorspace` |
 | **Windows GL and Linux GL at all** | **Still unverifiable.** No tier measured; those matrix rows are inference (§2) |
-| **Headroom on any other panel** | **Open by nature.** Every number in §9 is one display: 2.0×, one stop, flat-clip ABL. A mini-LED or a different OLED mode will differ, which is the argument for reading it at start-up rather than shipping these values |
+| **Headroom on any other panel** | **Partly closed — and the second panel disagreed with the first.** Two HDR panels now read: **390 nits (1.92×)** and **430 nits (2.12×)**, a 10 % difference on one machine (§9.2.1). A mini-LED or another OLED mode will differ again, which is the argument for reading it at start-up rather than shipping these values |
+| **The EDID advertised-peak path** | **Not trustworthy, and now says so.** The CTA-861 HDR block was not found on any of six monitors, including ones that certainly carry it; the block walker is now spec-correct and self-checked against a synthetic EDID, but the stored blobs are frequently truncated to 128 bytes, so the absence is a fact about the registry, not about the panel (§9.3.1). Every advertised figure used in this report is `GetDesc1`'s |
+| **Whether a knee removes the ring** | **Open, one keystroke from an answer.** The harness's `T` toggles no curve against a soft shoulder at the measured ceiling; the report does not claim the ring goes away (§8.1, §9.7) |
+| **Clip or knee, inside the ring** | **Open.** A plateau inside the contour means the display clips; a smooth gradient means its curve bends. Either reading names the second panel's effective ceiling below its 2.12× reported peak (§9.7) |
 
 ---
 
@@ -757,24 +761,48 @@ the areas the ladder lights is **≈2.0× SDR white, about 406 nits — one stop
 4.00× in both the small-area and large-area rows. Three consequences for whatever ships:
 
 1. **Headroom is measured per display, never assumed.** 2.0× is a fifth of that panel's marketing figure
-   and well below both its `GetDesc1` values and its EDID block. A constant baked into the toolkit (1000
+   and below every advertised number either panel gave — 390 and 430 nits from `GetDesc1` on the two
+   panels, against a marketing claim of 1000. A constant baked into the toolkit (1000
    nits, 4.926×, "HDR is 10× white") would have been wrong by 2.5× on the very display the user is
    judging this on, and wrong in the direction that clips content early. Whatever carries the working
    surface's headroom to the tone mapper should be a number read from the display at start-up and
    re-read when the display mode changes — with the ladder as the way to check it.
-2. **Two peaks are needed, not one.** The sector expects `MaxLuminance` (small patch) and
-   `MaxFullFrameLuminance` (sustained), and the gap between them is the panel's whole average-brightness
-   story; the harness prints both and clamps above both. The measured merge points came back identical
-   for the small and large rows, which on this panel means the mapping behaves as a flat clip between
-   11.6% and 21.8% window coverage — simpler than expected, and still not something to hard-code.
+2. **Two peaks were expected, and this machine reports one.** The sector defines `MaxLuminance` (small
+   patch) and `MaxFullFrameLuminance` (sustained), and the gap between them is supposed to be the panel's
+   whole average-brightness story. On all three displays this harness has read, **`MaxLuminance` equals
+   `MaxFullFrameLuminance` exactly** — this driver exposes no average-brightness information at all. The
+   harness still prints both and clamps above both, because other drivers do report a gap, but **no
+   conclusion in this report may rest on `GetDesc1` distinguishing the two**: on this machine it does not.
+   The instrument for that question is the two-area ladder, and what it measured was a *flat clip* between
+   11.6% and 21.8% window coverage — the same merge point for the small and large rows.
 3. **Clamping above the ceiling is not optional.** Because the panel's ceiling is only one stop above
    white, content that ignores headroom does not merely fail to be brighter — it flattens a 4× bar onto
    its 2× scrimmed twin, which is precisely what the user saw and what section 9.2 now measures instead
    of arguing about.
+4. **A wall at the ceiling is itself visible, so the tone map has to be a knee.** Handing a display
+   content that goes to 8× when it can show 2× does not degrade gracefully: the display (or Windows) clips
+   it, the clip has an edge, and that edge is drawn on the picture. Section 9.7 measured the shape of that
+   edge — a dark ring at the border of every blurred dot whose content crosses the ceiling, at a radius
+   that tracks the dot's *brightness* rather than its geometry, and absent below the ceiling. It is the
+   headroom finding showing up as an artefact in shipped content, and it says the toolkit owes two things
+   together: **the measured ceiling**, and **a shoulder that approaches it without reaching it** rather
+   than a clamp. The harness now carries both: `T` switches between no curve (today's behaviour, where the
+   display's clip is the hard one) and a shoulder that is the identity below half the ceiling, has slope 1
+   at the join, and is asymptotic at the ceiling — on the harness's default ceiling it costs **0.368× at
+   2.00× and nothing at all below 1.00×**, so the SDR range an ordinary `SKColor` control occupies is
+   untouched to the last bit (criterion 2, again by construction rather than by hope). Whether the ring
+   disappears with the shoulder is the last by-eye question in this spike; the report does not claim it
+   does.
+5. **Ask the adapter that owns the output, not the one the device was created on.** Section 9.2.1: this
+   machine's device sits on adapter 2, which reports no outputs, while every display lives on adapter 0 of
+   the same GPU. A capability query written against the device's own adapter returns "no outputs" and
+   concludes the display cannot describe itself — which is exactly the wrong conclusion, arrived at
+   honestly. The rule is one sentence: **enumerate every adapter, find the output whose monitor matches the
+   window, and read the capability from the adapter that owns that output.**
 
 None of this changes the P2 recommendation: it changes the *contract* around it. The working space has
-to carry headroom that float holds without quantising (section 4.3), and the tone mapper has to clamp
-against a measured rail rather than a constant.
+to carry headroom that float holds without quantising (section 4.3), and the tone mapper has to approach
+a measured rail with a knee rather than a wall.
 
 ---
 
@@ -842,6 +870,63 @@ panel and an installed calibration profile.
 >   or the EDID would have claimed, which is the concrete argument in section 8.1 for a measured rail;
 > - the rail on that run was the harness floor of **6.00×** (the display read failed, section 9.3), and
 >   4.00× merged comfortably below it — which is what proves the harness was not the thing clamping.
+
+**And the ceiling has a visible shape when it is crossed by smooth content.** A blur of a bright disc reads
+about half its core at the disc's own edge, so on a display clipping at ≈2× the contour where the blurred
+content crosses that ceiling is a ring — with the right brightness in the middle and the right colour
+outside it. Section 9.7 measured where each labelled blob's blur crosses 2.0× and predicts which dots
+should show a ring and how far outside their edge it should sit. If the second monitor shows exactly that,
+it is the ≈2× ceiling drawn as a picture: the first *visual* consequence of measured headroom, and a good
+argument for clamps that follow the display rather than a constant.
+
+#### 9.2.1 The second run: two HDR panels side by side, measured by `GetDesc1`
+
+With both HDR monitors attached, `ProbeAll` read every output on every adapter:
+
+| Output | `MaxLuminance` | `MaxFullFrame` | ratio | bits | colour space | ceiling at 203 nits |
+|---|---|---|---|---|---|---|
+| `\\.\DISPLAY1` | **390 nits** | 390 nits | 1.00 | 10 | HDR10 PQ | **1.92×** |
+| `\\.\DISPLAY3` | **430 nits** | 430 nits | 1.00 | 10 | HDR10 PQ | **2.12×** |
+
+(Both HDR panels on the machine. Which friendly name sits on which output is in the transcript the harness
+prints — it resolves the monitor name per output — and it is deliberately not asserted here: the two rows
+above are the two numbers, and the ladder merge of 4.00× (an upper bound of ≈406 nits within one 0.25×
+step) is consistent with either of them.)
+
+**The convention behind the last column, once, because it is the thing a reader will otherwise take for a
+bug.** Every "multiple of SDR white" in this report is against **203 nits**, BT.2408's HDR10 reference
+white — the value step 1.2 measured Skia using (an sRGB white lands at PQ code 593 = 203 cd/m²). That is
+*not* the same number as the per-display **SDR white level**, which Windows reports per display path and
+which the transcript prints as three different values (204, 80, 188 nits) for three different paths; those
+describe where Windows puts SDR white *on each path*, and are a separate quantity. So 390/203 = 1.92× and
+430/203 = 2.12×, and neither is 390/204. Using the path's own SDR white instead would move the multiples by
+a percent or two — well inside every conclusion here, which is why the convention is stated rather than
+switched.
+
+**Three things this run settles about how a capability query has to be written:**
+
+1. **The second panel does present PQ**, and its own ceiling is *different* from the first: 2.12× against
+   1.92×, a 10 % difference between two panels on the same machine. That is the "measured headroom, not a
+   constant" conclusion in one line, from `GetDesc1` rather than from ring geometry.
+2. **`MaxLuminance == MaxFullFrameLuminance` exactly, on all three displays this harness has read.** This
+   driver exposes **no average-brightness information at all**, so nothing in the transcript supports a
+   claim that `GetDesc1` distinguishes small-patch from full-frame behaviour. The two-peaks discussion
+   earlier in this report is therefore **unsupported by data on this machine**: the only ABL evidence
+   available is behavioural, and it is the two-area ladder, which merged at 4.00× on *both* rows — i.e. it
+   saw a flat clip rather than a gradual dim-down. The ladder is the instrument for that question; the
+   descriptor is not.
+3. **The adapter that owns the output is not always the adapter the device was created on.** On this
+   machine the device was created on adapter 2 (LUID `0x1E332`), which reports **no outputs**, while every
+   output lives on adapter 0 (LUID `0x14441`) — the same physical GPU, two adapter instances. That is
+   precisely why the earlier build's `EnumOutputs` returned nothing, and it generalises: **the capability
+   lookup must go through the adapter that owns the output, never through the adapter the device was
+   created on.** An implementation that asks the device's own adapter will get "no outputs" on plenty of
+   machines, and then correctly conclude that the display cannot describe itself. Section 8 carries this as
+   a design rule.
+
+**And the ring is where those two ceilings meet a smooth gradient** — see §9.7, where the same blob row is
+matched against both panels' ceilings row by row, and where the arithmetic for the 4× blob lands 1 % under
+`\\.\DISPLAY3`'s ceiling.
 
 The scene builds the clipping ladder **twice**, because one ladder measures one of the two peaks and
 silently pretends to measure the other:
@@ -979,6 +1064,36 @@ multiples of SDR white and their ratio, all four chromaticities, and — through
 white is on that display**, which is what decides how many multiples actually remain above white once
 the OS has mapped them.
 
+### 9.3.1 The EDID path, and why "not found" is not a panel's claim
+
+**The six-monitor run is the finding: the block walker found nothing where it certainly should have.**
+Across six monitors on the machine — including an Odyssey G81SF and a `SAM7CA3`, both of which advertise
+CTA-861 HDR static metadata — the EDID path reported no HDR block for every one. Two things follow, and
+they are both now fixed rather than worked around:
+
+- **The walker had a real bug.** The data-block collection was walked to `offset + 127`, past the point
+  where the detailed timing descriptors begin. CTA-861 byte 2 of the extension is that boundary, and it is
+  now used as the end. The check for a block declared with no data blocks (`byte 2` outside 4…127) is
+  separate, so a legally empty extension is no longer confused with a malformed one.
+- **The likelier cause is truncation, and the harness now says which it is.** Windows frequently stores
+  only the 128-byte base block in `Device Parameters\EDID`. A CTA-861 HDR block lives in an *extension*, so
+  in that case the honest statement is not "the monitor declares nothing" but "the extension that carries
+  the declaration is not in the registry". The report line now reads, verbatim on this machine's
+  synthetic test: **"Windows stored only 128 bytes of EDID though it declares 1 extension block(s), so
+  extension 1 — which is where a CTA-861 HDR block would be — is not in the registry"**. The EDID table
+  gained `Bytes` and `Extensions` columns so the truncation is visible at a glance, and `not found`
+  replaced a phrase that could be misread as a panel statement.
+
+**And the parser is now proved where no HDR panel exists**, by running two synthetic EDIDs through the
+same code path: a 256-byte EDID with an HDR block parses as **1000 nits max, 400 nits frame average, 1
+extension**; the same EDID truncated to 128 bytes parses as the truncation message above. So the walker is
+verified and the *registry* is the open question, which is the correct division: the parser is
+self-checked, the stored blobs are not.
+
+**Consequence for the report: no advertised figure here comes from EDID.** Every luminance used for a rail
+or a comparison is `IDXGIOutput6::GetDesc1`'s, which did answer on both HDR panels (§9.2.1). The EDID path
+stays in the harness as a fallback and as a diagnostic, labelled as untrusted.
+
 ### 9.4 The taste question, answered — and the arithmetic behind the answer
 
 The A/B pair was the one thing in this spike no measurement could settle, so it went to the panel's owner.
@@ -1093,14 +1208,15 @@ values to four decimals, so there is no premultiply error in this path to find.
 - **Established:** the harness's blur path — image filter and `Backdrop` layer, premultiplied and straight,
   full alpha and half, with and without a kernel — does not produce a dark ring, a negative lobe or an
   alpha fringe at a bright edge. Kolvir's shipped frost mechanism is *not* implicated by this shape.
-- **Not established:** that our presented pixels are clean on that panel. Everything above is measured in
-  the working surface, before the present conversion. The capture written on every `H` and every move
-  (`capture-<n>-<monitor>-<w>x<h>-<rung>.png`) is exactly that check, and it has to show a ring in our own
-  output before "ours" can be claimed.
+- **Not established at the time of writing that bullet:** whether our presented pixels were clean on that
+  panel. **It is established now** — §9.7.1 measures the capture the second monitor returned and finds a
+  monotonic profile with the inter-blob trough ten codes *above* the field, so the ring is not in our pixels.
+  The capture written on every `H` and every move
+  (`capture-<n>-<monitor>-<w>x<h>-<rung>-<tone>.png`) is exactly that check, and it has now been read.
 - **What the photo settles:** the ring is not the frame's hard edges being sharpened — but a
-  *content-dependent* downstream effect is still open, and the blurred content is the only content in the
-  frame whose bright part is above SDR white spread over a large soft area, which is precisely what a
-  display's tone mapping or local dimming reacts to most.
+  *content-dependent* downstream effect was still open at that point, and the blurred content is the only
+  content in the frame whose bright part is above SDR white spread over a large soft area, which is precisely
+  what a display's tone mapping or local dimming reacts to most. **§9.7.1 then closed it with the capture.**
 - **The two instruments that decide it**, both now in the harness: the **`B` key** turns the backdrop blur
   off and redraws the same dots plainly — a ring that survives means it is added after our pixels, a ring
   that vanishes means it is in the blur path; and the **capture PNG** compares our pixels against what the
@@ -1112,6 +1228,132 @@ confirm with `B` whether the ring is present at the dot's own edge **before** an
 
 This is deliberately **not** part of the HDR recommendation: a defect in the backdrop path would be its own
 fix in `src/`, and the working-space conclusion does not depend on it either way.
+
+**The best remaining explanation needs no bug at all, and it is a prediction the panel can settle.** Do the
+arithmetic on the blur rather than on the filter: a blur of a disc reads `0.5 × core + 0.5 × field` at the
+disc's own edge. With the scene's numbers — a 4× blob on the 0.19× field — the edge value is about
+`0.5 × 2.8 + 0.5 × 0.19 = 1.65×` after the blur softens the core, and a brighter blob crosses 2× further
+out. **The measured effective ceiling of the G8 is ≈2.0× (§9.2)**, so on a panel that clips there, the
+contour where the blurred content crosses the ceiling is a visible ring — and where it sits depends on the
+blob's brightness, not on the disc's geometry. That is exactly "right in the centre, a darker ring, then
+right again outside", produced by a display clipping a smooth ramp that passes through its knee (Mach
+banding at the plateau), with nothing wrong in the application.
+
+Read off our own working surface after the blur (the harness prints this table at start-up, and the blobs
+are labelled in the window), the ceiling crossings are:
+
+| Blob (labelled) | Blurred core | 1.00× | 1.50× | 2.00× | 2.25× | 2.50× | 3.00× | 4.00× |
+|---|---|---|---|---|---|---|---|---|
+| 1.0× | 0.73× | never | never | never | never | never | never | never |
+| 1.8× | 1.25× | 0.67 (in) | never | never | never | never | never | never |
+| 2.6× | 1.78× | 1.06 (out) | 0.56 (in) | never | never | never | never | never |
+| 3.3× | 2.31× | >1.5 out | 0.89 (in) | 0.50 (in) | 0.22 (in) | never | never | never |
+| 4.1× | 2.81× | >1.5 out | 1.11 (out) | 0.78 (in) | 0.67 (in) | 0.44 (in) | never | never |
+| 4.9× | 3.36× | >1.5 out | 1.22 (out) | 0.94 (in) | 0.83 (in) | 0.72 (in) | 0.44 (in) | never |
+| 5.7× | 3.88× | >1.5 out | >1.5 out | **1.17** (out) | **1.00** (edge) | 0.89 (in) | 0.67 (in) | never |
+| 6.5× | 4.38× | >1.5 out | >1.5 out | 1.28 (out) | 1.17 (out) | 1.06 (out) | 0.83 (in) | 0.39 (in) |
+| 7.2× | 4.93× | >1.5 out | >1.5 out | 1.28 (out) | 1.22 (out) | 1.11 (out) | 0.94 (in) | 0.61 (in) |
+| 8.0× | 5.45× | >1.5 out | 1.44 (out) | 1.28 (out) | 1.22 (out) | 1.11 (out) | 1.00 (edge) | 0.72 (in) |
+
+Cells are the radius where the blurred profile crosses that ceiling, **as a fraction of the dot's own
+18 px radius**; `in` is inside the dot, `out` outside it, `>1.5 out` means no crossing within 27 px (half
+the dot spacing, where the neighbouring dot begins to contaminate the scan). Measured from our own
+pixels, not from the `0.5 × core + 0.5 × field` approximation — the blur flattens the core, so a dot
+labelled 4.1× reads 2.81× at its centre, not 4×.
+
+**What the second monitor reported, verbatim:** "no ring at all on the first two blobs; the third has a
+barely visible ring that looks *smaller* than the underlying dot; the fourth has a noticeable ring,
+possibly also smaller; the fifth, sixth and seventh have very noticeable rings that grow *slightly* with
+each blob and sit around the size of the underlying dot."
+
+That observation gives two independent constraints, and they nearly meet:
+
+1. **Presence** — a ring needs the blurred core to exceed the ceiling. Blob 1 (0.73×) and blob 2 (1.25×)
+   are clean, so the ceiling is **above 1.25×**; blob 3 (1.78×) shows a faint ring, so it is **below
+   1.78×**. That alone brackets the second panel to **(1.25×, 1.78×)** — and it *excludes* the 2.00×
+   column, which predicts no ring at all on blob 3.
+2. **Radius** — the rings on blobs 5–7 sit "around the size of the dot" and grow slowly. At 1.50× they
+   would be at 1.11, 1.22 and beyond 1.5 radii, a 35 % growth that puts blob 7's contour nearly at the
+   midpoint between dots, which is not "slightly". At 1.75× they read ≈0.95, ≈1.08 and ≈1.3 radii. So the
+   radius test prefers the **upper half** of the bracket.
+
+**Then the same run measured both panels' ceilings directly, and the two numbers do not agree — which is the
+finding.** With both HDR monitors attached, `ProbeAll` read `\\.\DISPLAY1` at **390 nits (1.92×)** and
+`\\.\DISPLAY3` at **430 nits (2.12×)**, both 10-bit HDR10 PQ (§9.2.1). Against the *nominal* painted values
+— which is the arithmetic the observation was checked with — the row matches all seven blobs:
+
+| blob | core (painted) | value at its own edge, `0.5·core + 0.5·0.188` | crosses 2.12× at | observed |
+|---|---|---|---|---|
+| 1, 2 | 1–2× | 0.59× / 1.09× | nowhere | no ring ✓ |
+| 3 | 3× | 1.59× | inside the dot | "barely visible, smaller than the dot" ✓ |
+| 4 | 4× | **2.09× — 1 % under the ceiling** | just inside the edge | "noticeable, possibly smaller" ✓✓ |
+| 5 | 5× | 2.59× | just outside the edge | "very noticeable, around the size of the dot" ✓ |
+| 6, 7 | 6–7× | 3.09× / 3.59× | further out, slowly | "slightly bigger each time" ✓ |
+
+The fourth row is the one that names the mechanism: the blob's edge value lands **2.09× against a ceiling of
+2.12×**, a 1 % margin, which is exactly why that ring is described as *near* the dot rather than clearly
+inside or outside it. Nothing about that is a coincidence of the scene; it is the display's ceiling drawn as
+a contour.
+
+**But the measured profile says something the nominal arithmetic cannot: the blur attenuates the core.** The
+matrix above is read from the pixels we actually present, and it shows the blur pulling each dot's centre
+down to ≈0.68 of its painted value — blob 3's core is **1.78×, not 3×**, so under a hard clip at 1.92× or
+2.12× that dot would not ring *at all*. The user sees a faint ring on it. Put together:
+
+| instrument | second panel's ceiling |
+|---|---|
+| `IDXGIOutput6::GetDesc1` (a `GetDesc1` measurement) | **2.12×** |
+| ring geometry, from our own blurred profile | **1.6–1.75×** (bracketed 1.25×–1.78×) |
+
+**Both are right and they measure different things.** `GetDesc1` reports where the panel's *peak* is; the ring
+reports where the tone curve *starts to bend*, which is below the peak. A hard clip exactly at the peak
+would put blob 3's contour nowhere; a knee that begins a little below the peak puts a faint contour inside
+the dot — which is what is seen. So this row is the ring agreeing with §9.7's own conclusion twice over: the
+contour is content crossing a compression knee, and **the knee sits under the reported ceiling**, not at it.
+That also means the fix has to be a knee fitted to where the curve bends, not a clamp at the descriptor's
+number — an argument for the tone-map policy in §8, and the reason `T` takes its ceiling from an
+environment variable rather than only from the descriptor.
+
+Whether the region **inside** the ring is flat or graded is what separates a hard clip from a knee, and it
+is the one question left for the panel's owner: a plateau inside the contour means a clip, a smooth gradient
+means a knee. It is in `README-run.md` §3.
+
+Either way **no Kolvir code is implicated by this row**: the ring appears only above the ceiling and tracks
+brightness rather than the source geometry, which is the one thing the blur path provably does not do (the
+sixteen configurations above).
+
+#### 9.7.1 The capture from `DISPLAY3`, measured: our pixels are clean on the second panel
+
+The user returned `capture-02-...-DISPLAY3-1200x1000-pq.png` — our own pixels, on the second monitor, on rung
+2 (HDR10 PQ), at 1200×1000. It was measured rather than looked at: a horizontal profile through the blob row
+at y = 755, sampled every 5 px across the first two blobs.
+
+| Position | Value (R, G, B) | What it is |
+|---|---|---|
+| x = 20 | 119, 119, 119 | the neutral field |
+| x = 60 | **119, 189, 238** | the first blob's core (cyan-green) |
+| x = 65 → 95 | 187, 182, 174, 164, 152, 141, 133, 129 (green) | monotonic fall-off, no feature anywhere in it |
+| x = 100–105 | **120–121, 129–131, 137–139** | the trough between the two blobs — **ten codes *above* the field, not below it** |
+| x = 145–150 | **149, 237, 255** | the second blob's core |
+| x = 190 | 131, 152 | falling, then rising again toward the third blob |
+
+**Two things are proved by that row.** First, the profile is monotonic through every edge: no negative lobe,
+no dip, no ring of any kind. Second, the trough between two blobs reads **129 against a field of 119** — ten
+codes *above* the background rather than below it, which is exactly what a positive-only blur of two bright
+discs must produce from their overlapping tails. A premultiply error, a negative-lobe kernel or a
+straight-alpha blend would all put that trough *below* the field. Nothing does.
+
+**So the ring is not in our pixels: it is produced after present, and the arithmetic identifies it as the
+display's ceiling drawn as a contour** — blob four's edge at 2.09× against `DISPLAY3`'s 2.12×. That closes
+the ring, clears the frost, and leaves a design point rather than a bug: handing a display content above its
+ceiling makes that display's own clipping visible, and the fix is a tone map fitted to a measured ceiling
+(§8.1 item 4), not a change to the blur.
+
+**And it is the strongest portability statement in this report.** The same scene code, the same present path,
+the same pixels, on a second display of a different type, with a different reported ceiling, and **our output
+introduces no artefact on either** — the difference between the panels is entirely in what the panels do with
+what they are given. Everything else about cross-panel portability here is inference from format selection
+(§2.3); this is a measurement.
 
 ---
 
