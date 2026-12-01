@@ -804,6 +804,8 @@ internal static unsafe class PresentWindow
                 ("smooth ramp at 10.0x", LadderScene.RampX(10.00) - 2, 562),
                 ("A/B: A midpoint (50%)", LadderScene.MidpointA.X, LadderScene.MidpointA.Y),
                 ("A/B: B midpoint (50%)", LadderScene.MidpointB.X, LadderScene.MidpointB.Y),
+                ("A/B: C midpoint (50%, sRGB colour-space argument)", LadderScene.MidpointC.X, LadderScene.MidpointC.Y),
+                ("A/B: D midpoint (50%, pre-interpolated stops)", LadderScene.MidpointD.X, LadderScene.MidpointD.Y),
                 ("8x highlight", 990, 750),
                 ("8x highlight under 50% scrim", 1130, 750),
                 ("scene backdrop", 600, 700),

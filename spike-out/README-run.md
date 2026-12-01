@@ -69,11 +69,12 @@ Three things, all of them because of what your run showed:
   columns, crossing white one tenth of the way across. The stepped bar is still there underneath it,
   labelled, so you can see what a deliberate step looks like next to whatever the pipeline does. The
   vertical mark on the smooth bar is the harness rail (6.00×), above which the scene clamps on purpose.
-- **There is a new taste test: bars A and B.** Same black→white gradient twice. **A** is an ordinary
-  `SKColor` gradient drawn into the linear working surface, so it interpolates in *light* — that is what
-  P2 gives you for free, with no source change. **B** is the same two endpoints interpolated in sRGB
-  values first, which is what Kolvir does today. Their midpoints are printed: **A 0.5005, B 0.2147**, so
-  A is 2.33× brighter halfway across. See the question at the end.
+- **There are now four taste bars: A, B, C and D.** Same black→white gradient, four constructions. **A** is an
+  ordinary `SKColor` gradient in the linear working surface, so it interpolates in *light* — what P2 gives
+  you for free. **B** interpolates in sRGB values first, which is what Kolvir does today. **C** is the
+  obvious fix — SkiaSharp's colour-space argument, passed sRGB — and it measures **identical to A**, so it
+  does not work. **D** is the fix that does work: stops pre-interpolated in sRGB, so the shader lands on B.
+  Midpoints are printed: A **0.5015**, B **0.2156**, C **0.5015**, D **0.2157**.
 - **The display read was fixed.** Last run it could not find your panel at all (`EnumOutputs` returned
   nothing) and then printed `DXGI_COLOR_SPACE_TYPE -1` while claiming to watch a colour space. Both are
   fixed; section 2 below is what you will see instead.
@@ -124,26 +125,40 @@ If a call fails, the harness prints the method and the `HRESULT` and **stays in 
 returning `0x887A0004` (`DXGI_ERROR_UNSUPPORTED`) means this display mode cannot present PQ: switch
 Windows HDR on and press `H` again.
 
-### The one question to answer
+### The questions to answer
 
-Press `H` (to HDR), **wait for the settle watch to finish**, and look at bars **A** and **B** just below
-the middle of the window:
+Press `H` (to HDR), **wait for the settle watch to finish**, and look at two places.
 
-> **Which of A and B looks right, and does either look wrong?**
+**1. The smooth ramp, above white.** Section 4.3 of `RESULTS.md` measures a step roughly every five pixels
+in the extended region (5.02 px per 10-bit PQ code on a ramp that is linear in light), and on your panel
+10-bit PQ is the only HDR present path — scRGB answered `0x0`. Whether that quantisation is *visible* is
+the one thing the number cannot say:
 
-That is the whole ask. Everything else in the run is a check that should pass, and did last time.
+> **Above SDR white, does the smooth ramp look smooth, or can you see bands?**
+
+If it bands, the mitigation in the report (dither at present, ±0.5 code) is not optional, and your answer
+decides whether it ships as part of the change or as a follow-up.
+
+**2. Bars A–D.** Your answer on A and B is recorded in §9.4 — you read B as the smooth one with a 50 %
+grey middle, and A as reaching mid-grey in the first 10–20 %. That is exactly the predicted 21.6 %, and it
+is the finding the recommendation is built on. The window now shows **four** bars, because the obvious fix
+turned out not to work:
+
+| Bar | What it is | Midpoint |
+|---|---|---|
+| A | `SKColor` gradient in the linear surface — interpolates in light | 0.5015 |
+| B | sRGB interpolation, per pixel — what today's pipeline does | 0.2156 |
+| C | the same, via `CreateLinearGradient`'s colour-space argument (sRGB) | **0.5015** — unchanged, the argument does not do it |
+| D | sRGB interpolation by pre-interpolated stops, drawn as a shader | **0.2157** — matches B |
+
+You do not have to judge A and B again. If you want, glance at **C and D**: D should look like B (the
+fix), and C should look like A (the fix that does not work). Nothing else is needed.
 
 If you want to report more, these are the useful extras:
 
-1. Whether the **smooth ramp** now shows any banding across white or in the bright half — and whether the
-   stepped bar beside it still looks obviously stepped. (Measured expectation: below white, 10-bit PQ and
-   8-bit sRGB both give one code per column, so no banding below white; above white the stored PQ has
-   about five pixels per code, which is usually invisible but is measurable.)
+1. Whether the **stepped bar** beside the smooth ramp still looks obviously stepped.
 2. Whether the **adapter/output table** found your G8, and which LUID and output it named.
-3. Whether the **`CheckColorSpaceSupport`** row for colour space 10 (**scRGB**) says presentable. If it
-   does, your display can take an `R16G16B16A16_FLOAT` chain directly, which has no PQ quantisation and
-   needs no conversion from our working surface — worth knowing before anyone picks a present format.
-4. Whether the **two ladder rows still merge at 4.00×**, and whether they still merge in the same place.
+3. Whether the **two ladder rows still merge at 4.00×**, and whether they still merge in the same place.
 
 ### Screenshots, and what to send back
 

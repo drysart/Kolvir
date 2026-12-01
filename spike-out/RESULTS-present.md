@@ -1,10 +1,10 @@
 # HDR working space spike — measured results
 
-Run 2026-12-01 17:07:33 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
+Run 2026-12-01 17:59:13 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 ## `-- present` - minimal HDR present window
 
-- Window: 1200x1000 client, hwnd 0x3D603BA.
+- Window: 1200x1000 client, hwnd 0x3000782.
 - Device: **Microsoft Basic Render Driver — software (WARP), LUID 0x0000000200005816, DXGI_ADAPTER_FLAG 0x4, key 1414-8c-0**.
 - **This is WARP**: the format, the colour space and every `HRESULT` below are real, but nothing here proves how a GPU would present it.
 - The window is on monitor **`\\.\DISPLAY17`**; outputs are matched against that name.
@@ -85,8 +85,10 @@ What the presented image holds, before any present conversion. 1.0 is SDR white,
 | smooth ramp at 1.00x | (0.9991, 0.9990, 0.9985) | halves r=0.999023 g=0.999023 b=0.998535 a=1.000000 |
 | smooth ramp at 2.00x | (1.9981, 1.9981, 1.9970) | halves r=1.998047 g=1.998047 b=1.997070 a=1.000000 |
 | smooth ramp at 10.0x | (6.0000, 6.0000, 6.0000) | halves r=6.000000 g=6.000000 b=6.000000 a=1.000000 |
-| A/B: A midpoint (50%) | (0.5005, 0.5005, 0.5005) | halves r=0.500488 g=0.500488 b=0.500488 a=1.000000 |
-| A/B: B midpoint (50%) | (0.2147, 0.2147, 0.2147) | halves r=0.214722 g=0.214722 b=0.214722 a=1.000000 |
+| A/B: A midpoint (50%) | (0.5015, 0.5015, 0.5015) | halves r=0.501465 g=0.501465 b=0.501465 a=1.000000 |
+| A/B: B midpoint (50%) | (0.2156, 0.2156, 0.2156) | halves r=0.215576 g=0.215576 b=0.215576 a=1.000000 |
+| A/B: C midpoint (50%, sRGB colour-space argument) | (0.5015, 0.5015, 0.5015) | halves r=0.501465 g=0.501465 b=0.501465 a=1.000000 |
+| A/B: D midpoint (50%, pre-interpolated stops) | (0.2157, 0.2157, 0.2157) | halves r=0.215698 g=0.215698 b=0.215698 a=1.000000 |
 | 8x highlight | (6.0834, 6.0096, 4.7196) | halves r=6.000000 g=6.000000 b=4.855469 a=1.000000 |
 | 8x highlight under 50% scrim | (3.9810, 3.3406, 2.2987) | halves r=3.697266 g=3.373047 b=2.417969 a=1.000000 |
 | scene backdrop | (0.1877, 0.1877, 0.1877) | halves r=0.187744 g=0.187744 b=0.187744 a=1.000000 |

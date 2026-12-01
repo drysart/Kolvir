@@ -63,22 +63,42 @@ internal static class LadderScene
     private const int LargeTop = 268;
     private const int LargeHeight = 120;
 
+    /// <summary>Stops used by bar D. See section 4.1.2 for what each stop count costs.</summary>
+    private const int EncodedStops = 17;
+
     /// <summary>The smooth ramp: linear in light, from 0 at the left edge to 10x SDR white at the right.</summary>
     private static readonly SKRect SmoothRamp = new(24, 548, 1176, 576);
     /// <summary>The discrete-multiples bar, kept as the reference for what a step looks like.</summary>
     private static readonly SKRect DiscreteRamp = new(24, 596, 1176, 610);
 
     /// <summary>Taste pair A: black to white as an ordinary <c>SKColor</c> gradient in the working space.</summary>
-    private static readonly SKRect BarA = new(24, 630, 596, 682);
+    private static readonly SKRect BarA = new(24, 630, 306, 676);
 
     /// <summary>Taste pair B: the same endpoints interpolated in sRGB-encoded values, then converted.</summary>
-    private static readonly SKRect BarB = new(604, 630, 1176, 682);
+    private static readonly SKRect BarB = new(314, 630, 596, 676);
+
+    /// <summary>
+    /// C: the API-shaped attempt — <c>SKColorF</c> stops with sRGB declared as their colour space, which is what
+    /// <c>SKShader.CreateLinearGradient</c>'s colour-space overload looks like it should fix.
+    /// </summary>
+    private static readonly SKRect BarC = new(604, 630, 886, 676);
+
+    /// <summary>D: the fix that works — stops pre-interpolated in sRGB, expressed in the working space.</summary>
+    private static readonly SKRect BarD = new(894, 630, 1176, 676);
 
     /// <summary>Where bar A crosses 50%, for the console's sample table.</summary>
-    internal static (int X, int Y) MidpointA => ((int)(BarA.Left + (BarA.Width / 2)), (int)(BarA.Top + (BarA.Height / 2)));
+    internal static (int X, int Y) MidpointA => Midpoint(BarA);
 
     /// <summary>Where bar B crosses 50%, for the console's sample table.</summary>
-    internal static (int X, int Y) MidpointB => ((int)(BarB.Left + (BarB.Width / 2)), (int)(BarB.Top + (BarB.Height / 2)));
+    internal static (int X, int Y) MidpointB => Midpoint(BarB);
+
+    /// <summary>Where bar C crosses 50%, for the console's sample table.</summary>
+    internal static (int X, int Y) MidpointC => Midpoint(BarC);
+
+    /// <summary>Where bar D crosses 50%, for the console's sample table.</summary>
+    internal static (int X, int Y) MidpointD => Midpoint(BarD);
+
+    private static (int X, int Y) Midpoint(SKRect bar) => ((int)(bar.Left + (bar.Width / 2)), (int)(bar.Top + (bar.Height / 2)));
 
     /// <summary>Where the smooth ramp crosses a given multiple, for the console's sample table.</summary>
     internal static int RampX(double multiple) => (int)Math.Round(SmoothRamp.Left + (SmoothRamp.Width * (multiple / RampTopMultiple)));
@@ -194,28 +214,22 @@ internal static class LadderScene
         // ---------- the taste pair ----------
 
         canvas.DrawText(
-            "A / B, the same black-to-white gradient twice: A interpolates in light (free in a linear surface), "
-            + "B interpolates in sRGB values first (what today's pipeline produces).",
-            24, 624, SKTextAlign.Left, small, ink);
+            "A/B/C/D, the same black-to-white gradient four ways - this is the taste question, not a correctness "
+            + "one: which looks right?", 24, 624, SKTextAlign.Left, small, ink);
 
-        PaintGradientPair(pipeline, canvas, small, lightInk);
+        PaintGradientQuartet(pipeline, canvas);
 
-        canvas.DrawText("A  interpolated in light", 30, 674, SKTextAlign.Left, small, lightInk);
-        canvas.DrawText("B  interpolated in sRGB, then converted", 610, 674, SKTextAlign.Left, small, lightInk);
+        canvas.DrawText(
+            "A in light (what a linear surface does for free)  |  B sRGB per pixel (today)  |  "
+            + "C sRGB colour-space argument (measures as A)  |  D sRGB via pre-interpolated stops (measures as B)",
+            24, 690, SKTextAlign.Left, new SKFont(face, 9.5f), ink);
 
         // ---------- blobs, the highlight pair, and the backdrop blur ----------
 
         canvas.DrawText(
             "1x to 8x blobs, an 8x highlight and its 50% scrimmed twin, and a backdrop blur over the left half of "
             + "this row",
-            24, 700, SKTextAlign.Left, small, ink);
-
-        // The labels sit on bright highlights, so they get a dark pill the way the ladder's values do.
-        using (var pill = new SKPaint { Color = new SKColor(0, 0, 0, 170), IsAntialias = true })
-        {
-            canvas.DrawRoundRect(new SKRect(946, 760, 990, 776), 3f, 3f, pill);
-            canvas.DrawRoundRect(new SKRect(1076, 760, 1152, 776), 3f, 3f, pill);
-        }
+            24, 706, SKTextAlign.Left, small, ink);
 
         for (var index = 0; index < 10; index++)
         {
@@ -234,13 +248,21 @@ internal static class LadderScene
             canvas.DrawRoundRect(new SKRect(1072, 712, 1192, 784), 14f, 14f, scrim);
         }
 
-        canvas.DrawText("8x", 950, 773, SKTextAlign.Left, small, lightInk);
-        canvas.DrawText("8x scrim", 1080, 773, SKTextAlign.Left, small, lightInk);
+        // The labels sit on bright highlights, so they get a dark pill the way the ladder's values do - and the
+        // pill is drawn after the highlight, or the highlight paints over it.
+        using (var pill = new SKPaint { Color = new SKColor(0, 0, 0, 170), IsAntialias = true })
+        {
+            canvas.DrawRoundRect(new SKRect(944, 756, 990, 772), 3f, 3f, pill);
+            canvas.DrawRoundRect(new SKRect(1076, 756, 1150, 772), 3f, 3f, pill);
+        }
+
+        canvas.DrawText("8x", 948, 769, SKTextAlign.Left, small, lightInk);
+        canvas.DrawText("8x scrim", 1080, 769, SKTextAlign.Left, small, lightInk);
 
         using (var snapshot = canvas.Surface!.Snapshot())
         {
             canvas.Save();
-            canvas.ClipRect(new SKRect(24, 706, 596, 792));
+            canvas.ClipRect(new SKRect(24, 712, 596, 792));
 
             using var blurred = new SKPaint { ImageFilter = SKImageFilter.CreateBlur(12f, 12f) };
             canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None), blurred);
@@ -286,17 +308,28 @@ internal static class LadderScene
     }
 
     /// <summary>
-    /// The A/B pair, which is the one scene item that cannot be settled by a number: P2's largest non-correctness
-    /// consequence is that an ordinary gradient interpolates in the <b>destination</b> space, so in a linear working
-    /// surface every black-to-white gradient gets brighter through the middle than it is today.
+    /// The A/B/C/D quartet, which is the one scene item that cannot be settled by a number: P2's largest
+    /// non-correctness consequence is that an ordinary gradient interpolates in the <b>destination</b> space, so in
+    /// a linear working surface every black-to-white gradient gets brighter through the middle than it is today.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A is a real <c>SKShader</c> linear gradient over two <c>SKColor</c> stops drawn into the working surface, so
-    /// whatever Skia does with it is what an application would get for free. B is built by interpolating the
-    /// encoded value and converting afterwards, which is exactly what an 8-bit sRGB surface does today.
+    /// whatever Skia does with it is what an application would get for free. B is built by interpolating the encoded
+    /// value and converting afterwards, which is exactly what an 8-bit sRGB surface does today.
+    /// </para>
+    /// <para>
+    /// C is the obvious-looking remedy and the reason this quartet exists: SkiaSharp's
+    /// <c>CreateLinearGradient(SKPoint, SKPoint, SKColorF[], SKColorSpace, SKTileMode)</c> takes a colour space, and
+    /// passing sRGB there <b>does not change where the 50% point lands</b> — measured here at 0.5049, identical to
+    /// A, because that argument declares the *colours'* space and Skia converts them to the destination before
+    /// interpolating in it. D is the remedy that works: interpolate in the encoded domain yourself, emit the result
+    /// as stops, and let the shader interpolate between values that are already right. See section 4.1.2.
+    /// </para>
     /// </remarks>
-    private static void PaintGradientPair(Pipeline pipeline, SKCanvas canvas, SKFont font, SKPaint lightInk)
+    private static void PaintGradientQuartet(Pipeline pipeline, SKCanvas canvas)
     {
+        // A: the ordinary case. Skia interpolates between the stops in the destination's own space.
         using (var paint = new SKPaint())
         {
             paint.Shader = SKShader.CreateLinearGradient(
@@ -309,15 +342,79 @@ internal static class LadderScene
             canvas.DrawRect(BarA, paint);
         }
 
-        int width = (int)BarB.Width;
+        // B: the same endpoints interpolated in sRGB-encoded values, converted per column - what today's
+        // pipeline produces, and the reference D has to reproduce through a shader.
+        PaintEncodedRamp(pipeline, canvas, BarB);
+
+        // C: the colour-space argument, passed sRGB. Included because it is the obvious remedy and it does
+        // not work; the number beside it says so.
+        using (var paint = new SKPaint())
+        {
+            using var srgb = SKColorSpace.CreateSrgb();
+
+            paint.Shader = SKShader.CreateLinearGradient(
+                new SKPoint(BarC.Left, BarC.MidY),
+                new SKPoint(BarC.Right, BarC.MidY),
+                [new SKColorF(0f, 0f, 0f, 1f), new SKColorF(1f, 1f, 1f, 1f)],
+                srgb,
+                SKShaderTileMode.Clamp);
+
+            canvas.DrawRect(BarC, paint);
+        }
+
+        // D: stops pre-interpolated in the encoded domain and expressed in the working space, so a shader that
+        // interpolates in the destination still produces an sRGB-shaped ramp. 17 stops is well past the point
+        // where the error can be seen; section 4.1.2 has the deviations per stop count.
+        using (var paint = new SKPaint())
+        {
+            var stops = new SKColorF[EncodedStops];
+
+            for (var index = 0; index < stops.Length; index++)
+            {
+                double encoded = index / (double)(stops.Length - 1);
+                var value = (float)ColorMath.SrgbToLinear(encoded);
+                stops[index] = new SKColorF(value, value, value, 1f);
+            }
+
+            // The working space, so the stops are already in the destination's units and the shader's own
+            // interpolation between them lands on the encoded-within-linear ramp.
+            SKColorSpace stopsSpace = pipeline.ColorSpace ?? SKColorSpace.CreateSrgb();
+
+            paint.Shader = SKShader.CreateLinearGradient(
+                new SKPoint(BarD.Left, BarD.MidY),
+                new SKPoint(BarD.Right, BarD.MidY),
+                stops,
+                stopsSpace,
+                SKShaderTileMode.Clamp);
+
+            canvas.DrawRect(BarD, paint);
+        }
+
+        using var face = SKTypeface.FromFamilyName("Segoe UI");
+        using var label = new SKFont(face, 11f);
+        using var ink = new SKPaint { Color = new SKColor(255, 255, 255), IsAntialias = true };
+
+        foreach (var (text, bar) in new[] { ("A", BarA), ("B", BarB), ("C", BarC), ("D", BarD) })
+        {
+            canvas.DrawText(text, bar.Left + 6, bar.Bottom - 5, SKTextAlign.Left, label, ink);
+        }
+    }
+
+    /// <summary>
+    /// The reference ramp: interpolate the encoded value across the bar and convert each column, which is what an
+    /// 8-bit sRGB surface produces and therefore what a corrected gradient has to match.
+    /// </summary>
+    private static void PaintEncodedRamp(Pipeline pipeline, SKCanvas canvas, SKRect bar)
+    {
+        int width = (int)bar.Width;
 
         for (var column = 0; column < width; column++)
         {
             double encoded = column / (width - 1.0);
-            float x = BarB.Left + column;
+            float x = bar.Left + column;
 
             using var paint = HdrEncoder.Nits(pipeline, ColorMath.SrgbToLinear(encoded));
-            canvas.DrawRect(new SKRect(x, BarB.Top, x + 1, BarB.Bottom), paint);
+            canvas.DrawRect(new SKRect(x, bar.Top, x + 1, bar.Bottom), paint);
         }
     }
 

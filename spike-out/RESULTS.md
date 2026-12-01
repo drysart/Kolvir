@@ -322,22 +322,54 @@ painted with ordinary `SKColor` stops interpolates **in the destination space**,
 space produces a visibly brighter, smoother ramp. That is a *taste* change to every gradient in every
 app, and it happens on `SKColor` controls with no source change.
 
-### 4.1.1 The same change, measured on a purpose-built pair
+### 4.1.1 The same change, measured on a purpose-built pair — and the fix that works
 
-Section 4.3's A/B pair exists because the numbers above are from a scene that also carries stepped
-values, which muddies them. The hand-over window paints the same black→white gradient twice and prints
-both midpoints from the working surface:
+Section 4.3's bars exist because the numbers above come from a scene that also carries stepped values,
+which muddies them. The hand-over window now paints the same black→white gradient **four ways** into the
+same linear F16 working surface, and prints all four midpoints from the surface itself:
 
-| | A: interpolated in light | B: interpolated in sRGB, converted | ratio |
-|---|---|---|---|
-| midpoint, linear multiples of SDR white | **0.5005** | **0.2147** | **2.33×** |
-| the same value, sRGB-encoded | 0.735 | 0.500 | — |
+| Bar | How it is drawn | 50% midpoint (× SDR white) |
+|---|---|---|
+| **A** | `SKShader` linear gradient over two `SKColor` stops, no colour space | **0.5015** |
+| **B** | per-pixel: interpolate the sRGB-encoded value, then convert to the working space | **0.2156** |
+| **C** | `SKShader.CreateLinearGradient(SKPoint, SKPoint, SKColorF[], sRGB, tileMode)` — the colour-space argument | **0.5015** |
+| **D** | 17 stops pre-interpolated in sRGB, expressed in the working space's own units | **0.2157** |
 
 A is what an ordinary `SKColor` gradient becomes in a linear working surface — no source change, no new
 API, just what Skia does when the destination is linear. B is what today's 8-bit sRGB pipeline produces.
-The midpoint is **2.33× brighter in light**, which is a little over one stop, and it is the largest
-non-correctness consequence of choosing P2. Whether that looks right or wrong is a taste decision and it
-is the one open question in section 9.4.
+The gap is **2.33× in light**, a little over one stop, and it is the largest non-correctness consequence
+of choosing P2.
+
+**C is the finding that matters, because it is the obvious fix and it does not work.** SkiaSharp 4.154's
+gradient factories do take a colour space:
+
+```
+SKPoint start, SKPoint end, SKColorF[] colors, SKColorSpace colorspace, SKShaderTileMode mode
+```
+
+Passing `SKColorSpace.CreateSrgb()` there looks like "interpolate in sRGB", and measured on a linear
+destination it changes **nothing**: C reads **0.5015**, identical to A to four decimals. The argument
+declares the *colours'* space, so Skia converts the stops into the destination and then interpolates in
+the destination — which is the behaviour A already had. There is no interpolation-space parameter in this
+API, so §8's "pin interpolation to sRGB" cannot be implemented as a one-argument change.
+
+**D is the remedy that does work, and it is a toolkit-side change, not an API one.** Emit the ramp's
+stops pre-interpolated in the encoded domain, converted into the working space's units; the shader then
+interpolates between values that are already correct, and lands on B. Measured: **0.2157 against B's
+0.2156.** The cost is stop count, measured as the worst deviation from the true sRGB curve anywhere along
+the ramp:
+
+| Stops | Worst deviation (× SDR white) | Worst deviation (8-bit sRGB codes) |
+|---|---|---|
+| 3 | 0.0845 | 33 |
+| 5 | 0.0224 | 14 |
+| 9 | 0.0058 | 5 |
+| **17** (used in the window) | **0.0015** | **2** |
+| 33 | 0.0004 | 1 |
+
+So a default of 17 stops is within a code or two of exact, and 9 is within 5 codes; both are cheap in a
+shader (stops are a small constant array, not per-pixel work). This is the shape the recommendation takes
+in §8: the working space stays linear, and the factory the toolkit hands out pre-interpolates by default.
 
 ### 4.2 The scrim over a highlight — the number that separates the candidates
 
@@ -397,19 +429,26 @@ Three things follow, and the third is the one that matters:
    per-column step of 0.00868, so no two columns can collide. If a working space has to carry headroom,
    the only one of these encodings that carries it without quantising it is P2.
 
-**The 5-px-per-code figure is a property of the HDR10 present format, not of HDR presentation.** Windows
-offers a second, PQ-free path on the same D3D12 chain: an `R16G16B16A16_FLOAT` swap chain with
-`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` — **scRGB**. It is float end to end, so it has no transfer
-function to quantise the extended region at all, and the banding table's third row is what it would look
-like: no two adjacent columns ever share a value. Two further consequences make it the natural partner for
-a `RgbaF16` working space:
+**The 5-px-per-code figure is the live case on the measured panel, not a hypothetical.** The panel
+answered the present-format question (§9.5) and said **scRGB is not presentable**: colour space 10 returned
+`0x0` while HDR10 returned `0x1`. So on that machine 10-bit PQ is the only HDR present path, and the
+5.02 px-per-code quantisation above white is what a user of it will actually see. That makes a mitigation
+part of the recommendation rather than an option:
 
-- **There is no conversion at present.** The working surface is already linear F16; scRGB is linear F16 in
-  Rec.709/Rec.2020-compatible primaries, so present is a copy (or, where the swap chain allows it, the same
-  pixels) rather than a per-frame PQ encode of the whole window. P1's present path converts every pixel
-  every frame; this one does not have to.
-- **It costs 8 bytes per pixel rather than 4** in the swap chain — the memory table in section 5 already
-  predicts that: at 4K it is the difference between 82.9 MiB of swap chain and 165.8 MiB.
+- **Dither when converting to PQ.** A ±0.5-code ordered dither (or error-diffusion at present) is the
+  standard answer and costs a few instructions per pixel; it turns a plateau into noise that the eye
+  integrates, at the price of a slight grain. **The measurement above is the un-dithered case** — the
+  harness converts with no dither so the quantisation is visible as a number rather than averaged away.
+- **Nothing else changes**: the working space is still float and still does not quantise (third row of the
+  table), so the dither is a property of the present conversion only.
+
+**Windows offers a second, PQ-free present path** — an `R16G16B16A16_FLOAT` swap chain with
+`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`, **scRGB**. It is float end to end, so it has no transfer function
+to quantise the extended region, and a `RgbaF16` working surface goes into it with no conversion at all. It
+is genuinely the better path where it exists — and on the one real HDR panel this spike could measure, it
+does not exist. That is why §8 now treats it as the first rung of a negotiated ladder rather than a
+preference: the rungs are tried against `CheckColorSpaceSupport`, in order, and the second rung is what
+real hardware actually gives.
 
 So the HDR10/QP path and scRGB should be treated as two present options behind the same working space,
 chosen by what the display and the swap chain support, exactly as section 8 suggests — and the banding
@@ -417,11 +456,10 @@ argument above is an argument about which present format to prefer when both are
 whether headroom can be carried cleanly. It is worth saying plainly because it is the one measurement in
 this section that could be read as a limit on HDR itself rather than on one way of transporting it.
 
-The hand-over window now asks the question instead of leaving it as a suggestion: `CheckColorSpaceSupport`
-is called for colour space **0, 10 and 12** and the three flags are printed together, so whether scRGB is
-available on the panel is a reading rather than an assumption. (On the WARP box here colour space 10
-reports `0x0` — not presentable — which is what a software adapter should say. The harness still presents
-HDR10, so the flag is support, not a measurement of scRGB.)
+The hand-over window asks the question instead of leaving it as a suggestion: `CheckColorSpaceSupport` is
+called for colour space **0, 10 and 12** and the three flags are printed together, so which rungs a given
+machine has is a reading rather than an assumption. (The panel's answer is quoted in §9.5; on the WARP box
+here colour space 10 reports `0x0` as well, which is what a software adapter should say.)
 
 The rail matters here too: the ramp is clamped at the printed rail (6.00× on that machine), which is
 why the last 40% of the bar is one flat value. That flattening is the harness, is labelled on the bar,
@@ -581,7 +619,12 @@ run cannot be mistaken for another WARP run.
 ## 8. Recommendation
 
 **Use P2 — `RgbaF16`, linear transfer, Rec.2020 primaries, tagged — as the working space. Use
-`Rgba1010102` + PQ as a *present* format, not a working space.**
+`Rgba1010102` + PQ as a *present* format, not a working space, and interpolate gradients in sRGB by
+default while keeping linear as an opt-in.**
+
+That last clause is not a hedge: it is the measured answer to the only objection that survived contact
+with a real display (section 9.4), and it is a toolkit-side default rather than a change to the working
+space.
 
 The reason is one measurement and one argument:
 
@@ -611,16 +654,38 @@ which shifts every pixel of every existing page by a code, is a wire format bein
 **Suggested shape of the change, when someone builds it:**
 
 - Working surface: `RgbaF16` tagged linear Rec.2020, on every tier. Present converts once, at the end.
-- Present format per tier: `R10G10B10A2_UNORM` + `IDXGISwapChain3::SetColorSpace1` on D3D12 (HDR10) —
-  or, where the chain supports it, **`R16G16B16A16_FLOAT` + `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`
-  (scRGB)**, which is float end to end, needs no per-frame PQ encode of the working surface, and carries
-  the extended range without the 5-px-per-code quantisation section 4.3 measures, at 8 bytes per pixel in
-  the chain instead of 4. Metal takes `MTLPixelFormat.RGBA16Float` + an extended-linear layer colour
-  space, which is the same idea. **8-bit sRGB everywhere else** — which is four of the six tiers, and is
-  why the working space has to be uniform.
+- **Present format: a negotiated ladder, asked of the swap chain and never assumed.** In preference order:
+  1. **`R16G16B16A16_FLOAT` + `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` (scRGB)** where
+     `CheckColorSpaceSupport(10)` reports it presentable. Float end to end, no transfer function to
+     quantise the extended range (section 4.3), and no conversion from the working surface at all — at
+     8 bytes per pixel in the chain instead of 4 (82.9 MiB → 165.8 MiB of swap chain at 4K, section 5).
+  2. **`R10G10B10A2_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`** (HDR10 PQ) — **the rung real
+     hardware gives.** The G8 measured in section 9.5 answered `0x0` for scRGB and `0x1` for HDR10, so the
+     better rung was simply unavailable on the one real HDR panel this spike could test. On this rung,
+     **dither at present** (±0.5 code) so the 5.02 px-per-code quantisation above white does not become
+     visible banding; the harness's own numbers are the un-dithered case.
+  3. **The 8-bit sRGB chain** — what four of the six tiers get anyway, and what every HDR-incapable display
+     gets regardless.
+  Metal takes `MTLPixelFormat.RGBA16Float` + an extended-linear layer colour space, which is rung 1.
+- **Gradients: interpolate in sRGB by default, linear as an opt-in.** This is the one taste objection to a
+  linear working surface, it is real (the 50% point of a black→white ramp moves from 21.6% to 50% of the
+  bar — section 9.4 has the measured verdict), and it is fixable in the toolkit rather than in Skia:
+  pre-interpolate the stops in the encoded domain and hand the shader values that are already correct
+  (section 4.1.1, bar D). 17 stops is within ~2 codes of exact and draws in the same shader; linear
+  interpolation stays available as an explicit choice, which is what a light-linear ramp or a physical
+  falloff actually wants.
 - Keep the 8-bit path behind one switch. It is the fallback on four tiers and on every HDR-incapable display.
 - Offer over-white content as an extended `ColorF`-style encoded colour, never a shader in the
   destination space — section 1.1(c) shows the shader wraps 2.0 to zero in a 10-bit destination.
+
+**What the gradient work costs in-tree.** `SKShader.CreateLinearGradient` appears **three times** in the
+whole repository — `src/core/Kolvir/Controls/ColorPicker.cs:1128`,
+`src/demo/Kolvir.Demo.App/DemoIcon.cs:40` and `src/demo/Kolvir.Demo.App/Pages/DemoPage.cs:378` — and each
+of those is a gradient whose appearance would change with the working space. `ColorRamp` is *not* in that
+list: it already takes an explicit `ColorSpace`, defaults to Oklab, and is unaffected. So "every gradient
+in every app changes" was a fear about *consumers* of the toolkit, not about shipped code; the remedy is a
+default on the gradient factory the toolkit hands out, applied at three call sites plus whatever a consumer
+writes itself.
 
 **The one measurement that would change this recommendation — taken, and it did not.** The GPU cost of
 drawing 8-bit sRGB content into a tagged linear surface was the open question: on WARP it was 3.5–4.2×,
@@ -832,9 +897,11 @@ Two consequences beyond this harness, both of which outlive the spike:
 2. **Any future display-path match by LUID inherits the same four-byte shift**, as does anything else
    reading `Flags`, `SubSysId` or any field at or after the LUID.
 
-It is not in the spike's scope to change — nothing under `src/` does — so it is reported here. The
-harness now reads the structure with the correct layout and uses **that** LUID for the display-config
-match.
+It is not in the spike's scope to change — nothing under `src/` does, and the fix is being landed as its
+own pull request elsewhere rather than duplicated on this branch. It is reported here because it was
+found by measurement, it affects the hand-over path directly, and it is a one-field change with a
+non-obvious symptom. The harness now reads the structure with the correct layout and uses **that** LUID
+for the display-config match.
 
 **What is still verified by construction rather than by guess:** `IDXGIOutput6::GetDesc1` is called with
 **slot 27**, checked twice —
@@ -855,18 +922,63 @@ multiples of SDR white and their ratio, all four chromaticities, and — through
 white is on that display**, which is what decides how many multiples actually remain above white once
 the OS has mapped them.
 
-### 9.4 The one question that still needs eyes on the panel
+### 9.4 The taste question, answered — and the arithmetic behind the answer
 
-Everything numeric in this document is settled. One thing is not, and no measurement can settle it: the
-A/B pair of section 4.1.1. Bar **A** is an ordinary black→white `SKColor` gradient drawn into the linear
-working surface, so it interpolates in light; bar **B** is the same endpoints interpolated in sRGB-encoded
-values first, which is what today's pipeline produces. They sit adjacent in the window, in both present
-modes, with their midpoints printed (0.5005 vs 0.2147 — 2.33× apart).
+The A/B pair was the one thing in this spike no measurement could settle, so it went to the panel's owner.
+The answer, verbatim:
 
-The question for the panel's owner is one sentence: **which of A and B looks right, and does either look
-wrong?** A whole class of apps is judged by that answer, because choosing P2 changes every gradient in
-every Kolvir application with no source change — the brightest, most visible consequence of the
-recommendation that is not a correctness argument.
+> "B looks like a more smooth gradient from black to white, the middle of that gradient looks like 50 %
+> gray. A goes from black to middle gray within the first 10-20 % of the bar, and then spends the rest of
+> the bar crawling up the bright part of the gradient ramp."
+
+That is a decisive vote against A, and it is **the arithmetic**, not an impression:
+
+- sRGB 50 % grey is linear **0.2158** (measured 0.2156 in the working surface, bar B).
+- So on a ramp interpolated in light, the *perceptually* half-way point sits at **21.6 % along the bar**.
+- The user reported the perceptual midpoint inside "the first 10–20 % of the bar". The predicted 21.6 %
+  is within the width of the observation; A is physically linear and perceptually wrong, which is exactly
+  what an interpolation in light must be for a black→white ramp.
+
+**So linear F16 as a working space is not the thing being rejected — linear *interpolation of every
+gradient* is, and that is separable.** Section 4.1.1 measured the fix: the colour-space argument on
+`SKShader.CreateLinearGradient` does **not** do it (bar C reads 0.5015, identical to A), but
+pre-interpolating the stops in the encoded domain and handing the shader values that are already correct
+reproduces B exactly (bar D reads 0.2157 against B's 0.2156) for 17 stops and a worst-case error of about
+two 8-bit codes. That is a default on the factory the toolkit hands out, at three call sites in-tree, and
+it is what §8 now recommends: **linear working space, sRGB gradient interpolation by default, linear
+available as an opt-in.**
+
+### 9.5 The present-format question, answered the other way from the guess
+
+`CheckColorSpaceSupport` on the panel's chain, reported by the user:
+
+| Colour space | Flags | Presentable |
+|---|---|---|
+| 0 `RGB_FULL_G22_NONE_P709` | `0x1` | yes |
+| **10 `RGB_FULL_G10_NONE_P709` (scRGB, F16 chain)** | **`0x0`** | **no** |
+| 12 `RGB_FULL_G2084_NONE_P2020` (HDR10 PQ) | `0x1` | yes |
+
+**scRGB is not presentable on that panel at all**, so the F16 end-to-end path — the one that needs no
+conversion from our working surface and quantises nothing — was unavailable on the only real HDR hardware
+this spike could test. HDR10 PQ is the only HDR present format there, which is why §8's ladder puts it on
+the second rung and why the dither mitigation in §4.3 is part of the recommendation rather than a note.
+
+This is the same "ask, do not assume" argument as everything else in this report, applied to its author's
+own guess: the assumption was that a modern QD-OLED would take scRGB, and asking the swap chain said
+otherwise.
+
+### 9.6 What is still worth a pair of eyes
+
+One question remains, and it is now the last one:
+
+> **Above SDR white, does the smooth ramp look smooth, or can you see bands?**
+
+The source-side number predicts a step roughly every five pixels in the extended region (section 4.3:
+5.02 px per PQ code on a light-linear ramp), and whether that is visible at 203-nit reference white on a
+QD-OLED is exactly what a pixels-per-code figure cannot say. It is the one place where the measured
+quantisation and its perceptibility could disagree, and a single sentence from the panel settles it.
+
+Recorded here when it arrives.
 
 ---
 
