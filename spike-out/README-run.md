@@ -58,8 +58,8 @@ dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- present
 ```
 
 A 1200×1000 window opens. It starts in **SDR**; press **H** to switch to HDR and **H** again to go back;
-**B** turns the backdrop blur off and on; **T** switches the tone operator (no curve ↔ soft shoulder, §3);
-**Esc** or the close button quits.
+**B** turns the backdrop blur off and on; **T** cycles four tone states (no curve, then shoulders at three
+ceilings — §3); **Esc** or the close button quits.
 
 ### What changed since your last run
 
@@ -223,45 +223,58 @@ exactly why that ring sits *near* the edge rather than clearly in or out. Second
 measured as a profile through the blob row, **our own pixels are clean on that monitor** — monotonic through
 every edge, and the trough between two blobs reads ten codes *above* the background, not below it, which is
 what a plain blur must do and what a premultiplication fault would not. So: **the ring is produced after
-present, by the display, where our content crosses its ceiling.** `RESULTS.md` §9.7.1 has the numbers.
+present, by the display, where our content crosses its ceiling.** `RESULTS.md` §9.7.1 has the numbers. (That
+capture came from the previous build; the blob row has since been restored to the discs you looked at, so a
+capture of the current build is still worth sending — see the end of this section for why the discs changed
+and changed back.)
 
 Two things are genuinely still open, and the first is the one that matters for the design.
 
-**1. Does the ring go away with a soft shoulder? — `T`.** This is now the most valuable question in the
-spike, because the ring is a picture of a hard clamp. `T` switches between two tone maps that differ in
-nothing else — same scene, same ceiling, same chain:
+**1. Does the ring go away with a soft shoulder? — `T`.** This is the most valuable question in the spike,
+because the ring is a picture of a hard clamp. `T` now cycles **four** states, and the window redraws on
+every press (the previous build changed the pixels without repainting, which is why it looked identical —
+sorry). Same scene, same chain, same conversion; only the operator and its ceiling change:
 
-- **`T` off (what ships today):** no curve at all. Values above the ceiling go to the display intact, so
-  **the display's own clip is the hard clip**, with its edge where your blurred dots cross it.
-- **`T` on:** a soft shoulder that is identical below **1.00×** (half the ceiling), has slope 1 at the join,
-  and rolls off asymptotically toward **2.00×** without reaching it. Nothing is clipped, and nothing reaches
-  the ceiling, so a display clipping there has nothing to clip.
+| Presses | State | Ceiling |
+|---|---|---|
+| 0 (start) | **no curve** — what ships today, so the display's own clip is the hard one | — |
+| 1 | shoulder at the panel's **reported peak** | 2.12× (430 nits) |
+| 2 | shoulder at **0.75×** the reported peak | 1.59× |
+| 3 | shoulder at **1.25×**, the bottom of the ring bracket | 1.25× |
 
-Press `T` while looking at the blob row. **Does the ring survive?** If it goes — or weakens — that is the
-demonstration that a toolkit which measures the ceiling and shapes the approach to it stops a display's own
-compression from becoming visible. If it survives, press it again and try a lower ceiling:
+A shoulder is the identity below half its ceiling, has slope 1 where it joins, and rolls off asymptotically
+at the ceiling — nothing is clipped by us and nothing reaches it, so a display clipping there has nothing to
+clip. Each press prints the rung, the chain format and the output's colour space, and the console also reads
+the presented image back and compares it against the operator's arithmetic **in the working space's own
+numbers** (all three channels agree to 0.02 nits), so "the shoulder is on" is a measurement rather than a
+setting.
 
-```
-set KOLVIR_SPIKE_CEILING=1.60
-dotnet run --project spike\Kolvir.Spike.Hdr -c Release -- present
-```
-
-The reason to try that: the ring geometry says the contour appears somewhere below 2.12× — a *knee* before
-the peak, not a clip at it — so a shoulder fitted to the peak may still leave content that the display
-compresses. The console prints the operator's parameters and, at each `T`, reads the presented image back
-and compares it against the operator's own arithmetic (it agrees to **0.015 nits**).
+**What to watch:** the blob row first, then the smooth ramp and the discrete bar. At each press, note whether
+the ring is still there. The three ceilings exist because the ring lives between **1.25× and 2.12×** — below
+the number the panel reports — so if a shoulder at 2.12× leaves it and one at 1.59× or 1.25× removes it, that
+not only answers the question, it *measures where the display's curve actually bends*. Each press prints the
+rung, the chain format and the output's colour space, and the console also reads the presented image back and
+compares it against the operator's arithmetic, so "the shoulder is on" is a measurement rather than a setting.
 
 **2. Inside the ring: flat, or still graded?** A clip gives a plateau inside the contour; a knee leaves the
 region inside still varying smoothly. One glance answers it, and it separates "the display clips at its
 peak" from "its curve bends before the peak" — which is what decides whether the shoulder should be fitted
 to `GetDesc1`'s number or below it.
 
+**The blob row is back to the discs you looked at.** An intermediate build had made them white and smaller
+(radius 18 on a 56 px pitch), which attenuated every core by about 22 % and — more importantly — removed the
+cyan, and it was the *chroma* that made the contour visible as a "darker blue" ring. They are cyan, radius
+24 on an 88 px pitch again, with their brightness **labelled above each disc**, so a report of "which ones
+ring" is a number. The row still runs past the right edge of the blur region, so the left discs are blurred
+and the right ones are sharp — as in your photo.
+
 **Already available if you want them:** `B` turns the backdrop blur off (a ring that survives with the blur
 off is added after our pixels; on this machine the blur path itself measured clean in sixteen
 configurations), and every move or `H` writes `spike-out/present/capture-<n>-<monitor>-<size>-<rung>-<tone>.png`
 — our pixels after the present conversion and the tone operator. **A clean capture beside a dirty panel puts
-the artefact downstream of us.** The ladder reading on the second panel is also still worth taking, though
-it is now a confirmation rather than a discovery: `GetDesc1` already says 2.12× there.
+the artefact downstream of us**, and a capture of the restored row is the one thing that lets the report speak
+for this build rather than the last one. The ladder reading on the second panel is also still worth taking,
+though it is now a confirmation rather than a discovery: `GetDesc1` already says 2.12× there.
 
 Two things outside the harness, five seconds each: set that monitor's **sharpness to neutral/0** (or a
 neutral picture mode) and see whether the ring survives, and note that the EDID table's "not found" is a

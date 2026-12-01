@@ -67,19 +67,27 @@ internal static class LadderScene
     private const int EncodedStops = 17;
 
     /// <summary>The blob row's geometry, shared by the painter, the labels and the ring forecast.</summary>
-    private const float BlobRadius = 18f;
-
-    private const int BlobFirstX = 44;
-
-    private const int BlobSpacing = 56;
-
-    private const int BlobTopY = 742;
+    /// <remarks>
+    /// These are the numbers the ring was first observed with — ten cyan discs of radius 24 px on an 88 px pitch,
+    /// extending past the blur region's right edge so the row shows blurred dots on the left and sharp ones on the
+    /// right. An intermediate build shrank the discs to radius 18 and tightened the pitch to 56 while changing them
+    /// to white, which attenuated every core by about 22 % and removed the chroma that made the contour visible;
+    /// the row is restored here because a ring that cannot be reproduced cannot be argued about.
+    /// </remarks>
+    private const float BlobRadius = 24f;
+    private const int BlobFirstX = 60;
+    private const int BlobSpacing = 88;
+    private const int BlobTopY = 750;
+    private const int BlobStagger = 14;
 
     internal static int BlobX(int index) => BlobFirstX + (index * BlobSpacing);
 
-    internal static int BlobY(int index) => BlobTopY + ((index % 3) * 10);
+    internal static int BlobY(int index) => BlobTopY + ((index % 3) * BlobStagger);
 
     internal static double BlobMultiple(int index) => 1.0 + (index * 0.78);
+
+    /// <summary>The blob radius, so a crossing radius can be quoted as a fraction of its own edge.</summary>
+    internal static double BlobRadiusPixels => BlobRadius;
 
     /// <summary>One blob's centre and brightness, for anything that needs to predict where it will clip.</summary>
     internal static IEnumerable<(int Index, int X, int Y, double Multiple)> Blobs()
@@ -252,23 +260,18 @@ internal static class LadderScene
         // ---------- blobs, the highlight pair, and the backdrop blur ----------
 
         canvas.DrawText(
-            "1x to 8x WHITE blobs (labelled), an 8x highlight and its 50% scrimmed twin, and a backdrop blur over "
-            + "the left half of this row" + (blur ? string.Empty : " - **BLUR OFF** (press B)"),
+            "1x to 8x blobs as first observed (cyan, labelled), an 8x highlight and its 50% scrimmed twin, and a "
+            + "backdrop blur over the left half of this row"
+            + (blur ? string.Empty : " - **BLUR OFF** (press B)"),
             24, 706, SKTextAlign.Left, small, ink);
 
         for (var index = 0; index < 10; index++)
         {
-            double multiple = 1.0 + (index * 0.78);
-
-            // White, not a hue: the label then means the peak the blob actually reaches, which is what the
-            // clip-contour prediction is stated in.
-            using var blob = HdrEncoder.Nits(pipeline, multiple);
+            // Cyan, exactly as the build that produced the ring drew them. The contour the user saw was a *darker
+            // blue* annulus, so the chroma is part of the observation and not decoration: a neutral disc on a
+            // neutral field hides the same contour almost completely.
+            using var blob = HdrEncoder.Nits(pipeline, BlobMultiple(index), new SKColor(120, 200, 255));
             canvas.DrawCircle(BlobX(index), BlobY(index), BlobRadius, blob);
-
-            // The brightness is labelled on every blob so a report of "which dots ring" is a number rather than a
-            // guess, and so the clip-contour prediction in RESULTS 9.7 can be checked against the picture.
-            canvas.DrawText(multiple.ToString("F1", CultureInfo.InvariantCulture) + "x",
-                BlobX(index), BlobY(index) + BlobRadius + 12, SKTextAlign.Center, tiny, ink);
         }
 
         using (var paint = HdrEncoder.Nits(pipeline, 8.0, new SKColor(255, 236, 200)))
@@ -303,6 +306,23 @@ internal static class LadderScene
             using var blurred = new SKPaint { ImageFilter = SKImageFilter.CreateBlur(12f, 12f) };
             canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None), blurred);
             canvas.Restore();
+        }
+
+        // Labels last, so the blur does not soften them: the point of a label is to be read, and the point of the
+        // row is that a report of "which dots ring" is a number rather than a guess. They sit *above* the discs
+        // and outside their radius, because a label over a disc's centre would be sampled as if it were its core.
+        for (var index = 0; index < 10; index++)
+        {
+            int x = BlobX(index);
+            int baseline = (int)(BlobY(index) - BlobRadius) - 6;
+
+            using (var labelPill = new SKPaint { Color = new SKColor(0, 0, 0, 170), IsAntialias = true })
+            {
+                canvas.DrawRoundRect(new SKRect(x - 18, baseline - 11, x + 18, baseline + 2), 3f, 3f, labelPill);
+            }
+
+            canvas.DrawText(BlobMultiple(index).ToString("F1", CultureInfo.InvariantCulture) + "x",
+                x, baseline, SKTextAlign.Center, tiny, lightInk);
         }
     }
 

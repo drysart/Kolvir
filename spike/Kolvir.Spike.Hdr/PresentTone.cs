@@ -39,29 +39,49 @@ internal enum PresentToneMode
 /// </remarks>
 internal static class PresentTone
 {
-    /// <summary>The default ceiling: the G8's ladder merge, section 9.2 (4.00x bar vs its 50% twin).</summary>
-    internal const double DefaultCeiling = 2.00;
-
     /// <summary>
-    /// The ceiling given to the operator, in multiples of SDR white. Overridable because the second panel's ring
-    /// geometry puts it nearer 1.6-1.75x (section 9.7), and the whole point of the ladder is that the number is
-    /// measured per display rather than assumed.
+    /// The ceiling used when the output reports no plausible peak, in multiples of SDR white. On a real panel the
+    /// operator uses the panel's own number instead — the ladder's merge point and `GetDesc1` both put the two panels
+    /// this spike measured near here, which is why this is a sane floor rather than a claim.
     /// </summary>
-    internal static double Ceiling
-    {
-        get
-        {
-            string? text = Environment.GetEnvironmentVariable("KOLVIR_SPIKE_CEILING");
-
-            return double.TryParse(text, System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out double value) && value > 1.0
-                ? value
-                : DefaultCeiling;
-        }
-    }
+    internal const double DefaultCeiling = 2.00;
 
     /// <summary>Where the shoulder leaves the identity: one stop below the ceiling.</summary>
     internal static double ShoulderStart(double ceiling) => ceiling / 2.0;
+
+    /// <summary>
+    /// The ceiling for one step of the `T` cycle, given the panel's reported peak. Step 0 is no curve; 1 and 2 are
+    /// shoulders at the reported peak and at three quarters of it; 3 is the bottom of the ring bracket from
+    /// section 9.7. The point of the cycle is that the ring lives between 1.25x and 2.12x, so the experiment has to
+    /// be able to put a shoulder inside that band — a single fixed ceiling above the content proves nothing.
+    /// </summary>
+    internal static double CeilingFor(int step, double reported) => step switch
+    {
+        1 => Math.Round(reported, 2),
+        2 => Math.Round(reported * 0.75, 2),
+        3 => 1.25,
+        _ => Math.Round(reported, 2),
+    };
+
+    /// <summary>A short name for the current step, for the transcript and the capture filename.</summary>
+    internal static string NameFor(int step, double ceiling) => step switch
+    {
+        0 => "no curve",
+        1 => $"shoulder {ceiling:F2}x (reported peak)",
+        2 => $"shoulder {ceiling:F2}x (0.75x reported)",
+        3 => $"shoulder {ceiling:F2}x (ring-geometry floor)",
+        _ => "no curve",
+    };
+
+    /// <summary>A filename-safe version of <see cref="NameFor"/>.</summary>
+    internal static string StemFor(int step, double ceiling) => step switch
+    {
+        0 => "nocurve",
+        1 => $"shoulder-reported-{ceiling:F2}",
+        2 => $"shoulder-075-{ceiling:F2}",
+        3 => $"shoulder-floor-{ceiling:F2}",
+        _ => "nocurve",
+    };
 
     /// <summary>Maps one linear value (multiples of SDR white) through the operator.</summary>
     internal static double Map(double linear, double ceiling, PresentToneMode mode)
@@ -95,15 +115,20 @@ internal static class PresentTone
 
         using var bitmap = new SKBitmap(pipeline.Info(source.Width, source.Height));
 
-        if (!source.ReadPixels(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes, 0, 0))
+        // The destination info is built from the pipeline, not from `bitmap.Info`: SKBitmap's Info getter carries the
+        // colour type and alpha type but not necessarily the colour space, and reading into a null-colour-space
+        // buffer makes Skia *convert* — which turns a tone map into a colour shift and shows up as an error
+        // concentrated in the dimmest channel. That is what the verification caught in the first version of this.
+        var info = pipeline.Info(source.Width, source.Height);
+
+        if (!source.ReadPixels(info, bitmap.GetPixels(), bitmap.RowBytes, 0, 0))
         {
             return null;
         }
 
         ToneBitmap(bitmap, ceiling, mode);
 
-        // FromPixelCopy, not FromBitmap: the bitmap is disposed when this method returns.
-        return SKImage.FromPixelCopy(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes);
+        return SKImage.FromPixelCopy(info, bitmap.GetPixels(), bitmap.RowBytes);
     }
 
     /// <summary>Applies the operator to an RgbaF16 bitmap in place. Split out so the self-test can call it.</summary>
@@ -134,44 +159,50 @@ internal static class PresentTone
     }
 
     /// <summary>The operator's parameters and its effect on a few representative values, for the transcript.</summary>
-    internal static void Describe(double ceiling, Action<string> say)
+    internal static void Describe(double reported, double rail, Action<string> say)
     {
-        double start = ShoulderStart(ceiling);
+        say("## The tone-map experiment (`T`): shoulders at the ceilings that matter, cycle round");
+        say("");
+        say($"- **The panel reports {reported:F2}x SDR white ({reported * 203.0:F0} nits)**, which is the only "
+            + "ceiling with a claim on being right about this display. The scene's own clamp sits at "
+            + $"{rail:F2}x, deliberately above the content, so the harness is never the thing flattening it.");
+        say("- **`T` cycles four states**, and nothing else changes: same scene, same chain, same conversion. The "
+            + "ring lives between 1.25x and 2.12x (section 9.7), so the cycle is built to put a shoulder *inside* "
+            + "that band — a single ceiling above the content cannot show anything.");
+        say("");
+        say("| `T` | State | Ceiling | Shoulder starts | Identity up to | Cost at the ceiling |");
+        say("|---|---|---|---|---|---|");
 
-        say("## The tone-map experiment (`T`): no curve versus a soft shoulder, same ceiling");
+        for (var step = 0; step < 4; step++)
+        {
+            double ceiling = CeilingFor(step, reported);
+            double start = ShoulderStart(ceiling);
+            double cost = step == 0 ? 0.0 : Math.Abs(Map(ceiling, ceiling, PresentToneMode.Shoulder) - ceiling);
+
+            say($"| {step} | {NameFor(step, ceiling)} | {ceiling:F2}x ({ceiling * 203.0:F0} nits) | "
+                + $"{(step == 0 ? "-" : $"{start:F2}x")} | {(step == 0 ? "nothing - no curve" : $"{start:F2}x")} | "
+                + $"{(step == 0 ? "0.000x" : $"{cost:F3}x")} |");
+        }
+
         say("");
-        say($"- **Ceiling: {ceiling:F2}x SDR white ({ceiling * 203.0:F0} nits)** - the measured ladder merge where "
-            + "available, not a constant. Override with `KOLVIR_SPIKE_CEILING` (e.g. `1.60`) to test the second "
-            + "panel's ring-geometry estimate.");
-        say($"- **Shoulder starts at {start:F2}x** (one stop below the ceiling) and is asymptotic at {ceiling:F2}x. "
-            + $"Identity below {start:F2}x, slope 1 at the join, so nothing in the SDR range is touched: an sRGB "
-            + "white at 1.00x comes through at 1.00x in both modes.");
-        say("- **`T` toggles**, and the two modes differ in nothing else: same scene, same ceiling, same chain, same "
-            + "conversion. `T` off is what ships today - the image goes to the display uncurved, so **the display's "
-            + "own clip is the hard clip**, with its contour where smooth content crosses it. `T` on pre-shapes the "
-            + "approach so the display never has to clip at all.");
-        say("");
-        say("| Input (× SDR white) | No curve - today (`T` off) | A display clipping at the ceiling sees | Soft shoulder (`T` on) | Shoulder's cost |");
+        say("| Input (× SDR white) | Step 0: no curve (today) | A display clipping at the reported peak sees | Step 1 shoulder | Step 3 shoulder |");
         say("|---|---|---|---|---|");
 
         foreach (double input in (double[])[0.28, 1.00, 1.25, 1.50, 2.00, 2.81, 4.10, 6.00, 8.00])
         {
-            double plain = Map(input, ceiling, PresentToneMode.None);
-            double shoulder = Map(input, ceiling, PresentToneMode.Shoulder);
-
-            say($"| {input:F2}x | {plain:F3}x | {Clipped(input, ceiling):F3}x | {shoulder:F3}x | "
-                + $"{shoulder - plain:+0.000;-0.000;0.000}x |");
+            say($"| {input:F2}x | {input:F3}x | {Clipped(input, reported):F3}x | "
+                + $"{Map(input, CeilingFor(1, reported), PresentToneMode.Shoulder):F3}x | "
+                + $"{Map(input, CeilingFor(3, reported), PresentToneMode.Shoulder):F3}x |");
         }
 
         say("");
-        say($"- Read the middle two columns together: today the values above {ceiling:F2}x are handed over intact and "
-            + $"the display flattens them at {ceiling:F2}x, which is a plateau, and the edge of a plateau crossing a "
-            + "smooth gradient is the contour. The shoulder's column approaches the ceiling without reaching it, so "
-            + "there is no plateau and no contour to draw.");
-        say($"- **The shoulder costs at most {Math.Abs(Map(ceiling, ceiling, PresentToneMode.Shoulder) - ceiling):F3}x "
-            + $"(~{Math.Abs(Map(ceiling, ceiling, PresentToneMode.Shoulder) - ceiling) * 203.0:F0} nits) at the "
-            + "ceiling itself**, and nothing at all below the knee - the SDR control strip is untouched, which is "
-            + "criterion 2 of the spike measured rather than asserted.");
+        say($"- Read the first two columns together: today the values above {reported:F2}x go over intact and the "
+            + $"display flattens them at its own ceiling, which is a plateau, and the edge of a plateau crossing a "
+            + "smooth gradient is the contour the user saw.");
+        say("- **The shoulder is exactly the identity below half the ceiling**, so an ordinary `SKColor` control in "
+            + "the SDR range passes through unchanged — criterion 2 of the spike, by construction rather than hope.");
+        say("- **Every `T` press prints the rung, the chain format and the output's colour space**, so two runs on "
+            + "two monitors can be compared from the transcript instead of from memory.");
         say("");
     }
 }

@@ -65,7 +65,8 @@ hardware closed part of it:
 | **Windows GL and Linux GL at all** | **Still unverifiable.** No tier measured; those matrix rows are inference (§2) |
 | **Headroom on any other panel** | **Partly closed — and the second panel disagreed with the first.** Two HDR panels now read: **390 nits (1.92×)** and **430 nits (2.12×)**, a 10 % difference on one machine (§9.2.1). A mini-LED or another OLED mode will differ again, which is the argument for reading it at start-up rather than shipping these values |
 | **The EDID advertised-peak path** | **Not trustworthy, and now says so.** The CTA-861 HDR block was not found on any of six monitors, including ones that certainly carry it; the block walker is now spec-correct and self-checked against a synthetic EDID, but the stored blobs are frequently truncated to 128 bytes, so the absence is a fact about the registry, not about the panel (§9.3.1). Every advertised figure used in this report is `GetDesc1`'s |
-| **Whether a knee removes the ring** | **Open, one keystroke from an answer.** The harness's `T` toggles no curve against a soft shoulder at the measured ceiling; the report does not claim the ring goes away (§8.1, §9.7) |
+| **Whether a knee removes the ring** | **Open, one keystroke from an answer.** `T` cycles no curve through shoulders at the reported peak, 0.75× it and 1.25× — the band the ring lives in — and now redraws on every press (it did not, which made the first run of this experiment meaningless: §9.7.2). The report does not claim the ring goes away (§8.1) |
+| **A capture of the restored blob row** | **Open.** The clean `DISPLAY3` capture in §9.7.1 came from the previous build; the row has since been restored to the colour, radius and pitch that produced the ring, so it needs its own capture before the report speaks for the current build (§9.7.2) |
 | **Clip or knee, inside the ring** | **Open.** A plateau inside the contour means the display clips; a smooth gradient means its curve bends. Either reading names the second panel's effective ceiling below its 2.12× reported peak (§9.7) |
 
 ---
@@ -779,20 +780,22 @@ the areas the ladder lights is **≈2.0× SDR white, about 406 nits — one stop
    white, content that ignores headroom does not merely fail to be brighter — it flattens a 4× bar onto
    its 2× scrimmed twin, which is precisely what the user saw and what section 9.2 now measures instead
    of arguing about.
-4. **A wall at the ceiling is itself visible, so the tone map has to be a knee.** Handing a display
-   content that goes to 8× when it can show 2× does not degrade gracefully: the display (or Windows) clips
-   it, the clip has an edge, and that edge is drawn on the picture. Section 9.7 measured the shape of that
-   edge — a dark ring at the border of every blurred dot whose content crosses the ceiling, at a radius
-   that tracks the dot's *brightness* rather than its geometry, and absent below the ceiling. It is the
-   headroom finding showing up as an artefact in shipped content, and it says the toolkit owes two things
-   together: **the measured ceiling**, and **a shoulder that approaches it without reaching it** rather
-   than a clamp. The harness now carries both: `T` switches between no curve (today's behaviour, where the
-   display's clip is the hard one) and a shoulder that is the identity below half the ceiling, has slope 1
-   at the join, and is asymptotic at the ceiling — on the harness's default ceiling it costs **0.368× at
-   2.00× and nothing at all below 1.00×**, so the SDR range an ordinary `SKColor` control occupies is
-   untouched to the last bit (criterion 2, again by construction rather than by hope). Whether the ring
-   disappears with the shoulder is the last by-eye question in this spike; the report does not claim it
-   does.
+4. **A wall at the ceiling is itself visible, so the tone map has to be a knee — and it has to be aimed
+   at the knee.** Handing a display content that goes to 8× when it can show 2× does not degrade
+   gracefully: the display (or Windows) clips it, the clip has an edge, and that edge is drawn on the
+   picture. Section 9.7 measured the shape of that edge — a dark ring at the border of every blurred dot
+   whose content crosses the ceiling, at a radius that tracks the dot's *brightness* rather than its
+   geometry, and absent below the ceiling (§9.7.2 has the row-by-row fit). It is the headroom finding
+   showing up as an artefact in shipped content, and it says the toolkit owes two things together: **the
+   measured ceiling**, and **a shoulder that approaches it without reaching it** rather than a clamp.
+   The shoulder is the identity below half the ceiling, has slope 1 at the join and is asymptotic at the
+   ceiling; on the reported 2.12× it costs **0.368× at the ceiling and nothing at all below 1.06×**, so the
+   SDR range an ordinary `SKColor` control occupies is untouched to the last bit (criterion 2, again by
+   construction rather than by hope). **Where the shoulder is aimed matters as much as its shape:** the
+   contour appears between 1.25× and 2.12×, below the reported peak, so the harness's `T` cycles four
+   ceilings (reported, 0.75× reported, 1.25× absolute, and no curve) rather than offering one. Fitting a
+   shoulder to the descriptor's number alone would leave content between the knee and the peak for the
+   display to compress, which is the case `T` step 3 exists to expose.
 5. **Ask the adapter that owns the output, not the one the device was created on.** Section 9.2.1: this
    machine's device sits on adapter 2, which reports no outputs, while every display lives on adapter 0 of
    the same GPU. A capability query written against the device's own adapter returns "no outputs" and
@@ -1354,6 +1357,85 @@ the same pixels, on a second display of a different type, with a different repor
 introduces no artefact on either** — the difference between the panels is entirely in what the panels do with
 what they are given. Everything else about cross-panel portability here is inference from format selection
 (§2.3); this is a measurement.
+
+#### 9.7.2 Why the next build showed no rings at all, and why `T` looked inert
+
+The run of `18faa23` reported the opposite of the run before it: **`T` looked almost identical on both
+monitors, and there were no dark rings at all on either.** Both are defects in *this harness*, and both are
+now fixed. Neither is evidence about the panels.
+
+**`T` was inert because the window was never redrawn.** The tone operator itself was working — the check that
+reads the presented image back confirmed the shoulder in the pixels — but `ToggleTone` rebuilt the image and
+then captured it without calling `Frame()`, so the screen kept showing the previous frame until some unrelated
+message forced a repaint. "Almost identical" was therefore guaranteed, and it is the more basic of the two
+faults: **an experiment that changes the pixels and not the picture cannot produce a result.**
+
+**The third defect was in the check itself, and it is the same mistake this report warns about elsewhere.**
+The verification compared the operator's *output* — read through `PixelReader.Linear`, which rotates Rec.2020 to
+sRGB primaries so the numbers match the rest of the report — against the operator's *input* in **linear
+Rec.2020**, straight off the surface. Two colour domains, one subtraction: it reported a 0.79-nit error
+concentrated in the cyan disc's red channel, which is exactly where Rec.2020 and sRGB differ most, and it read
+as a half-float problem. Read in one domain the operator agrees with its own arithmetic to **0.02 nits**
+(R/G/B 2.8164/4.4531/6.0000 → 1.8369/1.9688/1.9932 measured against 1.8374/1.9684/1.9933 predicted). The
+check now reads both sides raw and says so in the transcript.
+
+**A single fixed ceiling was the second half of the same problem.** The first build put every shoulder at
+2.00×, while the ring lives between **1.25× and 2.12×**. One ceiling cannot bracket that band, and the run had
+no way to move it without an environment variable. `T` now **cycles four states** and prints which one it is
+in, with the rung, the chain format and the output's colour space, so two runs can be compared from the
+transcript:
+
+| `T` | State | Ceiling | Shoulder starts |
+|---|---|---|---|
+| 0 | no curve — what ships today, the display's own clip is the hard one | — | — |
+| 1 | shoulder at the panel's **reported peak** | 2.12× (430 nits) | 1.06× |
+| 2 | shoulder at **0.75×** the reported peak | 1.59× (323 nits) | 0.79× |
+| 3 | shoulder at **1.25×** — the ring bracket's floor | 1.25× (254 nits) | 0.62× |
+
+**The rings went for a reason that is measurable: the scene changed between the two builds.** Diffing the
+blob row:
+
+| | build that showed the rings (`b028f46`) | build that showed none (`18faa23`) |
+|---|---|---|
+| colour | **cyan, `SKColor(120, 200, 255)`** | white |
+| radius | **24 px** | 18 px |
+| pitch | **88 px** (row runs past the blur region's edge) | 56 px (all inside it) |
+| blur | sigma 12 over `x < 596` | unchanged |
+| core / nominal, measured | **≈0.87** at 4.1× | **≈0.68** at 4.1× |
+
+So every core dropped about **22 %** — a smaller disc blurs down further, `1 − exp(−R²/2σ²)` with σ = 12 goes
+from 0.865 at R = 24 to 0.675 at R = 18 — and, more decisively, **the chroma went**. What the user described
+was a *darker blue* annulus: the contour was visible because it was chromatic against a cyan disc. Neutralise
+the discs and the field and the same contour becomes a faint neutral step, which is exactly what "no rings at
+all" looks like. The physics did not change; the visibility did.
+
+**The restored row, measured.** The discs are back to the colour, radius and pitch that produced the
+observation, with the brightness labelled above each — outside the disc, because a label over a centre is
+sampled as if it were the core, which is a mistake this session made once and the forecast caught. Crossing
+radii, as a fraction of each disc's own 24 px radius:
+
+| Blob | blurred core | at 1.92× (`DISPLAY1`) | at 2.12× (`DISPLAY3`) | what that should look like |
+|---|---|---|---|---|
+| 1.0× | 0.89× | never | never | no ring |
+| 1.8× | 1.55× | never | never | no ring |
+| 2.6× | 2.22× | 0.50 (in) | **0.29 (in)** | barely visible, much **smaller** than the disc |
+| 3.3× | 2.90× | 0.79 (in) | 0.71 (in) | noticeable, still **smaller** |
+| 4.1× | 3.56× | 0.92 (in) | 0.88 (in) | near the edge, slightly in |
+| 4.9× | 4.23× | 1.04 (out) | 0.96 (in) | on the edge |
+| 5.7× | 4.91× | 1.00 (edge) | 1.00 (edge) | at the edge — this disc straddles the blur region's boundary |
+| 6.5× – 8.0× | 6.2–6.3× | 1.00 (edge) | 1.00 (edge) | **sharp** discs: the contour is their own edge |
+
+**This row reproduces the seven-part observation better than the nominal arithmetic did**, and it does it
+without using the nominal values at all: no ring on the two dimmest, a contour a third of the way out on the
+third, three-quarters on the fourth, arriving at the edge by the sixth, and then sitting exactly on the edge
+for the discs on the right — which are outside the blur region and therefore sharp, so their whole interior is
+above the ceiling and the "ring" *is* the dot's own border. That last fact explains "around the size of the
+underlying dot, growing slightly" without any new mechanism.
+
+**What this does not change:** the `DISPLAY3` capture measured in §9.7.1 was taken from the *previous* build,
+so it proves our pixels were clean on that monitor for that scene. **The current build needs its own capture**
+— the harness writes one on every `H` and every move — before the report can say the same thing about the row
+as it now stands.
 
 ---
 
