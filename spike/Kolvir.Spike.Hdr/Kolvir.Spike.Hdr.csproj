@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Spike harness for the HDR working-space evaluation. It lives outside src/ on purpose: nothing
+       under here is proposed for develop, so the diff the spike reviews is this directory plus
+       spike-out/ and nothing else. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ShipsToConsumers>false</ShipsToConsumers>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- The harness is not a deliverable and reads the demo's private page table by reflection, so
+         it is deliberately not AOT/trim clean. That is a property of the harness, not of Kolvir. -->
+    <IsAotCompatible>false</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <NoWarn>$(NoWarn);CS1591;IL2026;IL2075;IL2072</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The demo tree is the subject: the 76 pages are rendered through it so every pipeline paints
+         exactly the same control tree. -->
+    <ProjectReference Include="..\..\src\demo\Kolvir.Demo.App\Kolvir.Demo.App.csproj" />
+    <!-- The D3D12 tier is the one this machine can actually run, so its interop is the tier measured. -->
+    <ProjectReference Include="..\..\src\backends\Kolvir.Backend.Win32\Kolvir.Backend.Win32.csproj" />
+  </ItemGroup>
+
+</Project>

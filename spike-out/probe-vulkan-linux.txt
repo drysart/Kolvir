@@ -1,0 +1,42 @@
+﻿/tmp/vk/Program.cs(110,26): warning CA2014: Potential stack overflow. Move the stackalloc out of the loop. (https://learn.microsoft.com/dotnet/fundamentals/code-analysis/quality-rules/ca2014) [/tmp/vk/linux-vk.csproj]
+instance extensions (26):
+  VK_KHR_device_group_creation
+  VK_KHR_external_fence_capabilities
+  VK_KHR_external_memory_capabilities
+  VK_KHR_external_semaphore_capabilities
+  VK_KHR_get_physical_device_properties2
+  VK_KHR_get_surface_capabilities2
+  VK_KHR_surface
+  VK_KHR_surface_maintenance1
+  VK_KHR_surface_protected_capabilities
+  VK_KHR_wayland_surface
+  VK_KHR_xcb_surface
+  VK_KHR_xlib_surface
+  VK_EXT_debug_report
+  VK_EXT_debug_utils
+  VK_EXT_headless_surface
+  VK_EXT_surface_maintenance1
+  VK_EXT_swapchain_colorspace
+  VK_KHR_display
+  VK_KHR_get_display_properties2
+  VK_EXT_acquire_drm_display
+  VK_EXT_acquire_xlib_display
+  VK_EXT_direct_mode_display
+  VK_EXT_display_surface_counter
+  VK_KHR_portability_enumeration
+  VK_LUNARG_direct_driver_loading
+  VK_EXT_layer_settings
+
+1 physical device(s)
+
+device 0: llvmpipe (LLVM 21.1.8, 256 bits)
+  vendor 0x10005 device 0x0000 type cpu Vulkan 1.4.335
+  device extensions: 175
+  VK_EXT_swapchain_colorspace = False
+  VK_EXT_hdr_metadata        = True
+  VK_KHR_swapchain           = True
+  VK_FORMAT_B8G8R8A8_UNORM (44): colour attachment yes, blend yes, sampled yes, storage yes (0x0000DD83)
+  VK_FORMAT_A2B10G10R10_UNORM_PACK32 (64): colour attachment yes, blend yes, sampled yes, storage yes (0x0000DD83)
+  VK_FORMAT_A2R10G10B10_UNORM_PACK32 (58): colour attachment yes, blend yes, sampled yes, storage NO (0x0000D181)
+  VK_FORMAT_R16G16B16A16_SFLOAT (97): colour attachment yes, blend yes, sampled yes, storage yes (0x0000DD83)
+
