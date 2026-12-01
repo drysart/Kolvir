@@ -139,7 +139,7 @@ internal static class LadderScene
         return (small, large);
     }
 
-    internal static void Paint(Pipeline pipeline, SKCanvas canvas, double clampMultiple)
+    internal static void Paint(Pipeline pipeline, SKCanvas canvas, double clampMultiple, bool blur = true)
     {
         using (var background = new SKPaint { Color = new SKColor(120, 120, 120) })
         {
@@ -228,7 +228,7 @@ internal static class LadderScene
 
         canvas.DrawText(
             "1x to 8x blobs, an 8x highlight and its 50% scrimmed twin, and a backdrop blur over the left half of "
-            + "this row",
+            + "this row" + (blur ? string.Empty : " - **BLUR OFF** (press B)"),
             24, 706, SKTextAlign.Left, small, ink);
 
         for (var index = 0; index < 10; index++)
@@ -259,8 +259,10 @@ internal static class LadderScene
         canvas.DrawText("8x", 948, 769, SKTextAlign.Left, small, lightInk);
         canvas.DrawText("8x scrim", 1080, 769, SKTextAlign.Left, small, lightInk);
 
-        using (var snapshot = canvas.Surface!.Snapshot())
+        if (blur)
         {
+            using var snapshot = canvas.Surface!.Snapshot();
+
             canvas.Save();
             canvas.ClipRect(new SKRect(24, 712, 596, 792));
 

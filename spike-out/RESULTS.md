@@ -1025,7 +1025,6 @@ own guess: the assumption was that a modern QD-OLED would take scRGB, and asking
 otherwise.
 
 ### 9.6 The last question, answered: the ramp does not band, and the ramp is not the test
-
 The question was whether the extended region's quantisation is *visible*, which no pixels-per-code figure
 can say. The answer, from the panel:
 
@@ -1052,6 +1051,67 @@ Three records, one of them a correction to this document:
 
 That closes every question this spike opened. What it cannot close is in the list at the top of this
 document.
+
+### 9.7 The dark ring on the second monitor: measured, and not reproducible in our pixels
+
+The user has a second HDR monitor and reported, precisely: over the blurred dots, "a ring of darker blue
+around the actual border of the underlying dot that was blurred. The center of the dot looks right, then
+there's the darker ring, and then the outside of the blur looks right." A phone photo confirmed the shape
+and showed the frame also containing sharp, unblurred dots, a hard vertical boundary where the blur region
+ends, and a saturated bar — none of which showed a halo.
+
+**A dark ring at the source shape's edge, with core and far field correct, is an overshoot signature**, and
+exactly two things produce it: a filter with a negative lobe near the edge (Lanczos, bicubic — not a
+Gaussian), or alpha handled the wrong way round (premultiplied data filtered as if straight, or
+premultiplied twice). Either would be ours, and the second would be a defect in shipped code, because the
+same mechanism draws Kolvir's frost.
+
+So it was measured rather than argued about. The harness now draws a bright disc (4× SDR white) on the
+neutral field, applies the blur three ways, into premultiplied and unpremultiplied F16 surfaces, at
+12 px radius and at 50 % alpha, and prints the stored values across the disc's own edge — offset 0 is the
+edge, negative is inside, positive is the field:
+
+| Configuration | Core (offset −6) | At the edge (0) | Field (offset +12) | Dip below the field |
+|---|---|---|---|---|
+| image filter, premultiplied | 0.6782 | 0.5249 | 0.2766 | **none** |
+| image filter, unpremultiplied | 0.6782 | 0.5249 | 0.2766 | **none** |
+| `Backdrop` layer, premultiplied | 0.9146 | 0.6836 | 0.3259 | **none** |
+| `Backdrop` layer, unpremultiplied | 0.9146 | 0.6836 | 0.3259 | **none** |
+| `Backdrop` layer, **no blur**, premultiplied | 1.4053 | 0.1876 | 0.1876 | none (a hard step) |
+| `Backdrop` layer, **no blur**, unpremultiplied | 1.4053 | 0.1876 | 0.1876 | none (a hard step) |
+| `Backdrop` layer, premultiplied, **50 % alpha** | 0.5508 | 0.4355 | 0.2566 | **none** |
+| `Backdrop` layer, unpremultiplied, **50 % alpha** | 0.5508 | 0.4355 | 0.2566 | **none** |
+
+Every profile is **monotonic through the edge** — core, fall-off, field, no feature at the source boundary.
+Stored alpha is 1.0000 across the run in every case, so there is no fractional-alpha fringe to attribute to
+anything. The separate dip metric, printed at four blur radii (0/8/16/32 px) for opaque and 50 % discs in
+both alpha types, reads **0.0 % in all sixteen combinations**. And the two alpha types produce *identical*
+values to four decimals, so there is no premultiply error in this path to find.
+
+**What this establishes, and what it does not:**
+
+- **Established:** the harness's blur path — image filter and `Backdrop` layer, premultiplied and straight,
+  full alpha and half, with and without a kernel — does not produce a dark ring, a negative lobe or an
+  alpha fringe at a bright edge. Kolvir's shipped frost mechanism is *not* implicated by this shape.
+- **Not established:** that our presented pixels are clean on that panel. Everything above is measured in
+  the working surface, before the present conversion. The capture written on every `H` and every move
+  (`capture-<n>-<monitor>-<w>x<h>-<rung>.png`) is exactly that check, and it has to show a ring in our own
+  output before "ours" can be claimed.
+- **What the photo settles:** the ring is not the frame's hard edges being sharpened — but a
+  *content-dependent* downstream effect is still open, and the blurred content is the only content in the
+  frame whose bright part is above SDR white spread over a large soft area, which is precisely what a
+  display's tone mapping or local dimming reacts to most.
+- **The two instruments that decide it**, both now in the harness: the **`B` key** turns the backdrop blur
+  off and redraws the same dots plainly — a ring that survives means it is added after our pixels, a ring
+  that vanishes means it is in the blur path; and the **capture PNG** compares our pixels against what the
+  panel shows.
+
+Two things the pane's owner can check outside the harness, in five seconds each: set that monitor's
+**sharpness to its neutral/0 setting** (or a neutral picture mode) and see whether the ring survives, and
+confirm with `B` whether the ring is present at the dot's own edge **before** any blur.
+
+This is deliberately **not** part of the HDR recommendation: a defect in the backdrop path would be its own
+fix in `src/`, and the working-space conclusion does not depend on it either way.
 
 ---
 

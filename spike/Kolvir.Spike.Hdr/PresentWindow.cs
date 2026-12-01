@@ -54,6 +54,9 @@ internal static unsafe class PresentWindow
     private const int DxgiFormatBgra8Unorm = 87;
     private const int DxgiFormatR10G10B10A2Unorm = 24;
 
+    /// <summary><c>DXGI_FORMAT_R16G16B16A16_FLOAT</c>, the format the scRGB rung needs.</summary>
+    private const int DxgiFormatR16G16B16A16Float = 10;
+
     private const int ColorSpaceRgbFullG22NoneP709 = 0;
 
     /// <summary>
@@ -71,6 +74,13 @@ internal static unsafe class PresentWindow
     private const int D3D12ResourceStateRenderTarget = 4;
 
     private const int BufferCount = 3;
+
+    /// <summary>The rungs of the present ladder, in the order section 8 of <c>RESULTS.md</c> prefers them.</summary>
+    private const int RungScRgb = 1;
+
+    private const int RungHdr10 = 2;
+
+    private const int RungSdr = 3;
     private const int SwapEffectFlipDiscard = 4;
     private const int ScalingStretch = 0;
     private const uint UsageRenderTargetOutput = 0x20;
@@ -162,6 +172,9 @@ internal static unsafe class PresentWindow
         private SKImage? _source;
         private D3D12Probe.Device? _device;
         private Pipeline? _sdrSurface;
+
+        /// <summary>The surface for the scRGB rung: F16, tagged linear sRGB so Skia converts from the working space.</summary>
+        private Pipeline? _scRgbSurface;
         private DisplayInfo.Panel? _panel;
         private double _clamp = AssumedPeakNits / ReferenceWhiteNits;
         private int _toggles;
@@ -171,6 +184,36 @@ internal static unsafe class PresentWindow
         private bool _watchAvailable;
         private bool _hdr;
         private bool _presented;
+
+        // ---------- size, monitor, and which rung of the present ladder is in use ----------
+
+        /// <summary>The chain's pixel size: the window's client area, so nothing is left to DWM to stretch.</summary>
+        private int _width = WindowWidth;
+
+        private int _height = WindowHeight;
+
+        /// <summary>
+        /// Logical scene units to physical pixels. The scene is laid out at 1200x1000 and drawn through this
+        /// transform, so a resize re-renders at the new resolution rather than scaling a fixed image.
+        /// </summary>
+        private double _scale = 1.0;
+
+        private IntPtr _monitor;
+        private string _monitorName = string.Empty;
+
+        /// <summary>Guards the resize/move handler against the messages it provokes while it runs.</summary>
+        private bool _syncing;
+
+        private int _rung;
+
+        private int _currentColorSpace = ColorSpaceRgbFullG22NoneP709;
+
+        private int _currentFormat = DxgiFormatBgra8Unorm;
+
+        private int _captures;
+
+        /// <summary>Whether the backdrop blur is drawn at all; `B` toggles it, which discriminates a halo's origin.</summary>
+        private bool _blur = true;
 
         /// <summary>The identity tone map's clamp, in multiples of SDR white.</summary>
         private double ClampMultiple => _clamp;
@@ -199,6 +242,12 @@ internal static unsafe class PresentWindow
             _panel = DisplayInfo.Probe(_device!.Adapter, _device.Luid, _hwnd, log);
 
             DisplayInfo.Report(_panel, log);
+
+            // Every output on every adapter, so the transcript carries both panels' claims side by side. This is
+            // the comparison a second monitor makes possible and the reason the harness can say "this panel says
+            // PQ is presentable and that one does not" rather than "the display".
+            var all = DisplayInfo.ProbeAll(_device.Adapter, _device.Luid, log, printTable: false);
+            DisplayInfo.ReportComparison(all, _panel.DeviceName, log);
 
             // The clamp is a rail above the panel's own limit rather than a tone curve: 1.15x the reported
             // small-patch peak, and never below 6x so that it cannot become the thing the ladder measures.
@@ -242,16 +291,20 @@ internal static unsafe class PresentWindow
 
             using var srgb = SKColorSpace.CreateSrgb();
             _sdrSurface = new Pipeline(PipelineId.P0, "Bgra8888 / sRGB", SKColorType.Bgra8888, srgb, 4, "sRGB, tagged");
+            _scRgbSurface = new Pipeline(PipelineId.P2, "RgbaF16 / linear / sRGB", SKColorType.RgbaF16,
+                Pipelines.SrgbLinear, 8, "linear transfer, sRGB primaries, tagged");
 
             PrintSourceSamples(_source);
             DumpPresentImages();
+            BlurProbe.Write(Path.Combine(Program.OutDirectory, "present"), _clamp, log);
 
             _hdr = false;
             Frame();
 
             Say(log, "");
-            Say(log, "Press **H** in the window to switch between SDR and HDR presentation; **Esc** or the close "
-                + "button quits. The scene is byte-identical in both states - only the present path changes.");
+            Say(log, "Press **H** in the window to switch between SDR and HDR presentation; **B** turns the backdrop "
+                + "blur off and on; **Esc** or the close button quits. The scene is byte-identical between present "
+                + "modes - only the present path changes.");
             Say(log, "");
 
             if (SelfTest)
@@ -329,7 +382,19 @@ internal static unsafe class PresentWindow
             SetForegroundWindow(_hwnd);
             UpdateWindow(_hwnd);
 
-            Say(log, $"- Window: {WindowWidth}x{WindowHeight} client, hwnd 0x{_hwnd:X}.");
+            (_monitor, _monitorName) = DisplayInfo.MonitorOf(_hwnd);
+
+            var client = DisplayInfo.ClientSize(_hwnd);
+
+            if (client.Width > 0 && client.Height > 0)
+            {
+                _width = client.Width;
+                _height = client.Height;
+                _scale = Math.Min(_width / (double)WindowWidth, _height / (double)WindowHeight);
+            }
+
+            Say(log, $"- Window: {_width}x{_height} client on `{(_monitorName.Length > 0 ? _monitorName : "an unnamed monitor")}`, "
+                + $"hwnd 0x{_hwnd:X}.");
             return true;
         }
 
@@ -382,8 +447,8 @@ internal static unsafe class PresentWindow
                 {
                     var description = new SwapChainDesc1
                     {
-                        Width = WindowWidth,
-                        Height = WindowHeight,
+                        Width = (uint)_width,
+                        Height = (uint)_height,
                         Format = DxgiFormatBgra8Unorm,
                         Stereo = 0,
                         SampleDesc = new SampleDesc { Count = 1, Quality = 0 },
@@ -400,7 +465,7 @@ internal static unsafe class PresentWindow
                     hr = create(factory2, _device!.Queue, _hwnd, &description, IntPtr.Zero, IntPtr.Zero, &chain);
 
                     Say(log, $"- `IDXGIFactory2::CreateSwapChainForHwnd` -> 0x{hr:X8} (format B8G8R8A8_UNORM, "
-                        + $"{BufferCount} buffers, FLIP_DISCARD, scaling STRETCH, {WindowWidth}x{WindowHeight}).");
+                        + $"{BufferCount} buffers, FLIP_DISCARD, scaling STRETCH, {_width}x{_height}).");
 
                     if (hr < 0 || chain == IntPtr.Zero)
                     {
@@ -503,10 +568,10 @@ internal static unsafe class PresentWindow
             return set(_swapChain3, colorSpace);
         }
 
-        private int ResizeBuffers(int format)
+        private int ResizeBuffers(int width, int height, int format)
         {
             var resize = (delegate* unmanaged[Stdcall]<IntPtr, uint, uint, uint, int, uint, int>)Slot(_swapChain, SlotSwapChainResizeBuffers);
-            return resize(_swapChain, BufferCount, WindowWidth, WindowHeight, format, 0);
+            return resize(_swapChain, BufferCount, (uint)width, (uint)height, format, 0);
         }
 
         private void SetHdrMetaData(uint maxFall)
@@ -657,7 +722,7 @@ internal static unsafe class PresentWindow
         {
             var linear = Pipelines.Get(PipelineId.P2);
 
-            using var surface = SKSurface.Create(linear.Info(WindowWidth, WindowHeight));
+            using var surface = SKSurface.Create(linear.Info(_width, _height));
 
             if (surface is null)
             {
@@ -669,24 +734,32 @@ internal static unsafe class PresentWindow
             var canvas = surface.Canvas;
             canvas.Clear(new SKColor(0, 0, 0));
 
-            LadderScene.Paint(linear, canvas, _clamp);
+            // The scene is laid out in 1200x1000 logical units and drawn through the scale, so a resized or
+            // second-monitor window re-renders at its own resolution instead of letting the desktop stretch a
+            // fixed-size chain. That stretch is exactly the hypothesis the second-monitor artefacts produced.
+            canvas.Save();
+            canvas.Scale((float)_scale);
+
+            LadderScene.Paint(linear, canvas, _clamp, _blur);
 
             using (var strip = BuildControlStrip())
             {
                 if (strip is null)
                 {
                     Say(log, "- **The SDR control strip could not be rendered**, so the window would not check criterion 2.");
+                    canvas.Restore();
                     return null;
                 }
 
-                var sampling = new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None);
+                var sampling = new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
                 canvas.DrawImage(strip, new SKRect(0, SceneHeight, WindowWidth, WindowHeight), sampling, null);
             }
 
+            canvas.Restore();
             canvas.Flush();
 
             using var snapshot = surface.Snapshot();
-            using var bitmap = new SKBitmap(linear.Info(WindowWidth, WindowHeight));
+            using var bitmap = new SKBitmap(linear.Info(_width, _height));
 
             if (!snapshot.ReadPixels(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes, 0, 0))
             {
@@ -696,8 +769,8 @@ internal static unsafe class PresentWindow
 
             ClampToPeak(bitmap);
 
-            Say(log, $"- Source image built: {WindowWidth}x{WindowHeight} `RgbaF16` linear/Rec.2020, clamped at "
-                + $"{ClampMultiple:F2}x SDR white.");
+            Say(log, $"- Source image built: {_width}x{_height} `RgbaF16` linear/Rec.2020 at scale {_scale:F3}, "
+                + $"clamped at {ClampMultiple:F2}x SDR white.");
 
             return SKImage.FromPixelCopy(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes);
         }
@@ -760,7 +833,7 @@ internal static unsafe class PresentWindow
             float peak = (float)ClampMultiple;
             var half = (Half*)bitmap.GetPixels();
 
-            for (int index = 0; index < WindowWidth * WindowHeight * 4; index += 4)
+            for (int index = 0; index < _width * _height * 4; index += 4)
             {
                 for (var channel = 0; channel < 3; channel++)
                 {
@@ -782,7 +855,7 @@ internal static unsafe class PresentWindow
         {
             var linear = Pipelines.Get(PipelineId.P2);
 
-            using var bitmap = new SKBitmap(linear.Info(WindowWidth, WindowHeight));
+            using var bitmap = new SKBitmap(linear.Info(_width, _height));
 
             if (!image.ReadPixels(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes, 0, 0))
             {
@@ -821,8 +894,13 @@ internal static unsafe class PresentWindow
 
             foreach (var (name, x, y) in samples)
             {
-                var (r, g, b) = PixelReader.Linear(linear, bitmap, x, y);
-                Say(log, $"| {name} | ({r:F4}, {g:F4}, {b:F4}) | {PixelReader.DescribeRaw(linear, bitmap, x, y)} |");
+                // The scene is drawn through the scale, so a sample point's logical coordinates become physical
+                // pixels the same way the drawing did.
+                int px = (int)Math.Round(x * _scale);
+                int py = (int)Math.Round(y * _scale);
+
+                var (r, g, b) = PixelReader.Linear(linear, bitmap, px, py);
+                Say(log, $"| {name} | ({r:F4}, {g:F4}, {b:F4}) | {PixelReader.DescribeRaw(linear, bitmap, px, py)} |");
             }
 
             Say(log, "");
@@ -871,7 +949,7 @@ internal static unsafe class PresentWindow
             Pipeline target = hdr ? Pipelines.Get(PipelineId.P1) : _sdrSurface!;
             var sampling = new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None);
 
-            using var surface = SKSurface.Create(target.Info(WindowWidth, WindowHeight));
+            using var surface = SKSurface.Create(target.Info(_width, _height));
 
             if (surface is null)
             {
@@ -910,7 +988,12 @@ internal static unsafe class PresentWindow
                 return;
             }
 
-            Pipeline surface = _hdr ? Pipelines.Get(PipelineId.P1) : _sdrSurface!;
+            Pipeline surface = _rung switch
+            {
+                RungScRgb => _scRgbSurface!,
+                RungHdr10 => Pipelines.Get(PipelineId.P1),
+                _ => _sdrSurface!,
+            };
 
             try
             {
@@ -921,12 +1004,12 @@ internal static unsafe class PresentWindow
                     // D3D12_RESOURCE_STATE_PRESENT is 0, which is also COMMON: the state a swap-chain buffer
                     // is handed to the application in.
                     ResourceState = D3D12ResourceStatePresent,
-                    Format = (uint)(_hdr ? DxgiFormatR10G10B10A2Unorm : DxgiFormatBgra8Unorm),
+                    Format = (uint)_currentFormat,
                     SampleCount = 1,
                     LevelCount = 1,
                 };
 
-                using var target = new GRBackendRenderTarget(WindowWidth, WindowHeight, info);
+                using var target = new GRBackendRenderTarget(_width, _height, info);
 
                 // The render-target overload takes no sample count, and the colour space is the last argument:
                 // that is the only way a colour space reaches a GPU surface.
@@ -1012,7 +1095,7 @@ internal static unsafe class PresentWindow
 
             if (_hdr)
             {
-                Say(log, "- Switching to **SDR**: `B8G8R8A8_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709`.");
+                Say(log, "- Switching to **SDR**: back to rung 3.");
                 RestoreSdr();
             }
             else
@@ -1023,6 +1106,8 @@ internal static unsafe class PresentWindow
             Frame();
 
             _toggles++;
+
+            Capture($"H #{_toggles}");
 
             if (WriteEncode(
                 Path.Combine(Program.OutDirectory, "present"),
@@ -1108,55 +1193,390 @@ internal static unsafe class PresentWindow
 
         private void EnterHdr()
         {
-            Say(log, "- Switching to **HDR**: `R10G10B10A2_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`.");
+            Say(log, "- Switching to **HDR**: walking the present ladder from the top.");
 
-            int hr = ResizeBuffers(DxgiFormatR10G10B10A2Unorm);
-            Say(log, $"  - `IDXGISwapChain::ResizeBuffers({BufferCount}, {WindowWidth}, {WindowHeight}, R10G10B10A2_UNORM, 0)` -> 0x{hr:X8}");
-
-            if (hr < 0)
+            if (ApplyRung(RungScRgb, "  - trying **rung 1 (scRGB)** first: F16 end to end, nothing to quantise."))
             {
-                Say(log, "  - **Staying in SDR**: the chain cannot be re-created in a 10-bit format.");
-                RestoreSdr();
                 return;
             }
 
-            hr = SetColorSpace(ColorSpaceRgbFullG2084NoneP2020);
-            Say(log, $"  - `IDXGISwapChain3::SetColorSpace1(RGB_FULL_G2084_NONE_P2020)` -> 0x{hr:X8}");
+            if (ApplyRung(RungHdr10, "  - trying **rung 2 (HDR10 PQ)**: 10-bit PQ/Rec.2020."))
+            {
+                return;
+            }
 
-            if (ForceHdrFailure && hr >= 0)
+            Say(log, "  - **Staying in SDR**: neither HDR rung could be used on this output.");
+            RestoreSdr();
+        }
+
+        private void RestoreSdr() => ApplyRung(RungSdr, "  - switching to **rung 3 (8-bit SDR)**.");
+
+        /// <summary>
+        /// Puts the chain on one rung of the present ladder: checks support, resizes the buffers, sets the colour
+        /// space, and prints the rung, the flags and every <c>HRESULT</c> on the way.
+        /// </summary>
+        /// <remarks>
+        /// This is the ladder section 8 of <c>RESULTS.md</c> describes, made executable. It matters most when the
+        /// window moves to another monitor: the rung that was fine on one output can be unsupported on the next,
+        /// and leaving a PQ chain on a display that reported `0x0` for PQ is exactly the class of colour-space
+        /// fault that shows up first in a smooth backdrop blur.
+        /// </remarks>
+        private bool ApplyRung(int rung, string why)
+        {
+            (int format, int space) = rung switch
+            {
+                RungScRgb => (DxgiFormatR16G16B16A16Float, ColorSpaceRgbFullG10NoneP709),
+                RungHdr10 => (DxgiFormatR10G10B10A2Unorm, ColorSpaceRgbFullG2084NoneP2020),
+                _ => (DxgiFormatBgra8Unorm, ColorSpaceRgbFullG22NoneP709),
+            };
+
+            Say(log, why);
+
+            if (rung != RungSdr)
+            {
+                uint support = CheckColorSpaceSupport(space);
+
+                if ((support & SwapChainColorSpaceSupportPresent) == 0)
+                {
+                    Say(log, $"  - **rung {rung} not attempted**: `CheckColorSpaceSupport({space})` = 0x{support:X} - "
+                        + "this output does not report it presentable. Dropping to the next rung rather than "
+                        + "presenting a colour space the display refused.");
+                    return false;
+                }
+
+                Say(log, $"  - `CheckColorSpaceSupport({space})` = 0x{support:X} (presentable).");
+            }
+
+            int hr = ResizeBuffers(_width, _height, format);
+            Say(log, $"  - `ResizeBuffers({BufferCount}, {_width}, {_height}, {FormatName(format)}, 0)` -> 0x{hr:X8}");
+
+            if (hr < 0)
+            {
+                Say(log, $"  - the chain could not be re-created in {FormatName(format)} ({ResultName(hr)}); the "
+                    + "present path is unchanged.");
+                return false;
+            }
+
+            hr = SetColorSpace(space);
+            Say(log, $"  - `SetColorSpace1({space})` -> 0x{hr:X8}");
+
+            if (ForceHdrFailure && rung != RungSdr && hr >= 0)
             {
                 Say(log, "  - `[forced]` that call succeeded; it is being treated as `0x887A0004` "
                     + "(`DXGI_ERROR_UNSUPPORTED`) because `KOLVIR_SPIKE_PRESENT_FORCE_HDR_FAILURE=1` is set, so the "
-                    + "stay-in-SDR path can be seen.");
+                    + "fall-through to the next rung can be seen.");
                 hr = unchecked((int)0x887A0004);
             }
 
             if (hr < 0)
             {
-                Say(log, "  - **Staying in SDR**: `SetColorSpace1` refused the PQ/Rec.2020 colour space."
-                    + (hr == unchecked((int)0x887A0004)
-                        ? " `DXGI_ERROR_UNSUPPORTED` means this display mode cannot present it: switch Windows HDR on "
-                            + "for this monitor and press H again."
-                        : " The window has not changed colour space."));
-                RestoreSdr();
+                Say(log, $"  - **the output refused the colour space** ({ResultName(hr)}), so the chain is being put "
+                    + "back to 8-bit sRGB rather than left in a format its colour space does not match.");
+                ResizeBuffers(_width, _height, DxgiFormatBgra8Unorm);
+                SetColorSpace(ColorSpaceRgbFullG22NoneP709);
+                _rung = RungSdr;
+                _hdr = false;
+                _currentFormat = DxgiFormatBgra8Unorm;
+                _currentColorSpace = ColorSpaceRgbFullG22NoneP709;
+                return false;
+            }
+
+            _rung = rung;
+            _hdr = rung != RungSdr;
+            _currentFormat = format;
+            _currentColorSpace = space;
+
+            if (rung == RungHdr10)
+            {
+                SetHdrMetaData(maxFall: 400);
+                Say(log, "  - **rung 2 active**: the chain is 10-bit and tagged PQ/Rec.2020.");
+            }
+            else if (rung == RungScRgb)
+            {
+                Say(log, "  - **rung 1 active**: the chain is F16 and tagged linear Rec.709 (scRGB). Nothing is "
+                    + "quantised between the working surface and the chain.");
+            }
+            else
+            {
+                Say(log, "  - **rung 3 active**: 8-bit sRGB.");
+            }
+
+            return true;
+        }
+
+        private static string FormatName(int format) => format switch
+        {
+            DxgiFormatBgra8Unorm => "B8G8R8A8_UNORM",
+            DxgiFormatR10G10B10A2Unorm => "R10G10B10A2_UNORM",
+            DxgiFormatR16G16B16A16Float => "R16G16B16A16_FLOAT",
+            _ => $"format {format}",
+        };
+
+        private static string ResultName(int result) => (uint)result switch
+        {
+            0 => "S_OK",
+            0x887A0004 => "DXGI_ERROR_UNSUPPORTED",
+            0x887A0001 => "DXGI_ERROR_INVALID_CALL",
+            0x887A0002 => "DXGI_ERROR_NOT_FOUND",
+            0x887A0005 => "DXGI_ERROR_DEVICE_REMOVED",
+            _ => $"0x{result:X8}",
+        };
+
+        /// <summary>
+        /// Turns the backdrop blur off and on. This is the cheapest discriminator for a dark ring at a bright
+        /// edge: if the ring survives with the blur off, it is being added to the dot's own edge — by the
+        /// compositor or by the display's edge enhancement — and if it vanishes, it is in the blur path.
+        /// </summary>
+        private void ToggleBlur()
+        {
+            _blur = !_blur;
+
+            Say(log, "");
+
+            if (_blur)
+            {
+                Say(log, "- **Blur back on**: the left half of the blob row is drawn with a 12 px backdrop blur.");
+            }
+            else
+            {
+                Say(log, "- **Blur off** (`B`): the same blobs are drawn plainly, with no backdrop filter at all.");
+                Say(log, "  - If a dark ring is still visible at each dot's edge now, the ring is not ours: it is added "
+                    + "after our pixels, by the compositor or by the display. If the ring is gone, the ring is in the "
+                    + "blur path and the alpha-type table printed at start-up says whose edge it is.");
+            }
+
+            RebuildSource();
+            Capture(_blur ? "blur on" : "blur off");
+        }
+
+        // ---------- size and monitor changes ----------
+
+        /// <summary>
+        /// The one place that reacts to the window changing size or monitor: re-reads the display when the monitor
+        /// changed, resizes the chain to the new client rect so nothing is left for DWM to stretch, re-negotiates
+        /// the present rung, rebuilds the scene at the new resolution and captures a PNG of what we are presenting.
+        /// </summary>
+        /// <remarks>
+        /// Idempotent by construction: it compares the new monitor name and client size against the last known
+        /// ones and returns when both are unchanged, so the storm of messages a drag produces costs one comparison
+        /// each rather than one re-probe each.
+        /// </remarks>
+        private void SyncToWindow(string trigger)
+        {
+            if (_syncing || _hwnd == IntPtr.Zero || _device is null)
+            {
                 return;
             }
 
-            SetHdrMetaData(maxFall: 400);
+            (IntPtr monitor, string name) = DisplayInfo.MonitorOf(_hwnd);
+            (int width, int height) = DisplayInfo.ClientSize(_hwnd);
 
-            _hdr = true;
-            Say(log, "  - **HDR mode active**: the chain is 10-bit and tagged PQ/Rec.2020.");
+            bool moved = monitor != _monitor || !string.Equals(name, _monitorName, StringComparison.OrdinalIgnoreCase);
+            bool resized = width > 0 && height > 0 && (width != _width || height != _height);
+
+            if (!moved && !resized)
+            {
+                return;
+            }
+
+            _syncing = true;
+
+            try
+            {
+                Say(log, "");
+
+                if (moved)
+                {
+                    Say(log, $"## The window is on another monitor ({trigger}, {DateTime.Now:HH:mm:ss.fff})");
+                    Say(log, $"- now `{(name.Length > 0 ? name : "an unnamed monitor")}`; "
+                        + $"was `{(_monitorName.Length > 0 ? _monitorName : "unknown")}`.");
+
+                    _monitor = monitor;
+                    _monitorName = name;
+
+                    ReReadDisplay();
+                }
+                else
+                {
+                    Say(log, $"## The window was resized ({trigger}, {DateTime.Now:HH:mm:ss.fff}) to {width}x{height}");
+                }
+
+                if (resized)
+                {
+                    _width = width;
+                    _height = height;
+                    _scale = Math.Min(_width / (double)WindowWidth, _height / (double)WindowHeight);
+                    Say(log, $"- Chain is being resized to the client area ({_width}x{_height}) and the scene re-rendered "
+                        + $"at scale {_scale:F3}, so the desktop has nothing to stretch.");
+                }
+
+                PrintCapabilityTable("after the change");
+
+                if (!ReNegotiateRung())
+                {
+                    Say(log, "  - (the rung that was in use is still usable here)");
+                }
+
+                RebuildSource();
+                Capture(trigger);
+            }
+            catch (Exception exception)
+            {
+                Say(log, $"- **the monitor-change path threw** {exception.GetType().Name}: {exception.Message}");
+            }
+            finally
+            {
+                _syncing = false;
+            }
         }
 
-        private void RestoreSdr()
+        /// <summary>Re-reads the panel under the window and prints both displays side by side.</summary>
+        private void ReReadDisplay()
         {
-            int hr = ResizeBuffers(DxgiFormatBgra8Unorm);
-            Say(log, $"  - `IDXGISwapChain::ResizeBuffers({BufferCount}, {WindowWidth}, {WindowHeight}, B8G8R8A8_UNORM, 0)` -> 0x{hr:X8}");
+            _panel = DisplayInfo.Probe(_device!.Adapter, _device.Luid, _hwnd, log);
+            DisplayInfo.Report(_panel, log);
 
-            hr = SetColorSpace(ColorSpaceRgbFullG22NoneP709);
-            Say(log, $"  - `IDXGISwapChain3::SetColorSpace1(RGB_FULL_G22_NONE_P709)` -> 0x{hr:X8}");
+            var all = DisplayInfo.ProbeAll(_device.Adapter, _device.Luid, log, printTable: false);
+            DisplayInfo.ReportComparison(all, _panel.DeviceName, log);
 
-            _hdr = false;
+            _clamp = _panel.ClampMultiple;
+
+            Say(log, $"- Tone-map rail on this monitor: **{_clamp:F2}x SDR white** "
+                + $"({_clamp * ReferenceWhiteNits:F0} nits), from {_panel.AdvertisedPeakSource}"
+                + (_panel.AdvertisedPeakNits > 0 ? $" ({_panel.AdvertisedPeakNits:F0} nits)." : "."));
+            Say(log, "");
+        }
+
+        /// <summary>
+        /// Prints every colour space's support, the rung in use, the chain format and the colour space the output
+        /// currently reports, for the monitor the window is on.
+        /// </summary>
+        private void PrintCapabilityTable(string when)
+        {
+            uint sdr = CheckColorSpaceSupport(ColorSpaceRgbFullG22NoneP709);
+            uint scrgb = CheckColorSpaceSupport(ColorSpaceRgbFullG10NoneP709);
+            uint hdr = CheckColorSpaceSupport(ColorSpaceRgbFullG2084NoneP2020);
+            var reported = DisplayInfo.ReadColorSpace(_panel!);
+
+            Say(log, $"| Capability on `{_monitorName}`, {when} | Value |");
+            Say(log, "|---|---|");
+            Say(log, $"| `CheckColorSpaceSupport(0)` `RGB_FULL_G22_NONE_P709` | 0x{sdr:X} |");
+            Say(log, $"| `CheckColorSpaceSupport(10)` `RGB_FULL_G10_NONE_P709` (scRGB) | 0x{scrgb:X} |");
+            Say(log, $"| `CheckColorSpaceSupport(12)` `RGB_FULL_G2084_NONE_P2020` (HDR10) | 0x{hdr:X} |");
+            Say(log, $"| Rung in use | **{_rung}: {RungName(_rung)}** |");
+            Say(log, $"| Chain format | {FormatName(_currentFormat)} |");
+            Say(log, $"| Colour space we set | {_currentColorSpace} ({ColorSpaceShortName(_currentColorSpace)}) |");
+            Say(log, $"| Colour space the output reports | "
+                + (reported.Ok ? $"{reported.Value} ({ColorSpaceShortName(reported.Value)})" : $"not read - {reported.Because}") + " |");
+            Say(log, "");
+
+            if (_rung == RungHdr10 && (hdr & SwapChainColorSpaceSupportPresent) == 0)
+            {
+                Say(log, "- **The chain is in PQ and this output does not report PQ presentable.** That is a "
+                    + "colour-space fault, not a rendering one: the display would be receiving a signal it said it "
+                    + "cannot present, and a smooth gradient or blur is where it shows first.");
+                Say(log, "");
+            }
+
+            if (!reported.Ok)
+            {
+                Say(log, "- The output's own reported colour space could not be read, so what the display is "
+                    + "actually receiving is inferred from what we set, not observed.");
+                Say(log, "");
+            }
+        }
+
+        private static string ColorSpaceShortName(int colorSpace) => colorSpace switch
+        {
+            ColorSpaceRgbFullG22NoneP709 => "sRGB",
+            ColorSpaceRgbFullG10NoneP709 => "scRGB",
+            ColorSpaceRgbFullG2084NoneP2020 => "HDR10 PQ",
+            _ => "unknown",
+        };
+
+        private static string RungName(int rung) => rung switch
+        {
+            RungScRgb => "scRGB, F16 linear Rec.709",
+            RungHdr10 => "HDR10, 10-bit PQ Rec.2020",
+            _ => "8-bit sRGB",
+        };
+
+        /// <summary>
+        /// Checks the rung in use against the output the window is now on, and drops one when the output refuses it.
+        /// </summary>
+        private bool ReNegotiateRung()
+        {
+            uint support = _currentColorSpace switch
+            {
+                ColorSpaceRgbFullG10NoneP709 => CheckColorSpaceSupport(ColorSpaceRgbFullG10NoneP709),
+                ColorSpaceRgbFullG2084NoneP2020 => CheckColorSpaceSupport(ColorSpaceRgbFullG2084NoneP2020),
+                _ => SwapChainColorSpaceSupportPresent,
+            };
+
+            if ((support & SwapChainColorSpaceSupportPresent) != 0)
+            {
+                // Still supported: the buffers were just resized, so the colour space has to be set again - DXGI
+                // expects that after ResizeBuffers and a chain left unset silently keeps the old one.
+                int hr = SetColorSpace(_currentColorSpace);
+                Say(log, $"  - rung {_rung} is still supported here (flags 0x{support:X}); `SetColorSpace1("
+                    + $"{_currentColorSpace})` re-applied after the resize -> 0x{hr:X8}");
+                return true;
+            }
+
+            Say(log, $"  - **rung {_rung} is not supported on this output** (flags 0x{support:X} for colour space "
+                + $"{_currentColorSpace}), so it is being dropped rather than left in place.");
+
+            if (_rung == RungScRgb && ApplyRung(RungHdr10, "  - dropping to rung 2 (HDR10 PQ)."))
+            {
+                return true;
+            }
+
+            RestoreSdr();
+            return true;
+        }
+
+        /// <summary>Rebuilds the scene at the current size and present mode.</summary>
+        private void RebuildSource()
+        {
+            var previous = _source;
+            _source = BuildSourceImage();
+            previous?.Dispose();
+
+            if (_source is null)
+            {
+                Say(log, "- **the scene could not be rebuilt at the new size**; the window will present the old image.");
+                _source = previous;
+                return;
+            }
+
+            if (_context is not null)
+            {
+                _context.Flush();
+            }
+
+            Frame();
+        }
+
+        /// <summary>
+        /// Writes a PNG of exactly what this harness hands the chain, through the same conversion, for the monitor
+        /// and size in force. The question it answers is whether an artefact seen on a panel is in our pixels or
+        /// added downstream: a clean capture beside a dirty panel puts it in the compositor or the display.
+        /// </summary>
+        private void Capture(string trigger)
+        {
+            string directory = Path.Combine(Program.OutDirectory, "present");
+
+            _captures++;
+
+            string monitor = (_monitorName.Length > 0 ? _monitorName : "monitor").Replace('\\', '_').Replace('.', '-');
+            string stem = $"capture-{_captures:00}-{monitor}-{_width}x{_height}-{(_rung == RungSdr ? "sdr" : _rung == RungScRgb ? "scrgb" : "pq")}";
+
+            if (WriteEncode(directory, stem, _rung != RungSdr) is { } path)
+            {
+                Say(log, $"- wrote `{path}` ({trigger}): our pixels after the present conversion, at {_width}x{_height} "
+                    + $"on rung {_rung}. **If this PNG is clean and the panel is not, the artefact is downstream of us** - "
+                    + "the compositor or the display, not the working space.");
+            }
         }
 
         // ---------- message loop ----------
@@ -1187,6 +1607,26 @@ internal static unsafe class PresentWindow
                     Frame();
                     return IntPtr.Zero;
 
+                case 0x0005: // WM_SIZE
+                    SyncToWindow("WM_SIZE");
+                    break;
+
+                case 0x0003: // WM_MOVE
+                    SyncToWindow("WM_MOVE");
+                    break;
+
+                case 0x0047: // WM_WINDOWPOSCHANGED
+                    SyncToWindow("WM_WINDOWPOSCHANGED");
+                    break;
+
+                case 0x007E: // WM_DISPLAYCHANGE
+                    SyncToWindow("WM_DISPLAYCHANGE");
+                    break;
+
+                case 0x02E0: // WM_DPICHANGED
+                    SyncToWindow("WM_DPICHANGED");
+                    break;
+
                 case 0x0113: // WM_TIMER
                     if ((long)wParam == WatchTimerId)
                     {
@@ -1201,6 +1641,10 @@ internal static unsafe class PresentWindow
                     {
                         case 0x48: // H
                             ToggleMode();
+                            return IntPtr.Zero;
+
+                        case 0x42: // B
+                            ToggleBlur();
                             return IntPtr.Zero;
 
                         case 0x1B: // Esc

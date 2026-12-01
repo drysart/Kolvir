@@ -74,6 +74,15 @@ internal static unsafe class DisplayInfo
         /// <summary>The chosen output's adapter LUID, as <c>DXGI_ADAPTER_DESC1</c> actually defines it.</summary>
         internal ulong AdapterLuid { get; init; }
 
+        /// <summary>The monitor's own name from Windows, e.g. <c>SAMSUNG Odyssey G8</c>.</summary>
+        internal string MonitorFriendly { get; init; } = string.Empty;
+
+        /// <summary>The monitor's PnP id, e.g. <c>SAM72F0</c>, which is what ties it to an EDID.</summary>
+        internal string MonitorPnpId { get; init; } = string.Empty;
+
+        /// <summary>The EDID entry this output's monitor resolved to, or null.</summary>
+        internal EdidProbe.Monitor? EdidMatch { get; init; }
+
         /// <summary>The chosen output's adapter <c>Flags</c>.</summary>
         internal uint AdapterFlags { get; init; }
 
@@ -377,7 +386,8 @@ internal static unsafe class DisplayInfo
         IntPtr deviceAdapter,
         ulong deviceLuid,
         StringBuilder log,
-        IReadOnlyList<EdidProbe.Monitor> edid)
+        IReadOnlyList<EdidProbe.Monitor> edid,
+        bool printTable = true)
     {
         var candidates = new List<Candidate>();
 
@@ -602,14 +612,182 @@ internal static unsafe class DisplayInfo
             return (IntPtr.Zero, string.Empty);
         }
 
-        var info = new MonitorInfoEx { Size = (uint)Marshal.SizeOf<MonitorInfoEx>() };
+        return (monitor, MonitorName(monitor));
+    }
 
-        if (GetMonitorInfo(monitor, ref info) == 0)
+    /// <summary>The monitor's <c>\\.\DISPLAYn</c> name, or empty when it cannot be named.</summary>
+    internal static string MonitorName(IntPtr monitor)
+    {
+        if (monitor == IntPtr.Zero)
         {
-            return (monitor, string.Empty);
+            return string.Empty;
         }
 
-        return (monitor, info.DeviceName ?? string.Empty);
+        var info = new MonitorInfoEx { Size = (uint)Marshal.SizeOf<MonitorInfoEx>() };
+
+        return GetMonitorInfo(monitor, ref info) == 0 ? string.Empty : info.DeviceName ?? string.Empty;
+    }
+
+    /// <summary>The monitor the window is on and its name, for the resize/move path.</summary>
+    internal static (IntPtr Handle, string Name) MonitorOf(IntPtr hwnd) => WindowMonitor(hwnd);
+
+    /// <summary>The window's client area in physical pixels.</summary>
+    internal static (int Width, int Height) ClientSize(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || GetClientRect(hwnd, out Rect rect) == 0)
+        {
+            return (0, 0);
+        }
+
+        return (Math.Max(0, rect.Right - rect.Left), Math.Max(0, rect.Bottom - rect.Top));
+    }
+
+    /// <summary>
+    /// Reads every output on every adapter, so two monitors can be compared in one transcript.
+    /// </summary>
+    /// <remarks>
+    /// The single-output <see cref="Probe"/> answers "what can the display under this window do". This answers
+    /// "what does each display on this machine claim", which is what a monitor change needs and what the spike
+    /// needed to compare a second, different panel against the first. Panels are labelled with the monitor name
+    /// and, where Windows will say, the monitor's own friendly name and EDID numbers - resolved per output, so
+    /// the EDID figure is attached to the display it belongs to rather than listed separately and hopefully
+    /// matched by eye.
+    /// </remarks>
+    /// <param name="adapter">The adapter the device was created on, used only when no factory enumerates.</param>
+    /// <param name="adapterLuid">The device adapter's LUID, to mark which adapter is ours.</param>
+    /// <param name="log">Where to report.</param>
+    /// <param name="printTable">Whether to print the adapter/output table again.</param>
+    internal static IReadOnlyList<Panel> ProbeAll(IntPtr adapter, ulong adapterLuid, StringBuilder log, bool printTable = true)
+    {
+        var edid = EdidProbe.ReadAll(log);
+        var candidates = Discover(D3D12Probe.CreateFactory1(out _), adapter, adapterLuid, log, edid, printTable);
+        var panels = new List<Panel>();
+
+        foreach (var candidate in candidates)
+        {
+            try
+            {
+                if (QueryInterface(candidate.Output, Output6Interface, out IntPtr output6) < 0 || output6 == IntPtr.Zero)
+                {
+                    continue;
+                }
+
+                var getDesc1 = (delegate* unmanaged[Stdcall]<IntPtr, OutputDesc1*, int>)Slot(output6, SlotOutput6GetDesc1);
+                OutputDesc1 description;
+
+                if (getDesc1(output6, &description) < 0)
+                {
+                    Release(output6);
+                    continue;
+                }
+
+                var (friendly, pnp) = ResolveMonitor(candidate.DeviceName);
+                EdidProbe.Monitor? match = pnp.Length == 0
+                    ? null
+                    : edid.FirstOrDefault(monitor => string.Equals(monitor.MonitorId, pnp, StringComparison.OrdinalIgnoreCase));
+
+                panels.Add(new Panel
+                {
+                    Available = true,
+                    DeviceName = ReadDeviceName(&description),
+                    AdapterLuid = candidate.AdapterLuid,
+                    AdapterFlags = candidate.AdapterFlags,
+                    AdapterName = candidate.AdapterName,
+                    AdapterIndex = candidate.AdapterIndex,
+                    MinLuminance = description.MinLuminance,
+                    MaxLuminance = description.MaxLuminance,
+                    MaxFullFrameLuminance = description.MaxFullFrameLuminance,
+                    ColorSpace = description.ColorSpace,
+                    BitsPerColor = description.BitsPerColor,
+                    RedX = description.RedPrimary[0],
+                    RedY = description.RedPrimary[1],
+                    GreenX = description.GreenPrimary[0],
+                    GreenY = description.GreenPrimary[1],
+                    BlueX = description.BluePrimary[0],
+                    BlueY = description.BluePrimary[1],
+                    WhiteX = description.WhitePoint[0],
+                    WhiteY = description.WhitePoint[1],
+                    Edid = edid,
+                    MonitorFriendly = friendly,
+                    MonitorPnpId = pnp,
+                    EdidMatch = match,
+                });
+            }
+            catch
+            {
+                // A malformed output is not worth taking the window down for; it simply does not appear.
+            }
+        }
+
+        foreach (var candidate in candidates)
+        {
+            Release(candidate.Output);
+        }
+
+        return panels;
+    }
+
+    /// <summary>Prints every display's numbers side by side, with a marker on the one the window is on.</summary>
+    internal static void ReportComparison(IReadOnlyList<Panel> panels, string currentMonitor, StringBuilder log)
+    {
+        if (panels.Count == 0)
+        {
+            log.AppendLine("- **No output could be read**, so the two displays cannot be compared here. That is a "
+                + "result: it means `EnumOutputs` across every adapter produced nothing, and the EDID table above is "
+                + "the only description of a panel available.");
+            log.AppendLine();
+            return;
+        }
+
+        log.AppendLine($"| Monitor | Adapter | Friendly name | `MaxLum` | `MaxFullFrame` | ratio | bits | EDID max | EDID frame-avg | EDID min | EOTF |");
+        log.AppendLine("|---|---|---|---|---|---|---|---|---|---|---|");
+
+        foreach (var panel in panels)
+        {
+            bool current = string.Equals(panel.DeviceName, currentMonitor, StringComparison.OrdinalIgnoreCase);
+            double ratio = panel.MaxLuminance > 0 ? panel.MaxFullFrameLuminance / panel.MaxLuminance : 0;
+
+            log.AppendLine($"| {(current ? $"**{panel.DeviceName}** (this window)" : panel.DeviceName)} | "
+                + $"{panel.AdapterIndex} | {(panel.MonitorFriendly.Length > 0 ? panel.MonitorFriendly : "-")}"
+                + $"{(panel.MonitorPnpId.Length > 0 ? $" (`{panel.MonitorPnpId}`)" : string.Empty)} | "
+                + $"{panel.MaxLuminance:F0} nits | {panel.MaxFullFrameLuminance:F0} nits | "
+                + $"{(ratio > 0 ? $"{ratio:P0}" : "-")} | {panel.BitsPerColor} | "
+                + $"{(panel.EdidMatch is { HasHdrBlock: true } hdr ? $"{hdr.MaxLuminanceNits:F0} nits" : "no HDR block")} | "
+                + $"{(panel.EdidMatch is { HasHdrBlock: true } frame ? $"{frame.MaxFrameAverageNits:F0} nits" : "-")} | "
+                + $"{(panel.EdidMatch is { HasHdrBlock: true } low ? $"{low.MinLuminanceNits:F3} nits" : "-")} | "
+                + $"{(panel.EdidMatch is { HasHdrBlock: true } eotf ? $"{(eotf.SupportsPq ? "PQ" : "-")}{(eotf.SupportsHlg ? "+HLG" : string.Empty)}" : "-")} |");
+        }
+
+        log.AppendLine();
+        log.AppendLine("- **Two panels, two ceilings.** The `MaxLum`/`MaxFullFrame` gap is each display's own "
+            + "average-brightness story, and the EDID column is what each display advertises — so a ladder reading "
+            + "on one monitor can be compared against the other's claims without assuming they are alike. Where a "
+            + "row says `no HDR block`, that display did not advertise HDR static metadata at all.");
+        log.AppendLine();
+    }
+
+    /// <summary>
+    /// Resolves a <c>\\.\DISPLAYn</c> name to the monitor's friendly name and its PnP id
+    /// (<c>SAM72F0</c>), which is what ties a DXGI output to an EDID in the registry.
+    /// </summary>
+    private static (string Friendly, string PnpId) ResolveMonitor(string deviceName)
+    {
+        if (deviceName.Length == 0)
+        {
+            return (string.Empty, string.Empty);
+        }
+
+        var device = new DisplayDevice { Size = (uint)Marshal.SizeOf<DisplayDevice>() };
+
+        if (!EnumDisplayDevices(deviceName, 0, ref device, 0))
+        {
+            return (string.Empty, string.Empty);
+        }
+
+        // DeviceID looks like MONITOR\SAM72F0\{4d36e96e-...}\0001, so the second element is the PnP id.
+        string[] parts = (device.DeviceId ?? string.Empty).Split('\\');
+
+        return (device.DeviceString ?? string.Empty, parts.Length >= 2 ? parts[1] : string.Empty);
     }
 
     private static void SayMonitor(string name, StringBuilder log)
@@ -927,6 +1105,27 @@ internal static unsafe class DisplayInfo
         public uint Flags;
     }
 
+    /// <summary><c>DISPLAY_DEVICEW</c>: 840 bytes, which is what makes <c>cb</c> check out.</summary>
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DisplayDevice
+    {
+        public uint Size;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string? DeviceName;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string? DeviceString;
+
+        public uint StateFlags;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string? DeviceId;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string? DeviceKey;
+    }
+
     /// <summary><c>MONITORINFOEX</c>, for the window monitor's <c>\\.\DISPLAYn</c> name.</summary>
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct MonitorInfoEx
@@ -1012,6 +1211,12 @@ internal static unsafe class DisplayInfo
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetMonitorInfoW")]
     private static extern int GetMonitorInfo(IntPtr monitor, ref MonitorInfoEx info);
+
+    [DllImport("user32.dll")]
+    private static extern int GetClientRect(IntPtr hwnd, out Rect rect);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "EnumDisplayDevicesW")]
+    private static extern bool EnumDisplayDevices(string? device, uint deviceNumber, ref DisplayDevice displayDevice, uint flags);
 
     [DllImport("user32.dll")]
     private static extern int GetDisplayConfigBufferSizes(uint flags, out uint pathCount, out uint modeCount);

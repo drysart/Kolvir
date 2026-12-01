@@ -1,10 +1,10 @@
 # HDR working space spike — measured results
 
-Run 2026-12-01 17:59:13 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
+Run 2026-12-01 18:13:47 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 ## `-- present` - minimal HDR present window
 
-- Window: 1200x1000 client, hwnd 0x3000782.
+- Window: 1200x1000 client on `\\.\DISPLAY17`, hwnd 0xAB082C.
 - Device: **Microsoft Basic Render Driver — software (WARP), LUID 0x0000000200005816, DXGI_ADAPTER_FLAG 0x4, key 1414-8c-0**.
 - **This is WARP**: the format, the colour space and every `HRESULT` below are real, but nothing here proves how a GPU would present it.
 - The window is on monitor **`\\.\DISPLAY17`**; outputs are matched against that name.
@@ -43,6 +43,20 @@ Run 2026-12-01 17:59:13 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 - **`MaxLuminance` is 0.0 nits, which is not a plausible panel peak.** The clamp falls back to the harness default and the ladder's top is not where the panel ends.
 - **`ColorSpace` is not PQ/Rec.2020**, so Windows is not in HDR mode for this display right now. The PQ chain can still be created, but the panel will be showing an SDR-converted image: switch Windows HDR on before judging anything here.
 
+| Adapter | Description | LUID | Vendor:Device | Outputs |
+|---|---|---|---|---|
+| 0 **(ours)** | Microsoft Basic Render Driver | `0x0000000000005816` | 1414:008C | `\\.\DISPLAY17` 1920x1080 at (0,0) attached |
+| 1 | Microsoft Basic Render Driver | `0x0000000000005756` | 1414:008C | **none** (`DXGI_ERROR_NOT_FOUND` on the first call) |
+| 2 | Microsoft Basic Render Driver | `0x000000001774E2F7` | 1414:008C | **none** (`DXGI_ERROR_NOT_FOUND` on the first call) |
+
+- 1 output(s) across every adapter; 1 of them were kept for matching. (`DXGI_ADAPTER_DESC1` laid out at 312 bytes; the SDK's is 312, and a mismatch here would misreport every LUID.)
+
+| Monitor | Adapter | Friendly name | `MaxLum` | `MaxFullFrame` | ratio | bits | EDID max | EDID frame-avg | EDID min | EOTF |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **\\.\DISPLAY17** (this window) | 0 | Generic PnP Monitor (`Remote_Monitor`) | 0 nits | 0 nits | - | 8 | no HDR block | - | - | - |
+
+- **Two panels, two ceilings.** The `MaxLum`/`MaxFullFrame` gap is each display's own average-brightness story, and the EDID column is what each display advertises — so a ladder reading on one monitor can be compared against the other's claims without assuming they are alike. Where a row says `no HDR block`, that display did not advertise HDR static metadata at all.
+
 - Identity tone map clamp: **6.00x SDR white** (1218 nits) - the harness default, because neither DXGI nor the EDID reported a plausible peak.
   The rail is deliberately above both of the panel's numbers and above the ladder's top of 5.00x: if it were not, the ladder would be measuring this harness instead of the display. Where the ladder or the gradient flattens should therefore be the panel, and the printed peaks are what to compare the reported merging points against.
 
@@ -69,7 +83,7 @@ The scene is drawn once into an `RgbaF16` surface tagged **linear / Rec.2020**, 
 - **The tone map is the identity**, and its clamp is **6.00x** (1218 nits): the harness default, because no plausible panel peak was reported. No curve is applied, so a bar's absolute value is fixed by the reference white alone (1x = 203 nits, 10x = 2030 nits).
   The clamp sits *above* the panel's own limit on purpose, and above the ladder's top of 5.00x, so that where the ladder or the gradient flattens is the display rather than this harness. If the reported peak is wrong, the flattening point moves with it - which is why the peak is printed above.
 
-- Source image built: 1200x1000 `RgbaF16` linear/Rec.2020, clamped at 6.00x SDR white.
+- Source image built: 1200x1000 `RgbaF16` linear/Rec.2020 at scale 1.000, clamped at 6.00x SDR white.
 What the presented image holds, before any present conversion. 1.0 is SDR white, so a working space with headroom is the only reason these can be above 1:
 
 | Sample point | Linear (multiples of SDR white) | Stored F16 |
@@ -100,25 +114,68 @@ What the presented image holds, before any present conversion. 1.0 is SDR white,
 - `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\present-scene-hdr-clamped.png`: the same PQ encode decoded back and clamped, i.e. what an SDR viewer of an HDR signal sees.
 PNG cannot carry HDR, so the two HDR ones are what that chain's pixels mean, not what a panel shows. **Every `H` also writes a pair**, `toggle-<n>-<mode>.png`, in the same directory.
 
+**Blur-halo diagnostic.** A dark ring at the edge of a bright dot is an overshoot: a filter with a negative lobe, or an alpha-premultiplication mistake. A Gaussian cannot make one. The number is how far the darkest pixel just outside the dot sits below the background - zero is no ring.
+
+| Blur radius | premultiplied, opaque | premultiplied, 50% alpha | unpremultiplied, opaque | unpremultiplied, 50% alpha |
+|---|---|---|---|---|
+| 0 px | 0.0% | 0.0% | 0.0% | 0.0% |
+| 8 px | 0.0% | 0.0% | 0.0% | 0.0% |
+| 16 px | 0.0% | 0.0% | 0.0% | 0.0% |
+| 32 px | 0.0% | 0.0% | 0.0% | 0.0% |
+
+- Figure: `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\blur-diagnostic.png` - premultiplied above, unpremultiplied below; opaque dot above a 50 % dot; radii 0 px / 8 px / 16 px / 32 px left to right.
+- Both surfaces were drawn clamped at 6.00x SDR white and tone-mapped only for the PNG; the numbers come from the stored F16 values, not from the picture.
+
+**Edge profile.** Red channel in multiples of SDR white, stored F16, read left to right across the disc edge at 34 px radius. `alpha` is the stored alpha. A correct blur is monotonic through the edge: core, fall-off, field. A dip below **both** the core and the field at offset 0 is a premultiply mistake, not a kernel.
+
+| Offset from the edge (px) | -6 | -4 | -2 | 0 | 2 | 4 | 6 | 8 | 10 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| r: filter, premultiplied, full alpha | 0.6782 | 0.6270 | 0.5762 | 0.5249 | 0.4741 | 0.4265 | 0.3818 | 0.3435 | 0.3086 | 0.2766 |
+| a: filter, premultiplied, full alpha | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+| r: filter, unpremultiplied, full alpha | 0.6782 | 0.6270 | 0.5762 | 0.5249 | 0.4741 | 0.4265 | 0.3818 | 0.3435 | 0.3086 | 0.2766 |
+| a: filter, unpremultiplied, full alpha | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+| r: backdrop, premultiplied, full alpha | 0.9146 | 0.8374 | 0.7603 | 0.6836 | 0.6099 | 0.5400 | 0.4751 | 0.4197 | 0.3699 | 0.3259 |
+| a: backdrop, premultiplied, full alpha | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+| r: backdrop, unpremultiplied, full alpha | 0.9146 | 0.8374 | 0.7603 | 0.6836 | 0.6099 | 0.5400 | 0.4751 | 0.4197 | 0.3699 | 0.3259 |
+| a: backdrop, unpremultiplied, full alpha | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+| r: backdrop, no blur, premultiplied, full alpha | 1.4053 | 1.4053 | 1.4053 | 0.1876 | 0.1876 | 0.1876 | 0.1876 | 0.1876 | 0.1876 | 0.1876 |
+| a: backdrop, no blur, premultiplied, full alpha | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+| r: backdrop, no blur, unpremultiplied, full alpha | 1.4053 | 1.4053 | 1.4053 | 0.1876 | 0.1876 | 0.1876 | 0.1876 | 0.1876 | 0.1876 | 0.1876 |
+| a: backdrop, no blur, unpremultiplied, full alpha | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+| r: backdrop, premultiplied, 50% alpha | 0.5508 | 0.5122 | 0.4741 | 0.4355 | 0.3987 | 0.3640 | 0.3313 | 0.3035 | 0.2786 | 0.2566 |
+| a: backdrop, premultiplied, 50% alpha | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+| r: backdrop, unpremultiplied, 50% alpha | 0.5508 | 0.5122 | 0.4741 | 0.4355 | 0.3987 | 0.3640 | 0.3313 | 0.3035 | 0.2786 | 0.2566 |
+| a: backdrop, unpremultiplied, 50% alpha | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+
+- `filter` draws the disc once through an image-filter blur; `backdrop` draws it plainly and then re-renders the region through a blurred `Backdrop`, which is how the frost and the scene's blur actually work; `no blur` keeps the layer and drops the kernel. If a dip appears in `backdrop` and not in `filter`, the defect is in how the backdrop is sampled against the layer's alpha. If it appears in `no blur` too, the kernel has nothing to do with it.
+
 - First `Present(1, 0)` succeeded in **SDR** mode (B8G8R8A8_UNORM, sRGB).
 
-Press **H** in the window to switch between SDR and HDR presentation; **Esc** or the close button quits. The scene is byte-identical in both states - only the present path changes.
+Press **H** in the window to switch between SDR and HDR presentation; **B** turns the backdrop blur off and on; **Esc** or the close button quits. The scene is byte-identical between present modes - only the present path changes.
 
 **Self-test mode** (`KOLVIR_SPIKE_PRESENT_SELFTEST=1`): presenting SDR, attempting HDR, returning to SDR, then exiting instead of waiting for a key.
 
 
-- Switching to **HDR**: `R10G10B10A2_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`.
-  - `IDXGISwapChain::ResizeBuffers(3, 1200, 1000, R10G10B10A2_UNORM, 0)` -> 0x00000000
-  - `IDXGISwapChain3::SetColorSpace1(RGB_FULL_G2084_NONE_P2020)` -> 0x00000000
+- Switching to **HDR**: walking the present ladder from the top.
+  - trying **rung 1 (scRGB)** first: F16 end to end, nothing to quantise.
+  - **rung 1 not attempted**: `CheckColorSpaceSupport(10)` = 0x0 - this output does not report it presentable. Dropping to the next rung rather than presenting a colour space the display refused.
+  - trying **rung 2 (HDR10 PQ)**: 10-bit PQ/Rec.2020.
+  - `CheckColorSpaceSupport(12)` = 0x1 (presentable).
+  - `ResizeBuffers(3, 1200, 1000, R10G10B10A2_UNORM, 0)` -> 0x00000000
+  - `SetColorSpace1(12)` -> 0x00000000
 - `IDXGISwapChain4::SetHDRMetaData(HDR10, 28 bytes)` -> 0x00000000; values: R(35400,14600) G(8500,39850) B(6550,2300) WP(15635,16450) MaxML 1000 nits, MinML 50/10000 nits, MaxCLL 1000, MaxFALL 400.
-  - **HDR mode active**: the chain is 10-bit and tagged PQ/Rec.2020.
+  - **rung 2 active**: the chain is 10-bit and tagged PQ/Rec.2020.
+- wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-01-__-_DISPLAY17-1200x1000-pq.png` (H #1): our pixels after the present conversion, at 1200x1000 on rung 2. **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
   - wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\toggle-01-hdr.png` (the PQ encode, decoded back for viewing).
   - watching the display's reported colour space for 4 s (currently RGB_FULL_G22_NONE_P709 (SDR, the one a desktop normally reports)); every change is printed and the window is repainted, so the settled state is the one to judge.
 
 
-- Switching to **SDR**: `B8G8R8A8_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709`.
-  - `IDXGISwapChain::ResizeBuffers(3, 1200, 1000, B8G8R8A8_UNORM, 0)` -> 0x00000000
-  - `IDXGISwapChain3::SetColorSpace1(RGB_FULL_G22_NONE_P709)` -> 0x00000000
+- Switching to **SDR**: back to rung 3.
+  - switching to **rung 3 (8-bit SDR)**.
+  - `ResizeBuffers(3, 1200, 1000, B8G8R8A8_UNORM, 0)` -> 0x00000000
+  - `SetColorSpace1(0)` -> 0x00000000
+  - **rung 3 active**: 8-bit sRGB.
+- wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-02-__-_DISPLAY17-1200x1000-sdr.png` (H #2): our pixels after the present conversion, at 1200x1000 on rung 3. **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
   - wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\toggle-02-sdr.png` (the sRGB encode, decoded back for viewing).
   - watching the display's reported colour space for 4 s (currently RGB_FULL_G22_NONE_P709 (SDR, the one a desktop normally reports)); every change is printed and the window is repainted, so the settled state is the one to judge.
 

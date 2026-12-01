@@ -181,7 +181,59 @@ Send:
 
 ---
 
-## 3. What a pass looks like
+## 3. The second monitor, and the dark ring you saw
+
+Thanks — the phone photo and "around the actual border of the underlying dot that was blurred" narrowed it a
+long way. A dark ring pinned to the *source* shape's edge, with the core and the far field correct, is an
+overshoot: either a filter with a negative lobe, or alpha handled the wrong way round. Both would be ours,
+so this build measures it directly instead of guessing.
+
+Run the same command and drag the window between the two monitors. New things in the window and console:
+
+- **`B` turns the backdrop blur off and on.** Press it while looking at the blob row.
+  - **Ring survives with the blur off** → the ring is added *after* our pixels: the compositor or the
+    panel. Nothing we change in the working space will remove it.
+  - **Ring vanishes with the blur off** → it is in the blur path, and the table below says whose edge it is.
+- **A capture PNG every time the window moves or you press `H`**:
+  `spike-out/present/capture-<n>-<monitor>-<size>-<rung>.png`. That is our pixels after the present
+  conversion, at that monitor and size. **If the capture is clean and the panel is not, the artefact is
+  downstream of us.** If you drag between the monitors without changing the window size, the two captures
+  should be byte-identical — that is worth knowing.
+- **A capability table for the monitor the window is now on**, printed on every move: all three colour
+  spaces' `CheckColorSpaceSupport` flags, the rung in use, the chain format, the colour space we set and
+  the colour space the output reports. If the chain is in PQ and that monitor says PQ is not presentable,
+  it now **drops a rung** and says which one and why, rather than staying there.
+- **Both monitors' numbers side by side**, including each display's `MaxLuminance`,
+  `MaxFullFrameLuminance`, friendly name and EDID figures — so the two panels can be compared in one
+  screen of transcript.
+- **A blur-halo table and figure**, `spike-out/present/blur-diagnostic.png`, with the stored F16 values
+  across a bright disc's edge in six configurations. On this machine it reads clean in all of them
+  (monotonic through the edge, no dip, premultiplied and unpremultiplied identical), which is why the
+  question is now "is the capture clean?" rather than "which filter is wrong?".
+
+### The three things to try
+
+1. **Press `B`** on the second monitor with the window over the blob row. Does the dark ring survive with
+   the blur off? One word answers it.
+2. **Outside the harness**, on that monitor: set **sharpness to 0 / a neutral picture mode** and see if the
+   ring goes. Also worth a glance: whether the monitor is in an HDR mode when the window is dragged onto it
+  (Windows keeps per-display HDR state, and the console's table will say which colour space it reports).
+3. **Send the capture PNG** from that monitor — `capture-*.png` in `spike-out/present/`, the one whose name
+   contains the second monitor's name.
+
+And if you want to do the ladder on that panel too, the reading is the same as before: where the bars stop
+differing from their 50 % scrimmed twins, and where a bar stops differing from the one beside it. If it
+merges somewhere **other than 4.00×**, then ≈2.0× headroom is a property of the G8 rather than of Windows'
+mapping, which is the last open question in the report.
+
+If you want to describe the ring more precisely, these are the shapes worth distinguishing — you have
+already named one, so this is only if it changes: **banding or posterised steps** in the blur, **blocky
+tiles**, **a dark ring or halo** at the source edge (what you described), **colour fringing**, or **flicker
+as it settles**.
+
+---
+
+## 4. What a pass looks like
 
 Taken from section 10 of `RESULTS.md`, in the order that matters:
 
@@ -197,7 +249,7 @@ Taken from section 10 of `RESULTS.md`, in the order that matters:
 
 ---
 
-## 4. Smoke test, and forcing the failure path
+## 5. Smoke test, and forcing the failure path
 
 `KOLVIR_SPIKE_PRESENT_SELFTEST=1 dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- present`
 presents SDR, attempts HDR, returns to SDR and exits without waiting for a key — everything the

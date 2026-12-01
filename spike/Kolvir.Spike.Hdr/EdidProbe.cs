@@ -35,7 +35,8 @@ internal static class EdidProbe
         int EotfFlags,
         int MaxLuminanceCode,
         int MaxFrameAverageCode,
-        int MinLuminanceCode)
+        int MinLuminanceCode,
+        string MonitorId = "")
     {
         /// <summary><c>desired_content_max_luminance</c> in nits, or 0 when the block is missing.</summary>
         internal double MaxLuminanceNits => HasHdrBlock ? MaxLuminanceCode * 50.0 : 0;
@@ -195,10 +196,11 @@ internal static class EdidProbe
                             model.Length > 0 ? model : $"product 0x{product:X4}",
                             pnpId,
                             HasHdrBlock: true,
-                            eotf,
-                            maxCode,
-                            frameAverageCode,
-                            minCode);
+                            EotfFlags: eotf,
+                            MaxLuminanceCode: maxCode,
+                            MaxFrameAverageCode: frameAverageCode,
+                            MinLuminanceCode: minCode,
+                            MonitorId: $"{pnpId}{product:X4}");
                     }
                 }
 
@@ -214,6 +216,7 @@ internal static class EdidProbe
             pnpId,
             HasHdrBlock: false,
             EotfFlags: 0,
+            MonitorId: $"{pnpId}{product:X4}",
             MaxLuminanceCode: 0,
             MaxFrameAverageCode: 0,
             MinLuminanceCode: 0);
