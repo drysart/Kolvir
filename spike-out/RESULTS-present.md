@@ -1,10 +1,10 @@
 # HDR working space spike — measured results
 
-Run 2026-12-01 14:47:00 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
+Run 2026-12-01 14:49:39 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 ## `-- present` - minimal HDR present window
 
-- Window: 1200x1000 client, hwnd 0x14407A4.
+- Window: 1200x1000 client, hwnd 0x1FD0622.
 - Device: **Microsoft Basic Render Driver — software (WARP), LUID 0x0000000200005816, DXGI_ADAPTER_FLAG 0x4, key 1414-8c-0**.
 - **This is WARP**: the format, the colour space and every `HRESULT` below are real, but nothing here proves how a GPU would present it.
 - `IDXGIFactory2::CreateSwapChainForHwnd` -> 0x00000000 (format B8G8R8A8_UNORM, 3 buffers, FLIP_DISCARD, scaling STRETCH, 1200x1000).

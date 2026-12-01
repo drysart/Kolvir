@@ -142,3 +142,9 @@ the problem. It also writes `spike-out/present/present-scene-sdr.png` and
 `spike-out/present/present-scene-hdr-{clamped,reinhard}.png`: the SDR chain's 8-bit encode, and the
 10-bit PQ encode decoded back for viewing (PNG cannot carry HDR, so these are what the chain's pixels
 mean, not what a panel shows).
+
+`KOLVIR_SPIKE_PRESENT_FORCE_HDR_FAILURE=1` (with the self-test) makes the harness treat a successful
+`SetColorSpace1` as `DXGI_ERROR_UNSUPPORTED`, so the "stay in SDR and say why" path can be seen. It
+prints that it did that — it never reports a failure it did not have. You do not need this; it exists
+because the machine the harness was built on accepts the PQ colour space on a display that cannot show
+it, so the failure path would otherwise go untested.

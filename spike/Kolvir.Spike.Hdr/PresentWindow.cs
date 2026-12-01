@@ -126,6 +126,14 @@ internal static unsafe class PresentWindow
     private static bool SelfTest { get; } =
         Environment.GetEnvironmentVariable("KOLVIR_SPIKE_PRESENT_SELFTEST") == "1";
 
+    /// <summary>
+    /// <c>KOLVIR_SPIKE_PRESENT_FORCE_HDR_FAILURE=1</c> treats a successful <c>SetColorSpace1</c> as
+    /// <c>DXGI_ERROR_UNSUPPORTED</c>, so the "stay in SDR and say why" path can be proved on a machine where
+    /// Windows accepts the call. It prints that it did this; it never reports a failure as if it were real.
+    /// </summary>
+    private static bool ForceHdrFailure { get; } =
+        Environment.GetEnvironmentVariable("KOLVIR_SPIKE_PRESENT_FORCE_HDR_FAILURE") == "1";
+
     private static void Say(StringBuilder log, string text)
     {
         Console.WriteLine(text);
@@ -927,6 +935,14 @@ internal static unsafe class PresentWindow
 
             hr = SetColorSpace(ColorSpaceRgbFullG2084NoneP2020);
             Say(log, $"  - `IDXGISwapChain3::SetColorSpace1(RGB_FULL_G2084_NONE_P2020)` -> 0x{hr:X8}");
+
+            if (ForceHdrFailure && hr >= 0)
+            {
+                Say(log, "  - `[forced]` that call succeeded; it is being treated as `0x887A0004` "
+                    + "(`DXGI_ERROR_UNSUPPORTED`) because `KOLVIR_SPIKE_PRESENT_FORCE_HDR_FAILURE=1` is set, so the "
+                    + "stay-in-SDR path can be seen.");
+                hr = unchecked((int)0x887A0004);
+            }
 
             if (hr < 0)
             {

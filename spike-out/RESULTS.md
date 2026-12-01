@@ -38,6 +38,14 @@ plumbing; it does **not** prove anything about luminance, because there is no pa
 accepted the PQ colour space on a display that cannot show it. `spike-out/RESULTS-present.md` is the
 transcript and `spike-out/present/` holds what each chain's encode produces.
 
+**The "cannot go HDR" path was proved too.** Windows on this machine returns `S_OK` for
+`SetColorSpace1(RGB_FULL_G2084_NONE_P2020)` on a display with no headroom, so the interesting branch —
+"print the `HRESULT`, stay in SDR, do not pretend" — would never have run by itself.
+`KOLVIR_SPIKE_PRESENT_FORCE_HDR_FAILURE=1` forces it, and the harness prints `[forced]` when it does:
+the switch prints `**Staying in SDR**: SetColorSpace1 refused the PQ/Rec.2020 colour space.
+DXGI_ERROR_UNSUPPORTED means this display mode cannot present it`, restores `B8G8R8A8_UNORM` +
+`RGB_FULL_G22_NONE_P709`, presents in SDR, and exits 0 with nothing hidden.
+
 ---
 
 ## 1. Capability verdict per pipeline
