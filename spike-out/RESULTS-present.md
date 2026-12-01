@@ -1,10 +1,10 @@
 # HDR working space spike — measured results
 
-Run 2026-12-01 18:43:46 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
+Run 2026-12-01 18:57:49 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 ## `-- present` - minimal HDR present window
 
-- Window: 1200x1000 client on `\\.\DISPLAY17`, hwnd 0x35079C.
+- Window: 1200x1000 client on `\\.\DISPLAY17`, hwnd 0x240718.
 - Device: **Microsoft Basic Render Driver — software (WARP), LUID 0x0000000200005816, DXGI_ADAPTER_FLAG 0x4, key 1414-8c-0**.
 - **This is WARP**: the format, the colour space and every `HRESULT` below are real, but nothing here proves how a GPU would present it.
 - The window is on monitor **`\\.\DISPLAY17`**; outputs are matched against that name.
@@ -93,28 +93,32 @@ The scene is drawn once into an `RgbaF16` surface tagged **linear / Rec.2020**, 
 ## The tone-map experiment (`T`): shoulders at the ceilings that matter, cycle round
 
 - **The panel reports 2.00x SDR white (406 nits)**, which is the only ceiling with a claim on being right about this display. The scene's own clamp sits at 6.00x, deliberately above the content, so the harness is never the thing flattening it.
-- **`T` cycles four states**, and nothing else changes: same scene, same chain, same conversion. The contour appears at the panel's reported peak to within a fraction of a percent (section 9.7.2), so the cycle aims at that peak, at three quarters of it, and at a conservative 1.25x that is below both panels measured here — a single ceiling above the content cannot show anything.
+- **`T` cycles five states**, and nothing else changes: same scene, same chain, same conversion. Two of them are probes, not candidates: their knee sits below SDR white, so they dim ordinary content and would violate this spike's own criterion 2 if shipped. They exist to bracket where the contour dies.
 
-| `T` | State | Ceiling | Shoulder starts | Identity up to | Cost at the ceiling |
-|---|---|---|---|---|---|
-| 0 | no curve | 2.00x (406 nits) | - | nothing - no curve | 0.000x |
-| 1 | shoulder 2.00x (reported peak) | 2.00x (406 nits) | 1.00x | 1.00x | 0.368x |
-| 2 | shoulder 1.50x (0.75x reported) | 1.50x (304 nits) | 0.75x | 0.75x | 0.276x |
-| 3 | shoulder 1.25x (ring-geometry floor) | 1.25x (254 nits) | 0.62x | 0.62x | 0.230x |
+| `T` | State | Ceiling | Shoulder starts | SDR white out | A 6.00x core out | Shipping? |
+|---|---|---|---|---|---|---|
+| 0 | no curve | 2.00x (406 nits) | - | 1.0000x | 6.000x | today's behaviour |
+| 1 | shoulder 2.00x (reported peak) | 2.00x (406 nits) | 1.00x | 1.0000x | 1.993x | **yes** - white untouched |
+| 2 | shoulder 3.00x (1.5x reported - above the peak, a measurement) | 3.00x (609 nits) | 1.50x | 1.0000x | 2.925x | no - content still above the peak |
+| 3 | shoulder 1.50x (0.75x reported - PROBE, dims SDR white) | 1.50x (304 nits) | 0.75x | 0.9626x | 1.499x | **no - probe, dims SDR white** |
+| 4 | shoulder 1.25x (1.25x absolute - PROBE, dims SDR white) | 1.25x (254 nits) | 0.62x | 0.9070x | 1.250x | **no - probe, dims SDR white** |
 
-| Input (× SDR white) | Step 0: no curve (today) | A display clipping at the reported peak sees | Step 1 shoulder | Step 3 shoulder |
+- **The two probe steps put their knee below SDR white**, so they dim ordinary content and cannot be shipping configurations: at 0.75x of the reported peak an sRGB white comes out at **0.952x (-4.8 %)** and at 1.25x absolute at **0.907x (-9.3 %)**. An ordinary `SKColor` control must survive untouched (criterion 2 of this spike), which is why step 1 - knee at half the reported peak, above white - is the only shoulder here that could ship as it stands.
+- **What any shoulder costs in the highlights is the point of the exercise, not a side effect.** Mapping a 6.00x core onto a panel whose peak is near 2x squeezes the top two and a half stops into less than one, so the bright region grows and flattens. That is the only possible outcome for content above the panel's ceiling; the alternative is a contour. Step 2 exists to measure whether the shoulder has to sit at the peak or may sit above it and flatten less.
+
+| Input (× SDR white) | Step 0: no curve (today) | A display clipping at the reported peak sees | Step 1 shoulder (at the peak) | Step 2 shoulder (1.5× the peak) |
 |---|---|---|---|---|
 | 0.28x | 0.280x | 0.280x | 0.280x | 0.280x |
-| 1.00x | 1.000x | 1.000x | 1.000x | 0.907x |
-| 1.25x | 1.250x | 1.250x | 1.221x | 1.020x |
-| 1.50x | 1.500x | 1.500x | 1.393x | 1.096x |
-| 2.00x | 2.000x | 2.000x | 1.632x | 1.181x |
-| 2.81x | 2.810x | 2.000x | 1.836x | 1.231x |
-| 4.10x | 4.100x | 2.000x | 1.955x | 1.248x |
-| 6.00x | 6.000x | 2.000x | 1.993x | 1.250x |
-| 8.00x | 8.000x | 2.000x | 1.999x | 1.250x |
+| 1.00x | 1.000x | 1.000x | 1.000x | 1.000x |
+| 1.25x | 1.250x | 1.250x | 1.221x | 1.250x |
+| 1.50x | 1.500x | 1.500x | 1.393x | 1.500x |
+| 2.00x | 2.000x | 2.000x | 1.632x | 1.925x |
+| 2.81x | 2.810x | 2.000x | 1.836x | 2.374x |
+| 4.10x | 4.100x | 2.000x | 1.955x | 2.735x |
+| 6.00x | 6.000x | 2.000x | 1.993x | 2.925x |
+| 8.00x | 8.000x | 2.000x | 1.999x | 2.980x |
 
-- Read the first two columns together: today the values above 2.00x go over intact and the display flattens them at its own ceiling, which is a plateau, and the edge of a plateau crossing a smooth gradient is the contour the user saw.
+- Read the first two columns together: today the values above 2.00x go over intact and the display's own mapping compresses them — as a plateau where the display clips, as a roll-off where it does not. **Which of those a given panel does is not predictable from its descriptor**: the run in section 9.7.3 had a 1.92x panel compress 6x content with no contour and a 2.12x panel draw one.
 - **The shoulder is exactly the identity below half the ceiling**, so an ordinary `SKColor` control in the SDR range passes through unchanged — criterion 2 of the spike, by construction rather than hope.
 - **Every `T` press prints the rung, the chain format and the output's colour space**, so two runs on two monitors can be compared from the transcript instead of from memory.
 
@@ -243,10 +247,10 @@ Press **H** in the window to switch between SDR and HDR presentation; **B** turn
 - **Check on the image that is presented** (raw working space, linear Rec.2020, multiples of SDR white): the 8.0x disc's centre holds R/G/B 2.8164/4.4531/6.0000 in the scene and **1.8369/1.9688/1.9932 in what the chain is handed**; the operator predicts 1.8374/1.9684/1.9933, so the brightest channel is off by **0.020 nits** — half-float rounding, and nothing else. **The ceiling is the harness default, because this output reported no plausible peak** — on a machine with a real HDR panel it is that panel's own number. Above the 1.00x knee the shoulder rolls toward 2.00x and never reaches it.
 - wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-03-__-_DISPLAY17-1200x1000-sdr-shoulder-reported-2.00.png` (shoulder 2.00x (reported peak)): our pixels after the present conversion and the tone operator, at 1200x1000 on rung 3, tone map shoulder 2.00x (reported peak). **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
 
-### Tone operator: `shoulder 1.50x (0.75x reported)`
-- Ceiling **1.50x** SDR white (304 nits), shoulder starts at 0.75x.
+### Tone operator: `shoulder 3.00x (1.5x reported - above the peak, a measurement)`
+- Ceiling **3.00x** SDR white (609 nits), shoulder starts at 1.50x.
 - Chain now: **rung 3** (8-bit sRGB), format B8G8R8A8_UNORM, output colour space **0** — so two runs can be compared from the transcript rather than from memory.
-- **Soft shoulder**: identity below 0.75x, slope 1 at the join, asymptotic at 1.50x, so nothing above it is clipped by us and nothing reaches it either.
-- **Check on the image that is presented** (raw working space, linear Rec.2020, multiples of SDR white): the 8.0x disc's centre holds R/G/B 2.8164/4.4531/6.0000 in the scene and **1.4521/1.4941/1.4990 in what the chain is handed**; the operator predicts 1.4523/1.4946/1.4993, so the brightest channel is off by **0.059 nits** — half-float rounding, and nothing else. **The ceiling is the harness default, because this output reported no plausible peak** — on a machine with a real HDR panel it is that panel's own number. Above the 0.75x knee the shoulder rolls toward 1.50x and never reaches it.
-- wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-04-__-_DISPLAY17-1200x1000-sdr-shoulder-075-1.50.png` (shoulder 1.50x (0.75x reported)): our pixels after the present conversion and the tone operator, at 1200x1000 on rung 3, tone map shoulder 1.50x (0.75x reported). **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
+- **Soft shoulder**: identity below 1.50x, slope 1 at the join, asymptotic at 3.00x, so nothing above it is clipped by us and nothing reaches it either.
+- **Check on the image that is presented** (raw working space, linear Rec.2020, multiples of SDR white): the 8.0x disc's centre holds R/G/B 2.8164/4.4531/6.0000 in the scene and **2.3770/2.7910/2.9258 in what the chain is handed**; the operator predicts 2.3763/2.7906/2.9253, so the brightest channel is off by **0.094 nits** — half-float rounding, and nothing else. **The ceiling is the harness default, because this output reported no plausible peak** — on a machine with a real HDR panel it is that panel's own number. Above the 1.50x knee the shoulder rolls toward 3.00x and never reaches it.
+- wrote `C:\Users\trf\.copilot\repos\copilot-worktrees\Kolvir\reimagined-goggles\spike-out\present\capture-04-__-_DISPLAY17-1200x1000-sdr-shoulder-150-3.00.png` (shoulder 3.00x (1.5x reported - above the peak, a measurement)): our pixels after the present conversion and the tone operator, at 1200x1000 on rung 3, tone map shoulder 3.00x (1.5x reported - above the peak, a measurement). **If this PNG is clean and the panel is not, the artefact is downstream of us** - the compositor or the display, not the working space.
 Self-test complete: every mode that could be entered was presented and the window is closing. Nothing above was hidden - a mode that could not be entered printed why.

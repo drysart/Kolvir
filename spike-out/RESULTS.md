@@ -35,7 +35,7 @@ Each element, and the one measurement that carries it:
 | Present as a negotiated ladder | **The panel answered and it went against the guess:** colour space 10 (**scRGB**) `0x0`, colour space 12 (**HDR10 PQ**) `0x1` — so HDR10 is the rung real hardware gives, and scRGB stays first only where a chain allows it | §9.5 |
 | — and PQ banding, if that is the rung | Measured at source as **5.02 px per code** above white, worst run 9 px, and **judged acceptable by eye on the panel** — so dithering stays in the recommendation as cheap insurance (±0.5 code), not as a requirement | §4.3, §9.6 |
 | Capability as measured headroom, not a constant | **≈2.0× SDR white (≈406 nits), one stop**, merging at 4.00× in both rows, against a 1000-nit marketing figure and two `GetDesc1` values — a constant would have been wrong by 2.5×. A second HDR panel on the same machine reports a different ceiling (**1.92×** against **2.12×**), which is the same point from the other side; and `GetDesc1` reports `MaxLuminance == MaxFullFrame` on every display seen, so the ladder rather than the descriptor is the ABL instrument | §9.2, §9.2.1 |
-| The tone map approaches the ceiling as a knee, not a wall — and can be aimed with the descriptor | A clamp at the ceiling is **visible**: it drew a dark ring at the border of every blurred dot whose content crossed it, on one panel and not the other (§9.7). The harness's shoulder is the identity below half the ceiling and asymptotic at it, costing **0.368× at the ceiling and nothing below 1.06×**. Where to aim it is measured: the bend brackets **(1.48×, 2.11×)** against reported **1.92×** and **2.12×**, so `MaxLuminance` is the right number to fit a knee to (§9.7.2) | §9.7, §8.1 |
+| The tone map never hands a display content above its advertised peak, and approaches it as a knee | A clamp at the ceiling is **visible on the panel that bends sharply**: it drew a dark ring at the border of every blurred dot whose content crossed it, in the mode that ships, and no shoulder at or below the peak left it (§9.7.3). The panel that reports the *lower* peak draws no contour at all, so the query cannot say who needs one — hence the defensive rule, at a measured cost of **0.9992×/1.0000× on SDR white** and **1.915×/2.110×** on a 6.00× core | §9.7.3, §8.1 |
 | The memory bill, stated once | 4K per window: **158.2 MiB** for P0/P1 → **316.4 MiB** for P2/P3, three swap-chain buffers plus the retained texture plus one offscreen surface | §5 |
 | The deliverable bill, stated once | **Zero.** The AOT payload is byte-identical to `develop` (**36,321,261** bytes, `libSkiaSharp.dll` 12,903,776) — no new native dependency, nothing to ship | §6 |
 
@@ -65,10 +65,9 @@ hardware closed part of it:
 | **Windows GL and Linux GL at all** | **Still unverifiable.** No tier measured; those matrix rows are inference (§2) |
 | **Headroom on any other panel** | **Partly closed — and the second panel disagreed with the first.** Two HDR panels now read: **390 nits (1.92×)** and **430 nits (2.12×)**, a 10 % difference on one machine (§9.2.1). A mini-LED or another OLED mode will differ again, which is the argument for reading it at start-up rather than shipping these values |
 | **The EDID advertised-peak path** | **Not trustworthy, and now says so.** The CTA-861 HDR block was not found on any of six monitors, including ones that certainly carry it; the block walker is now spec-correct and self-checked against a synthetic EDID, but the stored blobs are frequently truncated to 128 bytes, so the absence is a fact about the registry, not about the panel (§9.3.1). Every advertised figure used in this report is `GetDesc1`'s |
-| **Whether a knee removes the ring** | **Open, one keystroke from an answer.** `T` cycles no curve through shoulders at the reported peak, at 0.75× it, and at 1.25× as a conservative probe, and now redraws on every press (it did not, which made the first run of this experiment meaningless: §9.7.2). The report does not claim the ring goes away (§8.1) |
-| **A capture of the restored blob row** | **Open.** The clean `DISPLAY3` capture in §9.7.1 came from the previous build; the row has since been restored to the colour, radius and pitch that produced the ring, so it needs its own capture before the report speaks for the current build (§9.7.2) |
-| **Clip or knee, inside the ring** | **Open.** A plateau inside the contour means the display clips; a smooth gradient means its curve bends. Either reading names the second panel's effective ceiling below its 2.12× reported peak (§9.7) |
-
+| **Whether a knee removes the ring** | **Answered.** On `DISPLAY3` the contour appears **only** in `no curve`, and **every** shoulder — 2.12×, 1.59× and 1.25× — is clean; `DISPLAY1` never shows it in any state, including `no curve` at 1.92× reported against 6.00× content. Because a shoulder asymptotic at the peak never reaches it, the descriptor's accuracy governs wasted headroom rather than whether the artefact appears (§9.7.3) |
+| **A capture of the restored blob row** | **Closed.** Every `T` press writes one, and the `no curve` state on `DISPLAY3` — the state that produced the ring — was captured under the restored row (§9.7.2). The user's own copy is not on this branch |
+| **Clip or knee, inside the ring** | **Unanswered, deliberately.** It needs an eye at the panel — a plateau means a clip, a smooth ramp a knee — and nothing in the recommendation turns on it, because both vanish under the shoulder. Recording it as unknown is more useful than inferring it (§9.7.3) |
 ---
 
 ## 0. What was measured, where, and what could not be
@@ -791,16 +790,29 @@ the areas the ladder lights is **≈2.0× SDR white, about 406 nits — one stop
    The shoulder is the identity below half the ceiling, has slope 1 at the join and is asymptotic at the
    ceiling; on the reported 2.12× it costs **0.368× at the ceiling and nothing at all below 1.06×**, so the
    SDR range an ordinary `SKColor` control occupies is untouched to the last bit (criterion 2, again by
-   construction rather than by hope). **Where the shoulder is aimed matters as much as its shape**, and the
-   good news is that it can be aimed with the descriptor: the presence test in §9.7.2 brackets the bend at
-   **(1.48×, 2.11×)** while the panels report **1.92×** and **2.12×**, so the bend is where `MaxLuminance`
-   says it is — to within the half a percent that decides whether the marginal disc's contour is visible.
-   **The consequence for the design: a tone map can key off the reported peak.** The toolkit does not need a
-   separate "find where the curve bends" probe; it needs the capability query it already has to be read on
-   the right adapter (§9.2.1), and the shoulder fitted to that number with its knee half a stop below. The
-   harness's `T` still cycles four states — reported peak, 0.75× it, a conservative 1.25×, and no curve —
-   because the *shape* of the bend is the thing still unmeasured, and a plateau and a roll-off answer
-   differently to being approached from below.
+   construction rather than by hope). **The rule, and the property that makes it safe:** *fit the knee at the
+   advertised peak, because an asymptotic approach then never reaches it* — so it never engages the clamp,
+   whatever shape that clamp has and wherever exactly it starts. **The descriptor's accuracy governs how much
+   headroom is wasted, not whether a contour appears.** That is what makes the rule robust to `MaxLuminance`
+   being approximate: a number that is too high flattens highlights sooner than necessary, and cannot bring
+   the artefact back. The measured backstop is that on `DISPLAY3` the contour appears **only** in the mode that
+   ships today and **every** shoulder — at 2.12×, 1.59× and 1.25× — removes it (§9.7.3).
+
+   The defensive part is about *whether* to apply a shoulder at all, and it has to be defensive because the
+   behaviour is not in any API: `DISPLAY1` reports 1.92×, is handed the same 6.00× content, compresses it just
+   as hard, and draws **no contour in any state, including no curve** — its mapping is a smooth roll-off
+   rather than a corner. So:
+
+   > **Never hand a display content above its advertised peak**, because the capability query cannot tell you
+   > which panels will turn an over-range crossing into a visible edge, and the artefact lands in shipped
+   > content (the frost draws it).
+
+   The cost of obeying it is measured: at the reported peak an sRGB white comes out at **0.9992× on the 1.92×
+   panel and 1.0000× on the 2.12× panel** — untouched to within 0.08 % — while a 6.00× core is flattened to
+   **1.915× and 2.110×**, the top two and a half stops squeezed into less than one. That flattening is the
+   price of no contour, and it is the only price available. The probe states (`T` 3 and 4) put their knee below
+   SDR white and dim ordinary content by **4.8 % and 9.3 %**; they bracket where the contour dies and are **not
+   shipping configurations**. `T` step 2 (1.5× the peak) is an optional extra, not a decision input.
 5. **Ask the adapter that owns the output, not the one the device was created on.** Section 9.2.1: this
    machine's device sits on adapter 2, which reports no outputs, while every display lives on adapter 0 of
    the same GPU. A capability query written against the device's own adapter returns "no outputs" and
@@ -1308,21 +1320,30 @@ a contour.
 the *domain* the profile is read in matters as much as the value. Read in the working space's own channels, the
 blur pulls each disc's centre down to ≈**0.81** of its painted value at this radius (σ = 12, R = 24) — the
 third disc's core is **2.11×, not 3×**. §9.7.2 carries the corrected row and the presence test that follows
-from it: the bend is bracketed between **1.48×** (the second disc, which never rings) and **2.11×** (the third,
-which rings faintly), while the two panels report **1.92×** and **2.12×**. So **the observations sit on the
-descriptor rather than below it** — `DISPLAY1`'s figure comfortably inside the bracket, `DISPLAY3`'s half a
-percent above its upper end, which is exactly the margin that makes that third contour "barely visible" on one
-panel and obvious on the other.
+from it: the discs that ring are the ones whose core crosses the point where the display's mapping stops being
+smooth, and on `DISPLAY3` that point is between **1.48×** (the second disc, which never rings) and **2.11×**
+(the third, which rings faintly) — half a percent under its reported **2.12×**. The "1.6–1.75×" figure this
+section carried for a while was an artefact of two stacked mistakes — channels read after the Rec2020→sRGB
+rotation, over discs that were white and radius 18 rather than cyan and radius 24 — so it is retired. The
+honest line is that **a measurement made on the wrong geometry was wrong**, not that the panel disagreed with
+`GetDesc1`.
 
-The "1.6–1.75×" figure this section carried for a while was an artefact of two stacked mistakes — channels read
-after the Rec2020→sRGB rotation, over discs that were white and radius 18 rather than cyan and radius 24 — so it
-is retired. The honest line is that **a measurement made on the wrong geometry was wrong**, not that the panel
-disagreed with `GetDesc1`.
+**But the presence test describes discs crossing a corner, and says nothing about whether a panel has one.**
+The run in §9.7.3 settles that, and it went against the reading above: `DISPLAY1` reports **1.92×** — inside
+that bracket, so every disc from the third up should have ringed — and shows **no contour in any state**,
+including no curve with its content clamped at 6.00×. A panel that rolls 6× content down to 1.9× smoothly has no
+edge to draw; one that bends sharply does. So:
+
+- **`MaxLuminance` is the right number to aim a shoulder at**, and it is **not** a predictor of whether a
+  display needs one. The lower-reporting panel needed nothing; the higher-reporting one needed a shoulder.
+- The rule that survives is the **defensive** one: never hand a display content above its advertised peak,
+  because the capability query cannot tell you which panels will draw a contour and the artefact lands in
+  shipped content. §8.1 item 4 carries that, with the measured cost of obeying it.
 
 What remains genuinely open is the shape of the bend, not its position: **is the region inside the contour flat,
-or still graded?** A plateau means the display clips at the peak `GetDesc1` reports; a smooth gradient means its
-curve bends a little below the number. That is in `README-run.md` §3, and it is the one thing about the ring
-that a picture answers better than a table.
+or still graded?** A plateau means the display clips; a smooth gradient means its curve bends a little below the
+descriptor. That is in `README-run.md` §3, and it is the one thing about the ring that a picture answers better
+than a table.
 
 Either way **no Kolvir code is implicated by this row**: the ring appears only above the ceiling and tracks
 brightness rather than the source geometry, which is the one thing the blur path provably does not do (the
@@ -1383,17 +1404,22 @@ as a half-float problem. Read in one domain the operator agrees with its own ari
 check now reads both sides raw and says so in the transcript.
 
 **A single fixed ceiling was the second half of the same problem.** The first build put every shoulder at
-2.00×, while the ring lives between **1.25× and 2.12×**. One ceiling cannot bracket that band, and the run had
-no way to move it without an environment variable. `T` now **cycles four states** and prints which one it is
-in, with the rung, the chain format and the output's colour space, so two runs can be compared from the
+2.00×, nowhere near the boundary it needed to probe. One ceiling cannot bracket where a contour dies, and the
+run had no way to move it without an environment variable. `T` now **cycles five states** and prints which one
+it is in, with the rung, the chain format and the output's colour space, so two runs can be compared from the
 transcript:
 
-| `T` | State | Ceiling | Shoulder starts |
-|---|---|---|---|
-| 0 | no curve — what ships today, the display's own clip is the hard one | — | — |
-| 1 | shoulder at the panel's **reported peak** | 2.12× (430 nits) | 1.06× |
-| 2 | shoulder at **0.75×** the reported peak | 1.59× (323 nits) | 0.79× |
-| 3 | shoulder at **1.25×** — a conservative probe, below both panels' reported peaks | 1.25× (254 nits) | 0.62× |
+| `T` | State | Ceiling | Shoulder starts | Could ship? |
+|---|---|---|---|---|
+| 0 | no curve — what ships today, the display's own mapping does the compressing | — | — | today's behaviour |
+| 1 | shoulder at the panel's **reported peak** | 2.12× (430 nits) | 1.06× | **yes** — white untouched to 0.08 % |
+| 2 | shoulder at **1.5× the reported peak** — a measurement, above the panel's own limit | 3.18× (646 nits) | 1.59× | no — content still above the peak |
+| 3 | shoulder at **0.75×** the reported peak | 1.59× (323 nits) | 0.79× | **no — probe, white at 0.952× (−4.8 %)** |
+| 4 | shoulder at **1.25×** absolute | 1.25× (254 nits) | 0.62× | **no — probe, white at 0.907× (−9.3 %)** |
+
+**Steps 3 and 4 put their knee below SDR white**, so they dim ordinary content and would break criterion 2 of
+this spike if shipped. They exist to bracket where the contour dies, and they are labelled as probes in the
+transcript, in the capture filenames and in the readme.
 
 **The rings went for a reason that is measurable: the scene changed between the two builds.** Diffing the
 blob row:
@@ -1456,9 +1482,104 @@ taken out of that source, and the rotation lifts a cyan disc's brightest channel
 0.55545 / 0.94951 in Rec.2020 units, clamped per channel at 6.00, rotated back → 6.3103 / 6.2617 / 6.2132).
 
 **What this does not change:** the `DISPLAY3` capture measured in §9.7.1 was taken from the *previous* build,
-so it proves our pixels were clean on that monitor for that scene. **The current build needs its own capture**
-— the harness writes one on every `H` and every move — before the report can say the same thing about the row
-as it now stands.
+so it proves our pixels were clean on that monitor for that scene. **The restored row now has its own capture**
+— every `T` press writes one, and the `no curve` state on `DISPLAY3` was captured in the state that produced the
+ring. Its name is `capture-<n>-<monitor>-<w>x<h>-<pq|sdr>-nocurve.png` in `spike-out/present/`; the user's copy
+lives on their machine and has not been added to this branch, so what is committed is our own run's equivalent
+for the same state. Any future report of an artefact can be settled from that pattern without a new build.
+
+#### 9.7.3 The run that answered it, and the two things the descriptor cannot do
+
+The five-state cycle (§9.7.2) was run on both panels. Read against the operator, step by step:
+
+| Monitor | State | Observed |
+|---|---|---|
+| `DISPLAY1` (reports **1.92×**) | no curve (initial) | **no ring** |
+| | shoulder at 1.92× | no ring |
+| | shoulder at 1.44× (0.75× probe) | no ring |
+| | shoulder at 1.25× (probe) | no ring |
+| `DISPLAY3` (reports **2.12×**) | arrives in shoulder 1.25×, then **no curve** | **the ring is present** |
+| | shoulder at 2.12× (reported peak) | **the ring is gone**, and stays gone |
+| | shoulder at 1.59× (0.75× probe) | the ring is still gone |
+
+**This is the first time the ring has been reproduced since the row was restored, and it was reproduced in the
+mode that ships today** — no curve, on the panel that reports the *higher* peak. The panel that reports the
+*lower* peak shows no contour in any state, including no curve, where its discs are still clamped at 6.00×
+against a 1.92× panel.
+
+**And the user repeated the cycle, which settles it: the contour appears on `DISPLAY3` only when the console says
+`no curve`, and every shoulder state — 2.12×, 1.59× and 1.25× — is clean.** That is the answer to the question
+this section has been circling for three builds, and it is cleaner than a ceiling sweep would have been. **The
+ring exists only in the mode that ships today; any shoulder removes it.** Two consequences follow, and the first
+one changes the recommendation's shape rather than its content.
+
+**1. The rule does not need to know where the bend is.** A shoulder asymptotic at the advertised peak never
+*reaches* the peak, so it never engages the clamp — whatever shape that clamp has, and wherever exactly it
+starts. The descriptor's accuracy therefore governs only **how much headroom is wasted**, not **whether a contour
+appears**. That is the property a toolkit author actually needs, because it means the recommendation survives
+`MaxLuminance` being approximate, stale, or generous: too high a number wastes headroom and flattens highlights
+sooner than necessary; it cannot reintroduce the artefact. Nothing in this recommendation depends on the
+descriptor telling the truth about the bend.
+
+**2. And three separate ceilings all removed it**, which says the safe zone is not a knife edge. That retires the
+attempt to find the *largest* ceiling that still works: with every shoulder clean, the only thing pushing above
+the peak would measure is how far over-range content can go before the clamp engages — a question about testing
+the descriptor, not about shipping safely. `T` keeps a 1.5× step as an **optional extra** for anyone curious
+about that, but the report does not block on it and the recommendation does not use it.
+
+Two conclusions follow, and the second one corrects what §9.7 and §8.1 said an hour ago.
+
+**1. A contour needs a corner in the display's mapping, not merely a crossing of its peak.** Both panels are
+being handed the same 6.00× content and both have to compress it by roughly three stops into under one.
+`DISPLAY1` does that without leaving a visible edge anywhere in the row — a smooth roll-off has no slope
+discontinuity, so there is nothing for the eye to see. `DISPLAY3` bends sharply at its ceiling and draws one.
+So the ring is not "content above the peak" but "content above a mapping that stops being smooth there", and
+**the presence test that §9.7.2 built out of the disc brightnesses describes which *discs* cross a corner once
+one exists** — it cannot say whether a given panel has one.
+
+**2. `MaxLuminance` is the right number to aim a shoulder at, and it is not a way to predict whether a panel
+needs one.** The lower-reporting panel needed nothing; the higher-reporting one needed a shoulder. That kills
+the version of this conclusion that read "the bend is where the descriptor says it is, so the descriptor is
+enough", and it replaces it with the defensive rule:
+
+> **Never hand a display content above its advertised peak.** Not because every panel will draw a contour —
+> `DISPLAY1` will not — but because **the capability query cannot tell which will**, and the cost of being
+> wrong is a visible artefact in shipped content (the frost draws it), while the cost of being right is a
+> measured amount of highlight flattening, given below.
+
+That is a stronger argument for the toolkit owning a tone map than the one it replaces: it does not depend on
+the descriptor being right about where the curve bends, only on the descriptor being an upper bound on what the
+panel can show — which it is by construction.
+
+**What each state actually costs.** The operator's parameters are `start = ceiling / 2`, `span = ceiling / 2`,
+so the shoulder is the identity below half its ceiling and asymptotic at it:
+
+| Ceiling | SDR white (1.00×) out | A 6.00× core out | Could ship? |
+|---|---|---|---|
+| no curve | 1.0000× | 6.000× (the panel then compresses it) | today's behaviour |
+| **reported peak** — 1.92× / 2.12× | **0.9992× / 1.0000×** | 1.915× / 2.110× | **yes** — white untouched |
+| 1.5× reported (the new step 2) | 1.0000× | 2.925× | no — still above the peak |
+| 0.75× reported | **0.952× (−4.8 %)** | 1.436× | **no — probe, dims SDR white** |
+| 1.25× absolute | **0.907× (−9.3 %)** | 1.249× | **no — probe, dims SDR white** |
+
+**The two probe steps cannot be shipping configurations**, and that is now stated wherever they appear: their
+knee sits at 0.72× and 0.62× of SDR white, so they dim ordinary content by 4.8 % and 9.3 % — which is exactly
+the "less bright after each `T`" the user reported, and which would violate criterion 2 of this spike on a
+`SKColor` button. **A shoulder at the reported peak leaves white untouched to within 0.08 %**; only the probes
+move it.
+
+**And the flattening is the price, not a defect.** Mapping a 6.00× core onto a panel that shows about 1.9×
+squeezes the top two and a half stops into less than one, so a bright region grows and flattens — the "blur
+looks more blown out" the user described. **That is the only possible outcome for content above the panel's
+ceiling; the alternative is a contour.** Trying to keep both is not available, and the report should not
+pretend otherwise.
+
+**What this leaves open, and it is one keypress.** All three shoulders removed the ring, so what is measured is
+"a shoulder at or below the reported peak works". The **largest** ceiling that still removes it is unknown —
+and if 1.5× the reported peak works, the shoulder can flatten less while still protecting the display, which is
+the version worth shipping. Step 2 of the cycle is exactly that measurement. Also still open: on `DISPLAY3` in
+no curve, **are the disc interiors flat (a hard clip) or graded toward the ring (a knee)?** Those two answers
+decide whether the shoulder should be fitted to the descriptor or a little below it.
 
 ---
 

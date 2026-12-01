@@ -50,16 +50,18 @@ internal static class PresentTone
     internal static double ShoulderStart(double ceiling) => ceiling / 2.0;
 
     /// <summary>
-    /// The ceiling for one step of the `T` cycle, given the panel's reported peak. Step 0 is no curve; 1 and 2 are
-    /// shoulders at the reported peak and at three quarters of it; 3 is the bottom of the ring bracket from
-    /// section 9.7. The point of the cycle is that the ring lives between 1.25x and 2.12x, so the experiment has to
-    /// be able to put a shoulder inside that band — a single fixed ceiling above the content proves nothing.
+    /// The ceiling for one step of the `T` cycle, given the panel's reported peak. Step 0 is no curve; 1 is a
+    /// shoulder at the reported peak; 2 is **1.5x** the reported peak, which is above the panel's own limit and
+    /// therefore a *measurement* rather than a candidate — it asks whether the shoulder has to sit at the peak to
+    /// remove the contour, or may sit above it and flatten less; 3 and 4 are probes at 0.75x the reported peak and
+    /// at 1.25x absolute, both of which put their knee below SDR white and therefore dim ordinary content.
     /// </summary>
     internal static double CeilingFor(int step, double reported) => step switch
     {
         1 => Math.Round(reported, 2),
-        2 => Math.Round(reported * 0.75, 2),
-        3 => 1.25,
+        2 => Math.Round(reported * 1.5, 2),
+        3 => Math.Round(reported * 0.75, 2),
+        4 => 1.25,
         _ => Math.Round(reported, 2),
     };
 
@@ -68,8 +70,9 @@ internal static class PresentTone
     {
         0 => "no curve",
         1 => $"shoulder {ceiling:F2}x (reported peak)",
-        2 => $"shoulder {ceiling:F2}x (0.75x reported)",
-        3 => $"shoulder {ceiling:F2}x (ring-geometry floor)",
+        2 => $"shoulder {ceiling:F2}x (1.5x reported - above the peak, a measurement)",
+        3 => $"shoulder {ceiling:F2}x (0.75x reported - PROBE, dims SDR white)",
+        4 => $"shoulder {ceiling:F2}x (1.25x absolute - PROBE, dims SDR white)",
         _ => "no curve",
     };
 
@@ -78,8 +81,9 @@ internal static class PresentTone
     {
         0 => "nocurve",
         1 => $"shoulder-reported-{ceiling:F2}",
-        2 => $"shoulder-075-{ceiling:F2}",
-        3 => $"shoulder-floor-{ceiling:F2}",
+        2 => $"shoulder-150-{ceiling:F2}",
+        3 => $"shoulder-075-{ceiling:F2}",
+        4 => $"shoulder-probe-{ceiling:F2}",
         _ => "nocurve",
     };
 
@@ -166,40 +170,61 @@ internal static class PresentTone
         say($"- **The panel reports {reported:F2}x SDR white ({reported * 203.0:F0} nits)**, which is the only "
             + "ceiling with a claim on being right about this display. The scene's own clamp sits at "
             + $"{rail:F2}x, deliberately above the content, so the harness is never the thing flattening it.");
-        say("- **`T` cycles four states**, and nothing else changes: same scene, same chain, same conversion. The "
-            + "contour appears at the panel's reported peak to within a fraction of a percent (section 9.7.2), so "
-            + "the cycle aims at that peak, at three quarters of it, and at a conservative 1.25x that is below both "
-            + "panels measured here — a single ceiling above the content cannot show anything.");
+        say("- **`T` cycles five states**, and nothing else changes: same scene, same chain, same conversion. Two of "
+            + "them are probes, not candidates: their knee sits below SDR white, so they dim ordinary content and "
+            + "would violate this spike's own criterion 2 if shipped. They exist to bracket where the contour dies.");
         say("");
-        say("| `T` | State | Ceiling | Shoulder starts | Identity up to | Cost at the ceiling |");
-        say("|---|---|---|---|---|---|");
+        say("| `T` | State | Ceiling | Shoulder starts | SDR white out | A 6.00x core out | Shipping? |");
+        say("|---|---|---|---|---|---|---|");
 
-        for (var step = 0; step < 4; step++)
+        for (var step = 0; step < 5; step++)
         {
             double ceiling = CeilingFor(step, reported);
             double start = ShoulderStart(ceiling);
-            double cost = step == 0 ? 0.0 : Math.Abs(Map(ceiling, ceiling, PresentToneMode.Shoulder) - ceiling);
+            double white = Map(1.0, ceiling, step == 0 ? PresentToneMode.None : PresentToneMode.Shoulder);
+            double core = Map(6.0, ceiling, step == 0 ? PresentToneMode.None : PresentToneMode.Shoulder);
+
+            string shipping = step switch
+            {
+                0 => "today's behaviour",
+                1 => "**yes** - white untouched",
+                2 => "no - content still above the peak",
+                3 => "**no - probe, dims SDR white**",
+                4 => "**no - probe, dims SDR white**",
+                _ => "-",
+            };
 
             say($"| {step} | {NameFor(step, ceiling)} | {ceiling:F2}x ({ceiling * 203.0:F0} nits) | "
-                + $"{(step == 0 ? "-" : $"{start:F2}x")} | {(step == 0 ? "nothing - no curve" : $"{start:F2}x")} | "
-                + $"{(step == 0 ? "0.000x" : $"{cost:F3}x")} |");
+                + $"{(step == 0 ? "-" : $"{start:F2}x")} | {white:F4}x | {core:F3}x | {shipping} |");
         }
 
         say("");
-        say("| Input (× SDR white) | Step 0: no curve (today) | A display clipping at the reported peak sees | Step 1 shoulder | Step 3 shoulder |");
+        say("- **The two probe steps put their knee below SDR white**, so they dim ordinary content and cannot be "
+            + "shipping configurations: at 0.75x of the reported peak an sRGB white comes out at **0.952x (-4.8 %)** "
+            + "and at 1.25x absolute at **0.907x (-9.3 %)**. An ordinary `SKColor` control must survive untouched "
+            + "(criterion 2 of this spike), which is why step 1 - knee at half the reported peak, above white - is "
+            + "the only shoulder here that could ship as it stands.");
+        say("- **What any shoulder costs in the highlights is the point of the exercise, not a side effect.** Mapping "
+            + "a 6.00x core onto a panel whose peak is near 2x squeezes the top two and a half stops into less than "
+            + "one, so the bright region grows and flattens. That is the only possible outcome for content above the "
+            + "panel's ceiling; the alternative is a contour. Step 2 exists to measure whether the shoulder has to "
+            + "sit at the peak or may sit above it and flatten less.");
+        say("");
+        say("| Input (× SDR white) | Step 0: no curve (today) | A display clipping at the reported peak sees | Step 1 shoulder (at the peak) | Step 2 shoulder (1.5× the peak) |");
         say("|---|---|---|---|---|");
 
         foreach (double input in (double[])[0.28, 1.00, 1.25, 1.50, 2.00, 2.81, 4.10, 6.00, 8.00])
         {
             say($"| {input:F2}x | {input:F3}x | {Clipped(input, reported):F3}x | "
                 + $"{Map(input, CeilingFor(1, reported), PresentToneMode.Shoulder):F3}x | "
-                + $"{Map(input, CeilingFor(3, reported), PresentToneMode.Shoulder):F3}x |");
+                + $"{Map(input, CeilingFor(2, reported), PresentToneMode.Shoulder):F3}x |");
         }
 
         say("");
         say($"- Read the first two columns together: today the values above {reported:F2}x go over intact and the "
-            + $"display flattens them at its own ceiling, which is a plateau, and the edge of a plateau crossing a "
-            + "smooth gradient is the contour the user saw.");
+            + "display's own mapping compresses them — as a plateau where the display clips, as a roll-off where it "
+            + "does not. **Which of those a given panel does is not predictable from its descriptor**: the run in "
+            + "section 9.7.3 had a 1.92x panel compress 6x content with no contour and a 2.12x panel draw one.");
         say("- **The shoulder is exactly the identity below half the ceiling**, so an ordinary `SKColor` control in "
             + "the SDR range passes through unchanged — criterion 2 of the spike, by construction rather than hope.");
         say("- **Every `T` press prints the rung, the chain format and the output's colour space**, so two runs on "

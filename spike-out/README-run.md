@@ -58,8 +58,8 @@ dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- present
 ```
 
 A 1200×1000 window opens. It starts in **SDR**; press **H** to switch to HDR and **H** again to go back;
-**B** turns the backdrop blur off and on; **T** cycles four tone states (no curve, then shoulders at three
-ceilings — §3); **Esc** or the close button quits.
+**B** turns the backdrop blur off and on; **T** cycles five tone states (no curve, then shoulders at three
+ceilings and two probes — §3); **Esc** or the close button quits.
 
 ### What changed since your last run
 
@@ -229,54 +229,40 @@ capture came from the previous build; the blob row has since been restored to th
 capture of the current build is still worth sending — see the end of this section for why the discs changed
 and changed back.)
 
-Two things are genuinely still open, and the first is the one that matters for the design.
+The ring question is answered; one optional observation is left.
 
-**1. Does the ring go away with a soft shoulder? — `T`.** This is the most valuable question in the spike,
-because the ring is a picture of a hard clamp. `T` now cycles **four** states, and the window redraws on
-every press (the previous build changed the pixels without repainting, which is why it looked identical —
-sorry). Same scene, same chain, same conversion; only the operator and its ceiling change:
+**The ring answered itself — here is what your runs established.** Recorded in `RESULTS.md` §9.7.3:
 
-| Presses | State | Ceiling |
-|---|---|---|
-| 0 (start) | **no curve** — what ships today, so the display's own clip is the hard one | — |
-| 1 | shoulder at the panel's **reported peak** | 2.12× (430 nits) |
-| 2 | shoulder at **0.75×** the reported peak | 1.59× |
-| 3 | shoulder at **1.25×** — a conservative probe, below both panels' peaks | 1.25× |
+- **`DISPLAY3`, no curve: the ring is there** — every time. That is the mode that ships today.
+- **`DISPLAY3`, every shoulder — 2.12×, 1.59× and 1.25×: clean.** The contour exists only in the mode with no
+  operator at all, which is the cleanest possible answer.
+- **`DISPLAY1`: no ring in any state**, including no curve — where its discs are still clamped at 6.00×
+  against a panel that reports **1.92×**.
 
-A shoulder is the identity below half its ceiling, has slope 1 where it joins, and rolls off asymptotically
-at the ceiling — nothing is clipped by us and nothing reaches it, so a display clipping there has nothing to
-clip. Each press prints the rung, the chain format and the output's colour space, and the console also reads
-the presented image back and compares it against the operator's arithmetic **in the working space's own
-numbers** (all three channels agree to 0.02 nits), so "the shoulder is on" is a measurement rather than a
-setting.
+That last line is the important one: **the panel reporting the *lower* peak draws no contour at all**, because
+its mapping rolls off smoothly rather than bending. So the recommendation is defensive rather than clever:
+*fit the knee at the advertised peak, because an asymptotic approach then never reaches it* — it cannot engage
+the clamp whatever shape the clamp has. `MaxLuminance` being approximate therefore only costs wasted headroom;
+it cannot bring the artefact back. And because the query cannot tell which panels bend and which roll off
+(`DISPLAY1` compressing 6× into 1.9× with no edge is the proof both happen), the rule is: **never hand a
+display content above its advertised peak.**
 
-**What to watch:** the blob row first, then the smooth ramp and the discrete bar. At each press, note whether
-the ring is still there — and whether the *blobs* change as well as the ladder, which is the check that the
-operator is engaging on the content you are looking at rather than only on the brightest bars. The three
-ceilings exist because the contour appears at the panel's reported peak to within a fraction of a percent
-(the marginal disc's core reads **2.11×** against `DISPLAY3`'s **2.12×**): a shoulder at the peak is the
-marginal case, 0.75× is clearly below it, and 1.25× is below both panels. Each press prints the rung, the
-chain format and the output's colour space, and the console also reads the presented image back and compares
-it against the operator's arithmetic **in the working space's own numbers** (all three channels agree to
-0.02 nits), so "the shoulder is on" is a measurement rather than a setting.
+**Your "less bright after each `T`" was right, and it is quantified.** The two probe states put their knee
+*below* SDR white, so they dim ordinary content: an sRGB white comes out at **0.952× (−4.8 %)** at 0.75× the
+reported peak and **0.907× (−9.3 %)** at 1.25×. **Both are probes, not candidates** — shipping one would break
+criterion 2 on an ordinary button. At the reported peak white is untouched (**0.9992×** on the 1.92× panel,
+**1.0000×** on the 2.12× one); only the highlights move.
 
-**The run I would like, in this order** — the first one where the ring question is answerable, because it
-captures no-curve plus all three ceilings on both panels with the rung printed at each step:
+**And "the blur looks more blown out" is the price, not a bug.** Mapping a 6.00× core onto a panel that shows
+about 2× squeezes the top two and a half stops into less than one, so bright regions grow and flatten. There is
+no version that keeps both the highlight detail and the absence of a contour.
 
-1. on the G8: `H` to HDR, look at the blob row and the ladder, then **`T` three times**;
-2. drag to the second monitor, wait for the monitor-change block in the console, then **`T` three times**
-   again — which returns to no curve and walks the three ceilings on that panel;
-3. send `spike-out/present/` (captures are named by monitor, rung and tone state) and say, **for each panel,
-   which `T` step the ring disappeared at**, if any.
-
-That last piece is what the recommendation is waiting on: a shoulder at 0.75× removing the ring while one at
-the peak leaves it means the display bends below its descriptor; the reverse means it clips at the peak.
-Either answer turns §8.1's "aim the knee with a measured ceiling" from an argument into a measurement.
-
-**2. Inside the ring: flat, or still graded?** A clip gives a plateau inside the contour; a knee leaves the
-region inside still varying smoothly. One glance answers it, and it separates "the display clips at its
-peak" from "its curve bends before the peak" — which is what decides whether the shoulder should be fitted
-to `GetDesc1`'s number or below it.
+**Nothing here needs another hardware run.** `T` still cycles five states if you want to keep poking at it —
+step 2 (1.5× the reported peak) is an optional extra that only tests how far above the peak you can push before
+the clamp engages — but the report no longer waits on any of it. One observation would still close the last
+open cell in the table, and only if it interests you: **on `DISPLAY3` in `no curve`, is the area inside the ring
+flat, or does it still look like a smooth gradient?** Flat means the display clips; graded means its curve bends
+just below the peak. Nothing we recommend turns on the answer, so it is recorded as unknown rather than guessed.
 
 **The blob row is back to the discs you looked at.** An intermediate build had made them white and smaller
 (radius 18 on a 56 px pitch), which attenuated every core by about 22 % and — more importantly — removed the

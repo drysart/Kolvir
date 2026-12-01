@@ -216,9 +216,10 @@ internal static unsafe class PresentWindow
         private bool _blur = true;
 
         /// <summary>
-        /// Which tone operator is in force, as a step around a small cycle: 0 is no curve, 1-3 are shoulders at the
-        /// reported peak, 0.75x it, and 1.25x absolute. Cycling rather than toggling because a single fixed ceiling
-        /// cannot show anything when the ceiling it matters at is somewhere else.
+        /// Which tone operator is in force, as a step around a small cycle: 0 is no curve, 1 is a shoulder at the
+        /// reported peak, 2 at 1.5x it (a measurement — above the panel's own limit), 3 at 0.75x and 4 at 1.25x
+        /// absolute (both probes, whose knees sit below SDR white). Cycling rather than toggling because a single
+        /// ceiling cannot bracket where a contour dies.
         /// </summary>
         private int _toneStep;
 
@@ -229,7 +230,7 @@ internal static unsafe class PresentWindow
         private SKImage? Presented => _toned ?? _source;
 
         /// <summary>How many positions `T` cycles through.</summary>
-        private const int ToneSteps = 4;
+        private const int ToneSteps = 5;
 
         /// <summary>The operator in force for the current step.</summary>
         private PresentToneMode ToneMode => _toneStep == 0 ? PresentToneMode.None : PresentToneMode.Shoulder;
