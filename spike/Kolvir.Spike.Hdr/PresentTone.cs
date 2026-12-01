@@ -167,8 +167,9 @@ internal static class PresentTone
             + "ceiling with a claim on being right about this display. The scene's own clamp sits at "
             + $"{rail:F2}x, deliberately above the content, so the harness is never the thing flattening it.");
         say("- **`T` cycles four states**, and nothing else changes: same scene, same chain, same conversion. The "
-            + "ring lives between 1.25x and 2.12x (section 9.7), so the cycle is built to put a shoulder *inside* "
-            + "that band — a single ceiling above the content cannot show anything.");
+            + "contour appears at the panel's reported peak to within a fraction of a percent (section 9.7.2), so "
+            + "the cycle aims at that peak, at three quarters of it, and at a conservative 1.25x that is below both "
+            + "panels measured here — a single ceiling above the content cannot show anything.");
         say("");
         say("| `T` | State | Ceiling | Shoulder starts | Identity up to | Cost at the ceiling |");
         say("|---|---|---|---|---|---|");

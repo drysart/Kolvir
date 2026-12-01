@@ -934,6 +934,11 @@ internal static unsafe class PresentWindow
                 + "names that panel's ceiling: below it nothing rings, just above it the ring sits *inside* the dot, "
                 + "and further above it moves out. The columns bracket the two measured panels — 1.92x and 2.12x — "
                 + "and the 1.25x–1.78x band that ring geometry pointed at.");
+            Say(log, $"- Values are the working surface's own channels (linear Rec.2020, multiples of SDR white, "
+                + $"brightest of the three), read from the image the chain is handed. The source was **clamped at "
+                + $"{ClampMultiple:F2}x in this run**, so no cell above can exceed it — and the discs in the right "
+                + "half of the row lie outside the blur region, which is why they read flat at the clamp and cross "
+                + "every ceiling exactly at their own edge.");
             Say(log, "");
             Say(log, $"| Blob | blurred core | {string.Join(" | ", ceilings.Select(c => $"{c:F2}x"))} |");
             Say(log, "|---|---|" + string.Concat(ceilings.Select(_ => "---|")));
@@ -943,14 +948,18 @@ internal static unsafe class PresentWindow
                 int px = (int)Math.Round(x * _scale);
                 int py = (int)Math.Round(y * _scale);
 
-                // Brightness on the brightest channel: the discs are cyan, so their red channel is the dimmest one.
+                // Brightness in the working space's **own** numbers, not through
+                // `PixelReader.Linear`: that rotates Rec.2020 to sRGB primaries, and the rotation can lift a channel
+                // above the clamp the source was built with (a cyan at the 6.00x clamp reads 6.21x after rotation).
+                // A core column above the clamp is the kind of number a reader checks first, and rightly.
                 var profile = new double[MaxScan + 1];
 
                 for (var radius = 0; radius <= MaxScan; radius++)
                 {
                     int sx = Math.Min(bitmap.Width - 1, px + (int)Math.Round(radius * _scale));
+                    var pixel = Raw(bitmap, sx, py);
 
-                    profile[radius] = Brightest(linear, bitmap, sx, py);
+                    profile[radius] = Math.Max(pixel.R, Math.Max(pixel.G, pixel.B));
                 }
 
                 var cells = new List<string>();
@@ -1751,7 +1760,10 @@ internal static unsafe class PresentWindow
 
             double ceiling = PresentTone.CeilingFor(_toneStep, ReportedPeakMultiple);
 
-            var reading = DisplayInfo.ReadColorSpace(_panel);
+            var reading = _panel is { } panel
+                ? DisplayInfo.ReadColorSpace(panel)
+                : DisplayInfo.ColorSpaceReading.Unavailable(
+                    "the output was never identified, so there is nothing to poll");
 
             Say(log, "");
             Say(log, $"### Tone operator: `{PresentTone.NameFor(_toneStep, ceiling)}`");

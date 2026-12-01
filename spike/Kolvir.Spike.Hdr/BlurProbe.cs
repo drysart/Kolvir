@@ -349,12 +349,22 @@ internal static class BlurProbe
             canvas.DrawRect(new SKRect(0, 0, info.Width, info.Height), background);
 
             canvas.DrawText("PREMULTIPLIED F16 (what the harness and the frost layer use)", 8, 15, SKTextAlign.Left, font, ink);
-            canvas.DrawBitmap(top, 0, Caption);
+
+            var sampling = new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None);
+
+            using (var image = SKImage.FromBitmap(top))
+            {
+                canvas.DrawImage(image, 0, Caption, sampling, null);
+            }
 
             int second = Caption + top.Height;
 
             canvas.DrawText("UNPREMULTIPLIED F16 (the control)", 8, second + 15, SKTextAlign.Left, font, ink);
-            canvas.DrawBitmap(bottom, 0, second + Caption);
+
+            using (var image = SKImage.FromBitmap(bottom))
+            {
+                canvas.DrawImage(image, 0, second + Caption, sampling, null);
+            }
 
             canvas.Flush();
         }

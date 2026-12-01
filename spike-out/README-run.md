@@ -217,9 +217,10 @@ Run the same command and drag the window between the two monitors. New things in
 **Two of the three questions are closed, and neither answer implicates Kolvir.** First, the blob row: no ring
 on the first two blobs, a faint one *smaller* than the dot on the third, noticeable-but-possibly-smaller on
 the fourth, then rings around the dot's own size on the brightest three that grow slowly. That is a ceiling
-drawn as a contour, and the arithmetic matches all seven blobs: with the second panel's `GetDesc1` peak of
-**430 nits = 2.12×**, a 4× blob's value at its own edge is **2.09×** — 1 % under the ceiling — which is
-exactly why that ring sits *near* the edge rather than clearly in or out. Second, the capture you sent back:
+drawn as a contour, and the harness's own measurement now matches all seven discs: read from the pixels it
+presents, the third disc's core is **2.11×** against that panel's reported **2.12×** — half a percent under,
+which is exactly why its ring is "barely visible" and *inside* the dot, and why the discs either side of it
+are clearly one thing or the other. Second, the capture you sent back:
 measured as a profile through the blob row, **our own pixels are clean on that monitor** — monotonic through
 every edge, and the trough between two blobs reads ten codes *above* the background, not below it, which is
 what a plain blur must do and what a premultiplication fault would not. So: **the ring is produced after
@@ -240,7 +241,7 @@ sorry). Same scene, same chain, same conversion; only the operator and its ceili
 | 0 (start) | **no curve** — what ships today, so the display's own clip is the hard one | — |
 | 1 | shoulder at the panel's **reported peak** | 2.12× (430 nits) |
 | 2 | shoulder at **0.75×** the reported peak | 1.59× |
-| 3 | shoulder at **1.25×**, the bottom of the ring bracket | 1.25× |
+| 3 | shoulder at **1.25×** — a conservative probe, below both panels' peaks | 1.25× |
 
 A shoulder is the identity below half its ceiling, has slope 1 where it joins, and rolls off asymptotically
 at the ceiling — nothing is clipped by us and nothing reaches it, so a display clipping there has nothing to
@@ -250,11 +251,27 @@ numbers** (all three channels agree to 0.02 nits), so "the shoulder is on" is a 
 setting.
 
 **What to watch:** the blob row first, then the smooth ramp and the discrete bar. At each press, note whether
-the ring is still there. The three ceilings exist because the ring lives between **1.25× and 2.12×** — below
-the number the panel reports — so if a shoulder at 2.12× leaves it and one at 1.59× or 1.25× removes it, that
-not only answers the question, it *measures where the display's curve actually bends*. Each press prints the
-rung, the chain format and the output's colour space, and the console also reads the presented image back and
-compares it against the operator's arithmetic, so "the shoulder is on" is a measurement rather than a setting.
+the ring is still there — and whether the *blobs* change as well as the ladder, which is the check that the
+operator is engaging on the content you are looking at rather than only on the brightest bars. The three
+ceilings exist because the contour appears at the panel's reported peak to within a fraction of a percent
+(the marginal disc's core reads **2.11×** against `DISPLAY3`'s **2.12×**): a shoulder at the peak is the
+marginal case, 0.75× is clearly below it, and 1.25× is below both panels. Each press prints the rung, the
+chain format and the output's colour space, and the console also reads the presented image back and compares
+it against the operator's arithmetic **in the working space's own numbers** (all three channels agree to
+0.02 nits), so "the shoulder is on" is a measurement rather than a setting.
+
+**The run I would like, in this order** — the first one where the ring question is answerable, because it
+captures no-curve plus all three ceilings on both panels with the rung printed at each step:
+
+1. on the G8: `H` to HDR, look at the blob row and the ladder, then **`T` three times**;
+2. drag to the second monitor, wait for the monitor-change block in the console, then **`T` three times**
+   again — which returns to no curve and walks the three ceilings on that panel;
+3. send `spike-out/present/` (captures are named by monitor, rung and tone state) and say, **for each panel,
+   which `T` step the ring disappeared at**, if any.
+
+That last piece is what the recommendation is waiting on: a shoulder at 0.75× removing the ring while one at
+the peak leaves it means the display bends below its descriptor; the reverse means it clips at the peak.
+Either answer turns §8.1's "aim the knee with a measured ceiling" from an argument into a measurement.
 
 **2. Inside the ring: flat, or still graded?** A clip gives a plateau inside the contour; a knee leaves the
 region inside still varying smoothly. One glance answers it, and it separates "the display clips at its

@@ -1,10 +1,10 @@
 # HDR working space spike — measured results
 
-Run 2026-12-01 18:39:10 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
+Run 2026-12-01 18:43:46 -05:00 on WIN11AIDEV, SkiaSharp 4.154.0.0, .NET 10.0.14.
 
 ## `-- present` - minimal HDR present window
 
-- Window: 1200x1000 client on `\\.\DISPLAY17`, hwnd 0xE06D4.
+- Window: 1200x1000 client on `\\.\DISPLAY17`, hwnd 0x35079C.
 - Device: **Microsoft Basic Render Driver — software (WARP), LUID 0x0000000200005816, DXGI_ADAPTER_FLAG 0x4, key 1414-8c-0**.
 - **This is WARP**: the format, the colour space and every `HRESULT` below are real, but nothing here proves how a GPU would present it.
 - The window is on monitor **`\\.\DISPLAY17`**; outputs are matched against that name.
@@ -69,7 +69,7 @@ So the EDID path is **not yet trustworthy as an advertised-peak source** on thos
 
 - The small-area row lights 11.6% of the window and the large-area row 21.8%. The denominator is the whole window, control strip included, because average picture level is about the display rather than about the scene panel. Neither is a full-screen white field, so the large row engages the panel's sustained clamp but does not reach a true full-field limit; a maximised window would push it further.
 
-- Colour space of the output before any switch: **RGB_FULL_G22_NONE_P709 (SDR, the one a desktop normally reports)**, unchanged over 3 s of polling (30 samples).
+- Colour space of the output before any switch: **RGB_FULL_G22_NONE_P709 (SDR, the one a desktop normally reports)**, unchanged over 3 s of polling (31 samples).
 
 - `IDXGIFactory2::CreateSwapChainForHwnd` -> 0x00000000 (format B8G8R8A8_UNORM, 3 buffers, FLIP_DISCARD, scaling STRETCH, 1200x1000).
 - `IDXGISwapChain4` is available: `SetHDRMetaData` will be called with the values below.
@@ -93,7 +93,7 @@ The scene is drawn once into an `RgbaF16` surface tagged **linear / Rec.2020**, 
 ## The tone-map experiment (`T`): shoulders at the ceilings that matter, cycle round
 
 - **The panel reports 2.00x SDR white (406 nits)**, which is the only ceiling with a claim on being right about this display. The scene's own clamp sits at 6.00x, deliberately above the content, so the harness is never the thing flattening it.
-- **`T` cycles four states**, and nothing else changes: same scene, same chain, same conversion. The ring lives between 1.25x and 2.12x (section 9.7), so the cycle is built to put a shoulder *inside* that band — a single ceiling above the content cannot show anything.
+- **`T` cycles four states**, and nothing else changes: same scene, same chain, same conversion. The contour appears at the panel's reported peak to within a fraction of a percent (section 9.7.2), so the cycle aims at that peak, at three quarters of it, and at a conservative 1.25x that is below both panels measured here — a single ceiling above the content cannot show anything.
 
 | `T` | State | Ceiling | Shoulder starts | Identity up to | Cost at the ceiling |
 |---|---|---|---|---|---|
@@ -145,19 +145,20 @@ What the presented image holds, before any present conversion. 1.0 is SDR white,
 | control strip: white panel | (0.0285, 0.1588, 0.8464) | halves r=0.106812 g=0.157593 b=0.772461 a=1.000000 |
 
 **Where each blurred blob crosses a candidate ceiling**, as a multiple of its own radius (the discs are 24 px, on an 88 px pitch, blurred at sigma 12). A panel clipping at C draws its ring where the blurred profile equals C, so a row that matches what is seen on a panel names that panel's ceiling: below it nothing rings, just above it the ring sits *inside* the dot, and further above it moves out. The columns bracket the two measured panels — 1.92x and 2.12x — and the 1.25x–1.78x band that ring geometry pointed at.
+- Values are the working surface's own channels (linear Rec.2020, multiples of SDR white, brightest of the three), read from the image the chain is handed. The source was **clamped at 6.00x in this run**, so no cell above can exceed it — and the discs in the right half of the row lie outside the blur region, which is why they read flat at the clamp and cross every ceiling exactly at their own edge.
 
 | Blob | blurred core | 1.00x | 1.25x | 1.50x | 1.78x | 1.92x | 2.00x | 2.12x | 2.50x |
 |---|---|---|---|---|---|---|---|---|---|
-| 1.0x (1) | 0.89x | never | never | never | never | never | never | never | never |
-| 1.8x (2) | 1.55x | 0.83 (in) | 0.58 (in) | 0.25 (in) | never | never | never | never | never |
-| 2.6x (3) | 2.22x | 1.08 (out) | 0.92 (in) | 0.75 (in) | 0.58 (in) | 0.50 (in) | 0.42 (in) | 0.29 (in) | never |
-| 3.3x (4) | 2.90x | 1.21 (out) | 1.08 (out) | 0.96 (in) | 0.83 (in) | 0.79 (in) | 0.75 (in) | 0.71 (in) | 0.50 (in) |
-| 4.1x (5) | 3.56x | 1.29 (out) | 1.17 (out) | 1.08 (out) | 1.00 (edge) | 0.92 (in) | 0.92 (in) | 0.88 (in) | 0.71 (in) |
-| 4.9x (6) | 4.23x | 1.38 (out) | 1.25 (out) | 1.17 (out) | 1.08 (out) | 1.04 (out) | 1.00 (edge) | 0.96 (in) | 0.88 (in) |
-| 5.7x (7) | 4.91x | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) |
-| 6.5x (8) | 6.31x | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) |
-| 7.2x (9) | 6.26x | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) |
-| 8.0x (10) | 6.21x | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) |
+| 1.0x (1) | 0.84x | never | never | never | never | never | never | never | never |
+| 1.8x (2) | 1.48x | 0.79 (in) | 0.54 (in) | never | never | never | never | never | never |
+| 2.6x (3) | 2.11x | 1.04 (out) | 0.88 (in) | 0.71 (in) | 0.54 (in) | 0.38 (in) | 0.29 (in) | never | never |
+| 3.3x (4) | 2.76x | 1.17 (out) | 1.04 (out) | 0.96 (in) | 0.79 (in) | 0.75 (in) | 0.71 (in) | 0.62 (in) | 0.42 (in) |
+| 4.1x (5) | 3.38x | 1.29 (out) | 1.17 (out) | 1.04 (out) | 0.96 (in) | 0.92 (in) | 0.88 (in) | 0.83 (in) | 0.67 (in) |
+| 4.9x (6) | 4.02x | 1.33 (out) | 1.25 (out) | 1.12 (out) | 1.04 (out) | 1.00 (edge) | 0.96 (in) | 0.96 (in) | 0.83 (in) |
+| 5.7x (7) | 4.67x | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) |
+| 6.5x (8) | 6.00x | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) |
+| 7.2x (9) | 6.00x | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) |
+| 8.0x (10) | 6.00x | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) | 1.00 (edge) |
 
 - `in` means the contour sits inside the dot, which is what a panel **just** above its ceiling draws for that blob; `out` means the ring is outside it. Any blob whose core is below a ceiling reads `never` for that column — **so if every column says `never`, no disc in this scene reaches any plausible knee and no ring should be visible at all.** That is the check that distinguishes "the ring is gone because the scene changed" from "the ring is gone because something else did".
 

@@ -65,7 +65,7 @@ hardware closed part of it:
 | **Windows GL and Linux GL at all** | **Still unverifiable.** No tier measured; those matrix rows are inference (§2) |
 | **Headroom on any other panel** | **Partly closed — and the second panel disagreed with the first.** Two HDR panels now read: **390 nits (1.92×)** and **430 nits (2.12×)**, a 10 % difference on one machine (§9.2.1). A mini-LED or another OLED mode will differ again, which is the argument for reading it at start-up rather than shipping these values |
 | **The EDID advertised-peak path** | **Not trustworthy, and now says so.** The CTA-861 HDR block was not found on any of six monitors, including ones that certainly carry it; the block walker is now spec-correct and self-checked against a synthetic EDID, but the stored blobs are frequently truncated to 128 bytes, so the absence is a fact about the registry, not about the panel (§9.3.1). Every advertised figure used in this report is `GetDesc1`'s |
-| **Whether a knee removes the ring** | **Open, one keystroke from an answer.** `T` cycles no curve through shoulders at the reported peak, 0.75× it and 1.25× — the band the ring lives in — and now redraws on every press (it did not, which made the first run of this experiment meaningless: §9.7.2). The report does not claim the ring goes away (§8.1) |
+| **Whether a knee removes the ring** | **Open, one keystroke from an answer.** `T` cycles no curve through shoulders at the reported peak, at 0.75× it, and at 1.25× as a conservative probe, and now redraws on every press (it did not, which made the first run of this experiment meaningless: §9.7.2). The report does not claim the ring goes away (§8.1) |
 | **A capture of the restored blob row** | **Open.** The clean `DISPLAY3` capture in §9.7.1 came from the previous build; the row has since been restored to the colour, radius and pitch that produced the ring, so it needs its own capture before the report speaks for the current build (§9.7.2) |
 | **Clip or knee, inside the ring** | **Open.** A plateau inside the contour means the display clips; a smooth gradient means its curve bends. Either reading names the second panel's effective ceiling below its 2.12× reported peak (§9.7) |
 
@@ -792,10 +792,11 @@ the areas the ladder lights is **≈2.0× SDR white, about 406 nits — one stop
    ceiling; on the reported 2.12× it costs **0.368× at the ceiling and nothing at all below 1.06×**, so the
    SDR range an ordinary `SKColor` control occupies is untouched to the last bit (criterion 2, again by
    construction rather than by hope). **Where the shoulder is aimed matters as much as its shape:** the
-   contour appears between 1.25× and 2.12×, below the reported peak, so the harness's `T` cycles four
-   ceilings (reported, 0.75× reported, 1.25× absolute, and no curve) rather than offering one. Fitting a
-   shoulder to the descriptor's number alone would leave content between the knee and the peak for the
-   display to compress, which is the case `T` step 3 exists to expose.
+   contour appears at the reported peak to within a fraction of a percent — the marginal disc's core reads
+   2.11× against `DISPLAY3`'s 2.12× — so the harness's `T` cycles four ceilings (reported, 0.75× reported,
+   1.25× absolute as a conservative probe, and no curve) rather than offering one. Aiming at the descriptor's
+   number alone is right for a clip at the peak and too generous for a knee below it, and `T` step 2 exists to
+   tell those apart on the panel rather than on paper.
 5. **Ask the adapter that owns the output, not the one the device was created on.** Section 9.2.1: this
    machine's device sits on adapter 2, which reports no outputs, while every display lives on adapter 0 of
    the same GPU. A capability query written against the device's own adapter returns "no outputs" and
@@ -1298,28 +1299,28 @@ The fourth row is the one that names the mechanism: the blob's edge value lands 
 inside or outside it. Nothing about that is a coincidence of the scene; it is the display's ceiling drawn as
 a contour.
 
-**But the measured profile says something the nominal arithmetic cannot: the blur attenuates the core.** The
-matrix above is read from the pixels we actually present, and it shows the blur pulling each dot's centre
-down to ≈0.68 of its painted value — blob 3's core is **1.78×, not 3×**, so under a hard clip at 1.92× or
-2.12× that dot would not ring *at all*. The user sees a faint ring on it. Put together:
+**But the measured profile says something the nominal arithmetic cannot: the blur attenuates the core**, and
+the *domain* the profile is read in matters as much as the value. Read in the working space's own channels, the
+blur pulls each disc's centre down to ≈**0.81** of its painted value at this radius (σ = 12, R = 24) — the
+third disc's core is **2.11×, not 3×** — which lands it **0.5 % under `DISPLAY3`'s reported 2.12×**. That is
+the whole story of the marginal ring: a contour that exists at all only because the disc's core clears the
+ceiling by a hair on the dimmer panel and misses it by a hair on the brighter one.
 
-| instrument | second panel's ceiling |
-|---|---|
-| `IDXGIOutput6::GetDesc1` (a `GetDesc1` measurement) | **2.12×** |
-| ring geometry, from our own blurred profile | **1.6–1.75×** (bracketed 1.25×–1.78×) |
+The first version of this table read the profile through `PixelReader.Linear`, which rotates Rec.2020 to sRGB
+primaries, and the rotation lifts a cyan disc's brightest channel — it produced cores of 6.21–6.31× from a
+source clamped at 6.00×, which is impossible for a value read out of that source and is the tell. Corrected in
+one domain, the earlier "ring geometry implies a knee at 1.6–1.75×" inference **goes away**: the two measured
+ceilings explain the seven observations without needing a knee below the peak. `T` still offers a 1.25× step,
+but as a conservative probe that guarantees the shoulder engages inside the observed band on both panels, not
+as an estimate of where the curve bends.
 
-**Both are right and they measure different things.** `GetDesc1` reports where the panel's *peak* is; the ring
-reports where the tone curve *starts to bend*, which is below the peak. A hard clip exactly at the peak
-would put blob 3's contour nowhere; a knee that begins a little below the peak puts a faint contour inside
-the dot — which is what is seen. So this row is the ring agreeing with §9.7's own conclusion twice over: the
-contour is content crossing a compression knee, and **the knee sits under the reported ceiling**, not at it.
-That also means the fix has to be a knee fitted to where the curve bends, not a clamp at the descriptor's
-number — an argument for the tone-map policy in §8, and the reason `T` takes its ceiling from an
-environment variable rather than only from the descriptor.
-
-Whether the region **inside** the ring is flat or graded is what separates a hard clip from a knee, and it
-is the one question left for the panel's owner: a plateau inside the contour means a clip, a smooth gradient
-means a knee. It is in `README-run.md` §3.
+That leaves the clip-versus-knee question on its own terms, and it is the one question left for the panel's
+owner: **is the region inside the contour flat, or still graded?** A plateau means the display clips at the
+peak `GetDesc1` reports; a smooth gradient means its curve bends a little below the number. Either answer
+matters for §8.1 item 4 — a clip wants a shoulder fitted at the reported peak, a knee wants one fitted where
+the bend begins — and neither is decided by geometry. It is in `README-run.md` §3. What *is* decided is that
+the shoulder must be aimed with the measured ceiling rather than a constant, because the two panels differ by
+10 % and the marginal disc sits inside that difference.
 
 Either way **no Kolvir code is implicated by this row**: the ring appears only above the ceiling and tracks
 brightness rather than the source geometry, which is the one thing the blur path provably does not do (the
@@ -1390,7 +1391,7 @@ transcript:
 | 0 | no curve — what ships today, the display's own clip is the hard one | — | — |
 | 1 | shoulder at the panel's **reported peak** | 2.12× (430 nits) | 1.06× |
 | 2 | shoulder at **0.75×** the reported peak | 1.59× (323 nits) | 0.79× |
-| 3 | shoulder at **1.25×** — the ring bracket's floor | 1.25× (254 nits) | 0.62× |
+| 3 | shoulder at **1.25×** — a conservative probe, below both panels' reported peaks | 1.25× (254 nits) | 0.62× |
 
 **The rings went for a reason that is measurable: the scene changed between the two builds.** Diffing the
 blob row:
@@ -1409,28 +1410,41 @@ was a *darker blue* annulus: the contour was visible because it was chromatic ag
 the discs and the field and the same contour becomes a faint neutral step, which is exactly what "no rings at
 all" looks like. The physics did not change; the visibility did.
 
-**The restored row, measured.** The discs are back to the colour, radius and pitch that produced the
-observation, with the brightness labelled above each — outside the disc, because a label over a centre is
-sampled as if it were the core, which is a mistake this session made once and the forecast caught. Crossing
-radii, as a fraction of each disc's own 24 px radius:
+**The restored row, measured in the working space's own channels.** The discs are back to the colour,
+radius and pitch that produced the observation, with the brightness labelled above each — outside the disc,
+because a label over a centre is sampled as if it were the core, which is a mistake this session made once
+and the forecast caught. Crossing radii, as a fraction of each disc's own 24 px radius, read as the brightest
+of the three channels in **linear Rec.2020 multiples of SDR white** — the domain the ceilings are stated in,
+not the sRGB-primaries rotation `PixelReader.Linear` applies:
 
-| Blob | blurred core | at 1.92× (`DISPLAY1`) | at 2.12× (`DISPLAY3`) | what that should look like |
+| Blob | core | at 1.92× (`DISPLAY1`) | at 2.12× (`DISPLAY3`) | what that should look like |
 |---|---|---|---|---|
-| 1.0× | 0.89× | never | never | no ring |
-| 1.8× | 1.55× | never | never | no ring |
-| 2.6× | 2.22× | 0.50 (in) | **0.29 (in)** | barely visible, much **smaller** than the disc |
-| 3.3× | 2.90× | 0.79 (in) | 0.71 (in) | noticeable, still **smaller** |
-| 4.1× | 3.56× | 0.92 (in) | 0.88 (in) | near the edge, slightly in |
-| 4.9× | 4.23× | 1.04 (out) | 0.96 (in) | on the edge |
-| 5.7× | 4.91× | 1.00 (edge) | 1.00 (edge) | at the edge — this disc straddles the blur region's boundary |
-| 6.5× – 8.0× | 6.2–6.3× | 1.00 (edge) | 1.00 (edge) | **sharp** discs: the contour is their own edge |
+| 1.0× | 0.84× | never | never | no ring |
+| 1.8× | 1.48× | never | never | no ring |
+| 2.6× | **2.11×** | 0.38 (in) | **never — by 0.5 %** | a ring only on the dimmer panel; the marginal case |
+| 3.3× | 2.76× | 0.75 (in) | 0.62 (in) | noticeable, **smaller** than the disc |
+| 4.1× | 3.38× | 0.92 (in) | 0.83 (in) | near the edge, slightly in |
+| 4.9× | 4.02× | 1.00 (edge) | 0.96 (in) | on the edge |
+| 5.7× | 4.67× | 1.00 (edge) | 1.00 (edge) | at the edge — this disc straddles the blur region's boundary |
+| 6.5× – 8.0× | **6.00×** (the clamp) | 1.00 (edge) | 1.00 (edge) | **sharp** discs at the rail: the contour is their own edge |
 
-**This row reproduces the seven-part observation better than the nominal arithmetic did**, and it does it
-without using the nominal values at all: no ring on the two dimmest, a contour a third of the way out on the
-third, three-quarters on the fourth, arriving at the edge by the sixth, and then sitting exactly on the edge
-for the discs on the right — which are outside the blur region and therefore sharp, so their whole interior is
-above the ceiling and the "ring" *is* the dot's own border. That last fact explains "around the size of the
-underlying dot, growing slightly" without any new mechanism.
+Two things about this table that are worth more than the fit itself.
+
+**The core column can no longer exceed the clamp**, and it now reads exactly 6.00× for the three discs on the
+right. The first version of it reported 6.21–6.31× for those discs — above a 6.00× clamp, which is impossible
+for a value read out of the clamped image, and the reason was the same domain error as §9.7.2's third defect:
+`PixelReader.Linear` rotates Rec.2020 to sRGB primaries, and for a cyan disc that rotation *lifts* a channel
+above the clamp. The table is now read in the working space's own numbers and the clamp it was built with is
+printed beside it.
+
+**And the ring no longer needs a knee below the reported peak.** With the corrected domain and the restored
+row, the third disc's core lands at **2.11× against `DISPLAY3`'s reported 2.12×** — a 0.5 % margin — so "barely
+visible" is exactly what a contour at the reported ceiling produces on that panel, and the same disc reads a
+clear 0.38-radius contour against `DISPLAY1`'s 1.92×. The earlier "1.25×–1.78×" bracket was inferred from a
+matrix in the rotated domain over a geometry that has since been restored, and it is **superseded by the two
+measured ceilings**: the ring is the reported ceiling drawn as a contour, not a knee an octave below it. The
+clip-or-knee question stays open on its own terms — whether the region inside the contour is flat — but it no
+longer carries the implication that the effective ceiling is far below the reported one.
 
 **What this does not change:** the `DISPLAY3` capture measured in §9.7.1 was taken from the *previous* build,
 so it proves our pixels were clean on that monitor for that scene. **The current build needs its own capture**
