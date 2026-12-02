@@ -1961,10 +1961,9 @@ The square's image is generated from the current hue at the resolution the canva
 and it is cached per hue, space and physical size. A repaint, a hover, a focus change or a marker
 move reuses that image; only a new hue, a switch to or from `Hsl`, or a resize regenerates it, and
 that is what keeps a drag in the square from paying for a per-pixel loop per frame. The hue strip
-is a linear gradient shader and needs no cache, and it is built through `Gradient.CreateLinear` like
-every other ramp in the toolkit: the working surface is linear, so the stops are expanded to
-seventeen in the encoded domain to keep the ramp reading the way it did on the 8-bit surface it
-replaced (`dev-docs/WORKING-COLOR-SPACE.md` §2).
+is a linear gradient shader and needs no cache; it is an ordinary `SKShader.CreateLinearGradient`,
+because the working surface stores sRGB-encoded values and interpolates a ramp the way the 8-bit
+surface it replaced did (`dev-docs/WORKING-COLOR-SPACE.md` §3).
 
 Pressing in the square focuses it and starts a drag whose value follows the pointer; leaving the
 square clamps to the nearest edge and the drag continues until the button is released. The arrow
@@ -6801,10 +6800,11 @@ WARP answers every call and then rasterizes on the CPU.
 
 Memory is the one number that surprises people on this tier, so it is worth writing down. A window
 1280x820 at scale 2 is 2560x1640, which is 16.0 MiB per full-size 8-bit surface and 32.0 MiB for the
-half-float working surface the backend draws into: the three swap chain buffers and the retained
-surface are 80 MiB and are not optional. (`dev-docs/WORKING-COLOR-SPACE.md` has the per-resolution
-table and the reason the chain stays 8-bit; `KOLVIR_FLIP_BUFFERS=2` asks for a two-buffer chain, which
-gives that 32 MiB back and measured no faster or slower on the one machine that could run it.)
+half-float working surface a window that opted into an HDR present path draws into: the three swap
+chain buffers and the retained surface are 80 MiB for such a window and 64 MiB for one that did not opt
+in, which is the default. (`dev-docs/WORKING-COLOR-SPACE.md` has the per-resolution table and the reason
+the chain stays 8-bit; `KOLVIR_FLIP_BUFFERS=2` asks for a two-buffer chain, which gives that 32 MiB back
+and measured no faster or slower on the one machine that could run it.)
 Everything above that is Skia's resource cache, which a Direct3D context is given 256 MiB of by
 default and which the tier leaves alone. Capping it was tried and undone: four full-size surfaces are
 live before a single glyph atlas, so a limit tight enough to be worth setting evicts what the next
