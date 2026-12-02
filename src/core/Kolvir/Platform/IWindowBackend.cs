@@ -53,22 +53,72 @@ public interface IWindowBackend : IDisposable
     DisplayCapabilities DisplayCapabilities => Kolvir.DisplayCapabilities.Unknown;
 
     /// <summary>
-    /// Whether this window may present through a high-dynamic-range path, and therefore whether it
-    /// draws into a half-float working surface.
+    /// What the window's present path is doing now, or <see cref="PresentState.Unknown"/> when this
+    /// backend does not describe one.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The default is <see cref="Kolvir.HdrPreference.SdrOnly"/>, which is the whole point: an
-    /// application opts in, and one that never does presents exactly as it did before this existed.
+    /// <b>Unlike <see cref="DisplayCapabilities"/>, this is a cached value and is meant to be read
+    /// freely.</b> The capability query enumerates outputs and has to be repeated; answering this one
+    /// must not enumerate an adapter, query a COM object or touch a swap chain, because a page or a
+    /// diagnostic that refreshes it is looking at a snapshot rather than asking the GPU a question. A
+    /// backend refreshes the snapshot when the state changes.
     /// </para>
     /// <para>
-    /// A backend that cannot present an HDR path keeps the SDR surface whatever it is asked for; see
-    /// <see cref="WorkingColorSpace.Resolve"/>. Setting it does not change the working surface of a
-    /// window that already exists — that is a surface rebuild, not a chain renegotiation — so a
-    /// backend honours it on the next window and the application rebuilds one to change it.
+    /// The figures are the renderer's own — the rung it chose, the format it holds, the tone map it
+    /// fitted — so a caller cannot disagree with what is on screen by deriving them a second way.
+    /// </para>
+    /// <para>
+    /// The default reports unknown, so a backend that has not been taught to describe its present path
+    /// keeps compiling and keeps its old behaviour.
     /// </para>
     /// </remarks>
-    HdrPreference HdrPreference => Kolvir.HdrPreference.SdrOnly;
+    PresentState PresentState => Kolvir.PresentState.Unknown;
+
+    /// <summary>
+    /// Which present path this window wants, or <see cref="HdrPreference.Auto"/> for the best the
+    /// display allows.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Setting it is a request, not a chain change: the window marks the present path as wanting a new
+    /// rung and adopts it between frames, so frames keep going out on the chain that already works
+    /// while the change is pending. The working surface is not part of a rung change: it was chosen when
+    /// the window was created, and turning the preference off on a window that is already running buys
+    /// the chain's memory rather than the surface's.
+    /// </para>
+    /// <para>
+    /// A preference survives everything that renegotiates: a monitor move, a display change and a DPI
+    /// change run the ladder again with this as one of its gates, rather than forgetting it.
+    /// </para>
+    /// <para>
+    /// The default is <see cref="Kolvir.HdrPreference.SdrOnly"/>, so an application that never opts in
+    /// presents through the sRGB chain into the sRGB surface: the same chain, surface and memory it had
+    /// before any of this existed. A backend that cannot present an HDR path keeps the SDR surface
+    /// whatever it is asked for; see <see cref="WorkingColorSpace.Resolve"/>.
+    /// </para>
+    /// <para>
+    /// The working surface is chosen when the window is created, so changing this is a surface rebuild
+    /// rather than a chain renegotiation: a backend rebuilds the window, and the present rung alone
+    /// follows the preference on a window that stays.
+    /// </para>
+    /// </remarks>
+    HdrPreference HdrPreference
+    {
+        get => Kolvir.HdrPreference.SdrOnly;
+        set { }
+    }
+
+    /// <summary>
+    /// What the last change to <see cref="HdrPreference"/> did, in one sentence, or null when nothing has
+    /// been asked for or this backend does not say.
+    /// </summary>
+    /// <remarks>
+    /// A change can be refused: a backend that rebuilds the working surface reports the rebuild's failure
+    /// here, and the preference keeps the value it had. A page that shows the intent as though it had been
+    /// adopted would be lying about the one thing it exists to check.
+    /// </remarks>
+    string? HdrPreferenceNote => null;
 
     /// <summary>Title bar text.</summary>
     string Title { get; set; }

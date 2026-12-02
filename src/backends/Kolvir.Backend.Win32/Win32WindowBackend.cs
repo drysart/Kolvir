@@ -187,8 +187,43 @@ public sealed class Win32WindowBackend : IWindowBackend
     private int _paintedGeneration;
 
     private IWin32GpuSurface? _gpu;
-    private HdrPreference _hdrPreference = HdrPreference.SdrOnly;
+    private HdrPreference _hdrPreference = KolvirHdrFeature.IsEnabled ? Win32HdrStartup.Preference : HdrPreference.SdrOnly;
+
+    /// <summary>The working surface the tier that exists was built with, for the toggle instrument.</summary>
+    private string? _preferenceSurface;
+
+    /// <summary>What the last preference change did, or null when none was asked for.</summary>
+    private string? _hdrPreferenceNote;
     private bool _gpuUnavailable;
+
+    /// <summary>
+    /// The monitor the present ladder was last run for, so a move within one display costs nothing and
+    /// a move to another one is noticed even when both displays have the same rectangle.
+    /// </summary>
+    private readonly Win32PresentMoveGate _presentMoves = new();
+
+
+
+    /// <summary>Timer id for the posted present renegotiation, distinct from the IME heartbeat.</summary>
+    private const nuint PresentRenegotiateTimerId = 0x4B57;
+
+
+    /// <summary>
+    /// How long a resize waits for the edge to stop moving before rebuilding, in milliseconds.
+    /// </summary>
+    /// <remarks>
+    /// The frames in between are the last one presented, stretched by DXGI to the new client area -
+    /// which is what every toolkit does while an edge is being dragged. A rebuild per size message is
+    /// a reallocation and a full-retained-surface rebuild per pixel of drag, which is the cost the
+    /// reader reported on hardware.
+    /// </remarks>
+
+    /// <summary>
+    /// How long the move path waits before renegotiating. A drag emits moves faster than this, so the
+    /// timer is always reset before it fires and the work happens once, after the pointer stops.
+    /// </summary>
+    private const uint PresentRenegotiateDelayMilliseconds = 120;
+
     private string _gfxReason = "cpu (not started)";
 
     // The brush the window erases to before a frame exists, kept across paints because a resize is
@@ -288,25 +323,227 @@ public sealed class Win32WindowBackend : IWindowBackend
     public DisplayCapabilities DisplayCapabilities =>
         Win32DisplayCapabilities.Query(_hwnd, _gpu?.PresentChain ?? IntPtr.Zero);
 
-    /// <inheritdoc />
+    /// <summary>
+    /// What the present path is doing, from the tier that is presenting.
+    /// </summary>
+    /// <remarks>
+    /// A cached snapshot the tier refreshes when its state changes, so reading it costs nothing and a
+    /// page can hold it up against what is on screen. A tier that does not describe its present path -
+    /// OpenGL, Vulkan - reports unknown, and so does a window on the CPU path.
+    /// </remarks>
+    public PresentState PresentState => (_gpu as Win32D3D12Surface)?.PresentState ?? PresentState.Unknown;
+
+    /// <summary>
+    /// Which present path the application asked for.
+    /// </summary>
     /// <remarks>
     /// <para>
-    /// Read when the window is created, because it picks the working surface, and a surface is not
-    /// something a chain renegotiation can change. Everything else the present path decides — which
-    /// rung the display allows, and the tone map that follows it — is decided per output and follows
-    /// the window as it moves.
+    /// Setting it rebuilds the window when the working surface would change, and only then. The working
+    /// surface is decided when the window is created - it is a surface, not a chain - so turning the
+    /// preference on or off is the same kind of change as switching the graphics tier, which is why it
+    /// goes through the same rebuild (<see cref="RecreateWindow"/>): the gesture is ended, everything
+    /// bound to the old handle lets go while the handle still exists, the new window is built hidden,
+    /// gets its first frame and is then shown.
     /// </para>
     /// <para>
-    /// The default is <see cref="HdrPreference.SdrOnly"/>, so a window that is never told otherwise
-    /// presents through the sRGB chain into the sRGB surface, which is what it did before this
-    /// existed.
+    /// <b>Only an explicit change does this.</b> A monitor move, a display change and a DPI change re-run
+    /// the ladder for the present rung and never rebuild the window, because dragging a window between
+    /// panels must not recreate it.
+    /// </para>
+    /// <para>
+    /// <b>Auto with nothing to present costs nothing.</b> If the display has no HDR path, the surface
+    /// would not change, so no rebuild happens and only the rung gate moves.
+    /// </para>
+    /// <para>
+    /// <b>A rebuild that fails leaves the old window drawing.</b> The preference is then not adopted,
+    /// which <see cref="HdrPreferenceNote"/> reports rather than leaving the caller to infer it from a
+    /// value that never took.
     /// </para>
     /// </remarks>
     public HdrPreference HdrPreference
     {
         get => _hdrPreference;
-        set => _hdrPreference = value;
+        set
+        {
+            if (value == _hdrPreference)
+            {
+                HdrPreferenceNote = "The preference is already in force.";
+                return;
+            }
+
+            HdrPreference before = _hdrPreference;
+            string? surfaceBefore = _preferenceSurface;
+
+            bool adopted = TrySwitchHdrPreference(value, out string note);
+            HdrPreferenceNote = note;
+            _hdrPreferenceNote = note;
+
+            Win32PresentObservers.Current?.Preference(before, value, adopted, surfaceBefore, _preferenceSurface, _hdrPreferenceNote);
+        }
     }
+
+    /// <summary>
+    /// What the last preference change did, in one sentence, or null when nothing has been asked for.
+    /// </summary>
+    /// <remarks>
+    /// Set whether the change succeeded or not, so a page can show the sequence - the preference, what
+    /// happened to it, and the rung that was finally adopted - instead of presenting an intent as though
+    /// it had been adopted.
+    /// </remarks>
+    public string? HdrPreferenceNote { get; private set; }
+
+    /// <summary>Changes the preference, rebuilding the window only when the working surface differs.</summary>
+    /// <param name="preference">What the application now wants.</param>
+    /// <param name="reason">One sentence saying what happened.</param>
+    /// <returns>True when the preference is in force afterwards.</returns>
+    internal bool TrySwitchHdrPreference(HdrPreference preference, out string reason)
+    {
+        if (!KolvirHdrFeature.IsEnabled)
+        {
+            // The preference is a runtime question about code that is not in this image. Saying so is
+            // better than recording a value nothing reads and reporting that it took.
+            reason = "This application was not built with the automatic present path (Kolvir.Hdr is off), so its windows present in SDR.";
+            return false;
+        }
+
+        bool displayHasHdrPath = DisplayHasHdrPath();
+        bool wantsFloat = DisplayPath.WorkingSurface(preference, backendCanPresentHdr: true, displayHasHdrPath) == WorkingColorSpace.Extended;
+        bool rebuilds = DisplayPath.NeedsSurfaceRebuild(_hdrPreference, preference, displayHasHdrPath);
+        bool hasFloat = DisplayPath.WorkingSurface(_hdrPreference, backendCanPresentHdr: true, displayHasHdrPath) == WorkingColorSpace.Extended;
+
+        if (!rebuilds && wantsFloat == hasFloat)
+        {
+            // The surface does not change, so nothing is rebuilt: the preference is recorded, the gate
+            // moves and the rung is negotiated again on the chain that already works.
+            _hdrPreference = preference;
+            ApplyPreferenceToChain(preference);
+
+            reason = wantsFloat
+                ? "Automatic: the working surface was already the half-float one."
+                : "SDR only: the working surface was already the SDR one.";
+
+            return true;
+        }
+
+        if (!rebuilds)
+        {
+            // Nothing to present a float surface with: the memory would buy nothing.
+            _hdrPreference = preference;
+            ApplyPreferenceToChain(preference);
+
+            reason = "Automatic, but this display reports no HDR path: the SDR surface stays and nothing was rebuilt.";
+            return true;
+        }
+
+        if (_hwnd == IntPtr.Zero)
+        {
+            // No window yet: the surface is built from the field when there is one.
+            _hdrPreference = preference;
+            reason = "Recorded; the window has not been created yet.";
+            return true;
+        }
+
+        if (!OnOwningThread())
+        {
+            reason = "The working surface can only be changed from the thread that owns the window.";
+            return false;
+        }
+
+        int width = _bufferWidth;
+        int height = _bufferHeight;
+
+        if (width <= 0 || height <= 0)
+        {
+            _hdrPreference = preference;
+            reason = "Recorded; nothing has been sized yet, so the first paint builds the new surface.";
+            return true;
+        }
+
+        // No window is thrown away. Direct3D 12 stays the tier either side of this, so the only thing that
+        // has to change is what the window draws with: the chain is reallocated in the rung's format on
+        // the same handle, and the retained buffer is rebuilt in the space the preference resolves to.
+        // Rebuilding the window instead is what left a window that could no longer be resized.
+        if (_gpu is not Win32D3D12Surface tier)
+        {
+            _hdrPreference = preference;
+            ApplyPreferenceToChain(preference);
+
+            reason = wantsFloat
+                ? "Automatic: recorded, but this tier cannot present above white."
+                : "SDR only: recorded.";
+
+            return true;
+        }
+
+        if (!tier.ApplyPreference(preference))
+        {
+            // The old surface is still what the window draws with, and the preference keeps the value it
+            // had: the note says so rather than showing an intent that did not take.
+            reason = "The chain would not take the new present path, so the preference was not adopted.";
+            return false;
+        }
+
+        _hdrPreference = preference;
+        _preferenceSurface = tier.WorkingSurfaceName;
+
+        // The surface under the paint is not the one that was there, so the next frame is a full one
+        // regardless of what the damage tracking believes: nothing from the old surface can be
+        // carried over, and a partial paint would carry memory instead.
+        _bufferGeneration++;
+
+        UpdateHostSize();
+        Invalidate();
+        NativeMethods.UpdateWindow(_hwnd);
+        ApplyPreferenceToChain(preference);
+
+        reason = wantsFloat
+            ? $"Automatic: the window now draws into {tier.WorkingSurfaceName} and presents through {tier.PresentState.Rung}."
+            : $"SDR only: the window now draws into {tier.WorkingSurfaceName} and presents through {tier.PresentState.Rung}.";
+
+        return true;
+    }
+
+    /// <summary>Points the present path's gate at <paramref name="preference"/> and negotiates again.</summary>
+    /// <param name="preference">What the application now wants.</param>
+    /// <remarks>
+    /// Never touches the chain here: the negotiation is posted and the rung is adopted between frames.
+    /// </remarks>
+    private void ApplyPreferenceToChain(HdrPreference preference)
+    {
+        if (_gpu is Win32D3D12Surface tier)
+        {
+            tier.HdrPreference = preference;
+        }
+
+        if (_gpu is null)
+        {
+            return;
+        }
+
+        RenegotiateForDisplay(
+            always: true,
+            what: preference == HdrPreference.SdrOnly ? "SDR present path requested" : "automatic present path requested",
+            reason: "the application changed its preference");
+    }
+
+    /// <summary>True unless the output the window is on positively reports a path no HDR rung can use.</summary>
+    /// <remarks>
+    /// <para>
+    /// The same first gate the ladder applies, so a display that would drop rungs 1 and 2 for
+    /// <see cref="PresentRefusal.PathNotHdr"/> is also a display worth not rebuilding for.
+    /// </para>
+    /// <para>
+    /// <b>Unknown counts as yes.</b> An output that could not be described is not an output that said
+    /// no, and treating the two the same is how a preference silently stops working: the rebuild is
+    /// skipped for a display that never answered, the surface stays SDR, and asking for the automatic
+    /// path a second time skips it again. Whether the rung exists is the ladder's question, asked with a
+    /// chain; this only decides whether to build the surface that could present one.
+    /// </para>
+    /// </remarks>
+    private bool DisplayHasHdrPath() =>
+        KolvirHdrFeature.IsEnabled
+        && (Win32D3D12Surface.ForceExtendedSurface
+            || DisplayPath.MayPresentHdr(DisplayCapabilities.Color.IsKnown, DisplayCapabilities.Color.ColorSpace));
 
     /// <inheritdoc />
     public string Title
@@ -1728,6 +1965,13 @@ public sealed class Win32WindowBackend : IWindowBackend
 
             case NativeMethods.WmDpiChanged:
                 OnDpiChanged(hwnd, wParam, lParam);
+                RenegotiateForDisplay(always: true, what: "dpi change", reason: "the window crossed a DPI boundary, so its pixels changed");
+                return IntPtr.Zero;
+
+            case NativeMethods.WmDisplayChange:
+                // A mode or resolution change on any display: the output's colour description, its
+                // peak and the colour spaces its chain accepts can all have moved with it.
+                RenegotiateForDisplay(always: true, what: "display change", reason: "a display mode or resolution changed somewhere on the desktop");
                 return IntPtr.Zero;
 
             case NativeMethods.WmNcCalcSize:
@@ -1820,6 +2064,14 @@ public sealed class Win32WindowBackend : IWindowBackend
                     WriteImeHeartbeat();
                     return IntPtr.Zero;
                 }
+
+                if ((nuint)wParam == PresentRenegotiateTimerId)
+                {
+                    RunPostedRenegotiation();
+                    return IntPtr.Zero;
+                }
+
+
 
                 break;
 
@@ -2117,11 +2369,15 @@ public sealed class Win32WindowBackend : IWindowBackend
 
         long paintStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         var area = PaintHost(surface, full);
+        double painted = (System.Diagnostics.Stopwatch.GetTimestamp() - paintStarted) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+        // The resize trace asks each frame what the paint cost it, so the number in the report is the
+        // one the UI thread actually spent rather than a second measurement of something else.
+        Win32PresentObservers.Painted(painted);
 
         if (Win32GlTrace.IsEnabled)
         {
-            double elapsed = (System.Diagnostics.Stopwatch.GetTimestamp() - paintStarted) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            Win32GlTrace.Write($"render full={full} area={area.Width}x{area.Height} scale={_scale} {elapsed:F2}ms");
+            Win32GlTrace.Write($"render full={full} area={area.Width}x{area.Height} scale={_scale} {painted:F2}ms");
         }
 
         // GL submit and swap happen in OnPaint, after the host has finished the frame.
@@ -2134,13 +2390,14 @@ public sealed class Win32WindowBackend : IWindowBackend
         var canvas = surface.Canvas;
         canvas.Save();
         canvas.Scale(_scale);
+
         var area = _host.Paint(canvas, full);
 
         if (ShowsCaptionButtons)
         {
-            // The buttons belong to the backend and are painted over the application's own content in
-            // the same frame, so they scale, clip and composite with it rather than living in a
-            // window of their own over the top.
+            // The buttons belong to the backend and are painted over the application's own content in the
+            // same frame, so they scale, clip and composite with it rather than living in a window of
+            // their own over the top.
             var (strip, buttons) = CaptionLayout();
             Win32CaptionButtons.Draw(canvas, buttons, _hotCaption, _pressedCaption, Theme.IsDarkMode);
             area = SKRectI.Union(area, SKRectI.Ceiling(strip));
@@ -2219,6 +2476,11 @@ public sealed class Win32WindowBackend : IWindowBackend
             return;
         }
 
+        // Before the location bookkeeping below, which returns early for the moves that are not the
+        // application's: a drag from one monitor to another is exactly the case that must not be
+        // missed, and the first one after the window appears is no different.
+        RenegotiateForDisplay(always: false, what: "monitor move", reason: "the window is on another display");
+
         var location = Location;
 
         if (!_locationEventsEnabled)
@@ -2238,6 +2500,85 @@ public sealed class Win32WindowBackend : IWindowBackend
         _locationChanged?.Invoke(this);
     }
 
+    /// <summary>
+    /// Re-runs whatever the tier negotiates with the display, when a display can have changed under
+    /// the window.
+    /// </summary>
+    /// <param name="always">
+    /// True for a message that says the display itself changed, false for a move, which only matters
+    /// when the window ended up on a different monitor.
+    /// </param>
+    /// <remarks>
+    /// <para>
+    /// The four moments are a move to another monitor, a display mode change, a DPI change and a
+    /// resize. Each one can change what the output reports - its peak, its colour description, and the
+    /// colour spaces its chain accepts - and a chain negotiated on one panel must not be carried
+    /// silently to the other: the two HDR panels the working-space decision was measured on report
+    /// different peaks and disagree about where they clip.
+    /// </para>
+    /// <para>
+    /// A move is detected by the monitor handle rather than by the window's rectangle, because a
+    /// window can be dragged across the seam between two panels of the same resolution without the
+    /// rectangle telling the two apart. The handle is recorded whenever the ladder runs, so the first
+    /// move after the window appears compares against the display it appeared on.
+    /// </para>
+    /// </remarks>
+    /// <param name="what">What happened, for the snapshot's "last change" line.</param>
+    /// <param name="reason">Why it happened, when the message knew.</param>
+    private void RenegotiateForDisplay(bool always, string what = "monitor move", string? reason = null)
+    {
+        if (!KolvirHdrFeature.IsEnabled || _gpu is null || _hwnd == IntPtr.Zero)
+        {
+            // A window whose image has no ladder does not read the monitor, start a timer, or drain the
+            // chain for a move: WM_MOVE fires for every step of a drag and this is the branch that keeps
+            // that message as cheap as it was before the present path existed.
+            return;
+        }
+
+        IntPtr monitor = NativeMethods.MonitorFromWindow(_hwnd, NativeMethods.MonitorDefaultToNearest);
+
+        // A move within one display is the common case during a drag and costs a comparison. A move
+        // to another display is the case the ladder exists for.
+        if (!always && !_presentMoves.Move(monitor))
+        {
+            return;
+        }
+
+        _presentMoves.Reset(monitor);
+
+        // Recorded before the timer is set, so the snapshot can say "a change is queued and the frames
+        // in between are the old rung's" for as long as that is true.
+        if (_gpu is Win32D3D12Surface tier)
+        {
+            tier.NoteUpgradeRequested(what, reason);
+        }
+
+        // Posted, never run here. This is reached from WM_MOVE, which fires for every step of a drag,
+        // and the work behind it is a GPU drain and a chain reallocation - a second of frozen window
+        // the user can feel. Setting the timer rather than posting a message also means the repeat
+        // calls reset it, so a drag across the seam produces one negotiation once the pointer stops
+        // rather than one per move.
+        NativeMethods.SetTimer(_hwnd, PresentRenegotiateTimerId, PresentRenegotiateDelayMilliseconds, IntPtr.Zero);
+    }
+
+    private void RunPostedRenegotiation()
+    {
+        if (_hwnd != IntPtr.Zero)
+        {
+            NativeMethods.KillTimer(_hwnd, PresentRenegotiateTimerId);
+        }
+
+        if (_gpu is null || _hwnd == IntPtr.Zero || _disposed)
+        {
+            return;
+        }
+
+        // The window may have moved again while the timer was pending, and the move that set it may
+        // have been a detour rather than a destination.
+        _presentMoves.Reset(NativeMethods.MonitorFromWindow(_hwnd, NativeMethods.MonitorDefaultToNearest));
+        _gpu.RenegotiateOutput();
+    }
+
     private void OnSize(int width, int height, uint sizeType)
     {
         if (width <= 0 || height <= 0)
@@ -2245,6 +2586,10 @@ public sealed class Win32WindowBackend : IWindowBackend
             return;
         }
 
+        // Four statements, exactly as they were before the HDR work. A resize changes how big the chain's
+        // buffers are and nothing else, so it is applied on the size message: a deferral makes the chain
+        // and the retained surface knowingly stale, which is a repaint delay with nothing to recommend
+        // it. What made a resize expensive was inside EnsureBuffer, and that is where it was fixed.
         EnsureBuffer(width, height);
         UpdateHostSize();
         Invalidate();
@@ -3726,6 +4071,10 @@ public sealed class Win32WindowBackend : IWindowBackend
     {
         if (_gpu is not null)
         {
+            // Recorded, not acted on: the trace labels the frames around a size message.
+            Win32PresentObservers.Current?.Queued();
+            Win32PresentObservers.Sized();
+
             if (_gpu.Resize(width, height))
             {
                 _bufferWidth = width;
@@ -3740,10 +4089,15 @@ public sealed class Win32WindowBackend : IWindowBackend
         }
         else if (_useHardwareAcceleration && !_gpuUnavailable)
         {
+            // The same rule the switch uses, through the same function: Auto buys the half-float surface
+            // only where this display reports a path that could present above white. A linear surface on an
+            // SDR path is memory spent on light the chain will clip, and deciding it here rather than in
+            // the tier is what made creation and the switch disagree about one preference.
             var gpu = Win32Gfx.TryCreateAccelerated(
                 _selectedAcceleration ?? Win32Gfx.DefaultChoice,
                 hardwareAcceleration: true,
                 _hdrPreference,
+                DisplayHasHdrPath(),
                 _hwnd,
                 Win32GlProbe.Instance,
                 Win32VulkanProbe.Instance,
@@ -3754,6 +4108,29 @@ public sealed class Win32WindowBackend : IWindowBackend
 
             _gfxReason = reason;
 
+            if (gpu is Win32D3D12Surface created)
+            {
+                // A tier built after the preference was set starts from it rather than deciding again
+                // from scratch on the next renegotiation.
+                created.HdrPreference = _hdrPreference;
+                _preferenceSurface = created.WorkingSurfaceName;
+
+                // Recorded so the report shows what creation bought for this preference and this display,
+                // which is the pairing that once disagreed with the switch. Only an image that carries the
+                // ladder has anything to record.
+                if (KolvirHdrFeature.IsEnabled)
+                {
+                    Win32PresentObservers.Current?.Started(
+                        _hdrPreference,
+                        created.WorkingSurfaceName,
+                        Win32D3D12Surface.ForceExtendedSurface
+                            ? "KOLVIR_FORCE_SURFACE=extended, so the half-float surface was built whatever this display reports"
+                            : DisplayHasHdrPath()
+                                ? "this display reports a path an HDR rung could use"
+                                : "this display reports gamma 2.2, so the SDR surface is the one the preference buys");
+                }
+            }
+
             if (gpu is not null)
             {
                 ReleaseBuffer();
@@ -3761,6 +4138,10 @@ public sealed class Win32WindowBackend : IWindowBackend
                 _bufferWidth = width;
                 _bufferHeight = height;
                 _bufferGeneration++;
+
+                // The tier ran the present ladder while it was built, so this is the display the first
+                // negotiation was made against.
+                _presentMoves.Reset(NativeMethods.MonitorFromWindow(_hwnd, NativeMethods.MonitorDefaultToNearest));
                 ReportAcceleration();
                 return;
             }
@@ -4199,6 +4580,7 @@ public sealed class Win32WindowBackend : IWindowBackend
 
         ReleaseGpu();
         _gpuUnavailable = true;
+        _presentMoves.Reset(IntPtr.Zero);
 
         // The GL wording is what this line has always said; a Vulkan surface that dies names itself.
         _gfxReason = tier == "gl" ? "cpu (gl context lost)" : $"cpu ({tier} surface lost)";

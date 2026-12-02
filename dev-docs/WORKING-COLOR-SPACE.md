@@ -280,9 +280,19 @@ The two-code bound is the container's own: a blend landing on a code boundary th
 
 That ratio is not the number this change is judged against, and it must not be read as one: a CPU
 rasteriser pays for the eight bytes on every pixel. The spike measured 3.0–3.2× on WARP and then **1.05×
-on a page at 1080p, 0.91× at 4K and 1.36×/1.40× on a fill-heavy scene on an RTX 5090**. **The 1.5×
-threshold is unverified on hardware by this branch**, and closing it means running the spike's harness on
-a machine with a real adapter (section 8).
+on a page at 1080p, 0.91× at 4K and 1.36×/1.40× on a fill-heavy scene on an RTX 5090**.
+
+**The threshold is now met on hardware, and the claim is scoped to what was measured.** `KolvirDemoApp
+--colour-bench` on the reader's RTX 5090 (`10de-2b85-53031462`) at 3840×2160, 600 rects over 40 colours
+plus two text runs, 300 frames per cell, puts the **container at 1.04×** — half-float 0.37 ms against
+8-bit 0.35 ms medians — against the 1.5× threshold, and below the spike's own 1.36×/1.40× estimate. What
+that verifies is the **render target**: drawing into the half-float surface costs about four percent per
+frame on that card.
+
+**It does not verify the present.** The bench shows no window, has no swap chain and no vsync; the
+per-frame **present conversion** — decode, tone map and encode over a full 4K frame — is a different cost,
+paid once per present rather than per fill, and it exists only on an HDR rung. It remains **unmeasured on
+hardware**. The figures and the scoping are in `dev-docs/PRESENT-LADDER.md` §"What the 5090 answered".
 
 ## 7. Deliverable bytes
 
@@ -318,10 +328,11 @@ when the ceiling is unknown it is not built at all.
 
 ## 8. What could not be measured here
 
-- **The 1.5× threshold.** This VM has no hardware display adapter; the only Direct3D 12 device is WARP
-  and the only OpenGL is GDI Generic. The spike's hardware figures (1.36× at 4K, 1.40× at 1080p, 1.05×
-  and 0.91× page draw) stand as the evidence and the 2.19–2.22× above is a software rasteriser that may
-  not be extrapolated to one. **The threshold is unverified on hardware by this branch.**
+- **The 1.5× threshold, for the present.** This VM has no hardware display adapter; the only Direct3D 12
+  device is WARP and the only OpenGL is GDI Generic, and the 2.19–2.22× above is a software rasteriser
+  that may not be extrapolated to one. The **render target** half is now measured on the reader's 5090 at
+  **1.04×** and meets the threshold; the **present conversion** half — decode, tone map and encode over a
+  full 4K frame, on an HDR rung — is still unmeasured on hardware and is not covered by that figure.
 - **Whether two flip buffers stall the CPU.** The chain here is display-paced and the software device is
   the bottleneck, so both buffer counts measure the same. Needs a real adapter.
 - **Anything about a real HDR panel.** There is none on this machine, so `DisplayCapabilities` is unknown
@@ -341,7 +352,12 @@ dotnet test tests/core/Kolvir.Tests --filter "FullyQualifiedName~ToneMapTests"
 dotnet test tests/core/Kolvir.Tests --filter "FullyQualifiedName~WorkingSurfaceTests|FullyQualifiedName~WorkingSurfaceChoiceTests"
 dotnet test tests/backends/Kolvir.Backend.Win32.Tests --filter "FullyQualifiedName~Win32ExtendedSurfaceTests"
 
-# the 1.5x threshold, on hardware (the spike harness, which names the device it ran on)
+# the 1.5x threshold, on hardware: the container (render target) half. Writes
+# %LOCALAPPDATA%\Kolvir\colour-bench.txt and names the adapter it ran on.
+# Run it on the machine being judged; nothing is shown and nothing is asserted.
+KolvirDemoApp.exe --colour-bench 3840 2160 300
+
+# the spike harness, which measured the same question before this branch existed
 dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- perf
 
 # the flip-chain comparison (Windows, a window, the tier's own 600-frame benchmark)

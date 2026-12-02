@@ -9,6 +9,9 @@
     <Project Path="src/backends/Kolvir.Backend.Headless/Kolvir.Backend.Headless.csproj" />
     <Project Path="src/backends/Kolvir.Backend.Win32/Kolvir.Backend.Win32.csproj" />
   </Folder>
+  <Folder Name="/src/backends-diagnostics/">
+    <Project Path="src/backends-diagnostics/Kolvir.Backend.Win32.HdrDiagnostics/Kolvir.Backend.Win32.HdrDiagnostics.csproj" />
+  </Folder>
   <Folder Name="/src/core/">
     <Project Path="src/core/Kolvir.Backend/Kolvir.Backend.csproj" />
     <Project Path="src/core/Kolvir/Kolvir.csproj" />

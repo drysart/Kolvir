@@ -45,6 +45,15 @@
     <ValidateXcodeVersion>false</ValidateXcodeVersion>
   </PropertyGroup>
 
+  <!-- The demo is the one application that opts into the HDR present path, and this line is the whole
+       opt-in. Kolvir's own build assets declare the switch with a false default, so every other
+       application in this repository - Kolvir.Minimal included - publishes without the ladder and
+       without paying for it. Kolvir.Demo.App is where the ladder's diagnostic commands live, so it is
+       the application that has to carry the code. -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <KolvirHdr>true</KolvirHdr>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\..\core\Kolvir\Kolvir.csproj" />
     <ProjectReference Include="..\..\backends\Kolvir.Backend.Headless\Kolvir.Backend.Headless.csproj" />
@@ -111,6 +120,11 @@
        never becomes a drop target. -->
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
     <ProjectReference Include="..\..\backends\Kolvir.Backend.Win32\Kolvir.Backend.Win32.csproj" />
+    <!-- The diagnostics - the present-ladder report, the colour bench, the resize trace - live in an
+         instrument of their own, in src/backends-diagnostics, so that an application that ships Kolvir
+         does not carry them. This application is the one place they are wanted, and it is the reason the
+         split costs nothing. -->
+    <ProjectReference Include="..\..\backends-diagnostics\Kolvir.Backend.Win32.HdrDiagnostics\Kolvir.Backend.Win32.HdrDiagnostics.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.DragDrop\Kolvir.Feature.DragDrop.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.Badges\Kolvir.Feature.Badges.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />

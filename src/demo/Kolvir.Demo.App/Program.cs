@@ -1,4 +1,5 @@
 using SkiaSharp;
+using System.Text;
 using Kolvir;
 using Kolvir.Feature.AnimatedGif;
 using Kolvir.Feature.AnimatedWebp;
@@ -13,6 +14,7 @@ using Kolvir.Feature.WoffFonts;
 
 #if WINDOWS
 using Kolvir.Backend.Win32;
+using Kolvir.Backend.Win32.HdrDiagnostics;
 #elif MACOS
 using Kolvir.Backend.AppKit;
 #else
@@ -72,6 +74,16 @@ internal static class Program
         // embedded in this assembly by Kolvir's build assets, which is why it is named here.
         SkiaNativeLoader.EnsureLoaded(typeof(Program).Assembly);
 
+#if WINDOWS
+        // Before anything is dispatched, because this executable is a WinExe and has no console of its
+        // own: a command that prints into a null handle prints nothing, and one that also forgot to save
+        // a file leaves no evidence at all. Binding here rather than inside each command means a command
+        // added later cannot repeat the mistake - which is exactly how --colour-report came to be
+        // unreadable while --present-ladder worked. It is idempotent and leaves a redirected or piped
+        // stdout alone, so a script's `> out.txt` still gets the file rather than the console.
+        ConsoleAttachment.Attach();
+#endif
+
         // Headless render of the sample UI, handy for visual checks and CI. It paints through the
         // headless backend rather than the window one, so it needs no window, no message loop and no
         // display, and it works over ssh:
@@ -93,6 +105,68 @@ internal static class Program
         {
             return RenderSample(args);
         }
+
+        // The same chrome painted into both working surfaces through a real (headless) window, which is
+        // what answers "does opting into HDR change a colour an application can paint today" without a
+        // display:
+        //   KolvirDemoApp --colour-report
+        // Exit code 1 when a channel moves by more than quantisation, so a script can gate on it.
+        if (args.Length > 0 && args[0] == "--colour-report")
+        {
+            return ColourReport(args);
+        }
+
+        // What each display answers about presenting, and which rung the ladder lands on there. It
+        // builds a hidden chain per monitor and asks it, so it needs a desktop but no debugger:
+        //   KolvirDemoApp --present-ladder
+        // The colour space the spike never asked about - scRGB is 1, not 10 - is one of the answers,
+        // which is what makes this the command that settles whether the panel in front of the reader
+        // presents it.
+        //
+        // The command attaches to the console that started it, because this executable has none of its
+        // own, and saves the same report to %LOCALAPPDATA%\Kolvir\present-ladder.txt - the path it
+        // prints last is the thing to send back.
+#if WINDOWS
+        if (Array.IndexOf(args, "--present-ladder") >= 0)
+        {
+            Win32PresentReport.Show();
+            return 0;
+        }
+
+        // What it costs to put a colour into a half-float surface instead of a constant paint colour,
+        // and what the linear container costs against an 8-bit one, measured on whichever device this machine
+        // has. Run it on the hardware in question and send the file back:
+        //   KolvirDemoApp --colour-bench [width] [height] [frames]
+        // Nothing is asserted and nothing is shown on screen; the file is the deliverable.
+        if (Array.IndexOf(args, "--colour-bench") >= 0)
+        {
+            int at = Array.IndexOf(args, "--colour-bench");
+            Win32ColourBench.Show(
+                Option(args, at + 1, 3840),
+                Option(args, at + 2, 2160),
+                Option(args, at + 3, 300));
+            return 0;
+        }
+
+        // The resize record is always kept, and always written when the window closes. A report that
+        // needs a switch to exist is a report that is missing exactly when someone needs it: the last
+        // round produced no file at all because the flag was not passed, and the absence read as a
+        // crash. It is written after the first rebuild and the first preference change too, so a run
+        // that ends badly still leaves evidence behind.
+        //
+        // Always-on here and nowhere else: the trace is in Kolvir.Backend.Win32.HdrDiagnostics, this is the one
+        // application that references it, and installing the observer is what makes the backend report
+        // at all.
+        Win32ResizeReport.Begin();
+
+        // Which present path the window starts on, so the chart can be seen in HDR without pressing the
+        // button that is being fixed:
+        //   KolvirDemoApp --hdr auto      the best rung the display allows
+        //   KolvirDemoApp --hdr sdr       the SDR path, which is the default
+        // KOLVIR_HDR=auto does the same for a launcher that cannot pass arguments.
+        HdrPreference startup = Win32HdrStartup.Parse(args);
+        Win32HdrStartup.Apply(startup);
+#endif
 
         // The undo history, the font loaders and the inherited appearance model used to have their
         // own headless harnesses here. They are Kolvir.Tests now: the same scenarios as real tests,
@@ -173,6 +247,11 @@ internal static class Program
         }
 
         var demo = new DemoUi();
+#if WINDOWS
+        // The HDR page reports the present path the application asked for, and it must say so before a
+        // window exists as well as after: a headless render has no window at all.
+        demo.HdrPreference = startup;
+#endif
         var window = new Window(WindowTitle, demo.Root)
         {
             ClientSize = DesignClientSize,
@@ -303,8 +382,12 @@ internal static class Program
             if (window.Backend is Win32WindowBackend win32)
             {
                 demo.SetGraphicsInfo(win32.GraphicsPath, win32.GraphicsRenderer);
+
+                // The tier's path already names its adapter ("d3d12: Microsoft Basic Render Driver"), so a
+                // renderer that adds nothing new is not printed twice. The footer makes the same
+                // comparison; this line is what a trace shows, and it read as a stutter.
                 Console.WriteLine(
-                    win32.GraphicsRenderer is { } renderer
+                    win32.GraphicsRenderer is { } renderer && !win32.GraphicsPath.Contains(renderer, StringComparison.Ordinal)
                         ? $"gfx: {win32.GraphicsPath}; renderer: {renderer}"
                         : $"gfx: {win32.GraphicsPath}");
             }
@@ -360,7 +443,15 @@ internal static class Program
             demo.ShowOwnedWindow();
         }
 
-        return application.Run();
+        int exit = application.Run();
+
+        // Written whether or not anything happened: an empty report that says so is evidence, a missing
+        // file is indistinguishable from a crash.
+#if WINDOWS
+        Win32ResizeReport.Flush();
+#endif
+
+        return exit;
     }
 
     /// <summary>
@@ -471,6 +562,189 @@ internal static class Program
         Gtk4SystemTheme.PreferredFontFamily();
 #endif
 
+    /// <summary>
+    /// Renders the sample's chrome into both working surfaces through a real window and prints the
+    /// channels side by side, which is the measurement the colour report is answered with.
+    /// </summary>
+    /// <param name="args">The process arguments.</param>
+    /// <returns>Zero when every chrome colour survived, one when one of them moved.</returns>
+    /// <remarks>
+    /// <para>
+    /// This exists because of the gap between "the conversion functions are exact" - which the palette
+    /// test proves - and "the chrome the reader sees is unchanged", which is what was reported. Between
+    /// them sit the page's own controls, the theme and the host's clear colour, and all three are in this
+    /// frame. What is still missing is the swap chain and the compositor, which a headless window has
+    /// none of; that is what <c>KOLVIR_FORCE_SURFACE=extended</c> with and without <c>KOLVIR_FORCE_RUNG=3</c>
+    /// measures on the reader's own panel.
+    /// </para>
+    /// <para>
+    /// Run it with no arguments for the defaults:
+    /// <c>KolvirDemoApp --colour-report</c>. Exit code is the verdict, so a script can gate on it.
+    /// </para>
+    /// </remarks>
+    private static int ColourReport(string[] args)
+    {
+        int width = DesignClientSize.Width is var w && args.Length > 1 && int.TryParse(args[1], out var parsedWidth) ? parsedWidth : (int)w;
+        int height = DesignClientSize.Height is var h && args.Length > 2 && int.TryParse(args[2], out var parsedHeight) ? parsedHeight : (int)h;
+
+        int page = -1;
+        var pageNames = PageNames();
+        for (int index = 0; index < args.Length - 1; index++)
+        {
+            if (args[index] == "--page" && pageNames.TryGetValue(args[index + 1], out int found))
+            {
+                page = found;
+            }
+        }
+
+        ApplyAppearanceOverride(args);
+
+        var sdr = DemoUi.CapturePixels(width, height, page, WorkingColorSpace.Sdr, HdrPreference.SdrOnly);
+        var linear = DemoUi.CapturePixels(width, height, page, WorkingColorSpace.Extended, HdrPreference.Auto);
+
+        // Built as text and printed once, rather than written line by line as it is computed. The report is
+        // a file now as well as console output, and one string is what makes the two identical: a reader
+        // comparing a screenshot against the file cannot find them disagreeing.
+        var report = new StringBuilder();
+
+        report.AppendLine("Kolvir colour report - the same chrome painted into both working surfaces");
+        report.AppendLine($"  {width}x{height}, page {(page < 0 ? 0 : page)}; SDR means the 8-bit sRGB surface, extended means the half-float surface with the same encoding");
+        report.AppendLine();
+
+        int worst = 0;
+        bool tinted = false;
+
+        // The dominant colour of the frame first, which is what a reader measures off a screenshot: it
+        // survives not knowing where a particular panel is, and it is the figure the tint was reported as.
+        report.AppendLine("  region         sRGB surface     extended surface  delta");
+        Report(report, "whole frame", Dominant(sdr, width, height), Dominant(linear, width, height), ref worst, ref tinted);
+
+        (string Name, float X, float Y)[] samples =
+        [
+            ("menu bar", 0.47f, 0.018f),
+            ("header", 0.47f, 0.12f),
+            ("page list", 0.16f, 0.85f),
+            ("card", 0.86f, 0.57f),
+            ("footer", 0.75f, 0.97f),
+            ("panel", 0.47f, 0.60f),
+        ];
+
+        foreach (var (name, x, y) in samples)
+        {
+            int px = Math.Clamp((int)(x * width), 0, width - 1);
+            int py = Math.Clamp((int)(y * height), 0, height - 1);
+
+            Report(report, name, Sample(sdr, width, px, py), Sample(linear, width, px, py), ref worst, ref tinted);
+        }
+
+        report.AppendLine();
+        report.AppendLine(
+            worst == 0
+                ? "  The two working surfaces agree exactly on this machine's chrome."
+                : tinted
+                    ? $"  Worst channel difference {worst} code(s): the working surface moves this colour, which is this layer's to fix."
+                    : $"  Worst channel difference {worst} code(s), which is quantisation between an 8-bit and a half-float surface.");
+
+        string text = report.ToString();
+        Console.Write(text);
+
+        // The file is the part that travels, for the same reason the present-ladder report saves one: the
+        // question is asked on a machine this one cannot see. It is written even when the console is
+        // unreadable, which is what makes a reader's run recoverable when the attach did not happen.
+        string path = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Kolvir",
+            "colour-report.txt");
+
+        try
+        {
+            string? folder = Path.GetDirectoryName(path);
+
+            if (folder is not null)
+            {
+                Directory.CreateDirectory(folder);
+            }
+
+            File.WriteAllText(
+                path,
+                text + $"Written {DateTimeOffset.Now:u} on {Environment.MachineName}." + Environment.NewLine,
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            Console.WriteLine();
+            Console.WriteLine($"Saved to {path} - send this file back.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine();
+            Console.WriteLine($"The report could not be saved to {path}: {error.Message}");
+        }
+
+        return tinted ? 1 : 0;
+    }
+
+    /// <summary>One row of the colour report.</summary>
+    private static void Report(StringBuilder report, string name, (int R, int G, int B) sdr, (int R, int G, int B) linear, ref int worst, ref bool tinted)
+    {
+        int dr = linear.R - sdr.R;
+        int dg = linear.G - sdr.G;
+        int db = linear.B - sdr.B;
+        int spread = Math.Max(dr, Math.Max(dg, db)) - Math.Min(dr, Math.Min(dg, db));
+
+        worst = Math.Max(worst, Math.Max(Math.Abs(dr), Math.Max(Math.Abs(dg), Math.Abs(db))));
+        tinted |= Math.Abs(dr) > 1 || Math.Abs(dg) > 1 || Math.Abs(db) > 1;
+
+        report.AppendLine(
+            $"  {name,-13}  {sdr.R,3},{sdr.G,3},{sdr.B,3}      {linear.R,3},{linear.G,3},{linear.B,3}      {dr,3},{dg,3},{db,3}   (spread {spread})");
+    }
+
+    /// <summary>The pixel at one point of a BGRA frame.</summary>
+    private static (int R, int G, int B) Sample(byte[] pixels, int width, int x, int y)
+    {
+        int offset = ((y * width) + x) * 4;
+        return (pixels[offset + 2], pixels[offset + 1], pixels[offset]);
+    }
+
+    /// <summary>The frame's most common colour, which is what a reader measures off a screenshot.</summary>
+    private static (int R, int G, int B) Dominant(byte[] pixels, int width, int height)
+    {
+        var counts = new Dictionary<int, int>();
+        int best = 0;
+        int bestKey = 0;
+
+        for (int y = 0; y < height; y += 2)
+        {
+            for (int x = 0; x < width; x += 2)
+            {
+                int offset = ((y * width) + x) * 4;
+                int key = (pixels[offset + 2] << 16) | (pixels[offset + 1] << 8) | pixels[offset];
+                int count = counts.TryGetValue(key, out int existing) ? existing + 1 : 1;
+                counts[key] = count;
+
+                if (count > best)
+                {
+                    best = count;
+                    bestKey = key;
+                }
+            }
+        }
+
+        return ((bestKey >> 16) & 0xFF, (bestKey >> 8) & 0xFF, bestKey & 0xFF);
+    }
+
+    /// <summary>The page names and their indexes, for the switches that take one.</summary>
+    private static Dictionary<string, int> PageNames()
+    {
+        var names = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var ids = DemoUi.PageIds;
+
+        for (int index = 0; index < ids.Count; index++)
+        {
+            names[ids[index]] = index;
+        }
+
+        return names;
+    }
+
     private static int RenderSample(string[] args)
     {
         var path = args.Length > 1 ? args[1] : "kolvir.png";
@@ -506,7 +780,8 @@ internal static class Program
             height,
             page,
             CreateMenuBar,
-            AfterShownArgument(args));
+            AfterShownArgument(args),
+            StartupPreference(args));
         Console.WriteLine($"Rendered {width}x{height} sample UI to {path}");
         // Printing what the render actually used makes it possible to tell a real visual difference
         // from a changed font or appearance when comparing renders from two builds.
@@ -519,6 +794,21 @@ internal static class Program
         Console.WriteLine("gfx: cpu (headless render)");
         return 0;
     }
+
+    /// <summary>
+    /// The present path the process was started with, which the HDR page reports even with no window.
+    /// </summary>
+    /// <param name="args">The process arguments.</param>
+    /// <remarks>
+    /// Non-Windows builds have no present ladder yet, so the answer there is the default rather than a
+    /// guess: a page that invented one would be reporting a preference nobody set.
+    /// </remarks>
+    private static HdrPreference StartupPreference(string[] args) =>
+#if WINDOWS
+        Win32HdrStartup.Parse(args);
+#else
+        HdrPreference.SdrOnly;
+#endif
 
     /// <summary>
     /// The value of <c>--menus kolvir|native</c>, which overrides who draws the menus. The library
@@ -616,6 +906,10 @@ internal static class Program
     /// position in the navigation list such as <c>59</c>.
     /// </summary>
     private static int PageArgument(string[] args) => DemoUi.PageIndex(ArgumentValue(args, "--page"));
+
+    /// <summary>An integer that follows the switch at <paramref name="index"/>, or a default.</summary>
+    private static int Option(string[] args, int index, int fallback) =>
+        index < args.Length && int.TryParse(args[index], out int value) && value > 0 ? value : fallback;
 
     /// <summary>
     /// The line to report when <c>--page</c> named no page, or null when it named one or was not

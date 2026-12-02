@@ -11,6 +11,31 @@
 	   before the first call into Skia. Set $(EmbedSkiaSharpNative) to false to leave the library as
 	   a loose file beside the executable instead. -->
 
+  <!-- The HDR present path is a build switch, and its default is the library's decision, not the
+	   application's. Declaring it here means every application that references Kolvir inherits the
+	   stripped default - no code to opt out of, nothing to remember - and turning it on is one
+	   property in the application's project file:
+
+		 <KolvirHdr>true</KolvirHdr>
+
+	   The declaration is skipped when the application has already written its own
+	   RuntimeHostConfigurationOption for the same name, so setting the property and writing the item
+	   cannot collide into a duplicate key in runtimeconfig.json. KolvirHdrFeature explains why the
+	   switch is publish-time and what that costs. -->
+  <PropertyGroup>
+	<KolvirHdr Condition="'$(KolvirHdr)' == ''">false</KolvirHdr>
+  </PropertyGroup>
+
+  <ItemGroup>
+	<!-- Collected so the default below can tell "nobody said anything" from "the application set it
+		 itself". An item group this small is cheaper than a condition the evaluation cannot express. -->
+	<_KolvirDeclaredHdrOption Include="@(RuntimeHostConfigurationOption->WithMetadataValue('Identity', 'Kolvir.Hdr'))" />
+	<RuntimeHostConfigurationOption Include="Kolvir.Hdr"
+									Value="$(KolvirHdr)"
+									Trim="true"
+									Condition="'@(_KolvirDeclaredHdrOption)' == ''" />
+  </ItemGroup>
+
   <PropertyGroup>
 	<!-- Decided once, here, so every target below shares one condition. macOS is excluded because a
 		 .app bundle already carries its native libraries as loose files, so there is nothing to fold

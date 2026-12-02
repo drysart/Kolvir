@@ -525,7 +525,9 @@ internal sealed class MeasuredRenderingPage : DemoPage
 
         if (Shell.GraphicsReadout is not null)
         {
-            Shell.GraphicsReadout.Text = string.IsNullOrWhiteSpace(renderer)
+            // The tier's path already names its adapter ("d3d12: Microsoft Basic Render Driver"), so a
+            // renderer that adds nothing new is not printed twice.
+            Shell.GraphicsReadout.Text = string.IsNullOrWhiteSpace(renderer) || path.Contains(renderer, StringComparison.Ordinal)
                 ? $"gfx: {path}"
                 : $"gfx: {path} - {renderer}";
             Shell.GraphicsReadout.Visible = true;

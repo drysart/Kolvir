@@ -1108,7 +1108,7 @@ internal static class Win32Gfx
         int width,
         int height,
         out string reason) =>
-        TryCreate(hardwareAcceleration, HdrPreference.SdrOnly, hwnd, probe, width, height, out reason);
+        TryCreate(hardwareAcceleration, HdrPreference.SdrOnly, displayCanPresentHdr: true, hwnd, probe, width, height, out reason);
 
     /// <summary>
     /// Returns a GL surface when the application asked for acceleration and the probe succeeded,
@@ -1117,6 +1117,7 @@ internal static class Win32Gfx
     /// <param name="hardwareAcceleration">The application option, read once when the window exists.</param>
     /// <param name="hdrPreference">What the window asked for. This tier has no HDR present path, so it
     /// resolves to the SDR surface whatever is asked.</param>
+    /// <param name="displayCanPresentHdr">Forwarded for the one tier that can use it; this one cannot.</param>
     /// <param name="hwnd">The window's native handle.</param>
     /// <param name="probe">The context probe; the production one is <see cref="Win32GlProbe"/>.</param>
     /// <param name="width">The framebuffer width in physical pixels.</param>
@@ -1125,6 +1126,7 @@ internal static class Win32Gfx
     internal static Win32GlSurface? TryCreate(
         bool hardwareAcceleration,
         HdrPreference hdrPreference,
+        bool displayCanPresentHdr,
         IntPtr hwnd,
         IWin32GlProbe probe,
         int width,
@@ -1200,6 +1202,8 @@ internal static class Win32Gfx
     /// <param name="hardwareAcceleration">The application option, read once when the window exists.</param>
     /// <param name="hdrPreference">What the window asked for; each tier resolves it against its own
     /// ability to present an HDR path.</param>
+    /// <param name="displayCanPresentHdr">Whether the window's display reports a path that could present
+    /// HDR. Only Direct3D 12 has a use for it.</param>
     /// <param name="hwnd">The window's native handle.</param>
     /// <param name="glProbe">The GL context probe; the production one is <see cref="Win32GlProbe"/>.</param>
     /// <param name="vulkanProbe">The Vulkan device probe; the production one is <see cref="Win32VulkanProbe"/>.</param>
@@ -1211,6 +1215,7 @@ internal static class Win32Gfx
     internal static IWin32GpuSurface? TryCreateAccelerated(
         bool hardwareAcceleration,
         HdrPreference hdrPreference,
+        bool displayCanPresentHdr,
         IntPtr hwnd,
         IWin32GlProbe glProbe,
         IWin32VulkanProbe vulkanProbe,
@@ -1222,6 +1227,7 @@ internal static class Win32Gfx
             EnvironmentChoice,
             hardwareAcceleration,
             hdrPreference,
+            displayCanPresentHdr,
             hwnd,
             glProbe,
             vulkanProbe,
@@ -1243,7 +1249,7 @@ internal static class Win32Gfx
         int width,
         int height,
         out string reason) =>
-        TryCreateAccelerated(hardwareAcceleration, HdrPreference.SdrOnly, hwnd, glProbe, vulkanProbe, d3d12Probe, width, height, out reason);
+        TryCreateAccelerated(hardwareAcceleration, HdrPreference.SdrOnly, displayCanPresentHdr: true, hwnd, glProbe, vulkanProbe, d3d12Probe, width, height, out reason);
 
     /// <summary>Picks the best tier of <paramref name="choice"/> with the SDR working surface.</summary>
     internal static IWin32GpuSurface? TryCreateAccelerated(
@@ -1256,7 +1262,7 @@ internal static class Win32Gfx
         int width,
         int height,
         out string reason) =>
-        TryCreateAccelerated(choice, hardwareAcceleration, HdrPreference.SdrOnly, hwnd, glProbe, vulkanProbe, d3d12Probe, width, height, out reason);
+        TryCreateAccelerated(choice, hardwareAcceleration, HdrPreference.SdrOnly, displayCanPresentHdr: true, hwnd, glProbe, vulkanProbe, d3d12Probe, width, height, out reason);
 
     /// <summary>
     /// Picks the best tier of those <paramref name="choice"/> names, in the order it names them.
@@ -1267,6 +1273,8 @@ internal static class Win32Gfx
     /// What the window asked for. Each tier resolves it against whether it can present an HDR path at
     /// all, so only Direct3D 12 can turn <see cref="HdrPreference.Auto"/> into a float working surface.
     /// </param>
+    /// <param name="displayCanPresentHdr">Whether the window's display reports a path that could present
+    /// HDR. Only Direct3D 12 has a use for it.</param>
     /// <param name="hwnd">The window's native handle.</param>
     /// <param name="glProbe">The GL context probe.</param>
     /// <param name="vulkanProbe">The Vulkan device probe.</param>
@@ -1278,6 +1286,7 @@ internal static class Win32Gfx
         Win32GfxChoice choice,
         bool hardwareAcceleration,
         HdrPreference hdrPreference,
+        bool displayCanPresentHdr,
         IntPtr hwnd,
         IWin32GlProbe glProbe,
         IWin32VulkanProbe vulkanProbe,
@@ -1324,7 +1333,7 @@ internal static class Win32Gfx
                     var failure = "d3d12: disabled by KOLVIR_NO_D3D12";
                     var d3d12 = Win32D3D12Disabled
                         ? null
-                        : Win32D3D12Surface.TryCreate(hwnd, d3d12Probe, choice.DeviceKey, width, height, hdrPreference, out failure);
+                        : Win32D3D12Surface.TryCreate(hwnd, d3d12Probe, choice.DeviceKey, width, height, hdrPreference, displayCanPresentHdr, out failure);
 
                     if (d3d12 is not null)
                     {
@@ -1355,7 +1364,7 @@ internal static class Win32Gfx
 
                 case Win32GfxTier.OpenGl:
                 {
-                    var gl = TryCreate(hardwareAcceleration, hdrPreference, hwnd, glProbe, width, height, out var failure);
+                    var gl = TryCreate(hardwareAcceleration, hdrPreference, displayCanPresentHdr, hwnd, glProbe, width, height, out var failure);
 
                     if (gl is not null)
                     {

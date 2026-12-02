@@ -254,11 +254,17 @@ public sealed class DemoUi
         int height,
         int page = -1,
         Func<Window, DemoUi, MenuBar>? menuBar = null,
-        Action<Window, DemoUi>? afterShown = null)
+        Action<Window, DemoUi>? afterShown = null,
+        HdrPreference hdrPreference = HdrPreference.SdrOnly)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
         var demo = new DemoUi();
+
+        // A rendered page has no present path to ask, and the preference is application intent rather
+        // than a backend observation, so the harness states it. It is the same value a window would be
+        // given, which is what makes a render of the HDR page honest rather than defaulted.
+        demo.HdrPreference = hdrPreference;
         demo.SelectPage(page);
 
         var backend = new HeadlessApplicationBackend();
@@ -297,6 +303,90 @@ public sealed class DemoUi
         });
         window.Show();
         application.Run();
+    }
+
+    /// <summary>
+    /// Paints the sample through a real window into a stated working surface and returns the frame as
+    /// 8-bit sRGB bytes, for a comparison that has no display in it.
+    /// </summary>
+    /// <param name="width">Client width in logical pixels.</param>
+    /// <param name="height">Client height in logical pixels.</param>
+    /// <param name="page">The page to show, or -1 for the first one.</param>
+    /// <param name="space">The working surface to paint into.</param>
+    /// <param name="hdrPreference">The present path the page should report.</param>
+    /// <param name="surfaceFactory">
+    /// How to make the surface to paint into, for a caller that wants Skia's raster pipeline replaced by a
+    /// device - the tier's own path. Left null, the raster pipeline is used, which is not what a window
+    /// paints through and cannot see a defect that is particular to the GPU's colour handling.
+    /// </param>
+    /// <returns>The frame's pixels, BGRA, premultiplied, in sRGB.</returns>
+    /// <remarks>
+    /// The point of this is the gap between "the conversion functions are exact" and "the chrome the
+    /// reader sees is unchanged": the page's own controls, the theme and the host's clear colour all run
+    /// here, into the same surface shape the tier allocates, and the result is read back as bytes. What it
+    /// still cannot include is the chain and the compositor - a headless window has neither - which is what
+    /// the `KOLVIR_FORCE_*` matrix on real hardware is for.
+    /// </remarks>
+    public static byte[] CapturePixels(
+        int width,
+        int height,
+        int page,
+        WorkingSpace space,
+        HdrPreference hdrPreference,
+        Func<SKImageInfo, SKSurface>? surfaceFactory = null)
+    {
+        ArgumentNullException.ThrowIfNull(space);
+
+        var demo = new DemoUi();
+        demo.HdrPreference = hdrPreference;
+        demo.SelectPage(page);
+
+        var backend = new HeadlessApplicationBackend();
+        using var application = new Application(backend, new ApplicationOptions
+        {
+            ConfigureServices = services => services
+                .AddWoffFonts()
+                .AddAssetLoading()
+                .AddAssetLoaderFactory(new DemoAssetLoaderFactory()),
+        });
+
+        var window = new Window("Kolvir sample", demo.Root)
+        {
+            ClientSize = new SKSize(width, height),
+        };
+
+        demo.AttachWindow(window);
+
+        byte[]? pixels = null;
+
+        window.AddShownHandler(_ =>
+        {
+            if (window.Backend is not HeadlessWindowBackend headless)
+            {
+                throw new InvalidOperationException($"The render needs a {nameof(HeadlessWindowBackend)}; this backend is {window.Backend.GetType().Name}.");
+            }
+
+            using var surface = surfaceFactory is null
+                ? SKSurface.Create(space.CreateImageInfo(width, height))
+                : surfaceFactory(space.CreateImageInfo(width, height));
+
+            headless.RenderTo(surface.Canvas);
+
+            // Read back through an sRGB target: the conversion every rung presents through, and the only
+            // form two frames can be compared in.
+            using var readable = SKSurface.Create(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul, SKColorSpace.CreateSrgb()));
+            using var snapshot = surface.Snapshot();
+            readable.Canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), new SKPaint { BlendMode = SKBlendMode.Src });
+
+            using var bitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul, SKColorSpace.CreateSrgb()));
+            readable.ReadPixels(bitmap.Info, bitmap.GetPixels(), bitmap.RowBytes, 0, 0);
+            pixels = bitmap.Bytes;
+        });
+
+        window.Show();
+        application.Run();
+
+        return pixels ?? throw new InvalidOperationException("The window never painted a frame.");
     }
 
     private Control BuildUi()
@@ -514,6 +604,19 @@ public sealed class DemoUi
     /// convenience rather than a requirement; ids are compared ordinally, so they are lower case with
     /// hyphens between words.
     /// </remarks>
+    /// <summary>The page ids in display order, for a switch that names a page.</summary>
+    /// <summary>
+    /// Every page the sample can show, in the order the rail lists them.
+    /// </summary>
+    /// <remarks>
+    /// Public because the whole-frame colour comparison in the Windows suite paints all of them: a palette
+    /// asserts the colours someone thought of, and the catalogue asserts the property for everything the
+    /// toolkit can draw.
+    /// </remarks>
+    public static IReadOnlyList<string> Pages => [.. Demos.Select(demo => demo.Id)];
+
+    internal static IReadOnlyList<string> PageIds => Pages;
+
     private static readonly (string Id, string Title, Func<DemoUi, DemoPage> Create)[] Demos =
     {
         ("split-container", "Split container", demo => new SplitContainerPage(demo)),
@@ -596,6 +699,7 @@ public sealed class DemoUi
         ("baseline-align", "Baseline alignment", demo => new BaselineAlignPage(demo)),
         ("backdrop-filter", "Backdrop filter", demo => new BackdropFilterPage(demo)),
         ("gauge", "Gauge", demo => new GaugePage(demo)),
+        ("hdr-present-path", "HDR present path", demo => new HdrPresentPage(demo)),
     };
 
     /// <summary>
@@ -923,6 +1027,24 @@ public sealed class DemoUi
 
     /// <summary>The footer's renderer readout, which only the measured-rendering page has anything to say about.</summary>
     internal Label? GraphicsReadout => _gfxLabel;
+
+    /// <summary>
+    /// The present path the application asks for: the one thing on the HDR page that is intent rather
+    /// than observation.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// It lives on the application because a window is not always there to hold it - a headless
+    /// <c>--render</c> draws pages with no present path at all - and because the preference is what the
+    /// application decided, not what a backend happened to answer. The window is told, not asked: setting
+    /// this and the backend is one action, and the page reads this value.
+    /// </para>
+    /// <para>
+    /// Sourcing the row from the backend instead is what made a rendered page say "not reported" beside a
+    /// caption claiming SDR only, when the command line had asked for automatic.
+    /// </para>
+    /// </remarks>
+    internal HdrPreference HdrPreference { get; set; } = HdrPreference.SdrOnly;
 
     /// <summary>
     /// Asks the platform to move the window from the press being handled, which is only effective

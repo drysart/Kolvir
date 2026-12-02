@@ -101,9 +101,14 @@ public static class WorkingColorSpace
     /// <remarks>
     /// This is the one place the choice is made, so the rule "a backend without an HDR present path
     /// is always SDR" cannot be forgotten by a backend that has not been taught about HDR.
+    /// <para>
+    /// The build switch is the first condition for the same reason it is the first line of the ladder: an
+    /// image published without <c>Kolvir.Hdr</c> has nothing that could present above white, so the
+    /// extended surface would be memory bought for a chain that will clip it.
+    /// </para>
     /// </remarks>
     public static WorkingSpace Resolve(HdrPreference preference, bool backendCanPresentHdr) =>
-        preference == HdrPreference.Auto && backendCanPresentHdr ? Extended : Sdr;
+        KolvirHdrFeature.IsEnabled && preference == HdrPreference.Auto && backendCanPresentHdr ? Extended : Sdr;
 
     /// <summary>The extended surface's colour type: 16-bit half-float per channel, RGBA.</summary>
     public static SKColorType ColorType => SKColorType.RgbaF16;

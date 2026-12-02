@@ -38,7 +38,17 @@ internal static unsafe class D3D12
     internal const int FeatureLevel11_0 = 0xB000;
 
     /// <summary><c>DXGI_FORMAT_B8G8R8A8_UNORM</c>: the swap chain format Windows composites fastest.</summary>
-    internal const int FormatBgra8Unorm = 87;
+    /// <remarks>
+    /// The three chain formats are named once, on <see cref="PresentChainFormats"/>, so the ladder and
+    /// the interop cannot disagree about what a rung presents through.
+    /// </remarks>
+    internal const int FormatBgra8Unorm = PresentChainFormats.Bgra8Unorm;
+
+    /// <summary><c>DXGI_FORMAT_R10G10B10A2_UNORM</c>: the format the HDR10 PQ rung presents in.</summary>
+    internal const int FormatRgb10a2Unorm = PresentChainFormats.Rgb10a2Unorm;
+
+    /// <summary><c>DXGI_FORMAT_R16G16B16A16_FLOAT</c>: the format the scRGB rung presents in.</summary>
+    internal const int FormatRgba16Float = PresentChainFormats.Rgba16Float;
 
     /// <summary><c>DXGI_COLOR_SPACE_TYPE</c> 0: <c>RGB_FULL_G22_NONE_P709</c>, ordinary sRGB.</summary>
     internal const int ColorSpaceRgbFullG22NoneP709 = 0;
@@ -103,9 +113,12 @@ internal static unsafe class D3D12
 
     /// <summary>
     /// <c>DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT</c>: the chain hands out a handle that is
-    /// signalled when it can take another frame, which is what paces the window to the display.
+    /// signalled when it can take another frame, which is what paces the window to the display. The
+    /// header gives it as 64; this constant was first written as `0x100`, which is
+    /// <c>DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO</c>, so every chain creation that carried it was refused
+    /// and the surface's fallback to no flags meant the waitable object was never created at all.
     /// </summary>
-    internal const uint SwapChainFlagFrameLatencyWaitable = 0x100;
+    internal const uint SwapChainFlagFrameLatencyWaitable = 64;
 
     /// <summary><c>DXGI_SWAP_EFFECT_FLIP_DISCARD</c>: what makes the resize path release its buffers.</summary>
     internal const int SwapEffectFlipDiscard = 4;
@@ -153,6 +166,8 @@ internal static unsafe class D3D12
     private const int SlotSwapChainResizeBuffers = 13;
     private const int SlotSwapChain3GetCurrentBackBufferIndex = 36;
     private const int SlotSwapChain3CheckColorSpaceSupport = 37;
+    private const int SlotSwapChain3SetColorSpace1 = 38;
+    private const int SlotSwapChain4SetHDRMetaData = 40;
     private const int SlotSwapChain2SetMaximumFrameLatency = 31;
     private const int SlotSwapChain2GetFrameLatencyWaitableObject = 33;
 
@@ -482,7 +497,7 @@ internal static unsafe class D3D12
     /// <summary><c>IID_ID3D12CommandQueue</c>.</summary>
     internal static readonly Guid CommandQueueInterface = new("0EC870A6-5D7E-4C22-8CFC-5BAAE07616ED");
 
-    /// <summary>Creates a flip-model swap chain on a window.</summary>
+    /// <summary>Creates a flip-model swap chain on a window, in the SDR chain format.</summary>
     /// <param name="factory">The factory.</param>
     /// <param name="queue">The command queue the swap chain will present from.</param>
     /// <param name="hwnd">The window.</param>
@@ -502,6 +517,35 @@ internal static unsafe class D3D12
         int swapEffect,
         uint bufferCount,
         uint flags,
+        out int result) =>
+        CreateSwapChainForHwnd(factory, queue, hwnd, width, height, swapEffect, bufferCount, flags, FormatBgra8Unorm, out result);
+
+    /// <summary>Creates a flip-model swap chain on a window, in a named back-buffer format.</summary>
+    /// <param name="factory">The factory.</param>
+    /// <param name="queue">The command queue the swap chain will present from.</param>
+    /// <param name="hwnd">The window.</param>
+    /// <param name="width">The client width in pixels.</param>
+    /// <param name="height">The client height in pixels.</param>
+    /// <param name="swapEffect">The <c>DXGI_SWAP_EFFECT</c> to ask for.</param>
+    /// <param name="bufferCount">How many back buffers to ask for.</param>
+    /// <param name="flags">The <c>DXGI_SWAP_CHAIN_FLAG</c> values to ask for.</param>
+    /// <param name="format">
+    /// The <c>DXGI_FORMAT</c> the first chain is built in. Every chain is built in the SDR format and
+    /// the ladder then asks <c>ResizeBuffers</c> for the rung's, because a chain has to exist before
+    /// it can be asked which colour spaces it presents.
+    /// </param>
+    /// <param name="result">The <c>HRESULT</c>.</param>
+    /// <returns>The swap chain, or zero.</returns>
+    internal static IntPtr CreateSwapChainForHwnd(
+        IntPtr factory,
+        IntPtr queue,
+        IntPtr hwnd,
+        int width,
+        int height,
+        int swapEffect,
+        uint bufferCount,
+        uint flags,
+        int format,
         out int result)
     {
         var create = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, DxgiSwapChainDesc1*, IntPtr, IntPtr, IntPtr*, int>)(*(IntPtr**)factory)[SlotFactory2CreateSwapChainForHwnd];
@@ -509,7 +553,7 @@ internal static unsafe class D3D12
         {
             Width = (uint)width,
             Height = (uint)height,
-            Format = FormatBgra8Unorm,
+            Format = format,
             Stereo = 0,
             SampleDesc = new DxgiSampleDesc { Count = 1, Quality = 0 },
             BufferUsage = UsageRenderTargetOutput,
@@ -552,31 +596,80 @@ internal static unsafe class D3D12
     internal static readonly Guid SwapChain4Interface = new("3D585D5A-BD4A-489E-B1F4-3DBCB6452FFB");
 
     /// <summary><c>IID_IDXGIOutput6</c>, which carries <c>GetDesc1</c> at slot 27.</summary>
-    internal static readonly Guid Output6Interface = new("068346E8-AAEC-4B21-ADD7-137F513F77A1");
+    /// <remarks>
+    /// The literal is the header's, `dxgi1_6.h` <c>DEFINE_GUID</c>: `068346e8-aaec-4b84-add7-137f513f77a1`.
+    /// This constant was first written with `4b21` for the third group, which makes every
+    /// <c>QueryInterface</c> for it return <c>E_NOINTERFACE</c> - and with no <c>GetDesc1</c> there is no
+    /// luminance, so the ladder dropped the PQ rung on every display and the HDR half of the feature did
+    /// nothing on hardware that reports 390 and 430 nits. <c>Win32D3D12ConstantTests</c> now pins every
+    /// GUID and enum in this file against the header's own literal, by name.
+    /// </remarks>
+    internal static readonly Guid Output6Interface = new("068346E8-AAEC-4B84-ADD7-137F513F77A1");
 
-    /// <summary>Resizes a swap chain's buffers.</summary>
+    /// <summary>Resizes a swap chain's buffers, keeping the SDR chain format.</summary>
     /// <param name="swapChain">The swap chain.</param>
     /// <param name="bufferCount">The buffer count to keep, which a flip-model chain insists on.</param>
     /// <param name="width">The new width.</param>
     /// <param name="height">The new height.</param>
     /// <returns>The <c>HRESULT</c>.</returns>
-    internal static int ResizeBuffers(IntPtr swapChain, uint bufferCount, int width, int height)
+    internal static int ResizeBuffers(IntPtr swapChain, uint bufferCount, int width, int height) =>
+        ResizeBuffers(swapChain, bufferCount, width, height, FormatBgra8Unorm, 0);
+
+    /// <summary>Resizes a swap chain's buffers in a named format.</summary>
+    /// <param name="swapChain">The swap chain.</param>
+    /// <param name="bufferCount">The buffer count to keep, which a flip-model chain insists on.</param>
+    /// <param name="width">The new width.</param>
+    /// <param name="height">The new height.</param>
+    /// <param name="format">
+    /// The <c>DXGI_FORMAT</c> the new buffers are allocated in. A flip-model chain accepts only a
+    /// restricted set, and a driver may refuse any of them; the ladder treats a refusal as the format
+    /// being unavailable rather than as a failure of the tier.
+    /// </param>
+    /// <returns>The <c>HRESULT</c>.</returns>
+    internal static int ResizeBuffers(IntPtr swapChain, uint bufferCount, int width, int height, int format) =>
+        ResizeBuffers(swapChain, bufferCount, width, height, format, 0);
+
+    /// <summary>Resizes a swap chain's buffers in a named format, keeping the chain's own flags.</summary>
+    /// <param name="swapChain">The swap chain.</param>
+    /// <param name="bufferCount">The buffer count to keep, which a flip-model chain insists on.</param>
+    /// <param name="width">The new width.</param>
+    /// <param name="height">The new height.</param>
+    /// <param name="format">The <c>DXGI_FORMAT</c> the new buffers are allocated in.</param>
+    /// <param name="flags">
+    /// The flags the chain was created with. DXGI refuses a resize with <c>E_INVALIDARG</c> when a chain
+    /// created with flags is resized with none, which is a rule a paced chain finds the hard way - the
+    /// resize simply fails until the flags are passed back.
+    /// </param>
+    /// <returns>The <c>HRESULT</c>.</returns>
+    internal static int ResizeBuffers(IntPtr swapChain, uint bufferCount, int width, int height, int format, uint flags)
     {
         var resize = (delegate* unmanaged[Stdcall]<IntPtr, uint, uint, uint, int, uint, int>)(*(IntPtr**)swapChain)[SlotSwapChainResizeBuffers];
-        return resize(swapChain, bufferCount, (uint)width, (uint)height, FormatBgra8Unorm, 0);
+        return resize(swapChain, bufferCount, (uint)width, (uint)height, format, flags);
     }
 
     /// <summary>Reads back the size and scaling a swap chain is actually holding.</summary>
     /// <returns>The buffer width, height and <c>DXGI_SCALING</c>, or zeros when the chain will not say.</returns>
     internal static (int Width, int Height, int Scaling) Describe(IntPtr swapChain)
     {
+        var (width, height, scaling, _) = DescribeChain(swapChain);
+        return (width, height, scaling);
+    }
+
+    /// <summary>Reads back the size, scaling and back-buffer format a swap chain is holding.</summary>
+    /// <returns>The buffer width, height, <c>DXGI_SCALING</c> and <c>DXGI_FORMAT</c>, or zeros when the chain will not say.</returns>
+    /// <remarks>
+    /// The format is what a diagnostic has to report: the ladder decides what to ask for, and only the
+    /// chain's own description says what it ended up with.
+    /// </remarks>
+    internal static (int Width, int Height, int Scaling, int Format) DescribeChain(IntPtr swapChain)
+    {
         // GetDesc1, not GetDesc: the older description is a different - and larger - struct, and filling
         // it through this pointer would write past the end of it.
         var get = (delegate* unmanaged[Stdcall]<IntPtr, DxgiSwapChainDesc1*, int>)(*(IntPtr**)swapChain)[SlotSwapChainGetDesc1];
         DxgiSwapChainDesc1 description = default;
         return get(swapChain, &description) == 0
-            ? ((int)description.Width, (int)description.Height, description.Scaling)
-            : (0, 0, 0);
+            ? ((int)description.Width, (int)description.Height, description.Scaling, description.Format)
+            : (0, 0, 0, 0);
     }
 
     /// <summary>Gets the buffer a flip-model swap chain wants drawn into next.</summary>
@@ -606,6 +699,72 @@ internal static unsafe class D3D12
         return result;
     }
 
+    /// <summary>Tells a swap chain which colour space its buffers are to be presented as.</summary>
+    /// <param name="swapChain">An <c>IDXGISwapChain3</c> or newer.</param>
+    /// <param name="colorSpace">A <c>DXGI_COLOR_SPACE_TYPE</c> value the chain reported it can present.</param>
+    /// <returns>
+    /// The <c>HRESULT</c>. Success means the request was accepted, not that the display has taken it up:
+    /// the output's reported colour space changes asynchronously afterwards, which is what
+    /// <see cref="PresentSettle"/> is for.
+    /// </returns>
+    internal static int SetColorSpace1(IntPtr swapChain, int colorSpace) =>
+        ((delegate* unmanaged[Stdcall]<IntPtr, int, int>)(*(IntPtr**)swapChain)[SlotSwapChain3SetColorSpace1])(swapChain, colorSpace);
+
+    /// <summary><c>DXGI_HDR_METADATA_TYPE_HDR10</c>: the only metadata type the HDR10 rung sets.</summary>
+    /// <remarks>
+    /// The header gives it as 1, with 0 being `DXGI_HDR_METADATA_TYPE_NONE` - this constant was first
+    /// written as 0, so `SetHDRMetaData` was asked to set *no* metadata and refused the block, silently,
+    /// on the one rung that has metadata to set.
+    /// </remarks>
+    internal const int HdrMetadataTypeHdr10 = 1;
+
+    /// <summary><c>DXGI_HDR_METADATA_HDR10</c>: the static metadata an HDR10 present carries.</summary>
+    /// <remarks>
+    /// <para>
+    /// The chromaticities are <c>UINT16</c> units of 1/50000 and the two luminance fields are whole
+    /// nits, which is what the compositor reads them as. The two content-light fields are
+    /// <c>UINT16</c> nits.
+    /// </para>
+    /// <para>
+    /// <c>MaxMasteringLuminance</c> is the display's own reported peak: the tone map compresses the
+    /// working surface to it, so the content really does peak there. <c>MaxContentLightLevel</c> and
+    /// <c>MaxFrameAverageLightLevel</c> are the same figure because a maximum of the content is all the
+    /// per-frame statistics could ever be, and the tone map is what makes it an enforced bound rather
+    /// than an advertisement. Nothing here is filled in when the display reported nothing.
+    /// </para>
+    /// </remarks>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DxgiHdrMetadataHdr10
+    {
+        public ushort RedPrimaryX;
+        public ushort RedPrimaryY;
+        public ushort GreenPrimaryX;
+        public ushort GreenPrimaryY;
+        public ushort BluePrimaryX;
+        public ushort BluePrimaryY;
+        public ushort WhitePointX;
+        public ushort WhitePointY;
+        public uint MaxMasteringLuminance;
+        public uint MinMasteringLuminance;
+        public ushort MaxContentLightLevel;
+        public ushort MaxFrameAverageLightLevel;
+    }
+
+    /// <summary>Sets a swap chain's static HDR metadata.</summary>
+    /// <param name="swapChain">An <c>IDXGISwapChain4</c>, which is the interface that carries the call.</param>
+    /// <param name="metadata">The <c>DXGI_HDR_METADATA_HDR10</c> block.</param>
+    /// <returns>The <c>HRESULT</c>.</returns>
+    /// <remarks>
+    /// The block is passed by pointer, which is why it is declared here rather than marshalled as an
+    /// object: the call's signature is <c>(type, size, void*)</c> and the size is the structure's.
+    /// </remarks>
+    internal static int SetHdrMetadata(IntPtr swapChain, in DxgiHdrMetadataHdr10 metadata)
+    {
+        var set = (delegate* unmanaged[Stdcall]<IntPtr, int, uint, void*, int>)(*(IntPtr**)swapChain)[SlotSwapChain4SetHDRMetaData];
+        DxgiHdrMetadataHdr10 block = metadata;
+        return set(swapChain, HdrMetadataTypeHdr10, (uint)sizeof(DxgiHdrMetadataHdr10), &block);
+    }
+
     /// <summary>Gets one of the swap chain's buffers, which is the texture Skia draws into.</summary>
     /// <returns>The <c>ID3D12Resource</c>, or zero.</returns>
     internal static IntPtr GetBuffer(IntPtr swapChain, int index)
@@ -618,7 +777,34 @@ internal static unsafe class D3D12
 
     /// <summary>Presents the current buffer, waiting for the display.</summary>
     internal static int Present(IntPtr swapChain) =>
-        ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)(*(IntPtr**)swapChain)[SlotSwapChainPresent])(swapChain, 1, 0);
+        Present(swapChain, 1, 0);
+
+    /// <summary>
+    /// Presents the current buffer with an explicit sync interval and flags.
+    /// </summary>
+    /// <param name="swapChain">The swap chain.</param>
+    /// <param name="syncInterval">
+    /// One waits for the next vertical blank; zero presents as soon as the queue can take it, which
+    /// is what a window being resized needs - a present that waits for a blank while the edge is
+    /// moving is a repaint delivered a frame late on every size message.
+    /// </param>
+    /// <param name="flags"><see cref="PresentDoNotWait"/> to answer instead of blocking.</param>
+    /// <returns>The <c>HRESULT</c>, which may be <see cref="ErrorWasStillDrawing"/>.</returns>
+    internal static int Present(IntPtr swapChain, uint syncInterval, uint flags) =>
+        ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)(*(IntPtr**)swapChain)[SlotSwapChainPresent])(swapChain, syncInterval, flags);
+
+    /// <summary>
+    /// <c>DXGI_PRESENT_DO_NOT_WAIT</c>: present if the chain can take the frame now, and answer
+    /// <see cref="ErrorWasStillDrawing"/> rather than blocking until it can.
+    /// </summary>
+    internal const uint PresentDoNotWait = 0x8;
+
+    /// <summary>
+    /// <c>DXGI_ERROR_WAS_STILL_DRAWING</c>: the frame was not presented because the chain was still
+    /// working on the last one. With <see cref="PresentDoNotWait"/> this is a dropped frame, not a
+    /// failure, and the next repaint carries the picture.
+    /// </summary>
+    internal const int ErrorWasStillDrawing = unchecked((int)0x887A000A);
 
     /// <summary>
     /// Caps how many frames the chain may have queued. Left alone, a window that repaints on every
@@ -651,12 +837,36 @@ internal static unsafe class D3D12
     /// checked as well: a tier that answers every call and then rasterizes in software is slower than
     /// the DIB path the window would otherwise keep.
     /// </summary>
+    /// <summary>True when an adapter draws on the CPU, by its flag or by its name.</summary>
     /// <param name="flags">The adapter's <c>DXGI_ADAPTER_DESC1.Flags</c>.</param>
     /// <param name="renderer">The adapter's description.</param>
-    internal static bool IsSoftwareAdapter(uint flags, string renderer) =>
-        !AllowSoftwareAdapter
-        && ((flags & AdapterFlagSoftware) != 0
-            || renderer.StartsWith("Microsoft Basic Render", StringComparison.OrdinalIgnoreCase));
+    internal static bool IsSoftware(uint flags, string renderer) =>
+        (flags & AdapterFlagSoftware) != 0
+        || renderer.StartsWith("Microsoft Basic Render", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether a software adapter is skipped when a machine has other adapters, given the facts about the
+    /// machine rather than a field read mid-enumeration.
+    /// </summary>
+    /// <param name="isSoftware">Whether this candidate draws on the CPU.</param>
+    /// <param name="machineHasHardware">Whether the enumeration found any adapter that is not software.</param>
+    /// <param name="allowSoftware">Whether the escape hatch was asked for.</param>
+    /// <returns>True when the candidate is skipped.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>Software is refused only when there is something better, and used when there is not.</b> WARP is
+    /// slower than a GPU, which is why it is not preferred; it is faster than the CPU DIB path and it is the
+    /// only tier that answers the present ladder, so on a machine with no adapter it is the right answer and
+    /// the tier is named for what it is.
+    /// </para>
+    /// <para>
+    /// The two facts are parameters rather than fields read while enumerating, because the answer depends on
+    /// every adapter: WARP is usually adapter 0 and a GPU is usually adapter 1, so a decision made per
+    /// candidate would read "no hardware yet" before the hardware had been seen.
+    /// </para>
+    /// </remarks>
+    internal static bool SkipAdapter(bool isSoftware, bool machineHasHardware, bool allowSoftware) =>
+        isSoftware && machineHasHardware && !allowSoftware;
 
     /// <summary>
     /// Lets a software adapter through, which is a diagnostic and not a preference: WARP answers every

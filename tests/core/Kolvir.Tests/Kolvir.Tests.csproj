@@ -9,6 +9,12 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- The HDR present path is a build switch, off by default in Kolvir's own build assets. These
+         tests exercise the code that switch guards - WorkingColorSpace.Resolve included - so the test
+         process opts in. The switch-off path is not testable in the same process by construction: with
+         the switch off the value is a publish-time constant, so there is nothing here that could read
+         the other answer. That path is guarded by the published image instead. -->
+    <KolvirHdr>true</KolvirHdr>
     <RootNamespace>Kolvir.Tests</RootNamespace>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
