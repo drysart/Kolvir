@@ -36,6 +36,17 @@
   <ItemGroup>
     <Compile Include="..\..\..\src\demo\Kolvir.Demo.App\RichLabelMarkupParser.cs"
              Link="RichLabelMarkupParser.cs" />
+    <Compile Include="..\..\..\src\demo\Kolvir.Demo.App\Pages\PresentLadderChart.cs"
+             Link="PresentLadderChart.cs" />
+    <Compile Include="..\..\..\src\demo\Kolvir.Demo.App\Pages\HdrPresentLabels.cs"
+             Link="HdrPresentLabels.cs" />
+  </ItemGroup>
+
+  <!-- The chart is linked for the same reason the parser is, and it needs core for the two working
+       spaces it builds its pixels in. Core is platform-neutral, so this drags none of the sample's
+       backends into the suite. -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\core\Kolvir\Kolvir.csproj" />
   </ItemGroup>
 
 </Project>

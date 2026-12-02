@@ -59,6 +59,36 @@ internal static unsafe class Win32DisplayCapabilities
     ];
 
     /// <summary>
+    /// The GDI name of the display a window is on, so a report can say which one a move came from and
+    /// which one it arrived on.
+    /// </summary>
+    /// <param name="hwnd">The window whose monitor to name, or zero.</param>
+    /// <returns>A name such as <c>\\.\DISPLAY1</c>, or <c>unknown</c> when it cannot be read.</returns>
+    internal static string MonitorName(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return "unknown";
+        }
+
+        IntPtr monitor = NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MonitorDefaultToNearest);
+
+        if (monitor == IntPtr.Zero)
+        {
+            return "unknown";
+        }
+
+        var info = new NativeMethods.MONITORINFOEX
+        {
+            cbSize = (uint)Marshal.SizeOf<NativeMethods.MONITORINFOEX>(),
+        };
+
+        return NativeMethods.GetMonitorInfoExW(monitor, ref info) && !string.IsNullOrEmpty(info.szDevice)
+            ? info.szDevice
+            : "unknown";
+    }
+
+    /// <summary>
     /// Reads the capabilities of the display <paramref name="hwnd"/> is on.
     /// </summary>
     /// <param name="hwnd">The window whose monitor to describe. Zero reports unknown.</param>
@@ -269,8 +299,11 @@ internal static unsafe class Win32DisplayCapabilities
         // A driver that reports NaN or a negative figure has not reported a luminance. The whole
         // section is unknown rather than partly populated, because a tone map must never combine a
         // real peak with a fabricated minimum.
+        // A peak of zero is not a measurement either: the output descriptor uses it to mean that no
+        // luminance was provided, and a tone map fitted to it would advertise a ceiling of nothing. A
+        // min of zero is real - black is zero nits - so only the peak is checked this way.
         if (!float.IsFinite(min) || min < 0
-            || !float.IsFinite(max) || max < 0
+            || !float.IsFinite(max) || max <= 0
             || !float.IsFinite(maxFullFrame) || maxFullFrame < 0)
         {
             return DisplayLuminance.Unknown;

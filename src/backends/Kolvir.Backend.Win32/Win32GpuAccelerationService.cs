@@ -173,6 +173,10 @@ internal sealed class Win32GpuAccelerationService : GpuAccelerationService
 
         try
         {
+            // Every adapter first, then the decision: whether a software adapter is a fallback or a lie
+            // depends on the whole list, and WARP is usually adapter 0 while a GPU is usually adapter 1.
+            List<(IntPtr Adapter, DxgiAdapterDesc1 Description, bool IsSoftware)> found = [];
+
             for (uint index = 0; index < 16; index++)
             {
                 IntPtr adapter = EnumAdapters1(factory, index);
@@ -184,9 +188,31 @@ internal sealed class Win32GpuAccelerationService : GpuAccelerationService
 
                 try
                 {
-                    if (!GetAdapterDesc1(adapter, out var description) ||
-                        IsSoftwareAdapter(description.Flags, Describe(description)) ||
-                        !CanDrawOn(adapter))
+                    if (GetAdapterDesc1(adapter, out var description) && CanDrawOn(adapter))
+                    {
+                        found.Add((adapter, description, IsSoftware(description.Flags, Describe(description))));
+                    }
+                    else
+                    {
+                        // Nothing to keep: the handle is released with the rest of the list below.
+                    }
+                }
+                finally
+                {
+                    // Released here rather than in the branch above: the tuple keeps the handle until the
+                    // whole list has been read, and a released handle cannot be described later.
+                }
+            }
+
+            bool machineHasHardware = found.Any(candidate => !candidate.IsSoftware);
+
+            foreach (var (handle, description, isSoftware) in found)
+            {
+                IntPtr adapter = handle;
+
+                try
+                {
+                    if (SkipAdapter(isSoftware, machineHasHardware, AllowSoftwareAdapter))
                     {
                         continue;
                     }

@@ -136,10 +136,10 @@ public sealed class Win32D3D12TierTests
 
         try
         {
-            Assert.IsTrue(D3D12.IsSoftwareAdapter(D3D12.AdapterFlagSoftware, "NVIDIA GeForce RTX 4090"));
-            Assert.IsTrue(D3D12.IsSoftwareAdapter(0, "Microsoft Basic Render Driver"));
-            Assert.IsFalse(D3D12.IsSoftwareAdapter(0, "NVIDIA GeForce RTX 4090"));
-            Assert.IsFalse(D3D12.IsSoftwareAdapter(0, "AMD Radeon RX 7900 XTX"));
+            Assert.IsTrue(D3D12.IsSoftware(D3D12.AdapterFlagSoftware, "NVIDIA GeForce RTX 4090"));
+            Assert.IsTrue(D3D12.IsSoftware(0, "Microsoft Basic Render Driver"));
+            Assert.IsFalse(D3D12.IsSoftware(0, "NVIDIA GeForce RTX 4090"));
+            Assert.IsFalse(D3D12.IsSoftware(0, "AMD Radeon RX 7900 XTX"));
         }
         finally
         {

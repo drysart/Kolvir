@@ -23,6 +23,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\backends\Kolvir.Backend.Win32\Kolvir.Backend.Win32.csproj" />
+
+    <!-- The sample's catalogue, for the whole-frame colour comparison: it is the only thing in the
+         repository that paints every control the toolkit has, and a palette cannot stand in for it. -->
+    <ProjectReference Include="..\..\..\src\demo\Kolvir.Demo.App\Kolvir.Demo.App.csproj" />
   </ItemGroup>
 
 </Project>

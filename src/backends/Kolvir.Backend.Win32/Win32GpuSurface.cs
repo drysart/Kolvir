@@ -66,6 +66,18 @@ internal interface IWin32GpuSurface : IDisposable
     /// <summary>Binds the drawing context to the calling (UI) thread, where the tier needs that.</summary>
     bool MakeCurrent();
 
+    /// <summary>
+    /// Re-reads the output and re-negotiates whatever depends on it, for a display that can have
+    /// changed under the window: another monitor, a mode change, a DPI change, a resize.
+    /// </summary>
+    /// <remarks>
+    /// A tier whose present target has nothing to negotiate - the GL and Vulkan tiers hand their
+    /// frames to a platform-owned surface - leaves this empty.
+    /// </remarks>
+    void RenegotiateOutput()
+    {
+    }
+
     /// <summary>Resizes the drawing surface; false means the tier must be dropped.</summary>
     bool Resize(int width, int height);
 

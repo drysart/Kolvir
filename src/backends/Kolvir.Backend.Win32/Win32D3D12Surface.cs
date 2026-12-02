@@ -168,7 +168,7 @@ internal sealed unsafe class Win32D3D12Device : IDisposable
         adapter = IntPtr.Zero;
         description = default;
         chosenKey = string.Empty;
-        failure = "d3d12: no hardware adapter";
+        failure = "d3d12: no adapter that can draw";
 
         List<(IntPtr Adapter, DxgiAdapterDesc1 Description)> candidates = [];
 
@@ -183,8 +183,7 @@ internal sealed unsafe class Win32D3D12Device : IDisposable
                     break;
                 }
 
-                if (!GetAdapterDesc1(candidate, out var candidateDescription) ||
-                    IsSoftwareAdapter(candidateDescription.Flags, Describe(candidateDescription)))
+                if (!GetAdapterDesc1(candidate, out var candidateDescription))
                 {
                     Release(ref candidate);
                     continue;
@@ -192,6 +191,18 @@ internal sealed unsafe class Win32D3D12Device : IDisposable
 
                 candidates.Add((candidate, candidateDescription));
             }
+
+            // Every adapter is enumerated before anything is decided, because whether software is a
+            // fallback or a lie depends on the whole list: WARP is usually adapter 0 and a GPU is usually
+            // adapter 1, so a candidate-by-candidate test would answer "no hardware" before seeing any.
+            bool machineHasHardware = candidates.Any(candidate =>
+                !D3D12.IsSoftware(candidate.Description.Flags, Describe(candidate.Description)));
+
+            candidates.RemoveAll(candidate =>
+                D3D12.SkipAdapter(
+                    D3D12.IsSoftware(candidate.Description.Flags, Describe(candidate.Description)),
+                    machineHasHardware,
+                    D3D12.AllowSoftwareAdapter));
 
             if (candidates.Count == 0)
             {
@@ -359,15 +370,22 @@ internal sealed unsafe class Win32D3D12Device : IDisposable
 /// </remarks>
 internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 {
-    private Win32D3D12Surface(Win32D3D12Device device, IntPtr hwnd, IntPtr factory, IntPtr swapChain, uint bufferCount, IntPtr frameLatency, int width, int height, WorkingSpace working)
+    private Win32D3D12Surface(Win32D3D12Device device, IntPtr hwnd, IntPtr factory, IntPtr swapChain, uint bufferCount, IntPtr frameLatency, int width, int height, WorkingSpace working, HdrPreference preference, bool displayCanPresentHdr)
     {
         _device = device;
         _working = working;
+        HdrPreference = preference;
+        DisplayCanPresentHdr = displayCanPresentHdr;
+        _outputName = Win32DisplayCapabilities.MonitorName(hwnd);
         _hwnd = hwnd;
         _factory = factory;
         _swapChain = swapChain;
         _bufferCount = bufferCount;
         _frameLatency = frameLatency;
+
+        // A chain that handed out a frame-latency handle was created with the waitable flag and nothing
+        // else, and every resize has to name those flags again or DXGI refuses it with E_INVALIDARG.
+        _chainFlags = frameLatency != IntPtr.Zero ? SwapChainFlagFrameLatencyWaitable : 0;
         _width = width;
         _height = height;
     }
@@ -398,11 +416,88 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// to present an HDR path, which is what makes Direct3D 12 the only tier where
     /// <see cref="HdrPreference.Auto"/> pays for a half-float surface.
     /// </summary>
-    private readonly WorkingSpace _working;
+    private WorkingSpace _working;
+
+    /// <summary>
+    /// The chain format a measurement switch asks for, from <c>KOLVIR_PRESENT_CHAIN</c>: none unless
+    /// the variable names one.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// It exists so the memory table's rows are measured rather than derived: a machine with no HDR
+    /// output - WARP, a CI runner, this development machine - never answers the scRGB or PQ questions
+    /// with a yes, so the only way to weigh a float or 10-bit chain there is to ask for one directly.
+    /// </para>
+    /// <para>
+    /// It forces the chain, not the decision. The ladder still runs and still records the rung it would
+    /// have chosen; the trace and the diagnostic both label the result forced. Set
+    /// <c>KOLVIR_PRESENT_CHAIN=16</c> for a half-float chain, <c>10</c> for 10-bit, <c>8</c> for the
+    /// SDR one.
+    /// </para>
+    /// <para>
+    /// Settable so the Windows-only test assembly can drive a float or 10-bit chain on a machine that
+    /// answers only the SDR rung, which is the same reason the GL seam's probe is an interface. The
+    /// diagnostic reads it too, so it reports the chain the tier would build.
+    /// </para>
+    /// </remarks>
+    internal static PresentChainFormat? ForcedPresentChain { get; set; } = ResolveForcedChainFormat();
+
+    /// <summary>
+    /// Forces the working surface to the extended one whatever the display reports, for measurement only.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <c>KOLVIR_FORCE_SURFACE=extended</c>. With <see cref="ForcedRung"/> it separates the two halves of
+    /// the HDR path: the extended surface presented through the SDR chain is the container change on its
+    /// own, with no scRGB or PQ chain involved, so a difference there is the container's and a difference
+    /// that appears only once a rung is in use belongs to the rung. That is the A/B the catalogue test
+    /// drives on every page.
+    /// </para>
+    /// <para>
+    /// It is a measurement switch in the same spirit as <c>KOLVIR_NO_PACING</c>: it never changes a
+    /// preference, it is read once at startup, and the trace says it is in force so a report cannot be
+    /// mistaken for one taken without it.
+    /// </para>
+    /// </remarks>
+    internal static bool ForceExtendedSurface { get; } = IsForceExtendedSurface();
+
+    /// <summary>
+    /// Forces the present rung whatever the display answers, for measurement only.
+    /// </summary>
+    /// <remarks>
+    /// <c>KOLVIR_FORCE_RUNG=3</c> (or <c>1</c> or <c>2</c>). It forces the rung's chain and colour space
+    /// together, which is the level the colour question is asked at - unlike
+    /// <see cref="ForcedPresentChain"/>, which forces only the buffer format and leaves the rung's colour
+    /// space to the ladder.
+    /// </remarks>
+    internal static PresentRung? ForcedRung { get; } = ResolveForcedRung();
+
+    /// <summary>
+    /// How many swap chains this process has created, which the resize tests read.
+    /// </summary>
+    /// <remarks>
+    /// A size change must not create a chain: the format is already negotiated and a chain per
+    /// <c>WM_SIZE</c> is the regression that once made a resize drag unusable. Counting is how the
+    /// separation is a measurement rather than a claim about the call graph, and it is the only reason
+    /// this counter exists.
+    /// </remarks>
+    internal static int SwapChainsCreated { get; private set; }
 
     private readonly Win32D3D12Device _device;
     private readonly uint _bufferCount;
-    private readonly IntPtr _frameLatency;
+    private IntPtr _frameLatency;
+
+    /// <summary>Whether a frame has been presented since the chain's buffers were last waited on.</summary>
+    private bool _presentedSinceWait;
+
+    /// <summary>
+    /// The flags the chain was created with, which every resize has to name again.
+    /// </summary>
+    /// <remarks>
+    /// DXGI refuses <c>ResizeBuffers</c> with <c>E_INVALIDARG</c> when a chain created with flags is
+    /// resized with none, so a paced chain could not be resized at all until the flags were passed back.
+    /// </remarks>
+    private readonly uint _chainFlags;
     private readonly IntPtr _hwnd;
     private IntPtr _factory;
     private IntPtr _swapChain;
@@ -410,7 +505,38 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     private int _height;
     private GRContext? _skia;
     private SKSurface? _retained;
-    private PresentConversion _conversion = PresentConversion.For(ToneMap.Identity);
+    private ToneMap _toneMap = ToneMap.Identity;
+    private Win32PresentProbe? _probe;
+    private PresentNegotiation _present = PresentNegotiation.Default;
+    private PresentChainFormat _chainFormat = PresentChainFormat.Bgra8Unorm;
+    private DisplayCapabilities _capabilities = DisplayCapabilities.Unknown;
+    private SKColorFilter? _presentFilter;
+    private int _colorSpaceSet = -1;
+    private PresentSettle? _settle;
+    private long _settleStarted;
+
+    /// <summary>Stopwatch tick before which presents and reallocations do not wait on pacing.</summary>
+
+    /// <summary>Milliseconds the last reallocation spent waiting for a paced frame.</summary>
+    private double _lastResizeWaitMilliseconds;
+
+    /// <summary>Milliseconds the last chain reallocation took.</summary>
+    private double _lastResizeMilliseconds;
+
+    /// <summary>How many frames had been presented when the current rung change was asked for.</summary>
+    private int _upgradeAskedAt;
+
+    /// <summary>The report a page or a diagnostic reads. Rebuilt only when the state changes.</summary>
+    private PresentState _presentState = PresentState.Unknown;
+
+    /// <summary>The trigger the next negotiation was posted for, so the snapshot can name it.</summary>
+    private string? _pendingChange;
+
+    /// <summary>Why that trigger fired, when it knew.</summary>
+    private string? _pendingChangeReason;
+
+    /// <summary>Whether a decided change is still waiting to be adopted.</summary>
+    private bool _upgradeRequested;
     private bool _needsFull = true;
     private bool _memoryTraced;
     private bool _targetTraced;
@@ -451,6 +577,111 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// </remarks>
     internal (int Width, int Height, int Scaling) Chain => D3D12.Describe(_swapChain);
 
+    /// <summary>
+    /// The rung in force, for a diagnostic that wants the decision rather than the chain.
+    /// </summary>
+    internal PresentNegotiation Negotiation => _present;
+
+    /// <summary>
+    /// The chain's format as DXGI describes it, which a test can compare with the ladder's choice.
+    /// </summary>
+    internal int ChainFormat => DescribeChain(_swapChain).Format;
+
+    /// <summary>
+    /// What the present path is doing, as a page or a diagnostic reads it.
+    /// </summary>
+    /// <remarks>
+    /// A cached snapshot, refreshed when the state changes and never by answering this getter: a caller
+    /// may read it as often as it likes, and nothing here enumerates an adapter, queries an output or
+    /// touches the chain. The figures are the ones this surface negotiated with, so a page cannot
+    /// disagree with what is on screen by deriving them again.
+    /// </remarks>
+    internal PresentState PresentState => _presentState;
+
+    /// <summary>
+    /// Which present path the application asked for. Kept here rather than read at each decision, so a
+    /// monitor move or a display change re-runs the ladder with the same answer.
+    /// </summary>
+    internal HdrPreference HdrPreference { get; set; } = HdrPreference.SdrOnly;
+
+    /// <summary>
+    /// Records that a change has been asked for but not yet adopted, so the snapshot can say so.
+    /// </summary>
+    /// <param name="what">What happened: <c>monitor move</c>, <c>display change</c>, <c>dpi change</c>.</param>
+    /// <param name="reason">Why it happened, when the trigger knows.</param>
+    /// <remarks>
+    /// The frames between this call and the negotiation that follows it are presented on the chain that
+    /// already works. That state is worth reporting rather than leaving to be inferred from a log,
+    /// because it is the state the frame-priority rule creates by design.
+    /// </remarks>
+    internal void NoteUpgradeRequested(string what, string? reason)
+    {
+        _pendingChange = what;
+        _pendingChangeReason = reason;
+        _upgradeRequested = true;
+        RebuildPresentState();
+    }
+
+    /// <summary>Rebuilds the snapshot from the state the surface is presenting with.</summary>
+    private void RebuildPresentState()
+    {
+        if (_swapChain == IntPtr.Zero || _probe is null)
+        {
+            _presentState = PresentState.Unknown;
+            return;
+        }
+
+        var capabilities = _capabilities;
+        var spec = PresentRungSpecs.For(_present.Rung);
+
+        // A rung is a fallback when something better was dropped to reach it. The rejections carry the
+        // rungs and their order, so this is the ladder's own answer rather than a second guess.
+        bool fallback = _present.Rejections.Any(rejection => rejection.Rung < _present.Rung);
+
+        double? scale = _present.Rung == PresentRung.ScRgb && capabilities.SdrWhiteLevelNits is { } white && white > 0
+            ? Win32PresentConversion.ScRgbScale(white)
+            : null;
+
+        _presentState = new PresentState
+        {
+            IsKnown = true,
+            Rung = $"{(int)_present.Rung} {spec.Name}",
+            IsFallback = fallback,
+            Preference = HdrPreference,
+            WorkingSurface = _working.Name,
+            ChainFormat = PresentNegotiation.FormatName(_chainFormat),
+            ColourSpaceSet = _colorSpaceSet >= 0 ? (DisplayColorSpace)_colorSpaceSet : DisplayColorSpace.Unknown,
+            ColourSpaceReported = capabilities.Color.IsKnown ? capabilities.Color.ColorSpace : DisplayColorSpace.Unknown,
+            Luminance = capabilities.Luminance,
+            SdrWhiteLevelNits = capabilities.SdrWhiteLevelNits,
+            ToneMapIsIdentity = _toneMap.IsIdentity,
+            ToneMapCeiling = _toneMap.IsIdentity ? null : _toneMap.Ceiling,
+            ToneMapKnee = _toneMap.IsIdentity ? null : _toneMap.Knee,
+            ToneMapReason = _toneMap.IsIdentity
+                ? capabilities.Luminance.IsKnown
+                    ? "the peak is at or below SDR white, so nothing needs compressing"
+                    : "the ceiling is unknown: the display reported no peak, and none was invented"
+                : null,
+            ScRgbScale = scale,
+            ScRgbScaleWhiteNits = scale is null ? null : capabilities.SdrWhiteLevelNits,
+            Settle = SettleStateOf(_settle),
+            SettleElapsedMilliseconds = _settle?.ElapsedMilliseconds ?? 0,
+            UpgradePending = _upgradeRequested,
+            LastChange = _pendingChange ?? "first negotiation",
+            LastChangeReason = _pendingChangeReason,
+        };
+    }
+
+    /// <summary>How far the settle window has got, in the public vocabulary.</summary>
+    private static PresentSettleState SettleStateOf(PresentSettle? settle) => settle?.Outcome switch
+    {
+        null => PresentSettleState.Unknown,
+        PresentSettleOutcome.Pending => PresentSettleState.Pending,
+        PresentSettleOutcome.Settled when !settle.ExpectsHdrPath => PresentSettleState.NotApplicable,
+        PresentSettleOutcome.Settled => PresentSettleState.Settled,
+        _ => PresentSettleState.Diverged,
+    };
+
     public bool MakeCurrent() => true;
 
     public bool TakeNeedsFull()
@@ -474,7 +705,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         int width,
         int height,
         out string failure) =>
-        TryCreate(hwnd, probe, adapterKey: null, width, height, HdrPreference.SdrOnly, out failure);
+        TryCreate(hwnd, probe, adapterKey: null, width, height, HdrPreference.SdrOnly, displayCanPresentHdr: true, out failure);
 
     /// <summary>Builds the whole stack or nothing: swap chain, Skia context and retained surface.</summary>
     internal static Win32D3D12Surface? TryCreate(
@@ -484,7 +715,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         int height,
         HdrPreference hdrPreference,
         out string failure) =>
-        TryCreate(hwnd, probe, adapterKey: null, width, height, hdrPreference, out failure);
+        TryCreate(hwnd, probe, adapterKey: null, width, height, hdrPreference, displayCanPresentHdr: true, out failure);
 
     /// <summary>Builds the whole stack or nothing, on a preferred adapter when one is named.</summary>
     /// <param name="hwnd">The window that will present.</param>
@@ -494,7 +725,11 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// <param name="height">The framebuffer height in physical pixels.</param>
     /// <param name="hdrPreference">
     /// What the window asked for. This is the one Win32 tier that can present an HDR path, so it is
-    /// the one where <see cref="HdrPreference.Auto"/> buys the half-float surface.
+    /// the one where <see cref="HdrPreference.Auto"/> can buy the half-float linear surface.
+    /// </param>
+    /// <param name="displayCanPresentHdr">
+    /// Whether the display this window is on reports a path that could present HDR. The tier can, so this
+    /// is what decides whether <see cref="HdrPreference.Auto"/> actually spends the memory.
     /// </param>
     /// <param name="failure">The step that failed.</param>
     internal static Win32D3D12Surface? TryCreate(
@@ -504,6 +739,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         int width,
         int height,
         HdrPreference hdrPreference,
+        bool displayCanPresentHdr,
         out string failure)
     {
         var device = probe.TryCreate(hwnd, adapterKey, out failure);
@@ -520,7 +756,9 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         }
 
         var surface = new Win32D3D12Surface(device, hwnd, factory, swapChain, bufferCount, frameLatency, width, height,
-            WorkingColorSpace.Resolve(hdrPreference, backendCanPresentHdr: true));
+            DisplayPath.WorkingSurface(hdrPreference, backendCanPresentHdr: true, displayHasHdrPath: displayCanPresentHdr), hdrPreference, displayCanPresentHdr);
+
+        surface._probe = new Win32PresentProbe(hwnd, swapChain, bufferCount, ForcedPresentChain, surface._chainFlags);
 
         surface._skia = GRContext.CreateDirect3D(new GRD3DBackendContext
         {
@@ -541,14 +779,21 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // glyph atlas, so a tight limit evicts what the next frame needs and pays a re-upload per
         // frame. The Vulkan tier keeps the default, which is also what makes the two comparable.
 
+        // The ladder runs before the retained surface exists, because a rung can change the chain's
+        // format, and the retained surface is sized to the window rather than to the chain.
+        if (!surface.NegotiateRung(width, height))
+        {
+            failure = "d3d12: no presentable chain format";
+            surface.Dispose();
+            return null;
+        }
+
         if (!surface.CreateRetained())
         {
             failure = "d3d12: no retained surface";
             surface.Dispose();
             return null;
         }
-
-        surface.RefreshToneMap();
 
         if (Win32GlTrace.IsEnabled)
         {
@@ -575,6 +820,50 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         }
 
         return buffer[0] == '2' ? 2u : 3u;
+    }
+
+    /// <summary>Reads <c>KOLVIR_PRESENT_CHAIN</c>: <c>16</c>, <c>10</c> or <c>8</c>, or nothing.</summary>
+    private static unsafe PresentChainFormat? ResolveForcedChainFormat()
+    {
+        char* buffer = stackalloc char[8];
+        uint length = NativeMethods.GetEnvironmentVariableW("KOLVIR_PRESENT_CHAIN", buffer, 8);
+
+        if (length is 0 or > 8)
+        {
+            return null;
+        }
+
+        return PresentChainFormats.Parse(new string(buffer, 0, Math.Min((int)length, 8)));
+    }
+
+    /// <summary>Reads <c>KOLVIR_FORCE_SURFACE=extended</c>, which a colour measurement sets.</summary>
+    private static unsafe bool IsForceExtendedSurface()
+    {
+        char* buffer = stackalloc char[16];
+        uint length = NativeMethods.GetEnvironmentVariableW("KOLVIR_FORCE_SURFACE", buffer, 16);
+
+        return length is > 0 and <= 16
+            && new string(buffer, 0, (int)Math.Min(length, 16)).Equals("extended", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Reads <c>KOLVIR_FORCE_RUNG</c>: <c>1</c>, <c>2</c> or <c>3</c>, or nothing.</summary>
+    private static unsafe PresentRung? ResolveForcedRung()
+    {
+        char* buffer = stackalloc char[4];
+        uint length = NativeMethods.GetEnvironmentVariableW("KOLVIR_FORCE_RUNG", buffer, 4);
+
+        if (length is 0 or > 4)
+        {
+            return null;
+        }
+
+        return buffer[0] switch
+        {
+            '1' => PresentRung.ScRgb,
+            '2' => PresentRung.Hdr10Pq,
+            '3' => PresentRung.Sdr,
+            _ => null,
+        };
     }
 
     private static bool CreateSwapChain(
@@ -610,7 +899,6 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // makes a drag feel attached to the pointer: with two, the CPU cannot record the next frame
         // while the compositor holds the last one, so a repaint waits a whole refresh behind input.
         // Both rungs are flip models - Direct3D 12 will not present through a bitblt swap chain - and
-        // Both rungs are flip models - Direct3D 12 will not present through a bitblt swap chain - and
         // the last rung asks for two buffers for a driver that will not give three. The rungs are
         // built from FlipBufferCount, so KOLVIR_FLIP_BUFFERS=2 measures the smaller chain rather than
         // being reached only when a driver refuses the larger one.
@@ -643,13 +931,19 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 
                     if (paced)
                     {
-                        int latencyResult = SetMaximumFrameLatency(swapChain, 1);
-                        frameLatency = GetFrameLatencyWaitableObject(swapChain);
+                        // The chain's pacing is configured in one place, which every path that makes or
+                        // reallocates a chain calls. A handle cached here and left in a field across a
+                        // reallocation would be a wait on something that never signals, which presents
+                        // as repaints arriving frames apart rather than as a broken chain.
+                        Win32ChainConfig.Result configuration = Win32ChainConfig.Apply(swapChain, buffers);
+                        frameLatency = configuration.Waitable;
                         paced = frameLatency != IntPtr.Zero;
+
+                        Win32ResizeTrace.Configured(frameLatency, configuration.MaximumFrameLatency, buffers, "created");
 
                         if (Win32GlTrace.IsEnabled)
                         {
-                            Win32GlTrace.Write($"kolvir-d3d12: frame latency: set 0x{latencyResult:X8}, waitable 0x{frameLatency:X}");
+                            Win32GlTrace.Write($"kolvir-d3d12: chain configured: latency {configuration.MaximumFrameLatency}, waitable 0x{frameLatency:X}, buffers {buffers}");
                         }
                     }
 
@@ -658,6 +952,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
                         Win32GlTrace.Write($"kolvir-d3d12: swap chain: {name} (after {string.Join(", ", refusals)})");
                     }
 
+                    SwapChainsCreated++;
                     failure = string.Empty;
                     return true;
                 }
@@ -778,50 +1073,579 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 
     private bool CreateRetained()
     {
-        _retained?.Dispose();
-        _retained = null;
+        SKSurface? created = CreateWorkingSurface(_working);
 
+        _retained?.Dispose();
+        _retained = created;
+        return _retained is not null;
+    }
+
+    /// <summary>Creates a retained surface in a working space, without touching the one in force.</summary>
+    /// <param name="space">The working space to create it in.</param>
+    /// <returns>The surface, or null when it could not be made.</returns>
+    /// <remarks>
+    /// Built beside the surface in use and swapped in only once it exists, so a surface that cannot be
+    /// allocated leaves the window presenting what it had rather than with nothing - the same rule the
+    /// chain reallocation follows, for the same reason.
+    /// </remarks>
+    private SKSurface? CreateWorkingSurface(WorkingSpace space)
+    {
         if (_skia is null || _width <= 0 || _height <= 0)
         {
-            return false;
+            return null;
         }
 
         // Unbudgeted on purpose, for the same reason the Vulkan tier keeps its retained texture that
         // way: this texture is the frame, so it must not be discarded under memory pressure.
         //
-        // Half-float sRGB, extended: the resolved working space. Eight bytes a pixel in exchange for
-        // room above white, and the same encoded values an 8-bit sRGB surface would hold below it, so
-        // ordinary content composites exactly where it always did.
-        _retained = SKSurface.Create(_skia, false, _working.CreateImageInfo(_width, _height), 1, GRSurfaceOrigin.TopLeft);
+        // Half-float linear Rec.2020, which is the working space: eight bytes a pixel and a colour
+        // management conversion on every ordinary 8-bit draw, in exchange for a blend operator that
+        // mixes light rather than codes and a surface that can carry the extended range at all.
+        var surface = SKSurface.Create(_skia, false, space.CreateImageInfo(_width, _height), 1, GRSurfaceOrigin.TopLeft);
+
+        // A surface Skia allocates holds whatever was in that memory, and it is not cleared for us. The
+        // flag says a full paint is owed, but a paint can be skipped, deferred or interrupted, so the
+        // contents are also cleared: a retained buffer is never presented with memory in it. The colour
+        // is the one the surface has always started with, which is what makes a rebuilt surface
+        // indistinguishable from the one it replaced.
+        surface?.Canvas.Clear(SKColors.Transparent);
+        _needsFull = true;
+        return surface;
+    }
+
+    /// <summary>
+    /// The colour space the swap chain's buffers are in: the rung's own, never null. The surface being
+    /// presented is stage 2's working space on every rung - half-float, linear, Rec.2020 - so even the
+    /// 8-bit chain's target is tagged, and Skia converts linear light to sRGB on the way in.
+    /// </summary>
+    /// <remarks>
+    /// Choosing what the chain presents in - scRGB, HDR10 PQ or sRGB, negotiated per display - is the
+    /// present ladder's job, and <see cref="_present"/> is the decision. The tone map is applied to a
+    /// target only when that target is linear, so it engages on scRGB, is folded into the PQ encode on
+    /// the HDR10 rung, and stays out of the way of the 8-bit one, which has already clipped at white.
+    /// </remarks>
+    private SKColorSpace PresentColorSpace => Win32PresentConversion.DestinationSpace(_present.Rung);
+
+    /// <summary>
+    /// Runs the present ladder for the output the window is on and puts the result into force.
+    /// </summary>
+    /// <param name="width">The framebuffer width the chain should be at.</param>
+    /// <param name="height">The framebuffer height the chain should be at.</param>
+    /// <returns>False when no chain could be left in a presentable format, which drops the tier.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>Renegotiation is the same operation as negotiation.</b> A window that moves to another
+    /// monitor has to be asked again from scratch: the two HDR panels this was measured against report
+    /// different peaks (390 and 430 nits) and disagree about where they clip, so a chain negotiated on
+    /// one must not be carried silently to the other. The tone map is refitted here for the same
+    /// reason, and its ceiling moves with the output.
+    /// </para>
+    /// <para>
+    /// The ladder itself, including the format probe and the chain rebuild, lives in
+    /// <see cref="Win32PresentProbe"/> because the diagnostic command asks the same question of the
+    /// same objects.
+    /// </para>
+    /// </remarks>
+    /// <summary>Applies an injected answer about the display under a negotiation, in tests only.</summary>
+    private bool NegotiateRung(int width, int height) => NegotiateRung(width, height, displayCanPresentHdr: null);
+
+    /// <summary>Runs the ladder, optionally against a stated answer about the destination display.</summary>
+    /// <param name="width">The framebuffer width.</param>
+    /// <param name="height">The framebuffer height.</param>
+    /// <param name="displayCanPresentHdr">
+    /// Whether the display has a path above white, or null to use the answer sampled with the ladder. A
+    /// monitor move is the case this distinguishes: the destination's answer is a fact about the display
+    /// the window arrived on, and standing in for it is how the move path is tested where there is only
+    /// one display to move on.
+    /// </param>
+    private bool NegotiateRung(int width, int height, bool? displayCanPresentHdr)
+    {
+        if (_probe is null)
+        {
+            return false;
+        }
+
+        // Reset here, not at the end: the move line reads it, and a stale true from an earlier move would
+        // report a reallocation that this one did not do.
+        _lastReallocationHappened = false;
+
+        // The output is asked on a throwaway 64x64 chain, so this one is only touched when the answer
+        // changes its format or its size. Probing by resizing the live chain is what made a monitor
+        // change cost a second on the UI thread: three full release-and-reallocate cycles of the
+        // window's own buffers, in formats the running window then threw away again.
+        var previousRung = _present.Rung;
+        var answers = Win32PresentProbe.SampleOutput(_device, _factory, _hwnd);
+        var chosen = _probe.Decide(answers, HdrPreference, out var capabilities, out int status);
+
+        if (chosen is null)
+        {
+            Win32GlTrace.Write($"kolvir-d3d12: present ladder found no presentable chain format (0x{status:X8})");
+
+            // Nothing is decided, so nothing may be lost either: the chain that is presenting stays, and
+            // a surface that a previous step released is put back so the next frame still goes out.
+            EnsureRetained();
+            return false;
+        }
+
+        // The output's own answer about whether it has an HDR path, taken fresh: on a monitor move this is
+        // the fact that changed, and it is what the working surface is resolved against.
+        DisplayCanPresentHdr = displayCanPresentHdr
+            ?? DisplayPath.MayPresentHdr(capabilities.Color.IsKnown, capabilities.Color.ColorSpace);
+
+        if (ForcedRung is { } forced && forced != chosen.Rung)
+        {
+            // A measurement switch, not a preference: the rung's chain format and its colour space are
+            // forced together, because the colour question is asked at the level of the pair.
+            chosen = PresentNegotiation.Of(forced, chosen.Support, chosen.Rejections, forced: true);
+
+            if (Win32GlTrace.IsEnabled)
+            {
+                Win32GlTrace.Write($"kolvir-d3d12: rung forced to {(int)forced} by KOLVIR_FORCE_RUNG");
+            }
+        }
+
+        if (!_probe.Holds(chosen.Format, width, height))
+        {
+            // Recorded for the move line: whether the chain's buffers were released and rebuilt is the
+            // difference between a move that costs a reallocation and one that costs a comparison.
+            _lastReallocationHappened = true;
+
+            if (!Reallocate(chosen.Format, width, height, out status))
+            {
+                return false;
+            }
+        }
+
+        _chainFormat = _probe.Format;
+        _capabilities = capabilities;
+        _present = chosen;
+        _toneMap = ToneMap.For(capabilities);
+        _presentFilter = Win32PresentConversion.Filter(chosen, _toneMap, capabilities.SdrWhiteLevelNits);
+        ApplyColorSpace();
+        // The read the ladder already took to gate the rung is the settle window's first sample, so a
+        // path that is already in the mode it needs closes the window here and nothing is watched.
+        _settle = PresentSettle.Begin(
+            chosen.Rung,
+            capabilities.Color.IsKnown ? capabilities.Color.ColorSpace : DisplayColorSpace.Unknown);
+        _settleStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        TraceLadder();
+
+        _upgradeRequested = false;
+
+        // The rung follows the output, and the working surface follows the preference resolved against
+        // this output. Both are settled here, after the chain is in its new format and before any frame
+        // can be drawn: a move onto a display with an HDR path is an upgrade, and an upgrade that only
+        // changed the chain would leave a window presenting an 8-bit surface through a chain built for
+        // light above white.
+        bool surface = SettleWorkingSurface();
+
+        RebuildPresentState();
+
+        if (_present.Rung != previousRung)
+        {
+            // Frames are never delayed by capability negotiation, so the change lands between them and
+            // the ones in between are the old rung's. Both numbers, every time: "asked, adopted n
+            // frames later, presented rung X meanwhile" is information a reader can act on, and a
+            // silent switch is not.
+            Win32GlTrace.Write(
+                $"kolvir-d3d12: rung {(int)previousRung} -> {(int)_present.Rung}, adopted {_frames - _upgradeAskedAt} frame(s) after it was asked for, presenting rung {(int)previousRung} in between");
+        }
+
+        return surface;
+    }
+
+    /// <summary>Whether <c>KOLVIR_COLOUR_PROBE=1</c> asks each of the first frames to report its colours.</summary>
+    private readonly bool _colourProbe = IsColourProbe();
+
+    /// <summary>
+    /// Prints the same pixel as it is held by the working surface and as it reaches the chain, which is
+    /// where a colour that moves between this layer's code and the reader's eye is found.
+    /// </summary>
+    /// <param name="retained">The surface the window draws into.</param>
+    /// <param name="frame">The back buffer it is being presented through.</param>
+    /// <remarks>
+    /// Both are read back as sRGB bytes, so the two numbers are comparable whatever each surface holds:
+    /// the working surface's readback undoes its own tag, and the frame's is the chain's target. A
+    /// difference is this layer's conversion; agreement means the stage after the back buffer, which no
+    /// code in this process can measure.
+    /// </remarks>
+    private void TraceColour(SKSurface retained, SKSurface frame)
+    {
+        var (x, y) = (_width / 2, (int)(_height * 0.6f));
+
+        // Printed rather than traced: this switch exists to be read out of a console without a debugger,
+        // and a trace switch left unset would silence the one measurement that was asked for.
+        Console.WriteLine(
+            $"kolvir colour probe | frame {_frames} | rung {(int)_present.Rung} | surface {_working.Name} | working {ReadPixel(retained, x, y)} | chain {ReadPixel(frame, x, y)}");
+    }
+
+    /// <summary>One pixel of a surface, as the sRGB bytes a reader would see.</summary>
+    private static string ReadPixel(SKSurface surface, int x, int y)
+    {
+        var info = new SKImageInfo(1, 1, SKColorType.Bgra8888, SKAlphaType.Premul, SKColorSpace.CreateSrgb());
+        using var bitmap = new SKBitmap(info);
+
+        return surface.ReadPixels(info, bitmap.GetPixels(), bitmap.RowBytes, x, y)
+            ? $"{bitmap.GetPixel(0, 0).Red},{bitmap.GetPixel(0, 0).Green},{bitmap.GetPixel(0, 0).Blue}"
+            : "unreadable";
+    }
+
+    /// <summary>Reads <c>KOLVIR_COLOUR_PROBE</c>, a measurement switch that prints a pixel per frame.</summary>
+    private static unsafe bool IsColourProbe()
+    {
+        char* buffer = stackalloc char[4];
+        uint length = NativeMethods.GetEnvironmentVariableW("KOLVIR_COLOUR_PROBE", buffer, 4);
+
+        return length is > 0 and <= 4 && buffer[0] == '1';
+    }
+
+    /// <summary>
+    /// The working surface the preference resolves to for <b>this</b> output, rebuilt only when it differs
+    /// from the one the window has.
+    /// </summary>
+    /// <returns>True when the window has a surface to draw into afterwards.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>The rung follows the output; the working surface follows the preference for that output.</b>
+    /// A resize decides neither. A monitor move decides the rung, and it decides the surface too, because
+    /// the fact that changed is whether this display has a path above white - which is the whole meaning
+    /// of <see cref="HdrPreference.Auto"/>. The two are one decision, taken in one place, so creation, a
+    /// preference change and a monitor move cannot answer it three different ways.
+    /// </para>
+    /// <para>
+    /// On the shipped default this is free and changes nothing: <see cref="HdrPreference.SdrOnly"/>
+    /// resolves to the SDR surface on every display, so the comparison finds them equal and no surface is
+    /// built. That is what keeps dragging a window that never opted in exactly as cheap as it was.
+    /// </para>
+    /// </remarks>
+    private bool SettleWorkingSurface()
+    {
+        WorkingSpace resolved = DisplayPath.WorkingSurface(
+            HdrPreference,
+            backendCanPresentHdr: true,
+            displayHasHdrPath: DisplayCanPresentHdr || ForceExtendedSurface);
+
+        // A reallocation releases the surface, so "different" is not the only reason to build one: the
+        // window owes itself a surface whenever it has none, whatever the answer says.
+        // The two working spaces are the 8-bit one and the extended one, and the extended one holds the
+        // same colour space as the 8-bit one, so what tells them apart now is the range, not the space.
+        if (_retained is not null && resolved.CarriesExtendedRange == _working.CarriesExtendedRange)
+        {
+            return true;
+        }
+
+        // Built beside the surface in use and swapped in only once it exists: an upgrade that cannot
+        // allocate its new surface leaves the window presenting on the old one, which is the same rule
+        // the chain follows and the difference between a late upgrade and a dark window.
+        SKSurface? replacement = CreateWorkingSurface(resolved);
+
+        if (replacement is null)
+        {
+            Win32GlTrace.Write(
+                $"kolvir-d3d12: could not build a {resolved.Name} working surface at {_width}x{_height}; keeping {_working.Name}");
+            return _retained is not null;
+        }
+
+        _retained?.Dispose();
+        _retained = replacement;
+        _working = resolved;
+        return true;
+    }
+
+    /// <summary>
+    /// Tells the chain which colour space to present in, and applies the HDR10 metadata on the rung
+    /// that carries it.
+    /// </summary>
+    /// <remarks>
+    /// The SDR rung is left alone when the chain has never been set: <c>RGB_FULL_G22_NONE_P709</c> is
+    /// what an HWND flip chain is in by construction, so a window that only ever lands on the SDR rung
+    /// makes no colour-space call at all and presents exactly as it did before the ladder existed. A
+    /// window that comes down from a higher rung is a different case and is set back explicitly.
+    /// </remarks>
+    private void ApplyColorSpace()
+    {
+        if (_present.Rung == PresentRung.Sdr && _colorSpaceSet < 0)
+        {
+            return;
+        }
+
+        var applied = Win32PresentProbe.Apply(_swapChain, _present, _capabilities);
+
+        if (applied.ColorSpaceResult < 0)
+        {
+            Win32GlTrace.Write(
+                $"kolvir-d3d12: colour space {(int)_present.ColorSpace} refused (0x{applied.ColorSpaceResult:X8}){(_present.IsForced ? " (forced)" : string.Empty)}");
+            return;
+        }
+
+        _colorSpaceSet = (int)_present.ColorSpace;
+
+        if (_present.Rung == PresentRung.Hdr10Pq && !applied.MetadataSet && Win32GlTrace.IsEnabled)
+        {
+            // A PQ chain with no block is not invented: the ladder drops the rung when the display
+            // reported no luminance, so the only way here is a forced measurement chain.
+            Win32GlTrace.Write("kolvir-d3d12: HDR metadata not set (no luminances reported)");
+        }
+    }
+
+    /// <summary>Reports the rung in force, and what the decision was made from.</summary>
+    private void TraceLadder()
+    {
+        if (!Win32GlTrace.IsEnabled)
+        {
+            return;
+        }
+
+        Win32GlTrace.Write($"kolvir-d3d12: present {_present.Describe()}");
+
+        if (_capabilities.SdrWhiteLevelNits is { } white)
+        {
+            Win32GlTrace.Write(
+                _capabilities.MaxLuminanceInSdrWhite is { } peak
+                    ? $"kolvir-d3d12: display path SDR white {white:F0} nits, peak {peak:F2}x white"
+                    : $"kolvir-d3d12: display path SDR white {white:F0} nits, peak not reported");
+        }
+
+        Win32GlTrace.Write(
+            _toneMap.IsIdentity
+                ? "kolvir-d3d12: tone map identity (ceiling unknown)"
+                : $"kolvir-d3d12: tone map ceiling {_toneMap.Ceiling:F2}x SDR white, knee {_toneMap.Knee:F2}x");
+    }
+
+    /// <summary>
+    /// Re-reads the output's reported colour space once the settle window has waited long enough for a
+    /// sample, and closes the window when it agrees or its limits pass.
+    /// </summary>
+    /// <remarks>
+    /// The re-read is the capability query again, which walks adapters and outputs, so it is taken on
+    /// the settle window's own cadence rather than every frame: thirty samples across four seconds is
+    /// what the spike watched, and the window is only open until it can answer.
+    /// </remarks>
+    private void SampleSettle()
+    {
+        if (_settle is not { IsPending: true } settle)
+        {
+            return;
+        }
+
+        double elapsed = (System.Diagnostics.Stopwatch.GetTimestamp() - _settleStarted) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+        if (!settle.IsSampleDue(elapsed))
+        {
+            return;
+        }
+
+        var reported = Win32DisplayCapabilities.Query(_hwnd, _swapChain).Color;
+        var colorSpace = reported.IsKnown ? reported.ColorSpace : DisplayColorSpace.Unknown;
+
+        var outcome = settle.Sample(colorSpace, elapsed);
+
+        if (outcome != PresentSettleOutcome.Pending)
+        {
+            // The settle window closing is a state change like any other, so the snapshot moves with it.
+            RebuildPresentState();
+
+            if (Win32GlTrace.IsEnabled)
+            {
+                Win32GlTrace.Write($"kolvir-d3d12: present settle {settle.Describe()}");
+            }
+        }
+        else
+        {
+            RebuildPresentState();
+        }
+    }
+
+
+    /// <summary>
+    /// Waits for the chain to hand its buffers back, so they can be resized or released.
+    /// </summary>
+    /// <remarks>
+    /// A paced flip chain keeps the buffer it last presented until it signals that it can take another
+    /// frame, and <c>ResizeBuffers</c> fails with <c>DXGI_ERROR_INVALID_CALL</c> while any buffer is
+    /// still referenced. Draining the queue does not release that one - the reference is the
+    /// compositor's - so the wait is part of releasing rather than part of presenting. It went unnoticed
+    /// for as long as the waitable flag was written with the wrong value, because no chain was ever
+    /// created with pacing on.
+    /// </remarks>
+    /// <summary>
+    /// Waits for the frame a paced chain has in flight, if there is one.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A flip chain with a frame-latency object signals it when a presented frame retires, and DXGI
+    /// refuses <c>ResizeBuffers</c> while the app still holds one. Waiting is therefore a courtesy to
+    /// the resize, not a requirement of it: the authoritative answer is the <c>HRESULT</c>.
+    /// </para>
+    /// <para>
+    /// <b>It is skipped when nothing has been presented since the last wait, and it is bounded at
+    /// 100 ms.</b> Unconditional, it cost a full second per resize on this machine - a window that has
+    /// not presented since its last resize never signals the object, so the wait ran its whole timeout
+    /// on every <c>WM_SIZE</c>, which is a second of frozen window at any size.
+    /// </para>
+    /// </remarks>
+    private void WaitForPresentBuffers()
+    {
+        if (_frameLatency == IntPtr.Zero || !_presentedSinceWait)
+        {
+            return;
+        }
+
+        _presentedSinceWait = false;
+        NativeMethods.WaitForSingleObject(_frameLatency, FrameLatencyWaitMilliseconds);
+    }
+
+    /// <summary>
+    /// How long a resize waits for a paced frame to retire before reallocating anyway.
+    /// </summary>
+    /// <remarks>
+    /// A couple of milliseconds, not a hundred. The waitable object is a courtesy: DXGI answers the
+    /// question authoritatively in <c>ResizeBuffers</c>, and a wait that expires is a frame that goes
+    /// out a moment later rather than a window that stops moving. A hundred milliseconds per size
+    /// message during a resize storm is a stall with a ceiling, which is what this was.
+    /// </remarks>
+    private const uint FrameLatencyWaitMilliseconds = 2;
+
+    /// <summary>
+    /// True when <c>KOLVIR_NO_PACING=1</c> took the paced wait out of the present path entirely.
+    /// </summary>
+    /// <remarks>
+    /// A measurement switch, not a feature: the only way to answer whether the wait is the cost is to
+    /// run the same burst with the wait gone and compare the two traces.
+    /// </remarks>
+    private static readonly bool PacingDisabled = Environment.GetEnvironmentVariable("KOLVIR_NO_PACING") is "1" or "true" or "yes";
+
+    /// <summary>
+    /// Releases the chain's buffers and reallocates them in a format, at a size.
+    /// </summary>
+    /// <remarks>
+    /// Every reference to a back buffer has to be gone before DXGI will reallocate them, and the queue
+    /// has to have finished with them, so the work is drained here rather than left running behind a
+    /// resize that would fail with <c>DXGI_ERROR_INVALID_CALL</c>. The cache is emptied after the drain
+    /// for the same reason: a wrapper Skia kept from a frame counts as a live reference on its buffer.
+    /// </remarks>
+    private bool Reallocate(PresentChainFormat format, int width, int height, out int status)
+    {
+        // No wait here: the drain below is what makes the buffers releasable, and develop's resize path
+        // proves it - it does exactly this sequence and never waits on the chain. A wait in this path was
+        // new behaviour keyed on the size message, and a size message cannot change what the chain is.
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        _lastResizeWaitMilliseconds = 0;
+
+        DropRetainedBuffer();
+        _skia?.Flush();
+        _skia?.Submit(synchronous: true);
+        _skia?.PurgeResources();
+
+        long reallocating = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool resized = _probe!.ResizeTo(format, width, height, out status, out IntPtr waitable);
+        _lastResizeMilliseconds = Elapsed(reallocating);
+
+        if (resized)
+        {
+            // The handle belongs to the chain, so the chain's answer replaces the one that was here
+            // before. A stale handle names an object nothing signals: every wait then runs its bound and
+            // the window's repaints arrive frames apart while the pump is idle, which is the fault this
+            // exists to make impossible.
+            if (waitable != _frameLatency)
+            {
+                if (_frameLatency != IntPtr.Zero)
+                {
+                    NativeMethods.CloseHandle(_frameLatency);
+                }
+
+                _frameLatency = waitable;
+            }
+
+            return true;
+        }
+
+        Win32GlTrace.Write($"kolvir-d3d12: the chain would not take {format} at {width}x{height} (0x{status:X8})");
+
+        // The retained surface was released above so the driver would let the buffers go, and the chain
+        // did not take the new format. Rebuilding it here is what lets the window keep presenting on the
+        // chain it still has: without it the tier has no surface to draw into and every frame after a
+        // failed reallocation is dropped, which is the shape of "the UI stopped painting".
+        EnsureRetained();
+        return false;
+    }
+
+    /// <summary>
+    /// Restores the retained surface if a reallocation left the window without one.
+    /// </summary>
+    /// <returns>True when there is a surface to draw into afterwards.</returns>
+    /// <remarks>
+    /// <b>A chain reallocation owes the window a surface.</b> It releases the retained buffer before the
+    /// driver will let the chain's buffers go - and then it can fail, which is what a move from an HDR
+    /// output to an SDR one looks like when the new rung's format will not take: the window is left with
+    /// a chain it can present through and nothing to present. Every path that reallocates therefore ends
+    /// here, and the surface is rebuilt in whatever working space the window already had, so the frame
+    /// that follows is a full repaint of a cleared surface rather than a stale one.
+    /// </remarks>
+    private bool EnsureRetained() => _retained is not null || CreateRetained();
+
+    /// <summary>
+    /// Changes what this window draws with, on the window it is already drawing on.
+    /// </summary>
+    /// <param name="preference">What the application now wants.</param>
+    /// <returns>True when the rung and the working surface are in force afterwards.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>No new window.</b> A tier's window binds to it when the chain is created, which is why the
+    /// graphics-acceleration switch rebuilds the window: the new tier's API leaves its own marks on the
+    /// handle. A preference change leaves the API alone - Direct3D 12 on the same window, before and
+    /// after - so the chain is reallocated in place, which is the same call the ladder already makes when
+    /// it adopts a rung. A window that is thrown away and remade is a window that can stop receiving size
+    /// messages, and that is exactly what the reader saw: resizing worked until the toggle was pressed.
+    /// </para>
+    /// <para>
+    /// The working surface is the other half: the retained buffer is rebuilt in the space the preference
+    /// resolves to, so the window draws into a surface that can carry light above white rather than
+    /// presenting a float chain from an 8-bit surface.
+    /// </para>
+    /// </remarks>
+    internal bool ApplyPreference(HdrPreference preference)
+    {
+        HdrPreference = preference;
+
+        // One function decides the chain and the surface, for a preference change exactly as for a
+        // monitor move and for creation: the rung from the output, the surface from the preference
+        // resolved against that same output.
+        if (!NegotiateRung(_width, _height))
+        {
+            return false;
+        }
+
         _needsFull = true;
         return _retained is not null;
     }
 
-    /// <summary>
-    /// Fits the tone map to what the display the window is on reports, and rebuilds the conversion that
-    /// carries it into the present target.
-    /// </summary>
+    /// <summary>Whether the display this tier was built for reports a path an HDR rung could use.</summary>
     /// <remarks>
-    /// Re-read when the surface is built and on each resize rather than per frame: the query walks
-    /// adapters and outputs, which is not something to do sixty times a second. An unknown display -
-    /// every display on this machine - fits the identity, whose conversion is a plain blit.
+    /// Recorded where the ladder samples the output, because the working surface depends on it: the same
+    /// preference gives a different surface on an HDR output and on an SDR one. A monitor move re-samples
+    /// it, which is the one thing that can change it - and that is why a move can rebuild the surface.
     /// </remarks>
-    private void RefreshToneMap()
-    {
-        PresentConversion conversion = PresentConversion.For(ToneMap.For(Win32DisplayCapabilities.Query(_hwnd, _swapChain)));
-        PresentConversion previous = _conversion;
-        _conversion = conversion;
-        previous.Dispose();
+    internal bool DisplayCanPresentHdr { get; private set; }
 
-        if (Win32GlTrace.IsEnabled)
-        {
-            ToneMap toneMap = conversion.ToneMap;
-            Win32GlTrace.Write(
-                toneMap.IsIdentity
-                    ? "kolvir-d3d12: tone map identity (ceiling unknown)"
-                    : $"kolvir-d3d12: tone map ceiling {toneMap.Ceiling:F2}x SDR white, knee {toneMap.Knee:F2}x");
-        }
-    }
+    /// <summary>The display this window last negotiated against, by GDI name.</summary>
+    private string _outputName = "unknown";
+
+    /// <summary>Whether the last negotiation released and rebuilt the chain's buffers.</summary>
+    private bool _lastReallocationHappened;
+
+    /// <summary>The working surface this tier was built with, by name.</summary>
+    internal string WorkingSurfaceName => _working.Name;
+
+    /// <summary>
+    /// The space the retained surface holds, for the painter to convert into, or null when it holds sRGB.
+    /// </summary>
+    internal SKColorSpace? SurfaceWorkingSpace => _working.CarriesExtendedRange ? _working.ColorSpace : null;
+
+    /// <summary>Milliseconds since a stopwatch reading.</summary>
+    private static double Elapsed(long since) =>
+        (System.Diagnostics.Stopwatch.GetTimestamp() - since) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
     public bool Resize(int width, int height)
     {
@@ -836,29 +1660,110 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
             return true;
         }
 
-        // Every reference to a back buffer has to be gone before DXGI will resize, and the queue has to
-        // have finished with them, so the work is drained here rather than left running behind a
-        // resize that would fail with DXGI_ERROR_INVALID_CALL. The cache is emptied after the drain for
-        // the same reason: a wrapper Skia kept from a frame counts as a live reference on its buffer.
-        DropRetainedBuffer();
-        _skia?.Flush();
-        _skia?.Submit(synchronous: true);
-        _skia?.PurgeResources();
-
-        int result = ResizeBuffers(_swapChain, _bufferCount, width, height);
-
-        if (result < 0)
+        // A size change reallocates the chain in the format it is already in and re-decides nothing.
+        // The format, the colour space, the tone map and the settle window belong to the output; a
+        // window getting wider does not change any of them, and asking again used to mean three
+        // throwaway chains built and released per WM_SIZE. Only RenegotiateOutput runs the ladder.
+        if (!Reallocate(_probe!.Format, width, height, out int status))
         {
-            Win32GlTrace.Write($"kolvir-d3d12: resize to {width}x{height} refused (0x{result:X8})");
+            Win32GlTrace.Write($"kolvir-d3d12: resize to {width}x{height} left no presentable chain (0x{status:X8})");
             return false;
         }
 
         _width = width;
         _height = height;
         TraceResize(width, height);
-        RefreshToneMap();
-        return CreateRetained();
+
+        long building = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool retained = CreateRetained();
+        double retainedIn = Elapsed(building);
+
+        Win32ResizeTrace.Applied(
+            width,
+            height,
+            PresentNegotiation.FormatName(_probe!.Format),
+            _lastResizeWaitMilliseconds,
+            _lastResizeMilliseconds,
+            retainedIn);
+
+        return retained;
     }
+
+    /// <summary>
+    /// Runs the ladder again without resizing, for the moments the output can change under a window
+    /// whose size does not: another monitor, a display mode change, a DPI change.
+    /// </summary>
+    /// <remarks>
+    /// The chain's buffers are released before DXGI will reallocate them in a different format, so the
+    /// work is drained first for the same reason a resize drains it. A rung that keeps the same format
+    /// costs nothing here - and on the shipped <see cref="HdrPreference.SdrOnly"/> default nothing can
+    /// ever change, so a drag on an ordinary application still costs one comparison.
+    /// </remarks>
+    public void RenegotiateOutput() => RenegotiateOutput(displayCanPresentHdr: null);
+
+    /// <summary>
+    /// Runs the ladder against a stated answer about the destination display, so the move path can be
+    /// driven where there is only one display to move on.
+    /// </summary>
+    /// <param name="displayCanPresentHdr">
+    /// Whether the destination display has a path above white, or null to ask the display the window is
+    /// on. A test passes this; production passes null.
+    /// </param>
+    internal void RenegotiateOutput(bool? displayCanPresentHdr)
+    {
+        if (_skia is null || _swapChain == IntPtr.Zero)
+        {
+            return;
+        }
+
+        // Recorded so the log can say how long an upgrade took in frames rather than in adjectives: a
+        // rung change that arrives late is fine, and a rung change that nobody can see arrived at all
+        // is not. The frames in between go out on the chain that is already working.
+        _upgradeAskedAt = _frames;
+        var previous = _present.Rung;
+        string from = _outputName;
+        bool wasLinear = _working.CarriesExtendedRange;
+
+        bool negotiated = NegotiateRung(_width, _height, displayCanPresentHdr);
+
+        _outputName = Win32DisplayCapabilities.MonitorName(_hwnd);
+
+        // One line per move, and it is the line that says whether the window can still paint: the display
+        // it came from and the one it arrived on, the rung before and the ladder's answer, whether the
+        // chain's buffers were rebuilt, whether a surface exists afterwards, and - once a frame follows -
+        // how long the window went without painting. A move that ends with no retained surface or no chain
+        // is a dead window, and it says so here instead of leaving it to be inferred from a black screen.
+        Win32ResizeTrace.Moved(
+            from,
+            _outputName,
+            Rung(previous),
+            negotiated ? Rung(_present.Rung) : $"none (refused, {Rung(previous)} stays)",
+            reallocated: _lastReallocationHappened,
+            retained: _retained is not null,
+            chain: _swapChain != IntPtr.Zero);
+
+        if (!negotiated)
+        {
+            Win32GlTrace.Write($"kolvir-d3d12: renegotiation left no presentable chain; rung {(int)previous} keeps presenting");
+        }
+        else if (wasLinear != _working.CarriesExtendedRange)
+        {
+            // The upgrade is the pair, not the chain: a window that moves onto a display with an HDR path
+            // while the preference is Automatic gains the half-float surface and the rung together, and a
+            // window that leaves it gives the memory back.
+            Win32GlTrace.Write(
+                $"kolvir-d3d12: working surface {_working.Name}, {(_working.CarriesExtendedRange ? "bought" : "released")} by the move to {_outputName}");
+        }
+    }
+
+    /// <summary>A rung's name, for a report a person reads.</summary>
+    /// <param name="rung">The rung.</param>
+    private static string Rung(PresentRung rung) => rung switch
+    {
+        PresentRung.ScRgb => "scRGB (1)",
+        PresentRung.Hdr10Pq => "HDR10 PQ (2)",
+        _ => "sRGB (3)",
+    };
 
     /// <summary>
     /// Reports where the chain and the window's client area stand after a resize.
@@ -878,13 +1783,14 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 
         var client = default(NativeMethods.RECT);
         NativeMethods.GetClientRect(_hwnd, out client);
-        var (chainWidth, chainHeight, _) = D3D12.Describe(_swapChain);
+        var (chainWidth, chainHeight, _, chainFormat) = DescribeChain(_swapChain);
         Win32GlTrace.Write(
-            $"kolvir-d3d12: resize {width}x{height} chain {chainWidth}x{chainHeight} client {client.Right}x{client.Bottom}");
+            $"kolvir-d3d12: resize {width}x{height} chain {chainWidth}x{chainHeight} {PresentNegotiation.FormatName(_chainFormat)} (0x{chainFormat:X2}) client {client.Right}x{client.Bottom}");
     }
 
     public Win32PresentResult Present()
     {
+        long presentedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         GRContext? skia = _skia;
         SKSurface? retained = _retained;
 
@@ -898,9 +1804,20 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // faster than they are shown, and the picture on screen is the oldest of them rather than the
         // newest. A timeout is not a failure - a minimised or occluded window may never signal - so the
         // frame is drawn anyway and the present decides what happens next.
-        if (_frameLatency != IntPtr.Zero)
+        double waitedMilliseconds = 0;
+        bool waitHitBound = false;
+
+        if (_frameLatency != IntPtr.Zero && !PacingDisabled)
         {
-            NativeMethods.WaitForSingleObject(_frameLatency, 1000);
+            // Two milliseconds, whatever the window is doing. The waitable object bounds how far the
+            // window can run ahead of the display, which is a nicety; the message pump being free is not,
+            // and a present that blocks it stops the window being moved, hover states and clicks. A frame
+            // that arrives late is the cheaper failure, so the frame goes out whether or not it signalled.
+            long waitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            uint signalled = NativeMethods.WaitForSingleObject(_frameLatency, FrameLatencyWaitMilliseconds);
+
+            waitedMilliseconds = Elapsed(waitStarted);
+            waitHitBound = signalled != NativeMethods.WaitObject0;
         }
         else
         {
@@ -930,21 +1847,29 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
             {
                 Resource = resource,
                 ResourceState = ResourceStatePresent,
-                Format = (uint)FormatBgra8Unorm,
+                Format = (uint)_chainFormat.DxgiFormat(),
                 SampleCount = 1,
                 LevelCount = 1,
             };
+
+            // The colour type and the colour space are the rung's, and they are what make the last
+            // conversion happen: on scRGB Skia converts the working surface's Rec.2020 light into
+            // Rec.709 light and writes half floats, on the HDR10 rung the surface is tagged as the
+            // working space so the filter is handed unconverted light, and on the SDR rung the target
+            // is the untagged 8-bit one this tier has always presented through.
+            SKColorType colorType = Win32PresentConversion.FrameColorType(_chainFormat);
+            SKColorSpace? colorSpace = PresentColorSpace;
 
             // A render target, not a texture: it is what the buffer is, and a texture wrapper leaves
             // Skia to decide the buffer cannot be drawn into directly. The texture route is kept as a
             // fallback because a context that will not accept the render target should still present.
             using var renderTarget = new GRBackendRenderTarget(_width, _height, info);
-            SKSurface? frame = SKSurface.Create(skia, renderTarget, GRSurfaceOrigin.TopLeft, SKColorType.Bgra8888);
+            SKSurface? frame = SKSurface.Create(skia, renderTarget, GRSurfaceOrigin.TopLeft, colorType, colorSpace);
             using var texture = frame is null ? new GRBackendTexture(_width, _height, info) : null;
 
             if (frame is null)
             {
-                frame = SKSurface.Create(skia, texture!, GRSurfaceOrigin.TopLeft, 1, SKColorType.Bgra8888);
+                frame = SKSurface.Create(skia, texture!, GRSurfaceOrigin.TopLeft, 1, colorType, colorSpace);
             }
 
             if (frame is null)
@@ -968,17 +1893,22 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
                         // opaque, so blending would only make the card read the destination for
                         // every pixel.
                         //
-                        // The tone map rides on this paint, and only when there is one: with no
-                        // ceiling to fit, the conversion is null and this is the plain blit the tier
-                        // has always done. When there is a ceiling, the filter decodes the surface's
-                        // encoded values to light, curves that light, and encodes the result for the
-                        // chain this tier is presenting through.
+                        // The tone map rides on this paint. On the scRGB rung the target is linear, so
+                        // Skia hands the filter linear light and the shoulder is the shoulder in
+                        // light; on the HDR10 rung the target is the working space, so the filter
+                        // holds the same operator and then encodes its result as PQ; on the SDR rung
+                        // there is no filter, because an 8-bit target has already clipped at white.
                         using var paint = new SKPaint
                         {
                             BlendMode = SKBlendMode.Src,
-                            ColorFilter = _conversion.ColorFilter,
+                            ColorFilter = _presentFilter,
                         };
                         frame.Canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), paint);
+
+                        if (_colourProbe && _frames < 3)
+                        {
+                            TraceColour(retained, frame);
+                        }
                     }
                 }
 
@@ -1002,7 +1932,11 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         if (result == StatusOccluded || result >= 0)
         {
             _frames++;
+            _presentedSinceWait = true;
+            Win32ResizeTrace.Frame(_width, _height, Win32ResizeTrace.LastPaintMilliseconds, 0, waitedMilliseconds, waitHitBound, Elapsed(drawnAt), Win32ResizeTrace.SizedRecently, presented: true);
+            Win32ResizeTrace.Presented(Elapsed(presentedAt));
             ReportTimings(drawnAt - drawStarted, presentTicks);
+            SampleSettle();
 
             if (!_memoryTraced)
             {
@@ -1028,8 +1962,9 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     {
         // Same order as a resize, and for the same reason: the buffers cannot go while a frame is
         // still referencing them, and Skia's context holds the ones it drew into.
+        WaitForPresentBuffers();
         DropRetainedBuffer();
-        _conversion.Dispose();
+        _presentFilter?.Dispose();
         _skia?.Flush();
         _skia?.Submit(synchronous: true);
         _skia?.Dispose();

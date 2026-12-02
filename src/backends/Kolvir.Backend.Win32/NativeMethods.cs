@@ -209,6 +209,14 @@ internal static class NativeMethods
     internal const int SmCxPaddedBorder = 92;
     internal const uint WmMouseActivate = 0x0021;
     internal const uint WmMove = 0x0003;
+
+    /// <summary><c>WM_DISPLAYCHANGE</c>: a display's mode or resolution changed.</summary>
+    /// <remarks>
+    /// The output's own colour description, and the colour spaces its chain accepts, can both move
+    /// with a mode change - HDR is switched per output and the panel's peak can follow the mode - so
+    /// this is one of the moments the present ladder has to be asked again.
+    /// </remarks>
+    internal const uint WmDisplayChange = 0x007E;
     internal const int WaInactive = 0;
     internal const int MaNoActivate = 3;
 
@@ -885,6 +893,15 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     internal static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
 
+    /// <summary><c>PeekMessageW</c>: takes the next message without waiting for one.</summary>
+    /// <param name="lpMsg">The message, when there is one.</param>
+    /// <param name="hWnd">The window to read for, or zero for any.</param>
+    /// <param name="wMsgFilterMin">The first message to read.</param>
+    /// <param name="wMsgFilterMax">The last message to read.</param>
+    /// <param name="wRemoveMsg">Whether the message is removed, as <c>PM_REMOVE</c>.</param>
+    [DllImport("user32.dll")]
+    internal static extern bool PeekMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
     [DllImport("user32.dll")]
     internal static extern bool TranslateMessage(ref MSG lpMsg);
 
@@ -1119,6 +1136,32 @@ internal static class NativeMethods
 
     [DllImport("kernel32.dll")]
     internal static extern bool AttachConsole(uint dwProcessId);
+
+    /// <summary>A console for a windowed executable that nothing started one for.</summary>
+    [DllImport("kernel32.dll")]
+    internal static extern bool AllocConsole();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern bool SetStdHandle(int nStdHandle, IntPtr hHandle);
+
+    /// <summary>Opens a device such as <c>CONOUT$</c>, which is how a windowed process rebinds stdout.</summary>
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    internal static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    /// <summary>Standard output, for <c>SetStdHandle</c>.</summary>
+    internal const int StdOutputHandle = -11;
+
+    internal const uint GenericRead = 0x80000000;
+    internal const uint GenericWrite = 0x40000000;
+    internal const uint FileShareReadWrite = 0x00000003;
+    internal const uint OpenExisting = 3;
 
     // Waitable timers. A timer created with CreateWaitableTimerHighResolution is not bound by the
     // 15.625 ms system timer period, which is what lets a sub-period interval actually tick at its
