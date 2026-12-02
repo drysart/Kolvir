@@ -374,6 +374,24 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// <summary><c>DXGI_MEMORY_SEGMENT_GROUP_LOCAL</c>: the memory the adapter owns.</summary>
     private const int MemorySegmentLocal = 0;
 
+    /// <summary>
+    /// The back-buffer count the flip chain asks for, from <c>KOLVIR_FLIP_BUFFERS</c>: three, or two.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Every buffer in a flip chain is a full-size surface, so the count is the difference between
+    /// three and two window-sized allocations — at 4K that is 33 MiB of an 8-bit chain. It is not
+    /// free to reduce: with two buffers the CPU cannot record the next frame while the compositor
+    /// holds the last one, so a repaint can wait a whole refresh behind the display.
+    /// </para>
+    /// <para>
+    /// The switch exists so the two can be measured rather than assumed, and it defaults to the
+    /// measured three: a 3-buffer chain is what makes a drag feel attached to the pointer. Set the
+    /// variable to <c>2</c> to ask for the smaller chain.
+    /// </para>
+    /// </remarks>
+    private static readonly uint FlipBufferCount = ResolveFlipBufferCount();
+
     private readonly Win32D3D12Device _device;
     private readonly uint _bufferCount;
     private readonly IntPtr _frameLatency;
@@ -384,6 +402,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     private int _height;
     private GRContext? _skia;
     private SKSurface? _retained;
+    private ToneMap _toneMap = ToneMap.Identity;
     private bool _needsFull = true;
     private bool _memoryTraced;
     private bool _targetTraced;
@@ -505,6 +524,8 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
             return null;
         }
 
+        surface.RefreshToneMap();
+
         if (Win32GlTrace.IsEnabled)
         {
             surface.TraceCache("with the surface built");
@@ -513,6 +534,23 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 
         failure = string.Empty;
         return surface;
+    }
+
+    /// <summary>
+    /// Reads <c>KOLVIR_FLIP_BUFFERS</c>: <c>2</c> asks for a two-buffer chain, anything else - and an
+    /// unset variable - keeps the three-buffer default.
+    /// </summary>
+    private static unsafe uint ResolveFlipBufferCount()
+    {
+        char* buffer = stackalloc char[8];
+        uint length = NativeMethods.GetEnvironmentVariableW("KOLVIR_FLIP_BUFFERS", buffer, 8);
+
+        if (length is 0 or > 8)
+        {
+            return 3;
+        }
+
+        return buffer[0] == '2' ? 2u : 3u;
     }
 
     private static bool CreateSwapChain(
@@ -548,13 +586,20 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // makes a drag feel attached to the pointer: with two, the CPU cannot record the next frame
         // while the compositor holds the last one, so a repaint waits a whole refresh behind input.
         // Both rungs are flip models - Direct3D 12 will not present through a bitblt swap chain - and
-        // the last rung asks for two buffers for a driver that will not give three.
-        (int Effect, uint Buffers, string Name)[] ladder =
-        [
-            (SwapEffectFlipDiscard, 3, "flip-discard"),
-            (SwapEffectFlipSequential, 3, "flip-sequential"),
-            (SwapEffectFlipDiscard, 2, "flip-discard, two buffers"),
-        ];
+        // Both rungs are flip models - Direct3D 12 will not present through a bitblt swap chain - and
+        // the last rung asks for two buffers for a driver that will not give three. The rungs are
+        // built from FlipBufferCount, so KOLVIR_FLIP_BUFFERS=2 measures the smaller chain rather than
+        // being reached only when a driver refuses the larger one.
+        (int Effect, uint Buffers, string Name)[] ladder = FlipBufferCount <= 2
+            ? [
+                (SwapEffectFlipDiscard, 2, "flip-discard, two buffers"),
+                (SwapEffectFlipSequential, 2, "flip-sequential, two buffers"),
+              ]
+            : [
+                (SwapEffectFlipDiscard, 3, "flip-discard"),
+                (SwapEffectFlipSequential, 3, "flip-sequential"),
+                (SwapEffectFlipDiscard, 2, "flip-discard, two buffers"),
+              ];
 
         List<string> refusals = [];
 
@@ -719,10 +764,48 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 
         // Unbudgeted on purpose, for the same reason the Vulkan tier keeps its retained texture that
         // way: this texture is the frame, so it must not be discarded under memory pressure.
-        _retained = SKSurface.Create(_skia, false, new SKImageInfo(_width, _height, SKColorType.Bgra8888, SKAlphaType.Premul), 1, GRSurfaceOrigin.TopLeft);
+        //
+        // Half-float linear Rec.2020, which is the working space: eight bytes a pixel and a colour
+        // management conversion on every ordinary 8-bit draw, in exchange for a blend operator that
+        // mixes light rather than codes and a surface that can carry the extended range at all.
+        _retained = SKSurface.Create(_skia, false, WorkingColorSpace.CreateImageInfo(_width, _height), 1, GRSurfaceOrigin.TopLeft);
         _needsFull = true;
         return _retained is not null;
     }
+
+    /// <summary>
+    /// Fits the tone map to what the display the window is on reports, and reports what it fitted.
+    /// </summary>
+    /// <remarks>
+    /// Re-read when the surface is built and on each resize rather than per frame: the query walks
+    /// adapters and outputs, which is not something to do sixty times a second. An unknown display -
+    /// every display on this machine - fits the identity, which is the only honest operator for a
+    /// ceiling nobody reported.
+    /// </remarks>
+    private void RefreshToneMap()
+    {
+        _toneMap = ToneMap.For(Win32DisplayCapabilities.Query(_hwnd, _swapChain));
+
+        if (Win32GlTrace.IsEnabled)
+        {
+            Win32GlTrace.Write(
+                _toneMap.IsIdentity
+                    ? "kolvir-d3d12: tone map identity (ceiling unknown)"
+                    : $"kolvir-d3d12: tone map ceiling {_toneMap.Ceiling:F2}x SDR white, knee {_toneMap.Knee:F2}x");
+        }
+    }
+
+    /// <summary>
+    /// The colour space the swap chain's buffers are in: null while the chain is the untagged 8-bit
+    /// one this tier has always presented through.
+    /// </summary>
+    /// <remarks>
+    /// Choosing what the chain presents in - scRGB, HDR10 PQ or sRGB, negotiated per display - is the
+    /// present ladder's job and is not this change's. The tone map is applied to a target only when
+    /// that target is the working space, so it engages when the ladder hands this tier a float or HDR
+    /// chain, and stays out of the way of the 8-bit one, which has already clipped at white.
+    /// </remarks>
+    private static SKColorSpace? PresentColorSpace => null;
 
     public bool Resize(int width, int height)
     {
@@ -757,6 +840,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         _width = width;
         _height = height;
         TraceResize(width, height);
+        RefreshToneMap();
         return CreateRetained();
     }
 
@@ -867,7 +951,17 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
                         // Src, not the default SrcOver: the image covers the back buffer and is
                         // opaque, so blending would only make the card read the destination for
                         // every pixel.
-                        using var paint = new SKPaint { BlendMode = SKBlendMode.Src };
+                        //
+                        // The tone map rides on this paint and only engages for a present target that
+                        // is the working space: Skia hands a colour filter values in the
+                        // destination's colour space, so the shoulder is the shoulder in light only
+                        // where the target is linear. The 8-bit chain this tier presents through
+                        // today has already clipped at white, and is handed no filter.
+                        using var paint = new SKPaint
+                        {
+                            BlendMode = SKBlendMode.Src,
+                            ColorFilter = _toneMap.ColorFilterFor(PresentColorSpace),
+                        };
                         frame.Canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), paint);
                     }
                 }

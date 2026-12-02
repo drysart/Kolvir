@@ -1125,12 +1125,10 @@ public class ColorPicker : Control
                 return;
             }
 
-            using (var shader = SKShader.CreateLinearGradient(
+            using (var shader = Gradient.CreateLinear(
                 new SKPoint(rect.MidX, rect.Top),
                 new SKPoint(rect.MidX, rect.Bottom),
-                HueStops,
-                null,
-                SKShaderTileMode.Clamp))
+                HueStops))
             using (var paint = new SKPaint { Shader = shader, IsAntialias = false })
             {
                 canvas.DrawRect(rect, paint);

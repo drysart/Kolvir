@@ -37,11 +37,10 @@ public static class DemoIcon
             using var background = new SKPaint
             {
                 IsAntialias = true,
-                Shader = SKShader.CreateLinearGradient(
+                Shader = Gradient.CreateLinear(
                     new SKPoint(0f, bounds.Top),
                     new SKPoint(0f, bounds.Bottom),
-                    [new SKColor(0x4C, 0x8D, 0xFF), new SKColor(0x1B, 0x4F, 0xD8)],
-                    SKShaderTileMode.Clamp),
+                    [new SKColor(0x4C, 0x8D, 0xFF), new SKColor(0x1B, 0x4F, 0xD8)]),
             };
             canvas.DrawRoundRect(bounds, 48f, 48f, background);
 

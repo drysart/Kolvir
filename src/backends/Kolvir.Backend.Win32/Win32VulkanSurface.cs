@@ -792,7 +792,11 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
 
         // Unbudgeted on purpose: this texture is the frame, so it must not be discarded under memory
         // pressure the way a cache entry may be.
-        _retained = SKSurface.Create(_skia, false, new SKImageInfo(_width, _height, ColorType, SKAlphaType.Premul), 1, GRSurfaceOrigin.TopLeft);
+        //
+        // Half-float linear Rec.2020: the working space on every tier. The swap chain's own images
+        // are untouched - what the chain presents in is the present ladder's decision - so the blit
+        // into the acquired image is where the one conversion happens.
+        _retained = SKSurface.Create(_skia, false, WorkingColorSpace.CreateImageInfo(_width, _height), 1, GRSurfaceOrigin.TopLeft);
         _needsFull = true;
         return _retained is not null;
     }

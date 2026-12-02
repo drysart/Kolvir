@@ -424,7 +424,7 @@ internal sealed class AppKitMetalSurface : IDisposable
             return false;
         }
 
-        if (_offscreen is not null && _width == width && _height == height)
+        if (_width == width && _height == height && _offscreen is not null)
         {
             return true;
         }
@@ -456,10 +456,12 @@ internal sealed class AppKitMetalSurface : IDisposable
 
         try
         {
+            // Half-float linear Rec.2020: the working surface. The drawable stays what it is - a BGRA8
+            // texture owned by the layer - and the blit is where the one conversion happens.
             _offscreen = SKSurface.Create(
                 _context,
                 false,
-                new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul),
+                WorkingColorSpace.CreateImageInfo(width, height),
                 1,
                 GRSurfaceOrigin.TopLeft);
         }

@@ -369,10 +369,12 @@ internal sealed unsafe class Gtk4GlSurface : IDisposable
         {
             _area.MakeCurrent();
 
+            // Half-float linear Rec.2020: the working surface. The area's framebuffer stays what it
+            // is and the blit is where the one conversion happens.
             _offscreen = SKSurface.Create(
                 _context,
                 false,
-                new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul),
+                WorkingColorSpace.CreateImageInfo(width, height),
                 1,
                 GRSurfaceOrigin.BottomLeft);
         }

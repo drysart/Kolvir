@@ -638,15 +638,72 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
     private SKSurface? _offscreen;
     private int _width;
     private int _height;
+    private int _samples;
     private bool _needsFull = true;
     private bool _offscreenUnavailable;
 
     private Win32GlSurface(Win32GlContext context) => _context = context;
 
-    public SKSurface? Surface => _offscreen ?? _surface;
+    public SKSurface? Surface
+    {
+        get
+        {
+            // Allocated here rather than with the render target: the offscreen buffer is the working
+            // surface, and a window that has not painted yet - or whose buffer was dropped - should
+            // not be holding a window-sized float surface.
+            EnsureOffscreen();
+            return _offscreen ?? _surface;
+        }
+    }
 
     /// <summary>True while the retained offscreen buffer is the paint target.</summary>
     public bool HasRetainedBuffer => _offscreen is not null;
+
+    /// <summary>
+    /// Allocates the retained offscreen buffer on first use, and never after a failure.
+    /// </summary>
+    /// <remarks>
+    /// Every retry on a driver that refused the format costs a frame stall, so a failed allocation
+    /// latches <c>_offscreenUnavailable</c> and the tier presents straight into the window's own
+    /// framebuffer for the life of the window.
+    /// </remarks>
+    private void EnsureOffscreen()
+    {
+        if (_offscreen is not null
+            || _offscreenUnavailable
+            || _contextState is null
+            || _contextState.IsAbandoned
+            || _width <= 0
+            || _height <= 0
+            || !_context.MakeCurrent())
+        {
+            return;
+        }
+
+        try
+        {
+            // Half-float linear Rec.2020: the working surface every tier paints into. The window's
+            // own framebuffer is 8-bit by construction and stays the present target; the blit in
+            // Present is where the one conversion happens.
+            _offscreen = SKSurface.Create(
+                _contextState,
+                false,
+                WorkingColorSpace.CreateImageInfo(_width, _height),
+                _samples,
+                GRSurfaceOrigin.BottomLeft);
+        }
+        catch (Exception exception)
+        {
+            _offscreen = null;
+            Win32GlTrace.Write($"offscreen surface threw {exception.GetType().Name}, presenting directly");
+        }
+
+        if (_offscreen is null)
+        {
+            _offscreenUnavailable = true;
+            Win32GlTrace.Write("offscreen surface unavailable, presenting directly");
+        }
+    }
 
     /// <summary>True when the retained buffer's contents are undefined and a full paint is owed.</summary>
     public bool NeedsFullRepaint => _needsFull;
@@ -922,38 +979,7 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
 
         _target = target;
         _surface = surface;
-
-        var info = new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul);
-
-        if (_offscreenUnavailable)
-        {
-            _offscreen = null;
-        }
-        else
-        {
-            try
-            {
-                _offscreen = SKSurface.Create(
-                    _contextState,
-                    false,
-                    info,
-                    samples,
-                    GRSurfaceOrigin.BottomLeft);
-            }
-            catch (Exception exception)
-            {
-                _offscreen = null;
-                Win32GlTrace.Write($"offscreen surface threw {exception.GetType().Name}, presenting directly");
-            }
-
-            if (_offscreen is null)
-            {
-                // Do not keep trying on every resize: the tier is chosen for the life of the window.
-                _offscreenUnavailable = true;
-                Win32GlTrace.Write("offscreen surface unavailable, presenting directly");
-            }
-        }
-
+        _samples = samples;
         _width = width;
         _height = height;
         _needsFull = true;
