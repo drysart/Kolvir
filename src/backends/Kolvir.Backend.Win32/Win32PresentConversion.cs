@@ -248,6 +248,25 @@ internal static class Win32PresentConversion
     };
 
     /// <summary>
+    /// Whether <see cref="Filter"/> installs anything on a rung, which is a different question from whether
+    /// the operator has a ceiling.
+    /// </summary>
+    /// <param name="negotiation">The rung in force.</param>
+    /// <param name="sdrWhiteLevelNits">The path's SDR white level, or null when it did not report one.</param>
+    /// <remarks>
+    /// It exists so a report can say "no filter" instead of printing an operator that is never applied. A
+    /// display can report a peak above white - so the tone map has a ceiling - while the rung in force is
+    /// the 8-bit one, which is a straight blit; printing the ceiling there reads as a present that is being
+    /// tone mapped when nothing is being tone mapped.
+    /// </remarks>
+    internal static bool InstallsFilter(PresentNegotiation negotiation, double? sdrWhiteLevelNits) =>
+        negotiation.Rung switch
+        {
+            PresentRung.ScRgb or PresentRung.Hdr10Pq => sdrWhiteLevelNits is not null,
+            _ => false,
+        };
+
+    /// <summary>
     /// scRGB's reference white, in nits: 1.0 in <c>RGB_FULL_G10_NONE_P709</c> means 80 cd/m², not the
     /// desktop's white.
     /// </summary>

@@ -143,48 +143,11 @@ public static class Win32PresentReport
     /// Points this process's standard output at a console, whether it was started from one or not.
     /// </summary>
     /// <remarks>
-    /// <para>
-    /// The standard handles are reset rather than assumed: a <c>WinExe</c> was created with invalid
-    /// ones, and attaching to a console does not repair a handle that was bound to nothing. Opening
-    /// <c>CONOUT$</c> and handing it to <c>SetStdHandle</c> is what a rebind actually takes, and the
-    /// writer is replaced because <see cref="Console.Out"/> caches the stream it was first asked for.
-    /// </para>
-    /// <para>
-    /// A handle that is already there is left alone. <c>&gt; report.txt</c> and a pipe are real
-    /// handles, and they are the output the reader asked for - rebinding those to the console would
-    /// throw away the redirection.
-    /// </para>
+    /// Kept as a name this command can call for itself, but the binding now happens once at the top of
+    /// the demo's <c>Main</c>, so no command added later can print into nothing. See
+    /// <see cref="ConsoleAttachment.Attach"/> for what the rebind actually takes.
     /// </remarks>
-    internal static void BindConsole()
-    {
-        IntPtr existing = NativeMethods.GetStdHandle(NativeMethods.StdOutputHandle);
-
-        if (existing != IntPtr.Zero && existing != new IntPtr(-1))
-        {
-            return;
-        }
-
-        if (!NativeMethods.AttachConsole(NativeMethods.AttachParentProcess))
-        {
-            NativeMethods.AllocConsole();
-        }
-
-        IntPtr console = NativeMethods.CreateFileW(
-            "CONOUT$",
-            NativeMethods.GenericRead | NativeMethods.GenericWrite,
-            NativeMethods.FileShareReadWrite,
-            IntPtr.Zero,
-            NativeMethods.OpenExisting,
-            0,
-            IntPtr.Zero);
-
-        if (console != IntPtr.Zero && console != new IntPtr(-1))
-        {
-            NativeMethods.SetStdHandle(NativeMethods.StdOutputHandle, console);
-        }
-
-        Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)) { AutoFlush = true });
-    }
+    internal static void BindConsole() => ConsoleAttachment.Attach();
 
     private static void DescribeMonitor(StringBuilder report, int number, MonitorInfo monitor)
     {
@@ -304,7 +267,7 @@ public static class Win32PresentReport
             }
 
             DescribeSettle(report, hwnd, chain, negotiation, capabilities.Color.IsKnown ? capabilities.Color.ColorSpace : DisplayColorSpace.Unknown);
-            DescribeToneMap(report, capabilities);
+            DescribeToneMap(report, negotiation, capabilities);
         }
         finally
         {
@@ -463,14 +426,20 @@ public static class Win32PresentReport
         report.AppendLine($"  {settle.Describe()}");
     }
 
-    private static void DescribeToneMap(StringBuilder report, DisplayCapabilities capabilities)
+    private static void DescribeToneMap(StringBuilder report, PresentNegotiation negotiation, DisplayCapabilities capabilities)
     {
         var toneMap = ToneMap.For(capabilities);
 
+        // A rung that installs no filter presents as a plain blit. Printing "ceiling 5.00x SDR white"
+        // there described an operator that is never applied, because the display's peak is a fact about the
+        // display and not about this present - and a reader who sees a ceiling naturally concludes the SDR
+        // rung is tone mapped. It is not, and this says so.
         report.AppendLine(
-            toneMap.IsIdentity
-                ? "  tone map: identity (the ceiling is unknown)"
-                : $"  tone map: ceiling {toneMap.Ceiling:F2}x SDR white, knee {toneMap.Knee:F2}x");
+            !Win32PresentConversion.InstallsFilter(negotiation, capabilities.SdrWhiteLevelNits)
+                ? "  tone map: identity (this rung installs no filter)"
+                : toneMap.IsIdentity
+                    ? "  tone map: identity (the ceiling is unknown)"
+                    : $"  tone map: ceiling {toneMap.Ceiling:F2}x SDR white, knee {toneMap.Knee:F2}x");
 
         // scRGB's 1.0 is 80 cd/m2, not the desktop's white, so the rung's filter scales into those
         // units after the operator. Printed because it is the number that decides whether white looks

@@ -1,4 +1,5 @@
 using SkiaSharp;
+using System.Text;
 using Kolvir;
 using Kolvir.Feature.AnimatedGif;
 using Kolvir.Feature.AnimatedWebp;
@@ -72,6 +73,16 @@ internal static class Program
         // bundle, so the loader finds it where it expects it and does nothing. The resource is
         // embedded in this assembly by Kolvir's build assets, which is why it is named here.
         SkiaNativeLoader.EnsureLoaded(typeof(Program).Assembly);
+
+#if WINDOWS
+        // Before anything is dispatched, because this executable is a WinExe and has no console of its
+        // own: a command that prints into a null handle prints nothing, and one that also forgot to save
+        // a file leaves no evidence at all. Binding here rather than inside each command means a command
+        // added later cannot repeat the mistake - which is exactly how --colour-report came to be
+        // unreadable while --present-ladder worked. It is idempotent and leaves a redirected or piped
+        // stdout alone, so a script's `> out.txt` still gets the file rather than the console.
+        ConsoleAttachment.Attach();
+#endif
 
         // Headless render of the sample UI, handy for visual checks and CI. It paints through the
         // headless backend rather than the window one, so it needs no window, no message loop and no
@@ -591,17 +602,22 @@ internal static class Program
         var sdr = DemoUi.CapturePixels(width, height, page, WorkingColorSpace.Sdr, HdrPreference.SdrOnly);
         var linear = DemoUi.CapturePixels(width, height, page, WorkingColorSpace.Extended, HdrPreference.Auto);
 
-        Console.WriteLine("Kolvir colour report - the same chrome painted into both working surfaces");
-        Console.WriteLine($"  {width}x{height}, page {(page < 0 ? 0 : page)}; SDR means the 8-bit sRGB surface, extended means the half-float surface with the same encoding");
-        Console.WriteLine();
+        // Built as text and printed once, rather than written line by line as it is computed. The report is
+        // a file now as well as console output, and one string is what makes the two identical: a reader
+        // comparing a screenshot against the file cannot find them disagreeing.
+        var report = new StringBuilder();
+
+        report.AppendLine("Kolvir colour report - the same chrome painted into both working surfaces");
+        report.AppendLine($"  {width}x{height}, page {(page < 0 ? 0 : page)}; SDR means the 8-bit sRGB surface, extended means the half-float surface with the same encoding");
+        report.AppendLine();
 
         int worst = 0;
         bool tinted = false;
 
         // The dominant colour of the frame first, which is what a reader measures off a screenshot: it
         // survives not knowing where a particular panel is, and it is the figure the tint was reported as.
-        Console.WriteLine("  region         sRGB surface     extended surface  delta");
-        Report("whole frame", Dominant(sdr, width, height), Dominant(linear, width, height), ref worst, ref tinted);
+        report.AppendLine("  region         sRGB surface     extended surface  delta");
+        Report(report, "whole frame", Dominant(sdr, width, height), Dominant(linear, width, height), ref worst, ref tinted);
 
         (string Name, float X, float Y)[] samples =
         [
@@ -618,22 +634,56 @@ internal static class Program
             int px = Math.Clamp((int)(x * width), 0, width - 1);
             int py = Math.Clamp((int)(y * height), 0, height - 1);
 
-            Report(name, Sample(sdr, width, px, py), Sample(linear, width, px, py), ref worst, ref tinted);
+            Report(report, name, Sample(sdr, width, px, py), Sample(linear, width, px, py), ref worst, ref tinted);
         }
 
-        Console.WriteLine();
-        Console.WriteLine(
+        report.AppendLine();
+        report.AppendLine(
             worst == 0
                 ? "  The two working surfaces agree exactly on this machine's chrome."
                 : tinted
                     ? $"  Worst channel difference {worst} code(s): the working surface moves this colour, which is this layer's to fix."
                     : $"  Worst channel difference {worst} code(s), which is quantisation between an 8-bit and a half-float surface.");
 
+        string text = report.ToString();
+        Console.Write(text);
+
+        // The file is the part that travels, for the same reason the present-ladder report saves one: the
+        // question is asked on a machine this one cannot see. It is written even when the console is
+        // unreadable, which is what makes a reader's run recoverable when the attach did not happen.
+        string path = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Kolvir",
+            "colour-report.txt");
+
+        try
+        {
+            string? folder = Path.GetDirectoryName(path);
+
+            if (folder is not null)
+            {
+                Directory.CreateDirectory(folder);
+            }
+
+            File.WriteAllText(
+                path,
+                text + $"Written {DateTimeOffset.Now:u} on {Environment.MachineName}." + Environment.NewLine,
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            Console.WriteLine();
+            Console.WriteLine($"Saved to {path} - send this file back.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine();
+            Console.WriteLine($"The report could not be saved to {path}: {error.Message}");
+        }
+
         return tinted ? 1 : 0;
     }
 
     /// <summary>One row of the colour report.</summary>
-    private static void Report(string name, (int R, int G, int B) sdr, (int R, int G, int B) linear, ref int worst, ref bool tinted)
+    private static void Report(StringBuilder report, string name, (int R, int G, int B) sdr, (int R, int G, int B) linear, ref int worst, ref bool tinted)
     {
         int dr = linear.R - sdr.R;
         int dg = linear.G - sdr.G;
@@ -643,7 +693,7 @@ internal static class Program
         worst = Math.Max(worst, Math.Max(Math.Abs(dr), Math.Max(Math.Abs(dg), Math.Abs(db))));
         tinted |= Math.Abs(dr) > 1 || Math.Abs(dg) > 1 || Math.Abs(db) > 1;
 
-        Console.WriteLine(
+        report.AppendLine(
             $"  {name,-13}  {sdr.R,3},{sdr.G,3},{sdr.B,3}      {linear.R,3},{linear.G,3},{linear.B,3}      {dr,3},{dg,3},{db,3}   (spread {spread})");
     }
 

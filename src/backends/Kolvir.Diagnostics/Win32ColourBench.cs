@@ -107,7 +107,7 @@ public static class Win32ColourBench
     /// <returns>The path of the file the report was written to, or an empty string if it could not be written.</returns>
     public static string Show(int width, int height, int frames)
     {
-        Win32PresentReport.BindConsole();
+        ConsoleAttachment.Attach();
 
         string report = Run(width, height, frames);
         Console.WriteLine(report);
