@@ -296,13 +296,50 @@ cost is in *submit* here (7.40 of 8.00 ms), which on WARP means software texture
 CPU-side per-draw penalty — and that is exactly the kind of inference a hardware run would be needed to
 check, if anyone ever wanted the route back.
 
+#### What the 5090 answered
+
+The same command, on the reader's machine: RTX 5090, adapter key `10de-2b85-53031462`, 3840×2160, 600
+rects over 40 colours plus two text runs, 300 measured frames per cell after 8 warmup frames. **Hardware
+figures; they are not comparable with the WARP ones above and neither is comparable with another machine's.**
+
+| Cell | median ms | build | submit |
+|---|---|---|---|
+| half-float extended, constant colour | 0.37 | 0.22 | 0.13 |
+| 8-bit sRGB, constant colour | 0.35 | 0.22 | 0.12 |
+| half-float extended, one-pixel image | 1.63 | 0.69 | 0.94 |
+| 8-bit sRGB, one-pixel image | 1.63 | 0.69 | 0.94 |
+
+**Container cost 1.04×** and **route cost 4.44×**.
+
+Two things in that table are worth more than the ratios:
+
+- **The route cost is identical on both surfaces — 1.63 ms either way, to the printed digit, with the same
+  0.69/0.94 build/submit split.** The container was never what the image route cost; the shader was. That
+  is the measured reason deleting the route lost no exactness and no performance, and it is a stronger
+  statement than the WARP run could make, where the two cells were 8.00 and 7.63 ms apart enough to leave
+  the question open.
+- **1.04× against the 1.5× threshold**, which is below the spike's own 1.36×/1.40× estimate on the same
+  hardware. The container question is answered on the hardware that decides it.
+
+**What this measures, and what it does not.** The bench draws into a surface: no window, no swap chain, no
+vsync, no pacing. So **the render target is now verified on hardware at 1.04×**, and that is the whole of
+the claim. **The per-frame present conversion — decode, tone map, encode over a full 4K frame — is still
+unmeasured on hardware**, and it exists only on an HDR rung. It is a different cost with a different shape
+(one full-screen blit through a colour filter), it is paid once per present rather than per fill, and
+nothing in the numbers above says anything about it. The command that would measure it is the present path's
+own frame timing on `--page measured-rendering` over an scRGB rung, which needs a display the ladder lands
+on; that measurement has not been taken.
+
 **The same run also answers what the route buys, and the answer is nothing.** It draws one frame each way at
-full alpha and compares them: on both surfaces **602 and 592 pixels differ, in the box
-`(21,668)-(124,699)`, worst 38 codes** — and that box is the two text runs. The rectangles agree **bit for
-bit**. A paint that carries a shader cannot use Skia's subpixel text path, so the route changes how glyphs
-are drawn as well as costing five times the frame, and it does not make a colour any more exact, because on
-an encoded container a constant colour already *is* the colour's own encoding. That is the last measurement
-that had to be made before the route could be deleted, and it is why the deletion is not a loss.
+full alpha and compares them: on WARP, **602 and 592 pixels differ, in the box `(21,668)-(124,699)`, worst
+38 codes**; on the 5090, **587 and 526 pixels differ in the box `(21,2108)-(124,2139)`, worst 2 codes**.
+Those boxes are the two text runs, and the rectangles agree **bit for bit** on both surfaces. **The counts
+do not agree between the two surfaces** — that is the point, not a rounding: a paint that carries a shader
+cannot use Skia's subpixel text path, so the glyphs are rasterised differently and the number of pixels that
+move depends on the way the edge happens to land. The route changes how text is drawn as well as costing
+four to six times the frame, and it does not make a colour any more exact, because on an encoded container a
+constant colour already *is* the colour's own encoding. That is the last measurement that had to be made
+before the route could be deleted, and it is why the deletion is not a loss.
 
 **Read the two ratios, not the absolutes.** A ratio is meaningful only within one machine and one run; a
 software figure and a hardware figure are not comparable, and neither is one machine's absolute milliseconds

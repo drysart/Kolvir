@@ -271,6 +271,10 @@ public static class Win32ColourBench
         report.AppendLine();
         report.AppendLine("  Do the two routes still paint the same picture? One frame each way at full alpha, compared:");
 
+        // The box and the count for each surface, so the paragraph below can state what the two runs
+        // actually agreed on instead of asserting an equality they do not have.
+        var compared = new List<(string Name, int Count, int Left, int Top, int Right, int Bottom)>();
+
         foreach (var (name, surface, space) in ((string, SKSurface, SKColorSpace?)[])
             [("half-float extended", extended, WorkingColorSpace.Extended.ColorSpace), ("8-bit sRGB", sdr, null)])
         {
@@ -320,6 +324,8 @@ public static class Win32ColourBench
                 report.AppendLine(count == 0
                     ? $"    {name,-20} identical on every pixel"
                     : $"    {name,-20} {count} pixel(s) differ, box ({left},{top})-({right},{bottom}), worst {worst} code(s) at {worstAt}");
+
+                compared.Add((name, count, left, top, right, bottom));
             }
             finally
             {
@@ -331,12 +337,28 @@ public static class Win32ColourBench
         }
 
         report.AppendLine();
-        report.AppendLine("  The rectangles agree bit for bit on both surfaces; every difference is inside the two text");
-        report.AppendLine("  runs, at the same places and with the same count either way. A paint that carries a shader");
-        report.AppendLine("  cannot use Skia's subpixel text path, so the route changes how glyphs are drawn as well as");
-        report.AppendLine("  costing about five times the frame - and it buys no exactness, because a constant colour on");
-        report.AppendLine("  this container is already the colour's own encoding. That is why the toolkit paints with the");
-        report.AppendLine("  constant and why nothing on the painting path uses the image route.");
+
+        // Two runs, and only one of them can claim equality. The boxes are the same, which says the route
+        // changed the same part of the picture on both surfaces; the counts are not, because a shader
+        // paint cannot use Skia's subpixel text path, so the glyphs themselves are rasterised differently.
+        // Printing "the same count either way" was wrong, and it was wrong in the direction that flatters
+        // the route: it read as though the two surfaces agreed exactly.
+        bool sameBox = compared.Count == 2
+            && compared[0].Left == compared[1].Left
+            && compared[0].Top == compared[1].Top
+            && compared[0].Right == compared[1].Right
+            && compared[0].Bottom == compared[1].Bottom;
+
+        report.AppendLine(
+            sameBox
+                ? $"  On both surfaces every difference falls in the same box, ({compared[0].Left},{compared[0].Top})-({compared[0].Right},{compared[0].Bottom}) -"
+                : "  The two surfaces differ in different places, which is worth chasing rather than explaining.");
+        report.AppendLine($"  and the rectangles agree bit for bit. The counts do not agree: {compared[0].Count} pixel(s) on");
+        report.AppendLine($"  {compared[0].Name} against {compared[1].Count} on {compared[1].Name}. A paint that carries a shader cannot use");
+        report.AppendLine("  Skia's subpixel text path, so the route changes how glyphs are drawn as well as costing several");
+        report.AppendLine("  times the frame - and it buys no exactness, because a constant colour on this container is");
+        report.AppendLine("  already the colour's own encoding. That is why the toolkit paints with the constant and why");
+        report.AppendLine("  nothing on the painting path uses the image route.");
     }
 
     /// <summary>The surface as 8-bit sRGB bytes, which is how both routes are compared.</summary>
