@@ -411,6 +411,12 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 
     public string DeviceKey => _device.AdapterKey;
 
+    /// <summary>
+    /// The swap chain the capability query asks about present colour spaces. The chain belongs to this
+    /// surface; the query borrows it and does not release it.
+    /// </summary>
+    public IntPtr PresentChain => _swapChain;
+
     /// <summary>What the chain currently holds: the buffer size it is presenting at, and its scaling.</summary>
     /// <remarks>
     /// The tier tracks the size it asked for in <c>_width</c>/<c>_height</c>; this asks DXGI instead, so

@@ -52,6 +52,17 @@ internal interface IWin32GpuSurface : IDisposable
     /// </summary>
     string DeviceKey { get; }
 
+    /// <summary>
+    /// The DXGI swap chain a display capability query asks about present colour spaces, or zero for a
+    /// tier that has no DXGI chain.
+    /// </summary>
+    /// <remarks>
+    /// Borrowed, not owned: the query must not release it, and the surface remains its owner. The GL
+    /// and Vulkan tiers answer zero, which makes their present answers unknown rather than inventing
+    /// them.
+    /// </remarks>
+    IntPtr PresentChain => IntPtr.Zero;
+
     /// <summary>Binds the drawing context to the calling (UI) thread, where the tier needs that.</summary>
     bool MakeCurrent();
 
