@@ -1153,37 +1153,223 @@ the chain was created unpaced and no waitable object existed, so nothing ever wa
 report shows the wait dominating, that is the finding: pacing arrived with this layer and the tier had
 never been written to accommodate it, and the fix is to bound the wait and let frames be late, which is
 what §0 now requires.
-## 14. The diagnostic is not in the deliverable
+## 14. A diagnostic never ships; the feature ships only when asked for
 
-The reader's ruling, in their words: *"We definitely shouldn't be shipping a diagnostic as part of production Kolvir. And especially not one that adds 387K to the deliverable."* Correct on both counts, and the second number was the evidence for the first: **224,768 bytes of that 387,072 was the report, the bench, the resize trace and the colour probe**.
+Two rulings produced this section, and they are the same rule applied to two different things.
 
-**The rule, so the next person does not have to rediscover it: a diagnostic never ships. If a number is worth printing it is worth an assembly that production does not reference.**
+The first, in the reader's words: *"We definitely shouldn't be shipping a diagnostic as part of production
+Kolvir. And especially not one that adds 387K to the deliverable."* The second, relaxing the mechanism rather
+than the goal: *"It doesn't have to be a separate assembly, it can live in core and the main backends; but it
+needs to be able to be trimmed away when it isn't opted-into during startup."*
 
-**The line, drawn where it actually falls.** Half of what had grown is functional and cannot go:
+**The rule: a diagnostic never ships, and neither does a feature nobody asked for.** If a number is worth
+printing it is worth an assembly that production does not reference. If a path is worth having it is worth a
+switch whose default is off and whose opt-in is one line the application writes.
 
-- **Production, and it must stay reachable:** the ladder's decision and its refusals, `CheckColorSpaceSupport` asked on each rung's own chain format, the settle watch, `Win32PresentConversion`, `PresentState`, `HdrPreference` and the working-surface resolution. Without those there is no HDR at all — a window's creation asks the ladder a question, which is exactly why this layer costs bytes where stage 1 cost none.
-- **Diagnostic, and it goes:** `Win32PresentReport` and its `present-ladder.txt` writer, `Win32ColourBench` and `colour-bench.txt`, `Win32ResizeTrace` and `resize.txt`, and the `KOLVIR_COLOUR_PROBE` apparatus that prints one pixel a frame. Nothing in that list decides anything; all of it formats numbers somebody asked to see.
+### What the diagnostic split answered, and what it could not
 
-**An assembly, not an `#if`.** Two reasons, and the second one is the reason. A preprocessor symbol would put the diagnostic back in the shipping assembly on any build that defined it, which is a build matrix rather than a boundary, and it would stop the diagnostic from being compiled in the build that ships — so it would rot. A project nobody references costs **zero** in `Kolvir.Minimal` because NativeAOT trims what nothing reaches, and the code keeps being compiled and tested on every build. `Kolvir.Diagnostics` is referenced by the demo, which is where the commands live, and by the tests, which is where the report and the trace are asserted.
+`Kolvir.Diagnostics` is referenced by the demo and by the tests and by nothing else, so NativeAOT drops it
+whole: an unreferenced assembly costs exactly zero in `Kolvir.Minimal` with no build matrix, and the code
+keeps compiling and being tested. The seam is one internal interface (`IWin32PresentObserver`) and one null
+static slot (`Win32PresentObservers.Current`), every call site is a null-conditional call, and it is a friend
+assembly so **nothing had to become public**. That removed 224,768 bytes.
 
-**The seam is one internal interface and one nullable slot.** `IWin32PresentObserver` in `Kolvir.Backend.Win32` declares what a watcher can be told, `Win32PresentObservers.Current` holds whichever one is installed, and every call site is a null-conditional call — the whole cost to an application that installs nothing, which is every application that ships. The backend keeps the two facts the frame path needs anyway (`LastPaintMilliseconds`, `SizedRecently`) rather than asking a trace for them back.
+It could not answer the second ruling, because the rest of the layer is not a diagnostic. The ladder's
+decision, `CheckColorSpaceSupport` on each rung's own format, the settle watch, `Win32PresentConversion`,
+`PresentState`, `HdrPreference` and the working-surface resolution are all function: without them there is no
+HDR at all. Splitting them into an assembly would have been a second copy of the same trick applied to code
+the demo genuinely links.
 
-**Nothing had to become public, and that is the better answer.** The coordinator's note expected the split to force public accessors on the backend, which would have been a fair price; the diagnostics assembly is a **friend assembly** instead (`InternalsVisibleTo`), so the shipped API is exactly what it was. What the report needs was already public and already the right shape — `PresentState` and `DisplayCapabilities` are facts about a window that an application may legitimately want — and the rest is internals between two assemblies of the same project.
+### Why a switch, and why not the extraction
 
-**The guard is structural.** `TheDiagnosticsAssemblyNeverShips` walks `Kolvir.Minimal`'s project references **recursively, including conditioned ones**, and fails if `Kolvir.Diagnostics` is anywhere in the graph; it also asserts the walk reaches the Win32 backend and more than five projects, so it cannot pass because the walker found nothing. A second test asserts the demo *does* reach the assembly, so the first cannot pass while the commands are broken. The next person who adds a `ProjectReference` for a debugging convenience gets a red test instead of a silent 225 KB.
+The alternative was to hollow `Win32D3D12Surface` out: move its HDR fields into a holder object, reach that
+holder through an abstract seam, and make the only site that names the implementation a registration call
+nobody in the library makes. That is roughly six hundred lines across the tier's create, present and resize
+paths - **and this present path has produced a hardware defect every round this season**. Rewriting it while
+it is still unverified on the 5090 is the wrong trade, and it turned out to be unnecessary.
 
-**What it cost to find out.**
+**Folding is not restructuring.** `[FeatureSwitchDefinition("Kolvir.Hdr")]` on
+`KolvirHdrFeature.IsEnabled` lets the trimmer substitute the property to a constant, delete the branches it
+guards, and then delete any field whose every read and write was inside one of those branches.
+`Win32D3D12Surface` keeps its fields, its methods, its call graph, `Reallocate` and `Present` included; it
+loses the HDR halves of them and nothing else moves.
 
-| | Loose, policy row |
-|---|---|
-| `develop`, `cccf91d` | 3,927,040 |
-| stage 2's base, `c06816f` | 3,958,784 |
-| this layer with the diagnostic inside the backend, `8de2fb2` | 4,345,856 |
-| this layer with the diagnostic split out, `06d32a2` | **4,121,088** |
-| removed by the split | **224,768** |
-| the layer's production cost against its base | **+162,304** (4.10 %) |
-| the whole HDR feature against `develop` | **+194,048** |
+The switch is declared once, in `src/core/Kolvir/Graphics/KolvirHdrFeature.cs`, in the one shape the trimmer
+recognises:
 
-The image is checked rather than assumed: no `Kolvir.Diagnostics` in the publish directory, and none of its strings — not the report's title, not `resize.txt`, not the bench's — are in the executable. **The user's workflow did not move**: `--present-ladder`, `--colour-report` and `--colour-bench` all still run, because they live in the demo and the demo references the assembly. The always-on resize trace the reader asked for while debugging stays always-on *in the demo*, which is the one application that wanted it, and is no longer a cost any other application pays.
+```csharp
+[FeatureSwitchDefinition("Kolvir.Hdr")]
+internal static bool IsEnabled =>
+    AppContext.TryGetSwitch("Kolvir.Hdr", out bool enabled) && enabled;
+```
 
-**One thing deliberately left alone, and reported rather than fixed.** `Win32GlTrace` — the opt-in `kolvir-gl:` / `kolvir-d3d12:` trace — is a diagnostic of the same kind and still lives in the shipping backend. It predates this layer and is reachable from the GL and D3D12 surfaces everywhere, so moving it is a change to files this PR does not otherwise touch. It should follow the same rule, and it is recorded here as the next candidate rather than done quietly at the end of this one.
+Both halves of that are load-bearing. Moving the name into a constant, or wrapping the `TryGetSwitch` call,
+leaves code that compiles, runs and reports the right answer while the trimmer stops folding - which is why
+`TheSwitchIsDeclaredInTheShapeTheTrimmerRecognises` reads the attribute rather than trusting the behaviour.
+
+### Where the default lives, and why it is not opt-out
+
+The reader's objection to a feature switch was that it reads as opt-*out*: an application would have to
+proactively ask to be trimmed. It does not, because the false default ships in **Kolvir's own build assets**
+(`buildTransitive/Kolvir.targets`), which every referencing project inherits:
+
+```xml
+<KolvirHdr Condition="'$(KolvirHdr)' == ''">false</KolvirHdr>
+<RuntimeHostConfigurationOption Include="Kolvir.Hdr" Value="$(KolvirHdr)" Trim="true" />
+```
+
+An application that does nothing publishes the stripped image and pays nothing. HDR costs one property:
+
+```xml
+<KolvirHdr>true</KolvirHdr>
+```
+
+The declaration is skipped when the application has already written its own `RuntimeHostConfigurationOption`
+for the same name, so setting the property and writing the item cannot collide into a duplicate key in
+`runtimeconfig.json`. This is the rule `ApplicationOptions.FontFamily` already states: a default the library
+can choose for everybody belongs in the library's build assets, and the opt-in belongs to the application.
+
+### What the switch means, stated plainly
+
+- **The gate is publish-time.** With the switch off the value is a constant, so `AppContext.TryGetSwitch`
+  cannot turn it on at run time and a deferred `Enable()` is not a viable opt-in. That is the trade, and it
+  is why the opt-in is a project property rather than a line in `Main`. It is the one thing a reader will
+  assume wrongly if it is not said.
+- **The runtime preference is separate and intact.** `HdrPreference` still decides, per window, whether a
+  window that *has* the code uses `Auto` or `SdrOnly`. The build switch decides whether the code exists; the
+  preference decides whether a given window uses it. Two questions, two answers, and conflating them would
+  bite the first time an application built the path in and then did not want it on one monitor.
+- **Compile-time presence is unaffected.** An application that leaves the switch off still compiles against
+  the same public API and still sets `HdrPreference`; `TrySwitchHdrPreference` reports why it cannot take
+  effect rather than pretending it did. Only the published image differs.
+- **The demo opts in and `Kolvir.Minimal` does not**, and both are guarded by tests, because the demo is
+  where the diagnostic commands live and the fixture is the number every feature is measured against.
+
+### What it measured
+
+Same method as every row in this document: `Kolvir.Minimal`, loose policy row, `dotnet publish -c Release -r
+win-x64 -p:EmbedSkiaSharpNative=false`, build roots of equal path length, `git clean -xdf` before each,
+SDK 10.0.403 / ILCompiler 10.0.14, `.pdb` excluded. `develop` was republished first as the method's own check
+and reproduced its recorded figure exactly.
+
+| Point | Commit | Loose | vs its base |
+|---|---|---|---|
+| `develop` | `cccf91d` | 3,927,040 | - |
+| stage 2's base, extended sRGB container | `c06816f` | 3,958,784 | - |
+| stage 3, diagnostic inside the backend | `8de2fb2` | 4,345,856 | +387,072 |
+| stage 3, diagnostic split out | `06d32a2` | 4,121,088 | +162,304 |
+| **stage 3 with the switch, `Kolvir.Hdr` off** | `3eaf157` | **3,965,440** | **+6,656 (0.17 %)** |
+| stage 3 with the switch, `Kolvir.Hdr` on | `3eaf157` | 4,121,088 | +162,304 |
+| **removed by the switch** | | **155,648** | |
+
+`libSkiaSharp.dll` is SHA-256 `82F9B2EE2B2DC91F738AE4BAA54CD21FDD1181883C0FA207AB7066C708F07108`,
+12,903,776 bytes, byte-identical in every row.
+
+**The coordinator's target of "within a few KB of `develop`'s 3,927,040" cannot be met, and the reason is not
+this layer.** Stage 2's container - the half-float sRGB surface the extended range needs - costs **31,744
+bytes on its own**, before the ladder exists. A gate that removed *every* byte of stage 3 still lands on
+3,958,784. The correct target is the base, and the switch meets it: **+6,656 over `c06816f`**, which is
+**+38,400 over `develop`** in total for stages 2 and 3 together.
+
+**The switch costs the HDR application nothing.** With `Kolvir.Hdr` on, the image is 4,121,088 - the same
+byte as before the switch existed. The property folds to `true`, the branches become unconditional, and the
+gate disappears; the only residues are the property type itself and the PE padding it lands in.
+
+### What refused to fold, symbol by symbol
+
+The claimed ceiling for any gate was ~106 KB, measured by differencing `IlcGenerateMapFile` output at head
+and at base in the previous round. The switch went well past the executable's 162,304-byte delta because
+that delta also carried metadata, strings and padding. The residue is published properly: base map against
+switch-off map, by symbol name.
+
+| | Symbols | Bytes |
+|---|---|---|
+| present only in the switch-off image | 219 | 6,162 |
+| present only in the base | 191 | 5,239 |
+| **net** | **28** | **923** |
+
+The executable grew 6,656 bytes against a 923-byte symbol residue, so **5,733 bytes are metadata, string
+data and PE alignment** - consistent with every earlier row, where the executable delta has run roughly five
+times the symbol delta.
+
+The 219 new symbols are not ladder code. They are the *shapes that are still named*:
+
+- **vtable and boxed-type entries** for value types that outlive the gate - `PresentNegotiation`,
+  `PresentChainFormat`, `PresentRung`, `PresentRungSpec`, `PresentRejection`, `PresentRefusal`,
+  `PresentSettleState`, `HdrPreference`, `DisplayColorSpace`. Each is a field initialiser in
+  `Win32D3D12Surface`'s constructor (`_present`, `_chainFormat`, `_presentState`, `_capabilities`) or a
+  public API type on `IWindowBackend`. A constructor that writes a field is a use the trimmer cannot delete,
+  and removing the initialisers would change the surface's shape - which is exactly what this route exists to
+  avoid.
+- **`PresentState.PrintMembers`**, the record's generated member, kept because `PresentState.Unknown` is still
+  assigned in `RebuildPresentState`'s gated prologue.
+- **~640 bytes of framework**, mostly the `Linq` `Any` instantiations over `(IntPtr, DxgiAdapterDesc1, bool)`
+  that `Win32DisplayCapabilities.Query` uses - which is **stage 1's capability query**, a public property on
+  `IWindowBackend`, and therefore kept to fill the interface vtable even though nothing in the fixture calls
+  it.
+
+**That is the honest answer to "what could not move and why":** 923 bytes of type metadata for public and
+initialised types, and the interface-vtable cost of a capability query that stage 1 ships on purpose. No
+ladder method, no probe, no conversion and no settle type survived.
+
+### `[FeatureSwitchDefinition]` versus reachability, reported as asked
+
+The coordinator asked for this mechanism to be evaluated rather than assumed, and it was the answer.
+
+**What it buys that reachability cannot.** Reachability removes a method only when *nothing* reaches it, so a
+branch inside a method that stays reachable keeps its body. The switch substitutes the property to a constant
+and then folds the branch, so a method that must stay - `Reallocate`, `Present`, `NegotiateRung`, all
+reachable from the surface's own vtable and its callers - loses its HDR half while keeping its signature.
+Reachability alone could never have done that without the six-hundred-line extraction.
+
+**What it costs, and why it is still the right primary.** The switch is a publish-time constant, so it cannot
+express "opt in during startup". That is a real loss, and it is why `Hdr.Enable()` in `Main` is not the
+shape the library offers: the opt-in is a project property, and a reader who expected otherwise will be told
+so in three places (`KolvirHdrFeature`, the build assets and here). A runtime opt-in would have needed the
+extraction, which buys nothing this switch does not and rewrites the path the hardware has not yet cleared.
+
+**It is a complement at best, not a replacement**, for one more reason worth recording: it is also a precise
+instrument for a "smallest image" publish mode later, where an application wants the ladder's *code* present
+for compile-time checks and its *cost* absent at publish.
+
+### The guard is structural, and the image is the proof
+
+`TheHdrPathIsSwitchedOffByDefault` holds four facts: the build assets declare the false default and mark the
+option for trimming, `Kolvir.Minimal` does not opt in, the demo does exactly once, and
+`KolvirHdrFeature.IsEnabled` carries the attribute with the name the build assets declare. The last one is
+the test that cannot pass while the switch is broken, because it reads the attribute the trimmer reads.
+
+A test process holds one value of a publish-time constant, so the switched-off *behaviour* is verified by
+running the switched-off build rather than by a unit test, and the evidence is recorded here rather than
+asserted: a Debug demo built with `-p:KolvirHdr=false` and traced with `KOLVIR_GL_TRACE=1` prints
+**no ladder line, no tone-map line and no colour-space line at all**, and a forced resize reallocates as
+
+```
+kolvir-d3d12: resize 3840x2019 chain 3840x2019 B8G8R8A8_UNORM (0x57) client 3840x2019
+```
+
+`B8G8R8A8_UNORM` and no `SetColorSpace1` call is exactly what `develop` did, which is what "no behaviour
+change on the SDR rung" means in practice.
+
+### The demo's answers did not move
+
+The demo opts in, so its commands still run and still answer the same question. `--present-ladder` on this
+machine still reports rung 3 with `PathNotHdr` on both HDR rungs, colour space 1 present on `Rgba16Float`
+only, colour space set: none. `--colour-report` still reports `0, 0, 0` on every region. `--colour-bench` at
+1280x720 over 120 frames a cell still gives route 5.52x and container 1.41x, with 602 and 592 pixels
+differing and the rectangles bit-identical on both surfaces. Every one of those is WARP - the software
+adapter this machine has - and none of them is evidence about a 5090.
+
+### What crossed into stage 2's files, and one thing deliberately left alone
+
+The switch needed **one line** of stage 2's work: `WorkingColorSpace.Resolve` now begins
+`KolvirHdrFeature.IsEnabled && ...`, because a surface that can hold above white is not built when nothing
+can present it. Everything else is in stage 3's own files plus `Kolvir.csproj` (three `InternalsVisibleTo`
+lines) and the build assets, which predate both stages. `WorkingSpace`, the container's encoding and the
+primaries are untouched.
+
+**One thing deliberately left alone, and reported rather than fixed.** `Win32GlTrace` - the opt-in
+`kolvir-gl:` / `kolvir-d3d12:` trace - is a diagnostic of the same kind and still lives in the shipping
+backend. It predates this layer and is reachable from the GL and D3D12 surfaces everywhere, so moving it is
+a change to files this PR does not otherwise touch. It should follow the same rule, and it is recorded here
+as the next candidate rather than done quietly at the end of this one.

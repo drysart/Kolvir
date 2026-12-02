@@ -1018,26 +1018,67 @@ across the two toolchains.
 
 ### The present ladder's production row
 
-The HDR present ladder is the one feature measured end to end with its diagnostics split out, because
-being told that a diagnostic is not shippable is how the split was found. Same command, same method, three
-worktrees of equal path length, `git clean -xdf` before each:
+The HDR present ladder is the one feature measured end to end twice over, because two rulings shaped it:
+that a diagnostic must not ship, and that a feature an application did not ask for must not either. Same
+command, same method, worktrees of equal path length, `git clean -xdf` before each:
 
 | Measurement | win-x64 |
 |---|---|
 | `develop`, `cccf91d` | 3,927,040 |
 | stage 2's base, `c06816f` (extended sRGB container) | 3,958,784 |
 | stage 3, `8de2fb2` — diagnostics inside the backend | 4,345,856 |
-| **stage 3, `06d32a2` — diagnostics in `Kolvir.Diagnostics`** | **4,121,088** |
-| what the split removed | **224,768** |
-| **the layer's production cost against its base** | **+162,304** |
-| the whole feature against `develop` | +194,048 |
+| stage 3, `06d32a2` — diagnostics in `Kolvir.Diagnostics` | 4,121,088 |
+| what the diagnostic split removed | **224,768** |
+| **stage 3, `3eaf157` — `Kolvir.Hdr` off** | **3,965,440** |
+| stage 3, `3eaf157` — `Kolvir.Hdr` on | 4,121,088 |
+| **what the feature switch removed** | **155,648** |
+| **the row an application that does not opt in pays** | **+6,656 over its base (0.17 %)** |
+| the whole HDR work against `develop` | +38,400 |
 
-The layer that ships is the ladder's decision, the capability query on each rung's own format, the settle
-watch, the present conversions, `PresentState` and the working-surface resolution. That is **162,304 bytes
-on the policy row, 4.10 percent of its base**, and it is the budget item to quote for HDR — not the number
-the diagnostic was costing. The image contains no `Kolvir.Diagnostics`: the assembly is not in the publish
-directory and none of its strings are in the executable, which is what a project nobody references looks
-like after trimming.
+Three numbers are worth quoting, and they answer three different questions. **+6,656** is what an
+application that never opted into HDR pays over stage 2's base for the whole of stage 3 - 923 bytes of
+symbols and 5,733 bytes of metadata, strings and PE alignment, and `dev-docs/PRESENT-LADDER.md` section 14
+names the symbols. **+38,400** is what HDR costs the toolkit's floor in total across both stages, and 31,744
+of that is stage 2's container, before any ladder exists. **4,121,088** is what an application that sets
+`<KolvirHdr>true</KolvirHdr>` pays, which is byte-for-byte what the layer cost before the switch existed: the
+opting-in application is not taxed by the gate.
+
+The switch is the first entry in this policy measured against a stated ceiling rather than a chosen
+baseline. `IlcGenerateMapFile` differencing put the entire layer's attributable symbols at ~106 KB, so no
+reachability gate could have reached `develop`'s 3,927,040 - stage 2's container is 31,744 bytes of that gap
+by itself. The correct target was the base, and the residue against it is 923 bytes of type metadata for
+public and initialised types plus the interface-vtable cost of stage 1's capability query.
+
+The image contains no `Kolvir.Diagnostics`: the assembly is not in the publish directory and none of its
+strings are in the executable, which is what a project nobody references looks like after trimming. The
+switched-off image contains no ladder: with `Kolvir.Hdr=false` a traced demo prints no rung line, no
+tone-map line and no colour-space line, and a forced resize reallocates as `B8G8R8A8_UNORM (0x57)`.
+
+### A feature that is not opted into is trimmed where it lives
+
+The rule for diagnostics is "if a number is worth printing it is worth an assembly that production does not
+reference". The rule for a feature is its reachability cousin: **if a capability is worth having it is worth
+a switch whose default is off, declared in the library's own build assets, and reached only from a branch the
+trimmer can fold.**
+
+Naming is what roots a type: a field type, a parameter type, a `typeof`, a static initialiser, an attribute
+argument or a string for reflection. What is free is an interface reference, a null static slot and a
+null-conditional call. A runtime condition is not free - `if (Enabled) { Probe(); }` roots `Probe` whatever
+the value turns out to be - which is why the opt-in here is publish-time.
+
+The switch itself is two lines of MSBuild in `Kolvir/buildTransitive/Kolvir.targets`, inherited by every
+referencing project, so the default is the library's decision and the opt-in is the application's:
+
+```xml
+<KolvirHdr Condition="'$(KolvirHdr)' == ''">false</KolvirHdr>
+<RuntimeHostConfigurationOption Include="Kolvir.Hdr" Value="$(KolvirHdr)" Trim="true" />
+```
+
+`KolvirHdrFeature.IsEnabled` is annotated `[FeatureSwitchDefinition("Kolvir.Hdr")]` and its body is
+`AppContext.TryGetSwitch("Kolvir.Hdr", out bool enabled) && enabled`, which is the one shape the trimmer
+substitutes. `TheHdrPathIsSwitchedOffByDefault` reads that attribute, asserts the default, and asserts that
+the fixture does not opt in and the demo does - so a rename or a refactor of the switch fails a test rather
+than quietly costing a sixth of the deliverable.
 
 The seam delta is the two interfaces, two enums and two dispatch loops of section 7, measured by publishing
 the fixture before and after they were added. It is 0.32 percent of the fixture on Windows and 0.10
