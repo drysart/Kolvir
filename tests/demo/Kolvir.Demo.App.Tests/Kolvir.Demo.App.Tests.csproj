@@ -1,15 +1,18 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- The sample's own unit: the markup parser the rich-label page runs on every keystroke.
+  <!-- The sample's own unit: the markup parser the rich-label page runs on every keystroke, and the
+       present-ladder chart's arithmetic.
 
        The page itself is judged by rendering it - it needs a window, a host and a frame, which is what
        the render switch is for - but the parser is a pure function from a string to runs, and no input
-       may make it throw, so it is tested here.
+       may make it throw, so it is tested here. The chart is the same kind of thing one step later: it
+       computes where every patch is and what multiple of SDR white it holds, which is arithmetic, but
+       it asserts them by painting into a raster surface and reading the pixels back.
 
-       The source is linked rather than referenced. Kolvir.Demo.App is a platform application with a
+       The sources are linked rather than referenced. Kolvir.Demo.App is a platform application with a
        conditioned target framework and a long list of backends and features, and a project reference
-       would drag all of that into this suite to test one file that names none of it. Linking the file
-       keeps the test on the very source the application compiles, so the two cannot drift. -->
+       would drag all of that into this suite to test two files that name none of it. Linking the files
+       keeps the tests on the very source the application compiles, so the two cannot drift. -->
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -47,6 +50,23 @@
        backends into the suite. -->
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\core\Kolvir\Kolvir.csproj" />
+  </ItemGroup>
+
+  <!-- SkiaSharp's main package carries the Win32 native library only; macOS and Linux are separate
+       packages, and in a platform application the backend brings the one its own platform needs.
+       The test project has no backend to borrow it from, so it takes the native library itself.
+       This is a test-only dependency and changes nothing about the shipped library.
+
+       It is here because the chart paints into a raster surface and reads the pixels back, which makes
+       this a Skia test project - and it was not one until the present ladder's chart was linked, which
+       is why the failure arrived on the Linux leg and never here: on Windows the main package carries
+       the native library, so a suite that is green locally was red on ubuntu. -->
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Linux'))">
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.154.0" />
+  </ItemGroup>
+
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('osx'))">
+    <PackageReference Include="SkiaSharp.NativeAssets.macOS" Version="4.154.0" />
   </ItemGroup>
 
 </Project>
