@@ -67,7 +67,7 @@ hardware closed part of it:
 | **The EDID advertised-peak path** | **Not trustworthy, and now says so.** The CTA-861 HDR block was not found on any of six monitors, including ones that certainly carry it; the block walker is now spec-correct and self-checked against a synthetic EDID, but the stored blobs are frequently truncated to 128 bytes, so the absence is a fact about the registry, not about the panel (§9.3.1). Every advertised figure used in this report is `GetDesc1`'s |
 | **Whether a knee removes the ring** | **Answered.** On `DISPLAY3` the contour appears **only** in `no curve`, and **every** shoulder — 2.12×, 1.59× and 1.25× — is clean; `DISPLAY1` never shows it in any state, including `no curve` at 1.92× reported against 6.00× content. Because a shoulder asymptotic at the peak never reaches it, the descriptor's accuracy governs wasted headroom rather than whether the artefact appears (§9.7.3) |
 | **A capture of the restored blob row** | **Closed.** Every `T` press writes one, and the `no curve` state on `DISPLAY3` — the state that produced the ring — was captured under the restored row (§9.7.2). The user's own copy is not on this branch |
-| **Clip or knee, inside the ring** | **Unanswered, deliberately.** It needs an eye at the panel — a plateau means a clip, a smooth ramp a knee — and nothing in the recommendation turns on it, because both vanish under the shoulder. Recording it as unknown is more useful than inferring it (§9.7.3) |
+| **Clip or knee, inside the ring** | **Answered, by eye and with the caveat attached.** Inside the contour the disc is flat to the centre with a narrow graded band at the ring itself — "hard to say for certain", reported at the panel, **not instrumented**. That is a clip with a narrow knee: consistent with a **2.11×** core ringing against a reported **2.12×**, and enough to rule out a broad roll-off on that panel. `DISPLAY1` still rolls off whatever its 1.92× says, so **the shape differs between panels while the rule does not** (§9.7.3) |
 ---
 
 ## 0. What was measured, where, and what could not be
@@ -798,10 +798,16 @@ the areas the ladder lights is **≈2.0× SDR white, about 406 nits — one stop
    the artefact back. The measured backstop is that on `DISPLAY3` the contour appears **only** in the mode that
    ships today and **every** shoulder — at 2.12×, 1.59× and 1.25× — removes it (§9.7.3).
 
+   The shape on `DISPLAY3`, as far as the eye can tell, is **a clip with a narrow knee** — flat to the centre
+   of the disc with a short graded band at the contour (§9.7.3, reported with low confidence and not
+   instrumented). That is the *worst* case for predicting from a descriptor and the best case for the rule
+   above: a narrow knee is exactly what no capability query can report and exactly what an asymptotic approach
+   cannot disturb.
+
    The defensive part is about *whether* to apply a shoulder at all, and it has to be defensive because the
    behaviour is not in any API: `DISPLAY1` reports 1.92×, is handed the same 6.00× content, compresses it just
    as hard, and draws **no contour in any state, including no curve** — its mapping is a smooth roll-off
-   rather than a corner. So:
+   rather than a corner. Two panels, two shapes. So:
 
    > **Never hand a display content above its advertised peak**, because the capability query cannot tell you
    > which panels will turn an over-range crossing into a visible edge, and the artefact lands in shipped
@@ -1574,12 +1580,35 @@ looks more blown out" the user described. **That is the only possible outcome fo
 ceiling; the alternative is a contour.** Trying to keep both is not available, and the report should not
 pretend otherwise.
 
-**What this leaves open, and it is one keypress.** All three shoulders removed the ring, so what is measured is
-"a shoulder at or below the reported peak works". The **largest** ceiling that still removes it is unknown —
-and if 1.5× the reported peak works, the shoulder can flatten less while still protecting the display, which is
-the version worth shipping. Step 2 of the cycle is exactly that measurement. Also still open: on `DISPLAY3` in
-no curve, **are the disc interiors flat (a hard clip) or graded toward the ring (a knee)?** Those two answers
-decide whether the shoulder should be fitted to the descriptor or a little below it.
+**What the interior looks like — reported, with its confidence attached.** Asked directly, the user said:
+
+> "There's a bit of fading to a darker color right at the edge of the ring itself, but it *looks* like once you
+> get inside that, it's a uniform brightness to the center of the dot. It's hard to say for certain though."
+
+So: **flat to the centre, with a narrow graded transition at the ring itself** — a clip with a narrow knee,
+rather than a plateau with a hard step or a broad roll-off across the disc. **This is an observation by eye, at
+the panel, reported as uncertain, and it is not instrumented.** It is recorded as exactly that, and it is *not*
+promoted into the decision page, because nothing in the recommendation turns on it — which is why it was safe to
+leave unknown, and is now also why it is safe to record as known-with-caveat.
+
+Three things about it are worth stating:
+
+1. **It is consistent with the numbers already in hand, with no strain.** The third disc's core is **2.11×** and
+   it rings faintly against a reported **2.12×**; the second disc's **1.48×** never rings. A clip essentially at
+   the descriptor lands inside the observed **(1.48, 2.11)** bracket, and a narrow transition band explains
+   "barely" without needing a second property of the panel.
+2. **It does not weaken the earlier conclusion that the descriptor cannot predict behaviour.** `DISPLAY1` still
+   shows no contour at 6.00× content against a reported 1.92×. Two panels, two shapes: this one clips essentially
+   at its figure, that one rolls off somewhere above it. **The shape differs; the rule is the same for both** —
+   which is precisely why the rule is "never approach the number" rather than "model the number".
+3. **A narrow knee is the hard case to see and the easy case to get wrong**, so it is worth one line of method:
+   the eye cannot separate a plateau from a very short ramp, and this observation is at the resolution limit of
+   looking. It is enough to rule out a *broad* roll-off on that panel, which is the only thing it was needed for.
+
+The remaining optional extra is `T` step 2: all three shoulders removed the ring, so what is measured is "a
+shoulder at or below the reported peak works", and nothing yet says how far above the peak a shoulder may sit
+before the artifact returns. That is a question about the descriptor's accuracy, not about shipping safely, and
+the report does not wait on it.
 
 ---
 

@@ -229,7 +229,7 @@ capture came from the previous build; the blob row has since been restored to th
 capture of the current build is still worth sending — see the end of this section for why the discs changed
 and changed back.)
 
-The ring question is answered; one optional observation is left.
+Both of the spike's last questions are now answered — one by the panels, one by your eye.
 
 **The ring answered itself — here is what your runs established.** Recorded in `RESULTS.md` §9.7.3:
 
@@ -257,12 +257,16 @@ criterion 2 on an ordinary button. At the reported peak white is untouched (**0.
 about 2× squeezes the top two and a half stops into less than one, so bright regions grow and flatten. There is
 no version that keeps both the highlight detail and the absence of a contour.
 
-**Nothing here needs another hardware run.** `T` still cycles five states if you want to keep poking at it —
-step 2 (1.5× the reported peak) is an optional extra that only tests how far above the peak you can push before
-the clamp engages — but the report no longer waits on any of it. One observation would still close the last
-open cell in the table, and only if it interests you: **on `DISPLAY3` in `no curve`, is the area inside the ring
-flat, or does it still look like a smooth gradient?** Flat means the display clips; graded means its curve bends
-just below the peak. Nothing we recommend turns on the answer, so it is recorded as unknown rather than guessed.
+**Nothing here needs another hardware run.** And the last open question is now answered, by your eye, with the
+caveat kept: **inside the ring the dot is flat to the centre, with a narrow gradation at the ring itself** —
+"hard to say for certain", so `RESULTS.md` records it as *reported, low confidence, not instrumented*. That is a
+clip with a short knee, which is consistent with the third disc's **2.11×** core ringing faintly against a
+reported **2.12×**, and enough to rule out a broad roll-off on that panel. It does not go into the decision page,
+because the recommendation is the same either way — and the fact that the answer changes nothing is the reason it
+was safe to leave open and is now safe to record.
+
+`T` still cycles five states if you want to keep poking — step 2 (1.5× the reported peak) is an optional extra
+that only tests how far above the peak a shoulder can sit before the clamp engages.
 
 **The blob row is back to the discs you looked at.** An intermediate build had made them white and smaller
 (radius 18 on a 56 px pitch), which attenuated every core by about 22 % and — more importantly — removed the
