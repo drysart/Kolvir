@@ -1,7 +1,6 @@
 using System.Text;
-using Kolvir.Backend.Win32;
 
-namespace Kolvir.Diagnostics;
+namespace Kolvir.Backend.Win32.HdrDiagnostics;
 
 /// <summary>
 /// Gives this process a console to write to, whether it was started from one or not.

@@ -21,6 +21,7 @@ on:
       - 'Kolvir.slnx'
       - 'src/core/**'
       - 'src/backends/**'
+      - 'src/backends-diagnostics/**'
       - 'src/features/**'
       - 'src/generators/**'
   workflow_dispatch:

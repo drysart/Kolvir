@@ -3,9 +3,7 @@ using System.Globalization;
 using System.Text;
 using SkiaSharp;
 
-using Kolvir.Backend.Win32;
-
-namespace Kolvir.Diagnostics;
+namespace Kolvir.Backend.Win32.HdrDiagnostics;
 
 /// <summary>
 /// A/B measurement of what it costs to put a colour into a half-float linear surface, for running on real

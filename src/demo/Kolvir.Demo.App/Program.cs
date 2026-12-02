@@ -14,7 +14,7 @@ using Kolvir.Feature.WoffFonts;
 
 #if WINDOWS
 using Kolvir.Backend.Win32;
-using Kolvir.Diagnostics;
+using Kolvir.Backend.Win32.HdrDiagnostics;
 #elif MACOS
 using Kolvir.Backend.AppKit;
 #else
@@ -154,7 +154,7 @@ internal static class Program
         // crash. It is written after the first rebuild and the first preference change too, so a run
         // that ends badly still leaves evidence behind.
         //
-        // Always-on here and nowhere else: the trace is in Kolvir.Diagnostics, this is the one
+        // Always-on here and nowhere else: the trace is in Kolvir.Backend.Win32.HdrDiagnostics, this is the one
         // application that references it, and installing the observer is what makes the backend report
         // at all.
         Win32ResizeReport.Begin();

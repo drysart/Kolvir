@@ -22,12 +22,13 @@
     <InternalsVisibleTo Include="Kolvir.Backend.Win32.Tests" />
   </ItemGroup>
 
-  <!-- The diagnostic seam is internal for the same reason, and `Kolvir.Diagnostics` is the assembly that
-       implements it. Nothing that ships references that project, so the observer, the report, the bench
-       and the trace are all trimmed out of an application's image; the backend keeps the numbers and one
-       null check per call site. -->
+  <!-- The diagnostic seam is internal for the same reason, and `Kolvir.Backend.Win32.HdrDiagnostics` is the
+       assembly that implements it. Nothing that ships references that project, so the observer, the report,
+       the bench and the trace are all trimmed out of an application's image; the backend keeps the numbers
+       and one null check per call site. It sets `IsPackable=false` so it cannot become a package either:
+       the split removed it from every application's image, and this keeps it out of the feed. -->
   <ItemGroup>
-    <InternalsVisibleTo Include="Kolvir.Diagnostics" />
+    <InternalsVisibleTo Include="Kolvir.Backend.Win32.HdrDiagnostics" />
   </ItemGroup>
 
 </Project>

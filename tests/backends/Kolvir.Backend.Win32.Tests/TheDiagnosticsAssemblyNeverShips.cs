@@ -5,7 +5,7 @@ namespace Kolvir.Backend.Win32.Tests;
 
 /// <summary>
 /// The structural guard on the diagnostic split: <c>Kolvir.Minimal</c> must not be able to reach
-/// <c>Kolvir.Diagnostics</c>, and the demo must.
+/// <c>Kolvir.Backend.Win32.HdrDiagnostics</c>, and the demo must.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -24,11 +24,15 @@ namespace Kolvir.Backend.Win32.Tests;
 [TestCategory("Platform.Win32")]
 public sealed class TheDiagnosticsAssemblyNeverShips
 {
-    private const string Diagnostics = "Kolvir.Diagnostics.csproj";
+    private const string Diagnostics = "Kolvir.Backend.Win32.HdrDiagnostics.csproj";
 
     [TestMethod]
     public void TheMinimalApplicationCannotReachTheDiagnosticsAssembly()
     {
+        // The project this guard names has to exist, or a rename turns it into a walk that looks for
+        // something that is no longer there and always finds nothing - green, and worthless.
+        ProjectGraph.Project("Kolvir.Backend.Win32.HdrDiagnostics");
+
         HashSet<string> reached = ProjectGraph.Reach(ProjectGraph.Project("Kolvir.Minimal"));
 
         // The walk has to be proven before its verdict means anything: the fixture reaches the backend

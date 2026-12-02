@@ -1,9 +1,7 @@
 using System.Globalization;
 using System.Text;
 
-using Kolvir.Backend.Win32;
-
-namespace Kolvir.Diagnostics;
+namespace Kolvir.Backend.Win32.HdrDiagnostics;
 
 /// <summary>
 /// A rolling record of what a resize actually costs on the machine it runs on: how many size messages

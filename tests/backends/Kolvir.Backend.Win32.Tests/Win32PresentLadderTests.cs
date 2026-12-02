@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
-using Kolvir.Diagnostics;
+using Kolvir.Backend.Win32.HdrDiagnostics;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using SkiaSharp;
 

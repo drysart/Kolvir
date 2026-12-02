@@ -11,7 +11,7 @@ namespace Kolvir.Backend.Win32;
 /// <b>The backend measures; the observer prints.</b> Nothing in <c>Kolvir.Backend.Win32</c> writes a
 /// report, a trace file or a console line about presenting, because a diagnostic is not something an
 /// application should pay for. This interface is the seam: the numbers stay here, where they are
-/// computed anyway, and the code that turns them into paragraphs lives in <c>Kolvir.Diagnostics</c>,
+/// computed anyway, and the code that turns them into paragraphs lives in <c>Kolvir.Backend.Win32.HdrDiagnostics</c>,
 /// which the demo and the tests reference and production does not.
 /// </para>
 /// <para>
@@ -20,7 +20,7 @@ namespace Kolvir.Backend.Win32;
 /// in the image at all, and the only thing production pays is the null check at each call site.
 /// </para>
 /// <para>
-/// It is internal, and <c>Kolvir.Diagnostics</c> is a friend assembly. That keeps the public surface of
+/// It is internal, and <c>Kolvir.Backend.Win32.HdrDiagnostics</c> is a friend assembly. That keeps the public surface of
 /// the backend to what an application legitimately wants — its present state — rather than widening it
 /// for an instrument.
 /// </para>

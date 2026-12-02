@@ -1163,7 +1163,7 @@ Resize the window the way it feels wrong — drag an edge for a second or two, d
 panels, maximise and restore — then close the window. The report is printed and written to
 `%LOCALAPPDATA%\Kolvir\resize.txt`; send that file back. **The demo records from the first resize, with no
 switch**, because a report that needs a flag is missing exactly when someone needs it — that was a
-debugging decision and it stays one: the trace lives in `Kolvir.Diagnostics` (§14), so the demo closes over
+debugging decision and it stays one: the trace lives in `Kolvir.Backend.Win32.HdrDiagnostics` (§14), so the demo closes over
 it at startup and no other application carries it at all.
 
 One line per chain rebuild, with the steps separated, because they fail on different hardware for
@@ -1181,7 +1181,7 @@ different reasons:
 
 The summary line under the table gives the median and worst of each and the total number of size messages
 that were folded. The trace costs two performance-counter reads per rebuild in the demo, and **nothing at
-all in any application that does not reference `Kolvir.Diagnostics`** — there the observation slot is null
+all in any application that does not reference `Kolvir.Backend.Win32.HdrDiagnostics`** — there the observation slot is null
 and each call site is one null check.
 
 **What to suspect before reading it.** Correcting `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
@@ -1205,11 +1205,20 @@ switch whose default is off and whose opt-in is one line the application writes.
 
 ### What the diagnostic split answered, and what it could not
 
-`Kolvir.Diagnostics` is referenced by the demo and by the tests and by nothing else, so NativeAOT drops it
+`Kolvir.Backend.Win32.HdrDiagnostics` is referenced by the demo and by the tests and by nothing else, so NativeAOT drops it
 whole: an unreferenced assembly costs exactly zero in `Kolvir.Minimal` with no build matrix, and the code
 keeps compiling and being tested. The seam is one internal interface (`IWin32PresentObserver`) and one null
 static slot (`Win32PresentObservers.Current`), every call site is a null-conditional call, and it is a friend
 assembly so **nothing had to become public**. That removed 224,768 bytes.
+
+**It is not allowed to look like a product, either.** The reader's second ruling was about the assembly, not
+the bytes: an instrument filed under `src/backends/` with an assembly called `Kolvir.Diagnostics` reads like
+a library that ships. So it lives in `src/backends-diagnostics/`, the name says Win32 and says HDR, and the
+project sets `IsPackable=false`. That last one is not belt-and-braces: the packaging job enumerates
+`src/backends/*/*.csproj`, so before the move it would have been **packed and published** like a shippable
+library - and it was the only non-product project in the repository without the flag. Verified rather than
+asserted: `-getProperty:IsPackable` returns `false`, and `dotnet pack` on the project exits successfully and
+produces no `.nupkg` anywhere in the tree.
 
 It could not answer the second ruling, because the rest of the layer is not a diagnostic. The ladder's
 decision, `CheckColorSpaceSupport` on each rung's own format, the settle watch, `Win32PresentConversion`,

@@ -2,9 +2,7 @@ using System.Globalization;
 using System.Text;
 using static Kolvir.Backend.Win32.D3D12;
 
-using Kolvir.Backend.Win32;
-
-namespace Kolvir.Diagnostics;
+namespace Kolvir.Backend.Win32.HdrDiagnostics;
 
 /// <summary>
 /// The present ladder's diagnostic: what each display on this machine answers, which rung was chosen,

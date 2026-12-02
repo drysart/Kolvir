@@ -95,7 +95,12 @@ The library ships as a small set of packages, and this rung is where the rest of
 | `Kolvir` | Everything platform-independent: the controls, the drawing model, the application and window types, and the hook seam. An application that uses only the common controls needs nothing else. |
 | `Kolvir.Backend.<platform>` | One per supported platform. Exactly one is referenced by an application, and it is the only place that platform's native code lives. |
 | `Kolvir.Feature.<feature>` | A feature that could not reach rung 1 or 2, or that is rare enough not to belong in the main package. One package covers every platform the feature supports. |
-| `Kolvir.Diagnostics` | Instruments: reports, traces and benches. Referenced by the sample application and by the tests, and by nothing that ships. |
+
+**There is no diagnostics package, and there must not be one.** Instruments - reports, traces and benches -
+live in `src/backends-diagnostics/`, outside the three trees the pack job enumerates, and the project sets
+`IsPackable=false` so it cannot become a package even if someone moves it back. `dotnet pack` on it exits
+successfully and produces no `.nupkg`. It is referenced by the sample application and by the tests and by
+nothing that ships.
 
 **A diagnostic never ships.** That is the rule the diagnostics package exists for, and it is worth
 stating separately from the packaging rules above because it is broken by convenience rather than by
@@ -103,9 +108,9 @@ design: a report is written where the numbers are, which is inside the backend, 
 wants to print something adds it there too. If a number is worth printing it is worth an assembly that
 production does not reference — the numbers can stay where they are computed, behind one internal
 interface whose slot is null in every application that ships, and the formatting and the file writing go
-somewhere unreferenced. `Kolvir.Backend.Win32` and `Kolvir.Diagnostics` are the worked example: the
-seam is one interface, one nullable slot and one null check per call site, and the split removed 224,768
-bytes from the fixture (see the row below).
+somewhere unreferenced. `Kolvir.Backend.Win32` and `Kolvir.Backend.Win32.HdrDiagnostics` are the worked
+example: the seam is one interface, one nullable slot and one null check per call site, and the split
+removed 224,768 bytes from the fixture (see the row below).
 
 An application references `Kolvir` and one backend. That is enough for a simple application using
 the common controls, and it is what the project templates contain. Everything else is a reference
@@ -1027,7 +1032,7 @@ command, same method, worktrees of equal path length, `git clean -xdf` before ea
 | `develop`, `cccf91d` | 3,927,040 |
 | stage 2's base, `c06816f` (extended sRGB container) | 3,958,784 |
 | stage 3, `8de2fb2` — diagnostics inside the backend | 4,345,856 |
-| stage 3, `06d32a2` — diagnostics in `Kolvir.Diagnostics` | 4,121,088 |
+| stage 3, `06d32a2` — diagnostics in `Kolvir.Backend.Win32.HdrDiagnostics` | 4,121,088 |
 | what the diagnostic split removed | **224,768** |
 | **stage 3, `3eaf157` — `Kolvir.Hdr` off** | **3,965,440** |
 | stage 3, `3eaf157` — `Kolvir.Hdr` on | 4,121,088 |
@@ -1049,7 +1054,7 @@ reachability gate could have reached `develop`'s 3,927,040 - stage 2's container
 by itself. The correct target was the base, and the residue against it is 923 bytes of type metadata for
 public and initialised types plus the interface-vtable cost of stage 1's capability query.
 
-The image contains no `Kolvir.Diagnostics`: the assembly is not in the publish directory and none of its
+The image contains no `Kolvir.Backend.Win32.HdrDiagnostics`: the assembly is not in the publish directory and none of its
 strings are in the executable, which is what a project nobody references looks like after trimming. The
 switched-off image contains no ladder: with `Kolvir.Hdr=false` a traced demo prints no rung line, no
 tone-map line and no colour-space line, and a forced resize reallocates as `B8G8R8A8_UNORM (0x57)`.

@@ -29,6 +29,7 @@ on:
       - '.github/workflows/tests.yml'
       - 'src/core/**'
       - 'src/backends/**'
+      - 'src/backends-diagnostics/**'
       - 'src/features/**'
       - 'src/generators/**'
       - 'tests/**'

@@ -1,7 +1,6 @@
-using Kolvir.Backend.Win32;
 using SkiaSharp;
 
-namespace Kolvir.Diagnostics;
+namespace Kolvir.Backend.Win32.HdrDiagnostics;
 
 /// <summary>
 /// What the demo and the tests install to watch the present path: the resize trace, and the colour probe
@@ -9,7 +8,7 @@ namespace Kolvir.Diagnostics;
 /// </summary>
 /// <remarks>
 /// <para>
-/// This type is the whole of <c>Kolvir.Diagnostics</c>' side of the seam. <c>Kolvir.Backend.Win32</c>
+/// This type is the whole of <c>Kolvir.Backend.Win32.HdrDiagnostics</c>' side of the seam. <c>Kolvir.Backend.Win32</c>
 /// measures and calls; this formats and prints; and because nothing that ships references the assembly
 /// this file is in, an application that installs no observer has none of it in its image.
 /// </para>

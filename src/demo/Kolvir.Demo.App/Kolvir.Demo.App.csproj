@@ -121,9 +121,10 @@
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
     <ProjectReference Include="..\..\backends\Kolvir.Backend.Win32\Kolvir.Backend.Win32.csproj" />
     <!-- The diagnostics - the present-ladder report, the colour bench, the resize trace - live in an
-         assembly of their own so that an application that ships Kolvir does not carry them. This
-         application is the one place they are wanted, and it is the reason the split costs nothing. -->
-    <ProjectReference Include="..\..\backends\Kolvir.Diagnostics\Kolvir.Diagnostics.csproj" />
+         instrument of their own, in src/backends-diagnostics, so that an application that ships Kolvir
+         does not carry them. This application is the one place they are wanted, and it is the reason the
+         split costs nothing. -->
+    <ProjectReference Include="..\..\backends-diagnostics\Kolvir.Backend.Win32.HdrDiagnostics\Kolvir.Backend.Win32.HdrDiagnostics.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.DragDrop\Kolvir.Feature.DragDrop.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.Badges\Kolvir.Feature.Badges.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
