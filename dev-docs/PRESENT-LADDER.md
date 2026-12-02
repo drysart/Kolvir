@@ -1,9 +1,19 @@
 # The present ladder
 
 Stage 1 asked the display what it can do. Stage 2 made every render surface able to hold light above
-white. Neither could *show* it: the chain was still `B8G8R8A8_UNORM` tagged gamma 2.2, so everything
-above white was clamped at the swap chain. This layer negotiates the chain itself, per output, and
-records what the output actually agreed to.
+white — the container that ships is half-float RGBA keeping the **SDR encoding**, sRGB-precise for
+everything inside the range and extended above it. Neither could *show* it: the chain was still
+`B8G8R8A8_UNORM` tagged gamma 2.2, so everything above white was clamped at the swap chain. This layer
+negotiates the chain itself, per output, and records what the output actually agreed to.
+
+**What this layer is responsible for, in one paragraph.** Choosing the chain — format *and* colour space
+together — from what the output answered; converting the working surface into that chain, which on an
+encoded container means the 8-bit rung needs no conversion at all, scRGB needs only Skia's decode plus a
+tone map and a scale, and PQ needs the whole of it in a shader including the primaries matrix; advertising
+HDR10 metadata from figures the display reported and never from figures it did not; re-running the ladder
+when the output changes and re-fitting the tone map with it; waiting on the settle window rather than on
+the `HRESULT`; and giving the user a command that prints what their own hardware answered, because that is
+the only thing that can turn any of this from an assumption into a measurement.
 
 ## 0. The rule this layer serves: frames are never delayed by capability negotiation
 
@@ -715,6 +725,12 @@ Measured with DXGI's own per-process figure (`IDXGIAdapter3::QueryVideoMemoryInf
 one window with a 3-buffer chain, plateau after the third present, in a fresh process per row.
 **This machine's only adapter is WARP**, so these are software-rasteriser figures:
 
+**These figures are unchanged by the container change, and by construction rather than by luck.** The
+working surface is `RgbaF16` either way — the change was which colour space it is tagged with and what
+the values mean, not what it costs — so every byte count below is the same number it was on the linear
+container. The rows were measured before that change and are quoted as measured; the format is the only
+thing they depend on.
+
 | Size | 8-bit chain | 10-bit chain | F16 chain | 8 → 10 | 8 → F16 |
 |---|---|---|---|---|---|
 | 1024 × 600 | **39.3 MiB** | **46.3 MiB** | **53.3 MiB** | +7.0 | +14.0 |
@@ -757,31 +773,50 @@ Features are measured on the **loose** row. `dev-docs/FEATURE-COST-POLICY.md` sa
 reason: the default publish embeds the Skia blob and that fixed cost swamps the contribution being
 measured. The fixture is the policy's own — `Kolvir.Minimal`, one window and one label.
 
-| Point | Commit | Loose, the policy row | vs `develop` | vs row above |
+| Point | Commit | Loose, the policy row | vs `develop` | vs stage 2's base |
 |---|---|---|---|---|
 | `develop` | `cccf91d` | 3,927,040 | — | — |
-| stage 1, capability query | `3d808e0` | 3,927,040 | **0** | **0** |
-| stage 2, working surface | `01a7f67` | 3,945,472 | **+18,432** | **+18,432** |
-| stage 3, present ladder | `04fcbb6` | 3,995,136 | **+68,096** | **+49,664** |
-| stage 3, at this head | `a6ffde5` | 4,099,072 | **+172,032** | **+103,936** |
+| stage 1, capability query | `3d808e0` | 3,927,040 | **0** | — |
+| stage 2, working surface | `01a7f67` | 3,945,472 | **+18,432** | — |
+| stage 3, first commit | `04fcbb6` | 3,995,136 | **+68,096** | +49,664 |
+| stage 3, mid-arc head | `a6ffde5` | 4,099,072 | **+172,032** | +153,600 |
+| stage 2's base, extended container | `c06816f` | 3,958,784 | **+31,744** | — |
+| **stage 3, pre-rebase head** | `d655b01` | **4,357,120** | — | +411,648 |
+| **stage 3, this head** | `7ca7ea3` | **4,345,856** | — | **+387,072** |
 
 ```
 dotnet publish src/demo/Kolvir.Minimal -c Release -r win-x64 -p:PublishAot=true `
     -p:TrimmerSingleWarn=false -p:EmbedSkiaSharpNative=false
 ```
 
-One worktree at `C:\kv-a` for every row, so the build root is the same length each time, `git clean
--xdf` before each, one measurement per point, SDK 10.0.403 / ILCompiler 10.0.14. A loose
-`libSkiaSharp.dll` is present in each of the four publish directories, which is how the row proves
-which configuration produced it — the mirror of the absence check on the embedded row below.
+Two worktrees at equal path length (`C:\kv-base`, `C:\kv-head`), `git clean -xdf` before each, one
+measurement per point, SDK 10.0.403 / ILCompiler 10.0.14. A loose `libSkiaSharp.dll` is present in every
+publish directory, and its SHA-256 is the same in all of them
+(`82F9B2EE2B2DC91F738AE4BAA54CD21FDD1181883C0FA207AB7066C708F07108`), so **none of the delta is native
+payload**.
 
-**The whole feature costs 68,096 bytes**, 1.73 percent of the 3,927,040-byte fixture.
+**This layer now costs 387,072 bytes on the policy row: 9.78 percent of the 3,958,784-byte base.**
 
-**Stage 1 costs nothing at all: 0 bytes.** The capability query is only reachable when something asks
-it a question, so `TrimMode=full` removes it from an application that never does, and its row is the
-`develop` row to the byte. The capability is there when an application wants it and costs an
-application that does not want it nothing — which is the opt-in property
-`FEATURE-COST-POLICY.md` is built on.
+**The earlier rows are kept and are superseded, because the fixture reaches more of this layer than it
+did.** The +103,936 endpoint row was measured before the diagnostic console, the colour report, the
+bench and the demo pages arrived; each of those made more of the ladder reachable from a window that
+only creates one, and the last measurement of the pre-rebase head is 4,357,120 - not 4,099,072. The
+honest statement is the one the table now makes: the layer as it ships is +387,072 over stage 2's base,
+and the rows above it are what the tree measured at each point on the day.
+
+**The rebase and the deletions took 11,264 bytes off it.** The pre-rebase head `d655b01` measures
+4,357,120 and this head measures 4,345,856, on bases 13,312 apart in the other direction. That is the
+one-pixel image route's shader cache, its per-draw conversion, the separate text pass and the gradient
+expansion, and it is small because AOT trims what a fixture never calls: the machinery was reachable,
+so it was in the image, and it is not any more.
+
+**Where the layer's own bytes are, in one line.** About 5,300 lines of new C# across the ladder, the
+probe, the report, the resize trace, the settle window, the metadata block, the conversion shaders and
+the demo's present page - the ladder's decision logic, its diagnostic and the trace it writes are all
+reachable from any window that creates a chain, which is what makes this layer's cost behave the
+opposite way to stage 1's. Stage 1 costs **0 bytes** because the capability query is only reachable
+when something asks it a question (`TrimMode=full` removes it from an application that never does);
+this layer is asked a question by every window's creation, so it is in the image.
 
 **The endpoint is configuration-independent; an intermediate delta is not.** `develop` to this head
 is 68,096 bytes on the loose row and 68,096 on the embedded row — 133 of the 512-byte `FileAlignment`
@@ -794,16 +829,16 @@ rather than either layer's work differing. Stage 2 measured which way it moved
 on the loose row — a shrink of 48 — against 54 → 390 on the embedded row, a growth of 336. Every byte
 of the difference between the two rows is rounding in `.rdata`.
 
-**The shipping shape agrees.** The default publish, `EmbedSkiaSharpNative` unset so the native is
-embedded in the executable and no loose `libSkiaSharp.dll` is emitted at all, measures 9,383,936 on
-`cccf91d` and 9,452,032 on this head — the same **+68,096**, 0.73 percent of that larger executable.
-The embedded `Kolvir.Native.libSkiaSharp.dll.gz` is byte-identical in all four rows (same SHA-256,
-`E4B7D7122C0D4E69831885AEA149472242E298E689095149AE80A41F198F2594`), so none of the delta is native
-payload: the loose row and the embedded row weigh the same code, and only the denominator differs. The
-loose row is the one to quote, which is the policy's reason for existing.
+**The shipping shape was checked when the layer was 68,096 bytes and has not been re-measured since;
+the loose row is the policy row and the one to quote.** Earlier in this arc the default publish —
+`EmbedSkiaSharpNative` unset, so the native is embedded and no loose `libSkiaSharp.dll` is emitted —
+measured 9,383,936 on `develop` and 9,452,032 on that head: the same delta as the loose row, in a larger
+denominator. The embedded `Kolvir.Native.libSkiaSharp.dll.gz` was byte-identical in all four rows
+(`E4B7D7122C0D4E69831885AEA149472242E298E689095149AE80A41F198F2594`), so none of it was native payload.
+The loose row's `libSkiaSharp.dll` is identical across this round's three points as well.
 
-The publish is clean: `-p:TrimmerSingleWarn=false` prints no IL2xxx or IL3xxx diagnostic for this
-fixture at any of the four points, and no warning of any other kind.
+The publish is clean: `-p:TrimmerSingleWarn=false` printed no IL2xxx or IL3xxx diagnostic for this
+fixture at any of the points measured, and no warning of any other kind.
 
 **The policy's recorded fixture baseline is materially lower, and that difference is not this layer's.**
 `FEATURE-COST-POLICY.md`'s table records 3,070,976 for the same fixture where `develop` measures
@@ -814,17 +849,22 @@ at all) — and 377,344 that does not reproduce: publishing `182fd8e` itself by 
 3,448,320 against the 3,070,976 recorded for it. The most plausible reading of that 377,344 is a
 toolchain older than the layout import, since the tree the figure describes is not in this history and
 only one SDK band is installed on the machine that could test it; **that is unproven**. It is not a
-defect, it is not explained, and it cannot affect a delta taken on one baseline: all four rows above
-share one method, reproduce to the byte, and are internally consistent with each other.
+defect, it is not explained, and it cannot affect a delta taken on one baseline: every row above shares
+one method, reproduces to the byte, and is internally consistent with the rows measured beside it.
 
 The fixture table carries no SDK pin of its own — the SDK 10.0.403 / ILCompiler 10.0.14 pin in
 `FEATURE-COST-POLICY.md` belongs to the drag-and-drop paragraph below that table — so the recorded
 3,070,976 is not attributable to the toolchain these rows were measured on. The rows above carry their
 own pin for exactly that reason.
 
-### Where the +103,936 went
+### Where the +103,936 went, and why it is superseded
 
-Measured the same way, one publish per commit, same worktree and command, `git clean -xdf` before each:
+This subsection is the arc as it was measured **before** the diagnostic console, the colour report, the
+bench and the demo's present page arrived. Its table is kept because its finding — that strings are not
+the cost, and that `PresentState` is the largest per line of code — is still the right reading of that
+window. Its *endpoint*, 4,099,072, is not the endpoint of the layer that ships: see the table in the
+previous subsection for that. Measured the same way, one publish per commit, same worktree and command,
+`git clean -xdf` before each:
 
 | Commit | What it added | Loose | Delta |
 |---|---|---|---|
@@ -1047,8 +1087,8 @@ getter never enumerates an adapter, queries an output or touches a chain. The la
 | Last change | what changed and why: a monitor move, a display change, a DPI change |
 | Upgrade | pending — frames are still going out on the previous chain — or none |
 
-The visual half is drawn with linear `SKColorF` values, so what it paints is multiples of SDR white
-rather than sRGB codes:
+The visual half is drawn in multiples of SDR white — written into the working surface through
+`Srgb.Encode`, because that surface holds sRGB-encoded values and above 1.0 is allowed:
 
 - **Five patches at 0.5×, 1×, 1.5×, 2× and 2.5× SDR white**, each labelled. On a correct HDR path the
   ones above 1× are distinguishable; on a clipping present they merge into one white; on a path scaled
@@ -1059,8 +1099,10 @@ rather than sRGB codes:
   shows up as text that is hard to read before it shows up anywhere else.
 - **A plain white patch**, because "white is white" was the symptom the user spotted first, twice.
 
-The band is drawn as columns of `SKColorF` rather than with `SKShader.CreateLinearGradient`, whose
-stops are 8-bit: a gradient that goes above white cannot be described by 8-bit stops.
+The band is drawn as columns rather than with `SKShader.CreateLinearGradient`, whose stops are 8-bit: a
+gradient that goes above white cannot be described by 8-bit stops. The chart's own test reads the surface
+back, decodes it, and asserts the patches are the multiples they claim — which is what catches a chart
+that writes light into a surface that holds codes, and is the one thing the container change broke first.
 
 On the headless render this page reports every row as "not reported" — there is no window and no
 accelerated tier behind the image — which is the `PresentState.Unknown` path behaving as it should.
