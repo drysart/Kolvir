@@ -28,12 +28,13 @@ namespace Kolvir;
 /// did not report both a peak and the path's SDR white level.
 /// </para>
 /// <para>
-/// <b>Ordinary SDR content is untouched by construction.</b> The knee is half the ceiling but never
-/// below SDR white, and the curve has slope 1 at the join. On a display reporting 2.12× SDR white an
-/// sRGB white comes out at 1.0000× and on one reporting 1.92× at 0.9991× — within a code — while a
-/// 6.00× core is flattened to 2.110× and 1.915×. A knee <em>below</em> white dims ordinary content
-/// (the spike's probe states at 1.25× and 1.59× dimmed it by 9.3 % and 4.8 %) and is refused here:
-/// that is measured behaviour, not a shipping configuration.
+/// <b>Ordinary SDR content is untouched by construction.</b> The knee is <c>min(max(c/2, 1), 0.9c)</c>:
+/// half the ceiling, but never below SDR white and never so close to the ceiling that the span
+/// degenerates, and the curve has slope 1 at the join. On a display reporting 2.12× SDR white an sRGB
+/// white comes out at 1.0000× and on one reporting 1.92× at 1.0000× as well, while a 6.00× core is
+/// flattened to 2.110× and 1.915×. A knee <em>below</em> white dims ordinary content (the spike's
+/// probe states at 1.25× and 1.59× dimmed it by 9.3 % and 4.8 %) and is refused here except in the
+/// narrow band above 1× where the alternative is a span of nothing — see <see cref="MaxKneeFraction"/>.
 /// </para>
 /// <para>
 /// <b>Where it applies.</b> On linear light, in the working space, before the present conversion. The
@@ -52,6 +53,17 @@ public sealed class ToneMap
     /// </summary>
     private const double NoHeadroom = 1.0;
 
+    /// <summary>
+    /// The furthest up the ceiling the knee may sit, so that a display reporting barely any headroom
+    /// still has a span to work in rather than a degenerate one.
+    /// </summary>
+    /// <remarks>
+    /// Only reachable below a ceiling of about 1.11x, where half the ceiling is under white and the
+    /// knee would otherwise be pinned at white: at 1.05x the span would be 0.05x of white, and at
+    /// 1.0001x it would be 0.0001x, which is a step rather than a shoulder.
+    /// </remarks>
+    private const double MaxKneeFraction = 0.9;
+
     private readonly double _ceiling;
     private readonly double _knee;
     private SKColorFilter? _filter;
@@ -69,9 +81,12 @@ public sealed class ToneMap
     private ToneMap(double ceiling)
     {
         _ceiling = ceiling;
-        // Half the ceiling, but never below SDR white: a knee below white would compress the ordinary
-        // SDR range that every control occupies, which is the one thing this operator must not do.
-        _knee = Math.Max(ceiling * 0.5, NoHeadroom);
+
+        // Half the ceiling, held up to SDR white because a knee below white would compress the
+        // ordinary SDR range that every control occupies - the one thing this operator must not do -
+        // and held below the ceiling so that the span never degenerates on a display reporting almost
+        // no headroom.
+        _knee = Math.Min(Math.Max(ceiling * 0.5, NoHeadroom), ceiling * MaxKneeFraction);
     }
 
     /// <summary>
@@ -108,8 +123,8 @@ public sealed class ToneMap
     public double Ceiling => _ceiling;
 
     /// <summary>
-    /// Where the shoulder starts, as a multiple of SDR white: half <see cref="Ceiling"/>, but never
-    /// below 1 — SDR white itself.
+    /// Where the shoulder starts, as a multiple of SDR white: half <see cref="Ceiling"/>, held between
+    /// SDR white and nine tenths of the ceiling.
     /// </summary>
     public double Knee => _knee;
 

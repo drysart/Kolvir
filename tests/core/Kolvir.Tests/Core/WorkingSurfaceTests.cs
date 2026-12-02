@@ -42,14 +42,27 @@ public sealed class WorkingSurfaceTests
 
         var (mean, worst) = Compare(srgb, working);
 
-        Console.WriteLine($"render-cost fidelity {Width}x{Height}: mean {mean:F3} codes, worst {worst} codes");
+        // The same page with every edge opaque, which is what separates "the surface conversion lost
+        // something" from "blending is now done in light": the first is a defect, the second is the
+        // change working, and they are two different numbers over two different sets of pixels.
+        var (opaqueMean, opaqueWorst) = CompareAgain(opaqueCircles: true);
+
+        Console.WriteLine(
+            $"render-cost fidelity {Width}x{Height}: mean {mean:F3} codes, worst {worst} codes; " +
+            $"with opaque edges mean {opaqueMean:F3}, worst {opaqueWorst} codes");
 
         Assert.IsTrue(
             mean < 3.0,
-            $"the mean difference is {mean:F3} codes per pixel; the spike measured 0.2755 across the demo pages");
+            $"the mean difference is {mean:F3} codes per pixel, which is the half-alpha circles blended in light");
         Assert.IsTrue(
             worst <= 100,
             $"the worst pixel moved {worst} codes, which is a half-alpha edge blended in light rather than loss");
+        Assert.IsTrue(
+            opaqueMean < 0.25 && opaqueMean * 5 < mean,
+            $"with opaque edges the mean should collapse to the antialiased edges alone, but it is {opaqueMean:F3} against {mean:F3}");
+        Assert.IsTrue(
+            opaqueWorst <= 60,
+            $"the worst edge is the same antialiased one either way, but it moved {opaqueWorst} codes");
     }
 
     [TestMethod]
@@ -70,6 +83,18 @@ public sealed class WorkingSurfaceTests
         // number that decides this change is measured on hardware. What is asserted is that the
         // working surface is finite and repeatable work.
         Assert.IsTrue(candidate > 0 && baseline > 0, "both surfaces drew the page");
+    }
+
+    /// <summary>The same comparison over a freshly drawn page, optionally with every edge opaque.</summary>
+    private static (double Mean, int Worst) CompareAgain(bool opaqueCircles)
+    {
+        using SKSurface srgb = SKSurface.Create(new SKImageInfo(Width, Height, SKColorType.Bgra8888, SKAlphaType.Premul, SKColorSpace.CreateSrgb()))!;
+        using SKSurface working = SKSurface.Create(WorkingColorSpace.CreateImageInfo(Width, Height))!;
+
+        DrawScene(srgb.Canvas, opaqueCircles);
+        DrawScene(working.Canvas, opaqueCircles);
+
+        return Compare(srgb, working);
     }
 
     /// <summary>Median and p95 milliseconds per frame for one surface, after two warm-up frames.</summary>
@@ -107,7 +132,7 @@ public sealed class WorkingSurfaceTests
     /// made of, the gradient is what the working space changed the appearance of, and the circles are
     /// the fractional coverage whose blending in light is the one intended difference between the two.
     /// </summary>
-    private static void DrawScene(SKCanvas canvas)
+    private static void DrawScene(SKCanvas canvas, bool opaqueCircles = false)
     {
         canvas.Clear(SKColors.White);
 
@@ -130,7 +155,7 @@ public sealed class WorkingSurfaceTests
 
         for (int i = 0; i < 100; i++)
         {
-            paint.Color = new SKColor((byte)(i * 2), (byte)0x40, (byte)0xC0, 0x80);
+            paint.Color = new SKColor((byte)(i * 2), (byte)0x40, (byte)0xC0, opaqueCircles ? (byte)0xFF : (byte)0x80);
             canvas.DrawCircle((i * 19f) % Width, (i * 37f) % Height, 24f, paint);
         }
     }

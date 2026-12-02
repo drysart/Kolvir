@@ -136,6 +136,92 @@ public sealed class ToneMapTests
     }
 
     [TestMethod]
+    public void TheKneeNeverLeavesTheCurveWithoutASpan()
+    {
+        // Half the ceiling is the knee while there is room; below about 1.11x half of it is under white
+        // and the knee is pinned at nine tenths of the ceiling instead, so a dim display still gets a
+        // span rather than a step. At a ceiling of exactly one there is no headroom and no curve.
+        Assert.IsTrue(ToneMap.For(Panel(1.0)).IsIdentity, "a ceiling of 1.00x is the identity");
+
+        foreach (double multiple in new[] { 1.0001, 1.01, 1.05, 1.11, 1.1112, 1.2, 1.92, 2.12, 4.0 })
+        {
+            ToneMap toneMap = ToneMap.For(Panel(multiple));
+
+            Assert.IsTrue(toneMap.Ceiling - toneMap.Knee > 1e-6, $"{multiple}x: the span must not vanish");
+            Assert.IsTrue(toneMap.Knee < toneMap.Ceiling, $"{multiple}x: the knee sits below the ceiling");
+            Assert.AreEqual(multiple, toneMap.Apply(1e6), 1e-6, $"{multiple}x: the curve still approaches the ceiling");
+
+            double previous = 0.0;
+
+            foreach (double light in new[] { 0.5, 0.9, 0.95, 1.0, 1.2, 2.0, 4.0, 10.0 })
+            {
+                double mapped = toneMap.Apply(light);
+                Assert.IsTrue(double.IsFinite(mapped), $"{multiple}x: {light} mapped to a non-finite value");
+                Assert.IsTrue(mapped >= previous - 1e-12, $"{multiple}x: {light} went backwards");
+                Assert.IsTrue(mapped <= toneMap.Ceiling, $"{multiple}x: {light} exceeded the ceiling");
+                previous = mapped;
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TheToneMapCannotMoveAnEightBitPresent()
+    {
+        // The strongest safety argument in this change, verified rather than asserted: an 8-bit present
+        // clamps at white, and the shoulder maps every value at or above white to something at or
+        // above white, so the code on screen is the same with the curve and without it. That is why
+        // ColorFilterFor refuses a non-working-space destination: there is nothing there to apply it
+        // to, and applying it would be a per-pixel cost that changed no pixel.
+        foreach (double multiple in new[] { 1.92, 2.12, 4.0 })
+        {
+            ToneMap toneMap = ToneMap.For(Panel(multiple));
+
+            for (double light = 0.0; light <= 20.0; light += 0.005)
+            {
+                Assert.AreEqual(
+                    EightBit(light),
+                    EightBit(toneMap.Apply(light)),
+                    $"{multiple}x: {light} changed the 8-bit code, which the chain cannot show");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void BelowNineTenthsOfTheCeilingTheCurveIsTheOnlyThingThatCanMoveACode()
+    {
+        // The one window where the operator is not inert on an 8-bit target: a display reporting barely
+        // any headroom gets a knee under white, so sub-white content between the knee and white is
+        // compressed - and none of it reaches the screen, because it is dimmer, not brighter. Recorded
+        // as a number so the exception is measured rather than argued about.
+        ToneMap toneMap = ToneMap.For(Panel(1.05));
+        int moved = 0;
+        int worst = 0;
+
+        for (double light = 0.0; light <= 2.0; light += 0.005)
+        {
+            int difference = Math.Abs(EightBit(light) - EightBit(toneMap.Apply(light)));
+
+            if (difference > 0)
+            {
+                moved++;
+                worst = Math.Max(worst, difference);
+            }
+        }
+
+        Assert.IsTrue(toneMap.Knee < 1.0, "1.05x puts the knee under white, which is the case worth recording");
+        Assert.IsTrue(moved > 0, "and there are codes that move, so the exception is real");
+        Assert.IsTrue(worst <= 12, $"the worst of them moves {worst} codes, all of them below white and all dimmer");
+        Console.WriteLine($"render-cost eight-bit inertness: {moved} sampled values move at 1.05x, worst {worst} codes");
+    }
+
+    /// <summary>The 8-bit sRGB code a linear light value is presented as, clamped the way the chain does.</summary>
+    private static int EightBit(double light)
+    {
+        double encoded = light <= 0.0031308 ? light * 12.92 : (1.055 * Math.Pow(light, 1.0 / 2.4)) - 0.055;
+        return (int)Math.Round(Math.Clamp(encoded, 0.0, 1.0) * 255.0);
+    }
+
+    [TestMethod]
     public void TheKneeIsNeverBelowSdrWhite()
     {
         // Half the ceiling on a display with real headroom, and white itself on a display whose peak

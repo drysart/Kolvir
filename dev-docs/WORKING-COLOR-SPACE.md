@@ -92,7 +92,7 @@ SKColorFilter? filter = toneMap.ColorFilterFor(destinationSpace);
 For a reported peak `c` (as a multiple of the path's SDR white level) and a knee `k`:
 
 ```
-k = max(c / 2, 1)                        the identity up to the knee
+k = min(max(c / 2, 1), 0.9 c)            the identity up to the knee
 f(L) = L                                 for L ≤ k
 f(L) = k + (c − k)(1 − e^(−(L − k)/(c − k)))   for L > k
 ```
@@ -100,20 +100,32 @@ f(L) = k + (c − k)(1 − e^(−(L − k)/(c − k)))   for L > k
 The curve is the identity below the knee, has slope 1 at the join, is monotone, and approaches `c`
 without reaching it — measured on the two panels the spike used:
 
-| Ceiling | SDR white (1.00×) | A 6.00× core |
-|---|---|---|
-| 2.12× | **1.0000×** | 2.110× |
-| 1.92× | **1.0000×** | 1.915× |
+| Ceiling | Knee | SDR white (1.00×) | A 6.00× core |
+|---|---|---|---|
+| 2.12× | 1.06 | **1.0000×** | 2.110× |
+| 1.92× | 1.00 | **1.0000×** | 1.915× |
+
+The knee is held up to SDR white because a knee below it compresses the ordinary range — the spike's
+probe states that put the knee below white dimmed ordinary content by 4.8 % and 9.3 % and were
+explicitly not shipping configurations. And it is held below nine tenths of the ceiling so the span
+never degenerates: a display reporting 1.05× would otherwise have a knee at 1.0 and a span of 0.05,
+and one reporting 1.0001× a span of 0.0001, which is a step rather than a shoulder. Both bounds are
+inert for the panels measured and only the second is ever reached (`c < 1.11×`).
+
+**On an 8-bit present the operator is visually inert, and that is verified rather than assumed.** The
+shoulder maps every value at or above white to something at or above white, and the 8-bit chain clamps
+at white, so the code on screen is the same with the curve and without it: `TheToneMapCannotMoveAnEightBitPresent`
+sweeps 0 → 20× in 0.005× steps for ceilings of 1.92, 2.12 and 4.00 and finds **no** 8-bit code that
+differs. Stage 2 therefore cannot change an SDR image's appearance through the curve at all, only
+through the surface conversion. The single exception is the degenerate-span window above: at 1.05× the
+knee sits under white and **7** of the 401 sampled values move, the worst by **1 code**, all of them
+dimmer and all inside a range no 8-bit chain can show. That is why `ColorFilterFor` refuses a
+non-working-space destination outright — there is nothing there to apply it to.
 
 **Unknown is exactly the identity.** A ceiling derived from nothing is worse than none: the decision
 was made on a panel that reported 2.12× against a 1000-nit marketing figure, so an invented ceiling
 would have been wrong by 2.5×, in the direction that clips early. Anything but both a peak and the
 path's SDR white level gives `ToneMap.Identity`.
-
-**The knee is held up to white.** Half the ceiling is where the shoulder starts on a display with real
-headroom, but it is never below SDR white: a knee at 0.96 — which is what half of 1.92× is — compresses
-the ordinary range and costs 0.09 % on white. The spike's probe states that put the knee below white
-dimmed ordinary content by 4.8 % and 9.3 % and were explicitly not shipping configurations.
 
 **Where it applies.** On linear light, at the present conversion, and only where that conversion's
 target is the working space — Skia hands a colour filter values in the destination's colour space, so a
@@ -140,11 +152,12 @@ arithmetic to the tenth.
 | 1920 × 1080 | 31.64 MiB | **39.55 MiB** (+7.91) | 31.64 MiB | 63.28 MiB |
 | 3840 × 2160 | 126.56 MiB | **158.20 MiB** (+31.64) | 126.56 MiB | 253.12 MiB |
 
-Two things follow. The working surface costs **one extra window-sized half-float buffer**, not the
-doubling of everything: the chain still presents through 8-bit buffers until the ladder says otherwise,
-and when it does, the last column is the bill that decision brings with it. And the two-buffer chain
-would pay for the working surface out of the third buffer — which is why it was measured rather than
-adopted.
+Two things follow. **This corrects the spike's figure rather than restating it:** its 4K row said
+158.2 → 316.4 MiB, which assumed the whole window — chain included — became half-float. The working
+surface costs **one extra window-sized half-float buffer**, +31.6 MiB at 4K and +7.9 MiB at 1080p, and
+the last column is the bill a float chain would bring with it when the present ladder decides to. The
+two-buffer chain would pay for the working surface out of the third buffer — which is why it was
+measured rather than adopted.
 
 **`KOLVIR_FLIP_BUFFERS=2`** asks the Direct3D 12 tier for a two-buffer flip chain instead of three. The
 tier's own benchmark, 600 measured frames after 30 warm-up, `--page measured-rendering --benchmark`, on
@@ -172,21 +185,28 @@ retained frame and every window paints immediately.
 **What it does not change.** The same page drawn into an 8-bit sRGB surface and into the working
 surface, compared pixel by pixel after converting both to 8-bit sRGB: **mean 1.772 codes, worst 54**,
 over a page of forty opaque panels, a black→white gradient and a hundred half-alpha antialiased
-circles. The worst cases are the half-alpha edges, which is linear blending doing its job; the spike's
-per-page mean over the demo application was 0.2755 codes.
+circles. The same page with every circle drawn opaque is **mean 0.137, worst 54**: the mean collapses
+by more than ten times while the worst pixel does not move, which is the whole explanation of the
+difference — the mean is how much half-alpha area the page has, and the worst is an antialiased edge,
+which is fractional coverage in either scene. Linear blending is the intended change; conversion loss
+would have shown up in the opaque page and does not.
 
-**What it costs to fill and draw.** The same page, 200 frames per format, 2 warm-up:
+That is also the reconciliation with the spike's per-page figures (mean 0.2755, worst 74 across the demo
+application): the same two formats compared over different content. A demo page is mostly opaque
+controls with a few translucent composites, so its mean sits near the opaque figure; this synthetic
+page is deliberately blend-heavy, and its mean is that half-alpha area counted instead of described.
+
+**What it costs to fill and draw.** The same page, 200 frames per format, 2 warm-up, three runs:
 
 | Where | 8-bit sRGB p50 | Working p50 | Ratio |
 |---|---|---|---|
-| this machine, CPU rasteriser, 1920×1080 | 7.04 ms | 14.26 ms | **2.03×** |
+| this machine, CPU rasteriser, 1920×1080 | 6.97–7.03 ms | 13.9–14.5 ms | **1.99–2.07×** |
 
-That ratio is not the number the change is judged against. A CPU rasteriser pays for the eight bytes
-and for the colour conversion on every pixel; the spike measured 3.0–3.2× on WARP and then **1.05× on a
-page at 1080p, 0.91× at 4K and 1.36×/1.40× on a fill-heavy scene on an RTX 5090**, against a threshold
-of 1.5× set in advance. The hardware run is reproduced with
-`dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- perf` on the spike branch, or with the page
-benchmark above on a machine with a real adapter.
+That ratio is not the number this change is judged against, and it must not be read as one: a CPU
+rasteriser pays for the eight bytes and for the colour conversion on every pixel. The spike measured
+3.0–3.2× on WARP and then **1.05× on a page at 1080p, 0.91× at 4K and 1.36×/1.40× on a fill-heavy scene
+on an RTX 5090**. **The 1.5× threshold is unverified on hardware by this branch.** It is closed by
+running the spike's own harness on a machine with a real adapter:
 
 ## 6. Deliverable bytes
 
@@ -201,10 +221,27 @@ AOT publish of `Kolvir.Demo.App`, `-c Release -r win-x64 -p:PublishAot=true
 | **Delta** | 0 | **+42,032** | **+19,968** | **0** |
 
 `libSkiaSharp.dll` is the identical file (same size and same SHA-256) — the half-float and Rec.2020
-paths were already in the native library that ships, so there is no new native dependency. The
-executable grows by 19.5 KiB, which is `WorkingColorSpace`, `ToneMap` (including the SkSL source),
-`Gradient` and the call-site changes. The two trim warnings the publish emits
+paths were already in the native library that ships, so there is no new native dependency, and the
+payload's file list is unchanged (17 files before and after). The two trim warnings the publish emits
 (`IL2067`/`IL2072`, from `SharpGen.Runtime`) are present and identical in both rows.
+
+**Where the 19,968 bytes are.** Measured by publishing the same project with pieces removed, same
+worktrees, same command:
+
+| Variant | `KolvirDemoApp.exe` | Delta |
+|---|---|---|
+| `display-capability-query` | 20,488,704 | — |
+| + the working surface only (colour type and space, three tiers) | 20,489,728 | **+1,024** |
+| + the tone map (operator, SkSL source, D3D12 wiring) | 20,504,064 | +14,336 |
+| + the gradient factory and its three call sites | 20,508,672 | +4,608 |
+
+The surface change itself — the decision this branch exists for — is **1,024 bytes**, twice what
+stage 1 cost. The tone map is the largest piece because it carries a compiled-from-source shader
+string; the gradient factory and its call sites are 4,608. Nothing is per-pixel: there is no reflection,
+no LINQ, no general-purpose maths library and no new package anywhere in the new code, only
+`Math.Min`/`Max`/`Exp`/`Clamp` and `System.Globalization`, and the existing `GetType().Name` idiom the
+tiers already use for exception logging. The arithmetic: 1,024 + 14,336 + 4,608 = 19,968, and the same
+split on the shipped payload is 5,541 + 25,070 + 11,421 = 42,032.
 
 The same comparison on `Kolvir.Minimal` is +40,496 bytes shipped and +18,432 in the executable, and no
 file-count change.
@@ -212,13 +249,15 @@ file-count change.
 ## 7. What could not be measured here
 
 - **The 1.5× threshold.** This VM has no hardware display adapter; the only Direct3D 12 device is WARP
-  and the only OpenGL is GDI Generic. The spike's hardware figures govern and its own caution applies:
-  a CPU rasteriser's ratio is not predictive.
+  and the only OpenGL is GDI Generic. The spike's hardware figures (1.36× at 4K, 1.40× at 1080p, 1.05×
+  and 0.91× page draw) stand as the evidence and the 1.99–2.07× above is a software rasteriser that may
+  not be extrapolated to one. **The threshold is unverified on hardware by this branch.**
 - **Whether two flip buffers stall the CPU.** The chain here is display-paced and the software device
   is the bottleneck, so both buffer counts measure the same. Needs a real adapter.
 - **Anything about a real HDR panel.** There is none on this machine, so `DisplayCapabilities` is
   unknown everywhere and the tone map is the identity in every running configuration. Its shoulder is
-  covered by tests that read pixels, not by the display path.
+  covered by tests that read pixels, and its inertness on an 8-bit chain by a sweep of 8-bit codes, not
+  by the display path.
 - **macOS and Linux.** The Metal and GTK4 tiers compile in CI and are unchanged apart from the
   surface's format; nothing on this machine can run them.
 
@@ -227,6 +266,9 @@ file-count change.
 ```powershell
 # tests: gradient midpoint, tone map shape and premultiplied alpha, same-page fidelity and cost
 dotnet test tests/core/Kolvir.Tests --filter "FullyQualifiedName~GradientInterpolationTests|FullyQualifiedName~ToneMapTests|FullyQualifiedName~WorkingSurfaceTests" --logger "console;verbosity=detailed"
+
+# the 1.5x threshold, on hardware (the spike harness, which names the device it ran on)
+dotnet run --project spike/Kolvir.Spike.Hdr -c Release -- perf
 
 # the flip-chain comparison (Windows, a window, the tier's own 600-frame benchmark)
 $env:KOLVIR_GL_OPTIONS='d3d'; $env:KOLVIR_D3D12_ALLOW_SOFTWARE='1'; $env:KOLVIR_GL_TRACE='1'
