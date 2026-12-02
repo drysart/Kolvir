@@ -3,38 +3,53 @@ using SkiaSharp;
 namespace Kolvir;
 
 /// <summary>
-/// The one colour space every render surface draws into: half-float RGBA, linear transfer, Rec.2020
-/// primaries, tagged.
+/// The two surfaces a window can draw into: the 8-bit sRGB one every build before this had, and the
+/// half-float sRGB one that carries light above white.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Why linear.</b> Blending is what decides a working space, and only a linear one composites
-/// correctly: a 50 % black scrim must leave half the <em>light</em>. Measured on a 4× SDR-white bar, a
-/// linear surface leaves 0.498 of it, an sRGB-encoded one 0.201 and a PQ one 0.027. Every translucent
-/// overlay, every fade and every antialiased glyph edge is that blend.
+/// <b>Why sRGB-encoded and not linear.</b> Blending is what decides a working space, and a linear one
+/// is the textbook answer: a 50 % black scrim leaves half the <i>light</i> rather than half the code.
+/// It is the wrong answer here, because a toolkit that changes the appearance of every translucent
+/// pixel on every page has changed the product rather than the colour. Measured on all 75 pages of the
+/// demo, linear Rec.2020 differs from the 8-bit sRGB result by 20 to 60 codes on every translucent
+/// pixel — hover washes, list highlights, scrims, antialiased edges — and a half-alpha blend is the
+/// smallest of those differences, not the largest.
+/// </para>
+/// <para>
+/// <b>Why sRGB encodings with sRGB primaries, and not Rec.2020.</b> A Rec.2020 container is the same
+/// mistake one step softer: encoded sRGB values converted into it move by up to 37 codes, 44 of 75
+/// pages by more than 8, and half a million pixels by more than 2. Keeping the primaries as well as the
+/// encoding — a container that is sRGB with more room — brings the worst pixel to <b>2 codes</b> with
+/// <b>zero</b> pixels above 2, and those two-code pixels are 0.011 % of the frame: a blend landing on a
+/// code boundary that half-float keeps and 8-bit discards.
+/// </para>
+/// <para>
+/// <b>What above white means.</b> The sRGB transfer function is defined on [0, 1]. Above 1.0 this
+/// container is <i>this toolkit's</i> convention rather than a standard colour space: the curves
+/// continue algebraically past 1.0, so 2× SDR white is stored as the encoded value 1.3532 and decodes
+/// back to 2.0000. scRGB is the standardised extended container and it is <i>linear</i>, which is
+/// exactly why it is not this: adopting scRGB's space would put every blend back in light.
 /// </para>
 /// <para>
 /// <b>Why half-float.</b> It is the only encoding of the candidates that carries the extended range
 /// without quantising it: on a ramp rising 1× → 6× SDR white, 10-bit PQ gives about five pixels per
-/// code and float gives no two adjacent columns the same value. 16 bits per channel is enough for
-/// that and half the memory of 32.
+/// code and float gives no two adjacent columns the same value. 16 bits per channel is enough for that
+/// and half the memory of 32.
 /// </para>
 /// <para>
-/// <b>Why tagged, and why Rec.2020.</b> An untagged surface makes Skia skip colour management
-/// entirely, which locks a control developer out of saying which space a colour is in. Rec.2020 is
-/// the primaries an HDR present path needs, and it contains sRGB, so ordinary content converts into
-/// it without clipping.
-/// </para>
-/// <para>
-/// <b>The cost.</b> Eight bytes per pixel instead of four, and every 8-bit sRGB draw is converted on
-/// the way in. On hardware that conversion measured 1.05× on a page at 1080p and 0.91× at 4K, worst
-/// case 1.40× on a fill-heavy scene — the threshold was 1.5×.
+/// <b>Wide gamut is deferred, and it is not cheap later.</b> This container cannot show a P3 or
+/// Rec.2020 colour; a wide colour clips at composite. Widening it is not a configuration change — a
+/// 2020-encoded container costs 37 codes on saturated blends, and a 709 container clips wide content.
+/// It arrives as a parallel layer merged at present, where a linear-light matrix is correct, at the
+/// cost of a second composite in the present path. Reproducing those figures is in
+/// <c>dev-docs/WORKING-COLOR-SPACE.md</c>.
 /// </para>
 /// <para>
 /// <b>This is the render surface, not the present target.</b> What the swap chain presents in is the
-/// present format, negotiated separately; a surface that hands the window's pixels to the platform
-/// (the CPU DIB tiers, the GL default framebuffer, a Metal drawable) is 8-bit by construction and is
-/// left alone. Presenting converts once, at the end.
+/// present ladder's decision, negotiated separately; a surface that hands the window's pixels to the
+/// platform (the CPU DIB tiers, the GL default framebuffer, a Metal drawable) is 8-bit by construction
+/// and is left alone. Presenting converts once, at the end.
 /// </para>
 /// </remarks>
 public static class WorkingColorSpace
@@ -49,16 +64,28 @@ public static class WorkingColorSpace
     /// </remarks>
     public static WorkingSpace Sdr { get; }
 
-    /// <summary>The linear working space as a value, for a surface that stores or compares it.</summary>
-    public static WorkingSpace Linear { get; }
+    /// <summary>
+    /// The extended working space: half-float RGBA, sRGB encoding, sRGB primaries, tagged sRGB. Values
+    /// above 1.0 are light above white and are stored as they are.
+    /// </summary>
+    public static WorkingSpace Extended { get; }
 
-    /// <summary>The sRGB colour space: sRGB primaries with the sRGB transfer function.</summary>
+    /// <summary>
+    /// The sRGB colour space: sRGB primaries with the sRGB transfer function, which is what both
+    /// working surfaces are tagged with.
+    /// </summary>
     /// <remarks>
-    /// One instance for the life of the process, for the reason <see cref="ColorSpace"/> is: it is
-    /// immutable, it is compared by value, and nothing outlives the process's use of it.
+    /// One instance for the life of the process: it is immutable, it is compared by value, and the
+    /// surfaces that hold it never outlive the process's use of it.
     /// </remarks>
     public static SKColorSpace SdrColorSpace { get; } =
         SKColorSpace.CreateRgb(SKColorSpaceTransferFn.Srgb, SKColorSpaceXyz.Srgb);
+
+    /// <summary>
+    /// The extended surface's colour space: the same sRGB space as <see cref="SdrColorSpace"/>, because
+    /// the half-float surface is that space with room above white rather than a different one.
+    /// </summary>
+    public static SKColorSpace ExtendedColorSpace => SdrColorSpace;
 
     /// <summary>
     /// The working surface a window gets, from its preference and from whether its backend can
@@ -76,25 +103,15 @@ public static class WorkingColorSpace
     /// is always SDR" cannot be forgotten by a backend that has not been taught about HDR.
     /// </remarks>
     public static WorkingSpace Resolve(HdrPreference preference, bool backendCanPresentHdr) =>
-        preference == HdrPreference.Auto && backendCanPresentHdr ? Linear : Sdr;
+        preference == HdrPreference.Auto && backendCanPresentHdr ? Extended : Sdr;
 
-    /// <summary>The surface's colour type: 16-bit half-float per channel, RGBA.</summary>
+    /// <summary>The extended surface's colour type: 16-bit half-float per channel, RGBA.</summary>
     public static SKColorType ColorType => SKColorType.RgbaF16;
-
-    /// <summary>
-    /// The surface's colour space: Rec.2020 primaries with a linear (gamma 1.0) transfer function.
-    /// </summary>
-    /// <remarks>
-    /// One instance for the life of the process: it is immutable, it is compared by value, and the
-    /// surfaces that hold it never outlive the process's use of it.
-    /// </remarks>
-    public static SKColorSpace ColorSpace { get; } =
-        SKColorSpace.CreateRgb(SKColorSpaceTransferFn.Linear, SKColorSpaceXyz.Rec2020);
 
     /// <summary>Eight bytes per pixel, which is what every memory figure in this change multiplies by.</summary>
     public const int BytesPerPixel = 8;
 
-    /// <summary>The image description a working surface is created from.</summary>
+    /// <summary>The image description an extended working surface is created from.</summary>
     /// <param name="width">Width in device pixels.</param>
     /// <param name="height">Height in device pixels.</param>
     /// <param name="alphaType">Premultiplied unless a surface has a reason to say otherwise.</param>
@@ -102,19 +119,14 @@ public static class WorkingColorSpace
         int width,
         int height,
         SKAlphaType alphaType = SKAlphaType.Premul) =>
-        new(width, height, ColorType, alphaType, ColorSpace);
+        new(width, height, ColorType, alphaType, ExtendedColorSpace);
 
-    /// <summary>True when <paramref name="colorSpace"/> is the working space, by value.</summary>
-    /// <param name="colorSpace">The space to test, or null for an untagged surface.</param>
-    public static bool IsWorkingSpace(SKColorSpace? colorSpace) =>
-        colorSpace is not null && SKColorSpace.Equal(colorSpace, ColorSpace);
-
-    // The two spaces are built here rather than in field initialisers so they see the colour spaces
-    // above, which static field initialisers only guarantee in declaration order.
+    // Built here rather than in field initialisers so they see SdrColorSpace, which static field
+    // initialisers only guarantee in declaration order.
     static WorkingColorSpace()
     {
-        Sdr = new("8-bit sRGB", SKColorType.Bgra8888, SdrColorSpace, 4);
-        Linear = new("16-bit linear Rec.2020", ColorType, ColorSpace, BytesPerPixel);
+        Sdr = new("8-bit sRGB", SKColorType.Bgra8888, SdrColorSpace, 4, carriesExtendedRange: false);
+        Extended = new("16-bit sRGB, extended", ColorType, ExtendedColorSpace, BytesPerPixel, carriesExtendedRange: true);
     }
 }
 
@@ -128,12 +140,18 @@ public static class WorkingColorSpace
 /// </remarks>
 public sealed class WorkingSpace
 {
-    internal WorkingSpace(string name, SKColorType colorType, SKColorSpace colorSpace, int bytesPerPixel)
+    internal WorkingSpace(
+        string name,
+        SKColorType colorType,
+        SKColorSpace colorSpace,
+        int bytesPerPixel,
+        bool carriesExtendedRange)
     {
         Name = name;
         ColorType = colorType;
         ColorSpace = colorSpace;
         BytesPerPixel = bytesPerPixel;
+        CarriesExtendedRange = carriesExtendedRange;
     }
 
     /// <summary>The surface in words, for a diagnostic page or log line.</summary>
@@ -147,6 +165,12 @@ public sealed class WorkingSpace
 
     /// <summary>Bytes each pixel takes, which is what the memory figures multiply by.</summary>
     public int BytesPerPixel { get; }
+
+    /// <summary>
+    /// True when the surface can hold light above white, which is the half-float one. It says nothing
+    /// about what a stored value means: both surfaces store sRGB-encoded values.
+    /// </summary>
+    public bool CarriesExtendedRange { get; }
 
     /// <summary>The image description this surface is created from.</summary>
     /// <param name="width">Width in device pixels.</param>
@@ -162,14 +186,6 @@ public sealed class WorkingSpace
     /// <param name="width">Width in device pixels.</param>
     /// <param name="height">Height in device pixels.</param>
     public long BytesAt(int width, int height) => (long)width * height * BytesPerPixel;
-
-    /// <summary>True when <paramref name="colorSpace"/> is this space, by value.</summary>
-    /// <param name="colorSpace">The space to test, or null for an untagged surface.</param>
-    public bool Is(SKColorSpace? colorSpace) =>
-        colorSpace is not null && SKColorSpace.Equal(colorSpace, ColorSpace);
-
-    /// <summary>True when this is the half-float linear surface, where light above white survives.</summary>
-    public bool IsLinear => BytesPerPixel == WorkingColorSpace.BytesPerPixel;
 
     /// <summary>The surface in words.</summary>
     public override string ToString() => Name;

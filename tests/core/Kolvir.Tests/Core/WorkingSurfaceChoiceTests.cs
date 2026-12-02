@@ -16,9 +16,9 @@ namespace Kolvir.Tests;
 /// only on the one that can present HDR.
 /// </para>
 /// <para>
-/// The pixel tests are here because the two surfaces differ in a way a colour conversion hides: light
-/// above white survives the half-float one and clips on the 8-bit one, and an sRGB surface stores the
-/// transfer-encoded code for a given amount of light rather than the light itself.
+/// The pixel tests are here because the two surfaces differ in exactly one way that matters: the
+/// extended one keeps light above white and the 8-bit one clips it. Below white they store the same
+/// sRGB-encoded values, which is the property that lets ordinary content keep its appearance.
 /// </para>
 /// </remarks>
 [TestClass]
@@ -32,6 +32,7 @@ public sealed class WorkingSurfaceChoiceTests
 
         Assert.AreEqual(SKColorType.Bgra8888, space.ColorType, "the SDR surface is the 8-bit one");
         Assert.AreEqual(4, space.BytesPerPixel, "which is four bytes a pixel");
+        Assert.IsFalse(space.CarriesExtendedRange, "and holds nothing above white");
         Assert.IsTrue(
             SKColorSpace.Equal(space.ColorSpace, SKColorSpace.CreateSrgb()),
             "and is tagged sRGB, so an ordinary colour lands on the code it always did");
@@ -49,66 +50,82 @@ public sealed class WorkingSurfaceChoiceTests
     }
 
     [TestMethod]
-    public void OnlyABackendThatCanPresentHdrGetsTheLinearSurface()
+    public void OnlyABackendThatCanPresentHdrGetsTheExtendedSurface()
     {
         WorkingSpace space = WorkingColorSpace.Resolve(HdrPreference.Auto, backendCanPresentHdr: true);
 
-        Assert.AreSame(WorkingColorSpace.Linear, space, "opting in where HDR can be presented buys the linear one");
+        Assert.AreSame(WorkingColorSpace.Extended, space, "opting in where HDR can be presented buys the extended one");
         Assert.AreEqual(SKColorType.RgbaF16, space.ColorType);
         Assert.AreEqual(8, space.BytesPerPixel, "at twice the bytes a pixel");
-        Assert.IsTrue(space.Is(WorkingColorSpace.ColorSpace), "tagged with the linear Rec.2020 working space");
+        Assert.IsTrue(space.CarriesExtendedRange, "and it is the one that holds light above white");
+        Assert.IsTrue(
+            SKColorSpace.Equal(space.ColorSpace, SKColorSpace.CreateSrgb()),
+            "tagged sRGB: the same space as the 8-bit surface, with more room, rather than Rec.2020");
     }
 
     [TestMethod]
     public void TheSdrSurfaceCostsHalfTheMemoryAndThatIsTheMostItSaves()
     {
-        // The figure the deferred decision was waiting for, as arithmetic rather than prose: the chain
-        // is the other half of the cost and is not in this number.
+        // The figure the decision was waiting for, as arithmetic rather than prose: the chain is the
+        // other half of the cost and is not in this number.
         Assert.AreEqual(3840L * 2160 * 4, WorkingColorSpace.Sdr.BytesAt(3840, 2160));
-        Assert.AreEqual(3840L * 2160 * 8, WorkingColorSpace.Linear.BytesAt(3840, 2160));
+        Assert.AreEqual(3840L * 2160 * 8, WorkingColorSpace.Extended.BytesAt(3840, 2160));
     }
 
     [TestMethod]
-    public void LightAboveWhiteSurvivesOnlyOnTheLinearSurface()
+    public void LightAboveWhiteSurvivesOnlyOnTheExtendedSurface()
     {
-        using SKImage twiceWhite = LinearGrey(2.0f);
+        // Twice white on the extended surface is the encoded 1.3532 - our own convention above 1.0,
+        // not a standard colour space - and it decodes back to exactly 2.0000x. The 8-bit surface
+        // clips the same content to code 255, which is what it always did.
+        using SKImage twiceWhite = EncodedGrey(Srgb.Encode(2.0));
 
-        double linear = ReadGreyLight(WorkingColorSpace.Linear, twiceWhite);
-        double sdr = ReadGreyCode(WorkingColorSpace.Sdr, twiceWhite);
+        double stored = StoredEncoded(WorkingColorSpace.Extended, twiceWhite);
 
-        Assert.AreEqual(2.0, linear, 0.01, "twice white must still be twice white in the half-float surface");
-        Assert.AreEqual(255.0, sdr, 0.5, "and must clip to white on the 8-bit one, which is what it always did");
+        Assert.AreEqual(2.0, Srgb.Decode(stored), 0.01, "twice white must still be twice white");
+        Assert.AreEqual(255.0, RenderedCode(WorkingColorSpace.Sdr, twiceWhite), 0.5, "and must clip on the 8-bit one");
     }
 
     [TestMethod]
-    public void TheMidpointOfBlackAndWhiteLandsOnEachSurfaceOwnConvention()
+    public void BelowWhiteBothSurfacesStoreTheSameEncodedValue()
     {
-        // The same half-white image handed to both surfaces: the linear one stores half the light as
-        // half, and the sRGB one stores the sRGB code for half the light, which is 188 rather than 128.
-        // A gradient that means to cross white has to be drawn in the convention of the surface it is
-        // drawn into, and this is the pair of numbers that says which is which.
-        using SKImage halfWhite = LinearGrey(0.5f);
+        // The property ordinary content depends on: half of white is the encoded 0.5, which the 8-bit
+        // surface stores as code 128 and the extended one as an exact half. Nothing is decoded on the
+        // way in and nothing is re-encoded, so a control looks the same on both.
+        using SKImage halfWhite = EncodedGrey(0.5);
 
-        double linear = ReadGreyLight(WorkingColorSpace.Linear, halfWhite);
-        double sdr = ReadGreyCode(WorkingColorSpace.Sdr, halfWhite);
-
-        Assert.AreEqual(0.5, linear, 0.01, "half the light, kept as light");
-        Assert.AreEqual(188.0, sdr, 0.5, "half the light, as the sRGB code for it");
+        Assert.AreEqual(0.5, StoredEncoded(WorkingColorSpace.Extended, halfWhite), 0.002, "half, stored as half");
+        Assert.AreEqual(128.0, RenderedCode(WorkingColorSpace.Sdr, halfWhite), 0.5, "and as code 128 on 8-bit");
     }
 
-    /// <summary>A one-pixel image holding <paramref name="value"/> times white, in the working space.</summary>
+    [TestMethod]
+    public void TheExtendedContainerRoundTripsLightThroughItsOwnCurve()
+    {
+        // The convention stated as a number: encode then decode is the identity at every multiple of
+        // white, including above it, which is what makes the present conversion's decode the inverse
+        // of the encode the surface's contents were produced with.
+        foreach (double light in new[] { 0.0, 0.05, 0.5, 1.0, 1.92, 2.0, 4.0, 6.0 })
+        {
+            double encoded = Srgb.Encode(light);
+
+            Assert.AreEqual(light, Srgb.Decode(encoded), 1e-9, $"{light}x did not round-trip");
+            Assert.AreEqual(1.0, Srgb.Decode(1.0), 1e-12, "sRGB white decodes to exactly 1.0");
+            Assert.AreEqual(1.0, Srgb.Encode(1.0), 1e-12, "and encodes from exactly 1.0");
+        }
+    }
+
+    /// <summary>A one-pixel image holding <paramref name="encoded"/> sRGB-encoded values.</summary>
     /// <remarks>
-    /// Built from bytes rather than from an <see cref="SKColorF"/> because a paint colour with no space
-    /// of its own is sRGB, and Skia would decode it into the destination: 2.0 would arrive as 4.95×
-    /// white rather than 2×. An image tagged with the working space is handed over unconverted.
+    /// Built from bytes rather than from an <see cref="SKColorF"/> because a colour is clamped to white
+    /// by its own type, and the point of these tests is what happens above it.
     /// </remarks>
-    private static SKImage LinearGrey(float value)
+    private static SKImage EncodedGrey(double encoded)
     {
         var bytes = new byte[WorkingColorSpace.BytesPerPixel];
 
         for (int channel = 0; channel < 3; channel++)
         {
-            BinaryPrimitives.WriteHalfLittleEndian(bytes.AsSpan(channel * 2), (Half)value);
+            BinaryPrimitives.WriteHalfLittleEndian(bytes.AsSpan(channel * 2), (Half)encoded);
         }
 
         BinaryPrimitives.WriteHalfLittleEndian(bytes.AsSpan(6), (Half)1f);
@@ -117,7 +134,7 @@ public sealed class WorkingSurfaceChoiceTests
 
         try
         {
-            var info = new SKImageInfo(1, 1, SKColorType.RgbaF16, SKAlphaType.Premul, WorkingColorSpace.ColorSpace);
+            var info = new SKImageInfo(1, 1, SKColorType.RgbaF16, SKAlphaType.Premul, WorkingColorSpace.ExtendedColorSpace);
             using SKPixmap pixmap = new(info, handle.AddrOfPinnedObject(), WorkingColorSpace.BytesPerPixel);
             return SKImage.FromPixels(pixmap);
         }
@@ -127,23 +144,29 @@ public sealed class WorkingSurfaceChoiceTests
         }
     }
 
-    private static double ReadGreyLight(WorkingSpace space, SKImage image) =>
-        ReadGrey(space, image, halfFloat: space.ColorType == SKColorType.RgbaF16);
-
-    private static double ReadGreyCode(WorkingSpace space, SKImage image) =>
-        ReadGrey(space, image, halfFloat: false);
-
-    private static double ReadGrey(WorkingSpace space, SKImage image, bool halfFloat)
+    /// <summary>The encoded value an extended surface stores for the image.</summary>
+    private static double StoredEncoded(WorkingSpace space, SKImage image)
     {
         using SKSurface surface = SKSurface.Create(space.CreateImageInfo(1, 1))!;
         surface.Canvas.Clear(SKColors.Transparent);
-        surface.Canvas.DrawImage(image, 0, 0);
+        surface.Canvas.DrawImage(image, 0, 0, new SKSamplingOptions(SKFilterMode.Nearest));
         surface.Canvas.Flush();
 
         using SKPixmap pixmap = surface.PeekPixels();
 
-        return halfFloat
-            ? (double)BinaryPrimitives.ReadHalfLittleEndian(pixmap.GetPixelSpan()[..])
-            : pixmap.GetPixelColor(0, 0).Red;
+        return (double)BinaryPrimitives.ReadHalfLittleEndian(pixmap.GetPixelSpan()[..]);
+    }
+
+    /// <summary>The 8-bit code the image renders as on this surface.</summary>
+    private static double RenderedCode(WorkingSpace space, SKImage image)
+    {
+        using SKSurface surface = SKSurface.Create(space.CreateImageInfo(1, 1))!;
+        surface.Canvas.Clear(SKColors.Transparent);
+        surface.Canvas.DrawImage(image, 0, 0, new SKSamplingOptions(SKFilterMode.Nearest));
+        surface.Canvas.Flush();
+
+        using SKPixmap pixmap = surface.PeekPixels();
+
+        return pixmap.GetPixelColor(0, 0).Red;
     }
 }

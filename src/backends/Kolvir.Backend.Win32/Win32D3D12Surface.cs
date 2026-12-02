@@ -410,7 +410,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     private int _height;
     private GRContext? _skia;
     private SKSurface? _retained;
-    private ToneMap _toneMap = ToneMap.Identity;
+    private PresentConversion _conversion = PresentConversion.For(ToneMap.Identity);
     private bool _needsFull = true;
     private bool _memoryTraced;
     private bool _targetTraced;
@@ -494,7 +494,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// <param name="height">The framebuffer height in physical pixels.</param>
     /// <param name="hdrPreference">
     /// What the window asked for. This is the one Win32 tier that can present an HDR path, so it is
-    /// the one where <see cref="HdrPreference.Auto"/> buys the half-float linear surface.
+    /// the one where <see cref="HdrPreference.Auto"/> buys the half-float surface.
     /// </param>
     /// <param name="failure">The step that failed.</param>
     internal static Win32D3D12Surface? TryCreate(
@@ -789,47 +789,39 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // Unbudgeted on purpose, for the same reason the Vulkan tier keeps its retained texture that
         // way: this texture is the frame, so it must not be discarded under memory pressure.
         //
-        // Half-float linear Rec.2020, which is the working space: eight bytes a pixel and a colour
-        // management conversion on every ordinary 8-bit draw, in exchange for a blend operator that
-        // mixes light rather than codes and a surface that can carry the extended range at all.
+        // Half-float sRGB, extended: the resolved working space. Eight bytes a pixel in exchange for
+        // room above white, and the same encoded values an 8-bit sRGB surface would hold below it, so
+        // ordinary content composites exactly where it always did.
         _retained = SKSurface.Create(_skia, false, _working.CreateImageInfo(_width, _height), 1, GRSurfaceOrigin.TopLeft);
         _needsFull = true;
         return _retained is not null;
     }
 
     /// <summary>
-    /// Fits the tone map to what the display the window is on reports, and reports what it fitted.
+    /// Fits the tone map to what the display the window is on reports, and rebuilds the conversion that
+    /// carries it into the present target.
     /// </summary>
     /// <remarks>
     /// Re-read when the surface is built and on each resize rather than per frame: the query walks
     /// adapters and outputs, which is not something to do sixty times a second. An unknown display -
-    /// every display on this machine - fits the identity, which is the only honest operator for a
-    /// ceiling nobody reported.
+    /// every display on this machine - fits the identity, whose conversion is a plain blit.
     /// </remarks>
     private void RefreshToneMap()
     {
-        _toneMap = ToneMap.For(Win32DisplayCapabilities.Query(_hwnd, _swapChain));
+        PresentConversion conversion = PresentConversion.For(ToneMap.For(Win32DisplayCapabilities.Query(_hwnd, _swapChain)));
+        PresentConversion previous = _conversion;
+        _conversion = conversion;
+        previous.Dispose();
 
         if (Win32GlTrace.IsEnabled)
         {
+            ToneMap toneMap = conversion.ToneMap;
             Win32GlTrace.Write(
-                _toneMap.IsIdentity
+                toneMap.IsIdentity
                     ? "kolvir-d3d12: tone map identity (ceiling unknown)"
-                    : $"kolvir-d3d12: tone map ceiling {_toneMap.Ceiling:F2}x SDR white, knee {_toneMap.Knee:F2}x");
+                    : $"kolvir-d3d12: tone map ceiling {toneMap.Ceiling:F2}x SDR white, knee {toneMap.Knee:F2}x");
         }
     }
-
-    /// <summary>
-    /// The colour space the swap chain's buffers are in: null while the chain is the untagged 8-bit
-    /// one this tier has always presented through.
-    /// </summary>
-    /// <remarks>
-    /// Choosing what the chain presents in - scRGB, HDR10 PQ or sRGB, negotiated per display - is the
-    /// present ladder's job and is not this change's. The tone map is applied to a target only when
-    /// that target is the working space, so it engages when the ladder hands this tier a float or HDR
-    /// chain, and stays out of the way of the 8-bit one, which has already clipped at white.
-    /// </remarks>
-    private static SKColorSpace? PresentColorSpace => null;
 
     public bool Resize(int width, int height)
     {
@@ -976,15 +968,15 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
                         // opaque, so blending would only make the card read the destination for
                         // every pixel.
                         //
-                        // The tone map rides on this paint and only engages for a present target that
-                        // is the working space: Skia hands a colour filter values in the
-                        // destination's colour space, so the shoulder is the shoulder in light only
-                        // where the target is linear. The 8-bit chain this tier presents through
-                        // today has already clipped at white, and is handed no filter.
+                        // The tone map rides on this paint, and only when there is one: with no
+                        // ceiling to fit, the conversion is null and this is the plain blit the tier
+                        // has always done. When there is a ceiling, the filter decodes the surface's
+                        // encoded values to light, curves that light, and encodes the result for the
+                        // chain this tier is presenting through.
                         using var paint = new SKPaint
                         {
                             BlendMode = SKBlendMode.Src,
-                            ColorFilter = _toneMap.ColorFilterFor(PresentColorSpace),
+                            ColorFilter = _conversion.ColorFilter,
                         };
                         frame.Canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), paint);
                     }
@@ -1037,6 +1029,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // Same order as a resize, and for the same reason: the buffers cannot go while a frame is
         // still referencing them, and Skia's context holds the ones it drew into.
         DropRetainedBuffer();
+        _conversion.Dispose();
         _skia?.Flush();
         _skia?.Submit(synchronous: true);
         _skia?.Dispose();

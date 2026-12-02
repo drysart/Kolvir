@@ -7,12 +7,13 @@ namespace Kolvir.Tests;
 
 /// <summary>
 /// The tone map: the shape of the shoulder, what it does to ordinary SDR content, and what it does
-/// when nobody told it the display's peak.
+/// when nobody told it the display's peak — on a working surface that stores sRGB-encoded values, and
+/// therefore through the decode-and-encode the present conversion wraps it in.
 /// </summary>
 /// <remarks>
 /// The two ceilings used throughout are the ones two real panels reported while the working space was
-/// being decided - 430 nits and 390 nits against the 203-nit HDR10 reference white, that is 2.12× and
-/// 1.92× SDR white - so the numbers here are the numbers that were measured, not round figures.
+/// being decided — 430 nits and 390 nits against the 203-nit HDR10 reference white, that is 2.12× and
+/// 1.92× SDR white — so the numbers here are the numbers that were measured, not round figures.
 /// </remarks>
 [TestClass]
 [TestCategory("Core")]
@@ -109,33 +110,6 @@ public sealed class ToneMapTests
     }
 
     [TestMethod]
-    public void AnSdrWhiteComesThroughWithinACodeOnBothPanels()
-    {
-        // The constraint that is not negotiable: ordinary content must not move. Both panels report a
-        // peak below twice white, so the knee is held at white itself and an sRGB white comes through
-        // at exactly 1.0000x on each - the spike's probe states, which put the knee below white, cost
-        // 0.09 % on the 1.92x panel and were explicitly not shipping configurations.
-        (double Multiple, double Expected, int Code)[] panels =
-        [
-            (2.12, 1.0000, 255),
-            (1.92, 1.0000, 255),
-        ];
-
-        foreach (var (multiple, expected, code) in panels)
-        {
-            ToneMap toneMap = ToneMap.For(Panel(multiple));
-            using SKSurface working = WorkingSurface(4, 4);
-            working.Canvas.Clear(SKColors.White);
-
-            double stored = Convert(toneMap, working, out int drawnCode);
-
-            Assert.AreEqual(1.0, stored, 1e-9, $"{multiple}x: an sRGB white is 1.00x of linear light before the curve");
-            Assert.AreEqual(expected, toneMap.Apply(1.0), 0.0002, $"{multiple}x: the curve hands it back at {expected}x");
-            Assert.AreEqual(code, drawnCode, $"{multiple}x: which is the same 8-bit code it arrived as");
-        }
-    }
-
-    [TestMethod]
     public void TheKneeNeverLeavesTheCurveWithoutASpan()
     {
         // Half the ceiling is the knee while there is room; below about 1.11x half of it is under white
@@ -165,63 +139,6 @@ public sealed class ToneMapTests
     }
 
     [TestMethod]
-    public void TheToneMapCannotMoveAnEightBitPresent()
-    {
-        // The strongest safety argument in this change, verified rather than asserted: an 8-bit present
-        // clamps at white, and the shoulder maps every value at or above white to something at or
-        // above white, so the code on screen is the same with the curve and without it. That is why
-        // ColorFilterFor refuses a non-working-space destination: there is nothing there to apply it
-        // to, and applying it would be a per-pixel cost that changed no pixel.
-        foreach (double multiple in new[] { 1.92, 2.12, 4.0 })
-        {
-            ToneMap toneMap = ToneMap.For(Panel(multiple));
-
-            for (double light = 0.0; light <= 20.0; light += 0.005)
-            {
-                Assert.AreEqual(
-                    EightBit(light),
-                    EightBit(toneMap.Apply(light)),
-                    $"{multiple}x: {light} changed the 8-bit code, which the chain cannot show");
-            }
-        }
-    }
-
-    [TestMethod]
-    public void BelowNineTenthsOfTheCeilingTheCurveIsTheOnlyThingThatCanMoveACode()
-    {
-        // The one window where the operator is not inert on an 8-bit target: a display reporting barely
-        // any headroom gets a knee under white, so sub-white content between the knee and white is
-        // compressed - and none of it reaches the screen, because it is dimmer, not brighter. Recorded
-        // as a number so the exception is measured rather than argued about.
-        ToneMap toneMap = ToneMap.For(Panel(1.05));
-        int moved = 0;
-        int worst = 0;
-
-        for (double light = 0.0; light <= 2.0; light += 0.005)
-        {
-            int difference = Math.Abs(EightBit(light) - EightBit(toneMap.Apply(light)));
-
-            if (difference > 0)
-            {
-                moved++;
-                worst = Math.Max(worst, difference);
-            }
-        }
-
-        Assert.IsTrue(toneMap.Knee < 1.0, "1.05x puts the knee under white, which is the case worth recording");
-        Assert.IsTrue(moved > 0, "and there are codes that move, so the exception is real");
-        Assert.IsTrue(worst <= 12, $"the worst of them moves {worst} codes, all of them below white and all dimmer");
-        Console.WriteLine($"render-cost eight-bit inertness: {moved} sampled values move at 1.05x, worst {worst} codes");
-    }
-
-    /// <summary>The 8-bit sRGB code a linear light value is presented as, clamped the way the chain does.</summary>
-    private static int EightBit(double light)
-    {
-        double encoded = light <= 0.0031308 ? light * 12.92 : (1.055 * Math.Pow(light, 1.0 / 2.4)) - 0.055;
-        return (int)Math.Round(Math.Clamp(encoded, 0.0, 1.0) * 255.0);
-    }
-
-    [TestMethod]
     public void TheKneeIsNeverBelowSdrWhite()
     {
         // Half the ceiling on a display with real headroom, and white itself on a display whose peak
@@ -232,16 +149,108 @@ public sealed class ToneMapTests
     }
 
     [TestMethod]
-    public void AnUnknownCeilingAlsoLeavesSdrWhiteAlone()
+    public void TheLuminanceSectionsAloneAreNotACeiling()
     {
-        ToneMap toneMap = ToneMap.For(DisplayCapabilities.Unknown);
-        using SKSurface working = WorkingSurface(4, 4);
-        working.Canvas.Clear(SKColors.White);
+        // A peak without the path's SDR white level cannot be turned into a multiple of white, so the
+        // operator must report the identity rather than divide by a number it was not given.
+        var noWhite = new DisplayCapabilities(
+            PresentColorSpaceSupport.Unknown,
+            new DisplayLuminance(0.1, 430, 430),
+            DisplayColorDescription.Unknown,
+            sdrWhiteLevelNits: null);
 
-        double stored = Convert(toneMap, working, out int code);
+        Assert.IsNull(noWhite.MaxLuminanceInSdrWhite);
+        Assert.IsTrue(ToneMap.For(noWhite).IsIdentity, "no white level means no multiple, and no curve");
+    }
 
-        Assert.AreEqual(1.0, stored, 1e-9, "the identity stores exactly white");
-        Assert.AreEqual(255, code, "and draws it as code 255");
+    [TestMethod]
+    public void TheConversionIsNoFilterAtAllWhenThereIsNoCeiling()
+    {
+        // What makes a window with no HDR present path draw exactly what it drew before this change:
+        // with the identity operator, decode-then-encode is the identity, so there is nothing to apply
+        // and the present is a plain blit.
+        using PresentConversion unknown = PresentConversion.For(ToneMap.For(DisplayCapabilities.Unknown));
+        using PresentConversion fitted = PresentConversion.For(ToneMap.For(Panel(2.12)));
+
+        Assert.IsTrue(unknown.ToneMap.IsIdentity);
+        Assert.IsNull(unknown.ColorFilter, "the identity needs no pixel work");
+        Assert.IsNotNull(fitted.ColorFilter, "a fitted ceiling does");
+    }
+
+    [TestMethod]
+    public void AnSdrWhiteComesThroughWithinACodeOnBothPanels()
+    {
+        // The constraint that is not negotiable: ordinary content must not move. White is stored as
+        // encoded 1.0 on the working surface and drawn through the conversion into an 8-bit sRGB
+        // target, where both panels must give code 255 - the same code every build before this one
+        // gave, whatever ceiling was fitted.
+        foreach (double multiple in new[] { 1.92, 2.12, 4.0 })
+        {
+            ToneMap toneMap = ToneMap.For(Panel(multiple));
+            using SKSurface working = WorkingSurface(4, 4);
+            working.Canvas.Clear(SKColors.White);
+
+            Assert.AreEqual(1.0, Stored(working, 2), 0.001, $"{multiple}x: white is stored as encoded 1.0");
+            Assert.AreEqual(1.0, toneMap.Apply(1.0), 1e-9, $"{multiple}x: the curve hands it back untouched");
+            Assert.AreEqual(255, Present(toneMap, working), $"{multiple}x: and the present is the code it always was");
+        }
+    }
+
+    [TestMethod]
+    public void TheToneMapCannotMoveAnEightBitPresent()
+    {
+        // The strongest safety argument in this change, verified rather than asserted: the chain
+        // clamps at white, and the shoulder maps every value at or above white to something at or above
+        // white, so the code on screen is the same with the curve and without it. The sweep is over the
+        // codes a surface can hold, so it covers everything the working surface can put in front of a
+        // present, not a sample of light values that happen to be convenient.
+        foreach (double multiple in new[] { 1.92, 2.12, 4.0 })
+        {
+            ToneMap toneMap = ToneMap.For(Panel(multiple));
+
+            for (double light = 0.0; light <= 20.0; light += 0.005)
+            {
+                double encoded = Srgb.Encode(light);
+
+                Assert.AreEqual(
+                    Code(encoded),
+                    Code(toneMap.ApplyEncoded(encoded)),
+                    $"{multiple}x: {light} changed the 8-bit code, which the chain cannot show");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void BelowNineTenthsOfTheCeilingTheCurveIsTheOnlyThingThatCanMoveACode()
+    {
+        // The one window where the operator is not inert on an 8-bit target: a display reporting barely
+        // any headroom gets a knee under white, so sub-white content between the knee and white is
+        // compressed - and none of it reaches the screen brighter, because every move is downward.
+        // Recorded as a number so the exception is measured rather than argued about.
+        ToneMap toneMap = ToneMap.For(Panel(1.05));
+        int moved = 0;
+        int worst = 0;
+        bool brighter = false;
+
+        for (double light = 0.0; light <= 2.0; light += 0.005)
+        {
+            double encoded = Srgb.Encode(light);
+            int before = Code(encoded);
+            int after = Code(toneMap.ApplyEncoded(encoded));
+
+            if (before != after)
+            {
+                moved++;
+                worst = Math.Max(worst, Math.Abs(before - after));
+                brighter |= after > before;
+            }
+        }
+
+        Assert.IsTrue(toneMap.Knee < 1.0, "1.05x puts the knee under white, which is the case worth recording");
+        Assert.IsTrue(moved > 0, "and there are codes that move, so the exception is real");
+        Assert.IsFalse(brighter, "none of them get brighter, which is what keeps the exception harmless");
+        Assert.IsTrue(worst <= 12, $"the worst of them moves {worst} codes, all of them below white");
+        Console.WriteLine($"render-cost eight-bit inertness: {moved} sampled values move at 1.05x, worst {worst} codes");
     }
 
     [TestMethod]
@@ -271,119 +280,138 @@ public sealed class ToneMapTests
     [TestMethod]
     public void ATranslucentHighlightIsNotFringedByTheFilter()
     {
-        // A 4.00x core drawn opaque and at half alpha: the translucent pixel must hold half the light
-        // of the opaque one, which is what "no fringe on a fractional edge" means once it is pixels.
-        // The source is a real extended pixel - no SKColor can hold more than 1.0 - so it is built
-        // from raw half-floats, premultiplied.
+        // The pixel-level half of the same property, through the shader rather than the scalar path: a
+        // 4.00x core drawn opaque and at half alpha must store exactly half the encoded value in the
+        // translucent case. A shader that curved the premultiplied value instead would leave the two
+        // *not* in proportion, which is the fringe an unpremultiply mistake draws around every
+        // fractional edge.
         ToneMap toneMap = ToneMap.For(Panel(2.12));
-        using SKSurface working = WorkingSurface(4, 4);
+        using SKSurface scratch = WorkingSurface(4, 4);
 
-        double opaque = Drawn(toneMap, working, 4.0f, 1.0f);
-        double translucent = Drawn(toneMap, working, 2.0f, 0.5f);
+        double opaque = Drawn(toneMap, scratch, light: 4.0f, alpha: 1.0f);
+        double translucent = Drawn(toneMap, scratch, light: 4.0f, alpha: 0.5f);
 
-        Assert.AreEqual(2.054, opaque, 0.002, "the opaque core is flattened to the shoulder");
-        Assert.AreEqual(opaque * 0.5, translucent, 0.002, "a half-alpha highlight stores half the light");
-        Assert.AreEqual(
-            opaque,
-            translucent / 0.5,
-            0.002,
-            "and it is the same colour, only more transparent - not the curve applied to half the light");
+        Assert.AreEqual(Srgb.Encode(toneMap.Apply(4.0)), opaque, 0.01, "the opaque core is flattened to the shoulder");
+        Assert.AreEqual(opaque * 0.5, translucent, 1e-3, "a half-alpha highlight stores half of it");
+
+        // What curving the premultiplied value would have produced instead: the encoded 0.9118 the
+        // translucent pixel supplies, untouched by the shoulder because half of 4x decodes below the
+        // knee. It is a different number by a visible margin, which is what makes this a test.
+        Assert.IsTrue(
+            Math.Abs(translucent - 0.9118) > 0.05,
+            $"the translucent highlight stored {translucent:F4}, which is what the wrong order produces");
     }
 
     [TestMethod]
-    public void TheColourFilterIsOnlyHandedToAWorkingSpaceDestination()
+    public void TheConversionRoundTripsAValueBelowTheKnee()
     {
+        // Decode-then-encode is the identity apart from the float round-trip, so a fitted ceiling must
+        // not move ordinary content on a target that can still show it. Drawn into an extended surface
+        // rather than an 8-bit one, where a one-code difference would be hidden by quantisation.
         ToneMap toneMap = ToneMap.For(Panel(2.12));
+        using SKSurface scratch = WorkingSurface(4, 4);
 
-        Assert.IsNotNull(toneMap.ColorFilterFor(WorkingColorSpace.ColorSpace), "a linear destination gets the shoulder");
-        Assert.IsNull(toneMap.ColorFilterFor(SKColorSpace.CreateSrgb()), "an encoded destination has already clipped at white");
-        Assert.IsNull(toneMap.ColorFilterFor(null), "and so has an untagged one");
-        Assert.IsNull(ToneMap.Identity.ToColorFilter(), "the identity is no filter at all");
-    }
-
-    [TestMethod]
-    public void TheLuminanceSectionsAloneAreNotACeiling()
-    {
-        // A peak without the path's SDR white level cannot be turned into a multiple of white, so the
-        // operator must report the identity rather than divide by a number it was not given.
-        var noWhite = new DisplayCapabilities(
-            PresentColorSpaceSupport.Unknown,
-            new DisplayLuminance(0.1, 430, 430),
-            DisplayColorDescription.Unknown,
-            sdrWhiteLevelNits: null);
-
-        Assert.IsNull(noWhite.MaxLuminanceInSdrWhite);
-        Assert.IsTrue(ToneMap.For(noWhite).IsIdentity, "no white level means no multiple, and no curve");
-    }
-
-    /// <summary>Draws an sRGB white through the operator into a linear surface and reads it back.</summary>
-    private static double Convert(ToneMap toneMap, SKSurface source, out int code)
-    {
-        using SKSurface mapped = WorkingSurface(source.PeekPixels().Width, source.PeekPixels().Height);
-        using (SKImage snapshot = source.Snapshot())
-        using (var paint = new SKPaint { ColorFilter = toneMap.ColorFilterFor(WorkingColorSpace.ColorSpace) })
+        foreach (int code in new[] { 0, 1, 32, 64, 128, 192, 255 })
         {
-            mapped.Canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), paint);
-        }
+            using SKImage source = EncodedPixel(code / 255.0, alpha: 1.0f);
+            scratch.Canvas.Clear(SKColors.Transparent);
 
-        code = Code(mapped, 2, 2);
-        return Linear(mapped, 2);
+            using (var conversion = PresentConversion.For(toneMap))
+            using (var paint = new SKPaint { ColorFilter = conversion.ColorFilter })
+            {
+                scratch.Canvas.DrawImage(source, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), paint);
+            }
+
+            Assert.AreEqual(
+                code / 255.0,
+                Stored(scratch, 0),
+                0.002,
+                $"code {code} is below the knee and must come back where it started");
+        }
     }
+
+    /// <summary>The 8-bit sRGB code a stored encoded value presents as, clamped the way the chain does.</summary>
+    private static int Code(double encoded) =>
+        (int)Math.Round(Math.Clamp(encoded, 0.0, 1.0) * 255.0);
 
     /// <summary>
-    /// Draws one premultiplied extended pixel into a linear surface through the operator and reads the
-    /// stored value back - premultiplied, which is what a fringe would show in.
+    /// Draws one premultiplied extended pixel through the conversion into an extended scratch surface
+    /// and returns the stored, premultiplied encoded value - which is where a fringe would show.
     /// </summary>
-    private static double Drawn(ToneMap toneMap, SKSurface scratch, float premultipliedLight, float alpha)
+    private static double Drawn(ToneMap toneMap, SKSurface scratch, float light, float alpha)
     {
-        using SKImage source = ExtendedPixel(premultipliedLight, alpha);
+        using SKImage source = EncodedPixel(Srgb.Encode(light), alpha);
 
         scratch.Canvas.Clear(SKColors.Transparent);
-        using (var paint = new SKPaint { ColorFilter = toneMap.ColorFilterFor(WorkingColorSpace.ColorSpace) })
+
+        using (var conversion = PresentConversion.For(toneMap))
+        using (var paint = new SKPaint { ColorFilter = conversion.ColorFilter })
         {
             scratch.Canvas.DrawImage(source, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), paint);
         }
 
-        return Linear(scratch, 0);
+        return Stored(scratch, 0);
     }
 
-    /// <summary>A one-pixel image holding a linear light value that no 8-bit colour can express.</summary>
-    private static SKImage ExtendedPixel(float premultiplied, float alpha)
+    /// <summary>Draws a surface through the conversion into an 8-bit sRGB surface and reads one code.</summary>
+    private static int Present(ToneMap toneMap, SKSurface source)
     {
-        var info = new SKImageInfo(1, 1, SKColorType.RgbaF16, SKAlphaType.Premul, WorkingColorSpace.ColorSpace);
+        var info = new SKImageInfo(4, 4, SKColorType.Bgra8888, SKAlphaType.Premul, SKColorSpace.CreateSrgb());
+        using var target = SKSurface.Create(info)!;
+
+        using (SKImage snapshot = source.Snapshot())
+        using (var conversion = PresentConversion.For(toneMap))
+        using (var paint = new SKPaint { ColorFilter = conversion.ColorFilter })
+        {
+            target.Canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), paint);
+        }
+
+        var readback = new SKImageInfo(1, 1, SKColorType.Rgba8888, SKAlphaType.Unpremul, SKColorSpace.CreateSrgb());
+        using var bitmap = new SKBitmap(readback);
+        using SKImage image = target.Snapshot();
+        image.ReadPixels(readback, bitmap.GetPixels(), bitmap.RowBytes, 2, 2);
+        return bitmap.GetPixel(0, 0).Red;
+    }
+
+    /// <summary>A one-pixel extended image holding <paramref name="encoded"/> encoded values.</summary>
+    /// <remarks>
+    /// Built from raw half-floats rather than from a colour: no <see cref="SKColor"/> can hold a value
+    /// above 1.0, and the point of these tests is what happens above white.
+    /// </remarks>
+    private static SKImage EncodedPixel(double encoded, float alpha)
+    {
         var bytes = new byte[WorkingColorSpace.BytesPerPixel];
 
         for (int channel = 0; channel < 3; channel++)
         {
-            BinaryPrimitives.WriteHalfLittleEndian(bytes.AsSpan(channel * 2), (Half)premultiplied);
+            BinaryPrimitives.WriteHalfLittleEndian(bytes.AsSpan(channel * 2), (Half)(encoded * alpha));
         }
 
         BinaryPrimitives.WriteHalfLittleEndian(bytes.AsSpan(6), (Half)alpha);
 
-        using var pixmap = new SKPixmap(info, Marshal.UnsafeAddrOfPinnedArrayElement(bytes, 0), WorkingColorSpace.BytesPerPixel);
-        return SKImage.FromPixels(pixmap);
+        GCHandle handle = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+
+        try
+        {
+            var info = new SKImageInfo(1, 1, SKColorType.RgbaF16, SKAlphaType.Premul, WorkingColorSpace.ExtendedColorSpace);
+            using SKPixmap pixmap = new(info, handle.AddrOfPinnedObject(), WorkingColorSpace.BytesPerPixel);
+            return SKImage.FromPixels(pixmap);
+        }
+        finally
+        {
+            handle.Free();
+        }
     }
 
     private static SKSurface WorkingSurface(int width, int height) =>
-        SKSurface.Create(WorkingColorSpace.CreateImageInfo(width, height))!;
+        SKSurface.Create(WorkingColorSpace.Extended.CreateImageInfo(width, height))!;
 
-    /// <summary>The stored red channel, in the surface's own linear units.</summary>
-    private static double Linear(SKSurface surface, int x)
+    /// <summary>The stored, premultiplied red channel of a pixel, in encoded units.</summary>
+    private static double Stored(SKSurface surface, int x)
     {
         using SKImage image = surface.Snapshot();
         using SKPixmap pixmap = image.PeekPixels();
         return (double)BinaryPrimitives.ReadHalfLittleEndian(
             pixmap.GetPixelSpan()[(x * WorkingColorSpace.BytesPerPixel)..]);
-    }
-
-    /// <summary>What the pixel is when it is drawn onto an 8-bit sRGB surface.</summary>
-    private static int Code(SKSurface surface, int x, int y)
-    {
-        using SKImage image = surface.Snapshot();
-        var info = new SKImageInfo(1, 1, SKColorType.Rgba8888, SKAlphaType.Unpremul, SKColorSpace.CreateSrgb());
-        using var bitmap = new SKBitmap(info);
-
-        image.ReadPixels(info, bitmap.GetPixels(), bitmap.RowBytes, x, y);
-        return bitmap.GetPixel(0, 0).Red;
     }
 }

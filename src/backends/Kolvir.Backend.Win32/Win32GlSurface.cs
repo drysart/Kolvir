@@ -694,13 +694,14 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
 
         try
         {
-            // Half-float linear Rec.2020: the working surface every tier paints into. The window's
-            // own framebuffer is 8-bit by construction and stays the present target; the blit in
-            // Present is where the one conversion happens.
+            // The resolved working space: half-float on a window that opted in, and the 8-bit sRGB
+            // surface this tier has always painted into otherwise. The window's own framebuffer is
+            // 8-bit by construction and stays the present target; the blit in Present is where the
+            // one conversion happens.
             _offscreen = SKSurface.Create(
                 _contextState,
                 false,
-                WorkingColorSpace.CreateImageInfo(_width, _height),
+                _working.CreateImageInfo(_width, _height),
                 _samples,
                 GRSurfaceOrigin.BottomLeft);
         }

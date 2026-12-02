@@ -14,7 +14,7 @@ namespace Kolvir;
 /// </para>
 /// <para>
 /// <b>This is about the present path, not about content.</b> Under <see cref="Auto"/> the working
-/// surface is half-float linear as well, so the choice buys (and costs) both halves. Under
+/// surface is half-float as well, so the choice buys (and costs) both halves. Under
 /// <see cref="SdrOnly"/> both halves stay as they are, which is why the default is free rather than
 /// merely cheaper.
 /// </para>
@@ -31,8 +31,8 @@ public enum HdrPreference
     SdrOnly = 0,
 
     /// <summary>
-    /// Present through the best path the display offers, and render into a half-float linear surface
-    /// so there is light above white to present.
+    /// Present through the best path the display offers, and render into a half-float surface so
+    /// there is light above white to present.
     /// </summary>
     Auto = 1,
 }

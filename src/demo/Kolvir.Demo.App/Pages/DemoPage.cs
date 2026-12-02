@@ -375,10 +375,11 @@ internal abstract class DemoPage
         using var surface = SKSurface.Create(info);
         var canvas = surface.Canvas;
 
-        using (var shader = Gradient.CreateLinear(
+        using (var shader = SKShader.CreateLinearGradient(
                    new SKPoint(0f, 0f),
                    new SKPoint(width, height),
-                   [new SKColor(0xFF2F6FED), new SKColor(0xFF7C3AED), new SKColor(0xFFEC4899)]))
+                   [new SKColor(0xFF2F6FED), new SKColor(0xFF7C3AED), new SKColor(0xFFEC4899)],
+                   SKShaderTileMode.Clamp))
         using (var paint = new SKPaint { Shader = shader, IsAntialias = true })
         {
             canvas.DrawRect(new SKRect(0f, 0f, width, height), paint);

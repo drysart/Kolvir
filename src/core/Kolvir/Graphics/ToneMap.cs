@@ -1,4 +1,3 @@
-using System.Globalization;
 using SkiaSharp;
 
 namespace Kolvir;
@@ -37,12 +36,11 @@ namespace Kolvir;
 /// narrow band above 1× where the alternative is a span of nothing — see <see cref="MaxKneeFraction"/>.
 /// </para>
 /// <para>
-/// <b>Where it applies.</b> On linear light, in the working space, before the present conversion. The
-/// colour filter <see cref="ToColorFilter"/> works on a destination that is the working space — Skia
-/// applies a colour filter's values in the destination's colour space, so a linear destination gets
-/// the shoulder in light and a non-linear one would get it on encoded values, which is not the same
-/// operator. <see cref="ColorFilterFor"/> therefore hands the filter only to a working-space
-/// destination and reports no filter for any other, where the values are already clipped at white.
+/// <b>Where it applies.</b> On linear light, in multiples of SDR white, inside the present conversion:
+/// the working surface stores sRGB-encoded values, <see cref="PresentConversion"/> decodes them to light,
+/// this operator curves that light, and the present path encodes the result for the destination it is
+/// drawing into. The operator is deliberately not a shader of its own: applying it to encoded values
+/// would be a different curve, and applying it to premultiplied values a different curve again.
 /// </para>
 /// </remarks>
 public sealed class ToneMap
@@ -66,7 +64,6 @@ public sealed class ToneMap
 
     private readonly double _ceiling;
     private readonly double _knee;
-    private SKColorFilter? _filter;
 
     /// <summary>The operator that changes nothing. This is what every unknown ceiling gets.</summary>
     public static ToneMap Identity { get; } = new();
@@ -171,73 +168,13 @@ public sealed class ToneMap
             alpha);
     }
 
-    /// <summary>
-    /// The operator as a Skia colour filter, for a draw whose destination is the working space, or
-    /// null when the operator is the identity.
-    /// </summary>
+    /// <summary>Applies the operator to one sRGB-encoded code in [0, 1], returning an encoded code.</summary>
+    /// <param name="encoded">A stored value, where 1 is sRGB white. Values above 1 are light above white.</param>
     /// <remarks>
-    /// The filter is built once per operator and a <see cref="ToneMap"/> is expected to be owned by
-    /// one surface on one thread. It transforms unpremultiplied RGB in linear light; Skia does the
-    /// premultiplication around it.
+    /// The full present-path arithmetic for one channel: decode, curve, encode. It is here rather than
+    /// only in the shader so that the property this operator is judged on — that it cannot move an
+    /// 8-bit sRGB present — can be swept without a graphics device.
     /// </remarks>
-    public SKColorFilter? ToColorFilter()
-    {
-        if (IsIdentity)
-        {
-            return null;
-        }
-
-        return _filter ??= BuildColorFilter(_knee, _ceiling - _knee);
-    }
-
-    /// <summary>
-    /// The operator's colour filter for a draw into <paramref name="destinationSpace"/>, or null when
-    /// there is nothing to apply.
-    /// </summary>
-    /// <param name="destinationSpace">The colour space of the surface being drawn into.</param>
-    /// <remarks>
-    /// Null for the identity, and null for a destination that is not the linear working space: the
-    /// operator is defined on linear light, and Skia hands a colour filter values in the destination's
-    /// colour space. A non-linear destination — an sRGB working surface under
-    /// <see cref="HdrPreference.SdrOnly"/>, or an 8-bit present — has already clipped at white in any
-    /// case, which is what keeps this operator visually inert there.
-    /// </remarks>
-    public SKColorFilter? ColorFilterFor(SKColorSpace? destinationSpace) =>
-        WorkingColorSpace.Linear.Is(destinationSpace) ? ToColorFilter() : null;
-
-    private static SKColorFilter? BuildColorFilter(double knee, double span)
-    {
-        // The two constants are baked into the source rather than passed as uniforms: an operator is
-        // fitted once per surface, so there is nothing to update between draws, and a literal cannot
-        // be left unset.
-        //
-        // The last line is the identity below the knee written without a branch: min(light, knee) is
-        // the light itself there and the knee above it, and the shoulder is the knee at the join, so
-        // the sum is the light below the knee and the shoulder above it. SkSL offers no `select`, and
-        // a comparison cannot be taken on a vector here.
-        //
-        // Skia hands a colour filter premultiplied values, and this operator is not linear, so the
-        // colour is unfolded, curved and folded again inside the shader: curving a premultiplied
-        // channel would compress a translucent colour by more than an opaque one of the same hue and
-        // fringe every antialiased edge.
-        string source = string.Create(
-            CultureInfo.InvariantCulture,
-            $$"""
-            half4 main(half4 color)
-            {
-                half alpha = color.a;
-                float3 light = float3(color.rgb) / max(float(alpha), 1e-6);
-                float3 over = max(light - {{knee:R}}, 0.0);
-                float3 shoulder = {{knee:R}} + {{span:R}} * (1.0 - exp(-over / {{span:R}}));
-                float3 mapped = min(light, float3({{knee:R}})) + (shoulder - float3({{knee:R}}));
-                return half4(half3(mapped * float(alpha)), alpha);
-            }
-            """);
-
-        SKRuntimeEffect? effect = SKRuntimeEffect.CreateColorFilter(source, out _);
-
-        // A build whose Skia cannot compile the effect falls back to the identity rather than to a
-        // half-applied curve. Nothing else in the pipeline depends on the filter existing.
-        return effect?.ToColorFilter();
-    }
+    public double ApplyEncoded(double encoded) =>
+        Srgb.Encode(Apply(Srgb.Decode(encoded)));
 }

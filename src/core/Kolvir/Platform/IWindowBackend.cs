@@ -54,7 +54,7 @@ public interface IWindowBackend : IDisposable
 
     /// <summary>
     /// Whether this window may present through a high-dynamic-range path, and therefore whether it
-    /// draws into a half-float linear working surface.
+    /// draws into a half-float working surface.
     /// </summary>
     /// <remarks>
     /// <para>
