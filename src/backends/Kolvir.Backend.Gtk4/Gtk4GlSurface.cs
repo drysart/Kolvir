@@ -369,10 +369,14 @@ internal sealed unsafe class Gtk4GlSurface : IDisposable
         {
             _area.MakeCurrent();
 
+            // The SDR working surface. This backend has no HDR present path — the area's framebuffer
+            // is what reaches the screen — so HdrPreference.Auto resolves here as it does for
+            // SdrOnly, and a half-float surface would be the memory cost with nothing above white to
+            // show for it. See WorkingColorSpace.Resolve.
             _offscreen = SKSurface.Create(
                 _context,
                 false,
-                new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul),
+                WorkingColorSpace.Sdr.CreateImageInfo(width, height),
                 1,
                 GRSurfaceOrigin.BottomLeft);
         }

@@ -626,9 +626,13 @@ internal sealed unsafe class Win32VulkanDevice : IDisposable
 /// </remarks>
 internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
 {
-    private Win32VulkanSurface(Win32VulkanDevice device, IntPtr swapChain, int format, uint usage, int width, int height)
+    /// <summary>What this tier paints into: the SDR surface unless it ever gains an HDR present path.</summary>
+    private readonly WorkingSpace _working;
+
+    private Win32VulkanSurface(Win32VulkanDevice device, IntPtr swapChain, int format, uint usage, int width, int height, WorkingSpace working)
     {
         _device = device;
+        _working = working;
         _swapChain = swapChain;
         _format = format;
         _usage = usage;
@@ -692,14 +696,24 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
 
     private SKColorType ColorType => _format is FormatRgba8Unorm or FormatRgba8Srgb ? SKColorType.Rgba8888 : SKColorType.Bgra8888;
 
-    /// <summary>Builds the whole stack or nothing: swap chain, Skia context and retained surface.</summary>
+    /// <summary>Builds the whole stack or nothing, with the SDR working surface.</summary>
     internal static Win32VulkanSurface? TryCreate(
         IntPtr hwnd,
         IWin32VulkanProbe probe,
         int width,
         int height,
         out string failure) =>
-        TryCreate(hwnd, probe, deviceKey: null, width, height, out failure);
+        TryCreate(hwnd, probe, deviceKey: null, width, height, HdrPreference.SdrOnly, out failure);
+
+    /// <summary>Builds the whole stack or nothing: swap chain, Skia context and retained surface.</summary>
+    internal static Win32VulkanSurface? TryCreate(
+        IntPtr hwnd,
+        IWin32VulkanProbe probe,
+        int width,
+        int height,
+        HdrPreference hdrPreference,
+        out string failure) =>
+        TryCreate(hwnd, probe, deviceKey: null, width, height, hdrPreference, out failure);
 
     /// <summary>Builds the whole stack or nothing, on a preferred physical device when one is named.</summary>
     /// <param name="hwnd">The window that will present.</param>
@@ -707,6 +721,10 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
     /// <param name="deviceKey">The physical device identity to prefer, or null for the first that can present.</param>
     /// <param name="width">The framebuffer width in physical pixels.</param>
     /// <param name="height">The framebuffer height in physical pixels.</param>
+    /// <param name="hdrPreference">
+    /// What the window asked for. This tier has no HDR present path, so it resolves to the SDR surface
+    /// and will keep doing so until the tier gains one.
+    /// </param>
     /// <param name="failure">The step that failed.</param>
     internal static Win32VulkanSurface? TryCreate(
         IntPtr hwnd,
@@ -714,6 +732,7 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
         string? deviceKey,
         int width,
         int height,
+        HdrPreference hdrPreference,
         out string failure)
     {
         var device = probe.TryCreate(hwnd, deviceKey, out failure);
@@ -729,7 +748,8 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
             return null;
         }
 
-        var surface = new Win32VulkanSurface(device, swapChain, format, usage, extent.width, extent.height);
+        var surface = new Win32VulkanSurface(device, swapChain, format, usage, extent.width, extent.height,
+            WorkingColorSpace.Resolve(hdrPreference, backendCanPresentHdr: false));
 
         surface._skia = GRContext.CreateVulkan(new GRVkBackendContext
         {
@@ -792,7 +812,11 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
 
         // Unbudgeted on purpose: this texture is the frame, so it must not be discarded under memory
         // pressure the way a cache entry may be.
-        _retained = SKSurface.Create(_skia, false, new SKImageInfo(_width, _height, ColorType, SKAlphaType.Premul), 1, GRSurfaceOrigin.TopLeft);
+        //
+        // Half-float sRGB, extended: the resolved working space. The swap chain's own images are
+        // untouched - what the chain presents in is the present ladder's decision - so the blit into
+        // the acquired image is where the one conversion happens.
+        _retained = SKSurface.Create(_skia, false, _working.CreateImageInfo(_width, _height), 1, GRSurfaceOrigin.TopLeft);
         _needsFull = true;
         return _retained is not null;
     }

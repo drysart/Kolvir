@@ -378,7 +378,7 @@ internal abstract class DemoPage
         using (var shader = SKShader.CreateLinearGradient(
                    new SKPoint(0f, 0f),
                    new SKPoint(width, height),
-                   new[] { new SKColor(0xFF2F6FED), new SKColor(0xFF7C3AED), new SKColor(0xFFEC4899) },
+                   [new SKColor(0xFF2F6FED), new SKColor(0xFF7C3AED), new SKColor(0xFFEC4899)],
                    SKShaderTileMode.Clamp))
         using (var paint = new SKPaint { Shader = shader, IsAntialias = true })
         {

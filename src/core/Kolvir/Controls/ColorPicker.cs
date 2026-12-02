@@ -1129,7 +1129,6 @@ public class ColorPicker : Control
                 new SKPoint(rect.MidX, rect.Top),
                 new SKPoint(rect.MidX, rect.Bottom),
                 HueStops,
-                null,
                 SKShaderTileMode.Clamp))
             using (var paint = new SKPaint { Shader = shader, IsAntialias = false })
             {

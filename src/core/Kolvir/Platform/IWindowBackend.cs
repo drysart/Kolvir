@@ -52,6 +52,24 @@ public interface IWindowBackend : IDisposable
     /// </remarks>
     DisplayCapabilities DisplayCapabilities => Kolvir.DisplayCapabilities.Unknown;
 
+    /// <summary>
+    /// Whether this window may present through a high-dynamic-range path, and therefore whether it
+    /// draws into a half-float working surface.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The default is <see cref="Kolvir.HdrPreference.SdrOnly"/>, which is the whole point: an
+    /// application opts in, and one that never does presents exactly as it did before this existed.
+    /// </para>
+    /// <para>
+    /// A backend that cannot present an HDR path keeps the SDR surface whatever it is asked for; see
+    /// <see cref="WorkingColorSpace.Resolve"/>. Setting it does not change the working surface of a
+    /// window that already exists — that is a surface rebuild, not a chain renegotiation — so a
+    /// backend honours it on the next window and the application rebuilds one to change it.
+    /// </para>
+    /// </remarks>
+    HdrPreference HdrPreference => Kolvir.HdrPreference.SdrOnly;
+
     /// <summary>Title bar text.</summary>
     string Title { get; set; }
 

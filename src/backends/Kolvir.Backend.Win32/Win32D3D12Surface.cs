@@ -359,9 +359,10 @@ internal sealed unsafe class Win32D3D12Device : IDisposable
 /// </remarks>
 internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 {
-    private Win32D3D12Surface(Win32D3D12Device device, IntPtr hwnd, IntPtr factory, IntPtr swapChain, uint bufferCount, IntPtr frameLatency, int width, int height)
+    private Win32D3D12Surface(Win32D3D12Device device, IntPtr hwnd, IntPtr factory, IntPtr swapChain, uint bufferCount, IntPtr frameLatency, int width, int height, WorkingSpace working)
     {
         _device = device;
+        _working = working;
         _hwnd = hwnd;
         _factory = factory;
         _swapChain = swapChain;
@@ -374,6 +375,31 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// <summary><c>DXGI_MEMORY_SEGMENT_GROUP_LOCAL</c>: the memory the adapter owns.</summary>
     private const int MemorySegmentLocal = 0;
 
+    /// <summary>
+    /// The back-buffer count the flip chain asks for, from <c>KOLVIR_FLIP_BUFFERS</c>: three, or two.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Every buffer in a flip chain is a full-size surface, so the count is the difference between
+    /// three and two window-sized allocations — at 4K that is 33 MiB of an 8-bit chain. It is not
+    /// free to reduce: with two buffers the CPU cannot record the next frame while the compositor
+    /// holds the last one, so a repaint can wait a whole refresh behind the display.
+    /// </para>
+    /// <para>
+    /// The switch exists so the two can be measured rather than assumed, and it defaults to the
+    /// measured three: a 3-buffer chain is what makes a drag feel attached to the pointer. Set the
+    /// variable to <c>2</c> to ask for the smaller chain.
+    /// </para>
+    /// </remarks>
+    private static readonly uint FlipBufferCount = ResolveFlipBufferCount();
+
+    /// <summary>
+    /// What this tier paints into. Resolved from the window's preference against this tier's ability
+    /// to present an HDR path, which is what makes Direct3D 12 the only tier where
+    /// <see cref="HdrPreference.Auto"/> pays for a half-float surface.
+    /// </summary>
+    private readonly WorkingSpace _working;
+
     private readonly Win32D3D12Device _device;
     private readonly uint _bufferCount;
     private readonly IntPtr _frameLatency;
@@ -384,6 +410,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     private int _height;
     private GRContext? _skia;
     private SKSurface? _retained;
+    private PresentConversion _conversion = PresentConversion.For(ToneMap.Identity);
     private bool _needsFull = true;
     private bool _memoryTraced;
     private bool _targetTraced;
@@ -440,14 +467,24 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         _needsFull = true;
     }
 
-    /// <summary>Builds the whole stack or nothing: swap chain, Skia context and retained surface.</summary>
+    /// <summary>Builds the whole stack or nothing, with the SDR working surface.</summary>
     internal static Win32D3D12Surface? TryCreate(
         IntPtr hwnd,
         IWin32D3D12Probe probe,
         int width,
         int height,
         out string failure) =>
-        TryCreate(hwnd, probe, adapterKey: null, width, height, out failure);
+        TryCreate(hwnd, probe, adapterKey: null, width, height, HdrPreference.SdrOnly, out failure);
+
+    /// <summary>Builds the whole stack or nothing: swap chain, Skia context and retained surface.</summary>
+    internal static Win32D3D12Surface? TryCreate(
+        IntPtr hwnd,
+        IWin32D3D12Probe probe,
+        int width,
+        int height,
+        HdrPreference hdrPreference,
+        out string failure) =>
+        TryCreate(hwnd, probe, adapterKey: null, width, height, hdrPreference, out failure);
 
     /// <summary>Builds the whole stack or nothing, on a preferred adapter when one is named.</summary>
     /// <param name="hwnd">The window that will present.</param>
@@ -455,6 +492,10 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// <param name="adapterKey">The adapter identity to prefer, or null for the one that drives the window.</param>
     /// <param name="width">The framebuffer width in physical pixels.</param>
     /// <param name="height">The framebuffer height in physical pixels.</param>
+    /// <param name="hdrPreference">
+    /// What the window asked for. This is the one Win32 tier that can present an HDR path, so it is
+    /// the one where <see cref="HdrPreference.Auto"/> buys the half-float surface.
+    /// </param>
     /// <param name="failure">The step that failed.</param>
     internal static Win32D3D12Surface? TryCreate(
         IntPtr hwnd,
@@ -462,6 +503,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         string? adapterKey,
         int width,
         int height,
+        HdrPreference hdrPreference,
         out string failure)
     {
         var device = probe.TryCreate(hwnd, adapterKey, out failure);
@@ -477,7 +519,8 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
             return null;
         }
 
-        var surface = new Win32D3D12Surface(device, hwnd, factory, swapChain, bufferCount, frameLatency, width, height);
+        var surface = new Win32D3D12Surface(device, hwnd, factory, swapChain, bufferCount, frameLatency, width, height,
+            WorkingColorSpace.Resolve(hdrPreference, backendCanPresentHdr: true));
 
         surface._skia = GRContext.CreateDirect3D(new GRD3DBackendContext
         {
@@ -505,6 +548,8 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
             return null;
         }
 
+        surface.RefreshToneMap();
+
         if (Win32GlTrace.IsEnabled)
         {
             surface.TraceCache("with the surface built");
@@ -513,6 +558,23 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 
         failure = string.Empty;
         return surface;
+    }
+
+    /// <summary>
+    /// Reads <c>KOLVIR_FLIP_BUFFERS</c>: <c>2</c> asks for a two-buffer chain, anything else - and an
+    /// unset variable - keeps the three-buffer default.
+    /// </summary>
+    private static unsafe uint ResolveFlipBufferCount()
+    {
+        char* buffer = stackalloc char[8];
+        uint length = NativeMethods.GetEnvironmentVariableW("KOLVIR_FLIP_BUFFERS", buffer, 8);
+
+        if (length is 0 or > 8)
+        {
+            return 3;
+        }
+
+        return buffer[0] == '2' ? 2u : 3u;
     }
 
     private static bool CreateSwapChain(
@@ -548,13 +610,20 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // makes a drag feel attached to the pointer: with two, the CPU cannot record the next frame
         // while the compositor holds the last one, so a repaint waits a whole refresh behind input.
         // Both rungs are flip models - Direct3D 12 will not present through a bitblt swap chain - and
-        // the last rung asks for two buffers for a driver that will not give three.
-        (int Effect, uint Buffers, string Name)[] ladder =
-        [
-            (SwapEffectFlipDiscard, 3, "flip-discard"),
-            (SwapEffectFlipSequential, 3, "flip-sequential"),
-            (SwapEffectFlipDiscard, 2, "flip-discard, two buffers"),
-        ];
+        // Both rungs are flip models - Direct3D 12 will not present through a bitblt swap chain - and
+        // the last rung asks for two buffers for a driver that will not give three. The rungs are
+        // built from FlipBufferCount, so KOLVIR_FLIP_BUFFERS=2 measures the smaller chain rather than
+        // being reached only when a driver refuses the larger one.
+        (int Effect, uint Buffers, string Name)[] ladder = FlipBufferCount <= 2
+            ? [
+                (SwapEffectFlipDiscard, 2, "flip-discard, two buffers"),
+                (SwapEffectFlipSequential, 2, "flip-sequential, two buffers"),
+              ]
+            : [
+                (SwapEffectFlipDiscard, 3, "flip-discard"),
+                (SwapEffectFlipSequential, 3, "flip-sequential"),
+                (SwapEffectFlipDiscard, 2, "flip-discard, two buffers"),
+              ];
 
         List<string> refusals = [];
 
@@ -719,9 +788,39 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 
         // Unbudgeted on purpose, for the same reason the Vulkan tier keeps its retained texture that
         // way: this texture is the frame, so it must not be discarded under memory pressure.
-        _retained = SKSurface.Create(_skia, false, new SKImageInfo(_width, _height, SKColorType.Bgra8888, SKAlphaType.Premul), 1, GRSurfaceOrigin.TopLeft);
+        //
+        // Half-float sRGB, extended: the resolved working space. Eight bytes a pixel in exchange for
+        // room above white, and the same encoded values an 8-bit sRGB surface would hold below it, so
+        // ordinary content composites exactly where it always did.
+        _retained = SKSurface.Create(_skia, false, _working.CreateImageInfo(_width, _height), 1, GRSurfaceOrigin.TopLeft);
         _needsFull = true;
         return _retained is not null;
+    }
+
+    /// <summary>
+    /// Fits the tone map to what the display the window is on reports, and rebuilds the conversion that
+    /// carries it into the present target.
+    /// </summary>
+    /// <remarks>
+    /// Re-read when the surface is built and on each resize rather than per frame: the query walks
+    /// adapters and outputs, which is not something to do sixty times a second. An unknown display -
+    /// every display on this machine - fits the identity, whose conversion is a plain blit.
+    /// </remarks>
+    private void RefreshToneMap()
+    {
+        PresentConversion conversion = PresentConversion.For(ToneMap.For(Win32DisplayCapabilities.Query(_hwnd, _swapChain)));
+        PresentConversion previous = _conversion;
+        _conversion = conversion;
+        previous.Dispose();
+
+        if (Win32GlTrace.IsEnabled)
+        {
+            ToneMap toneMap = conversion.ToneMap;
+            Win32GlTrace.Write(
+                toneMap.IsIdentity
+                    ? "kolvir-d3d12: tone map identity (ceiling unknown)"
+                    : $"kolvir-d3d12: tone map ceiling {toneMap.Ceiling:F2}x SDR white, knee {toneMap.Knee:F2}x");
+        }
     }
 
     public bool Resize(int width, int height)
@@ -757,6 +856,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         _width = width;
         _height = height;
         TraceResize(width, height);
+        RefreshToneMap();
         return CreateRetained();
     }
 
@@ -867,7 +967,17 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
                         // Src, not the default SrcOver: the image covers the back buffer and is
                         // opaque, so blending would only make the card read the destination for
                         // every pixel.
-                        using var paint = new SKPaint { BlendMode = SKBlendMode.Src };
+                        //
+                        // The tone map rides on this paint, and only when there is one: with no
+                        // ceiling to fit, the conversion is null and this is the plain blit the tier
+                        // has always done. When there is a ceiling, the filter decodes the surface's
+                        // encoded values to light, curves that light, and encodes the result for the
+                        // chain this tier is presenting through.
+                        using var paint = new SKPaint
+                        {
+                            BlendMode = SKBlendMode.Src,
+                            ColorFilter = _conversion.ColorFilter,
+                        };
                         frame.Canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), paint);
                     }
                 }
@@ -919,6 +1029,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // Same order as a resize, and for the same reason: the buffers cannot go while a frame is
         // still referencing them, and Skia's context holds the ones it drew into.
         DropRetainedBuffer();
+        _conversion.Dispose();
         _skia?.Flush();
         _skia?.Submit(synchronous: true);
         _skia?.Dispose();

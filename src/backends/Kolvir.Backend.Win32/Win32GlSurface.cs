@@ -638,15 +638,85 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
     private SKSurface? _offscreen;
     private int _width;
     private int _height;
+    private int _samples;
     private bool _needsFull = true;
     private bool _offscreenUnavailable;
 
-    private Win32GlSurface(Win32GlContext context) => _context = context;
+    private Win32GlSurface(Win32GlContext context, WorkingSpace working)
+    {
+        _context = context;
+        _working = working;
+    }
 
-    public SKSurface? Surface => _offscreen ?? _surface;
+    /// <summary>
+    /// What this tier paints into. Resolved from the window's preference against this tier's ability
+    /// to present an HDR path, which for the WGL tier is none: the window's own 8-bit framebuffer is
+    /// the present target, so <see cref="HdrPreference.Auto"/> lands on the SDR surface rather than
+    /// paying for a float surface it could never show.
+    /// </summary>
+    private readonly WorkingSpace _working;
+
+    public SKSurface? Surface
+    {
+        get
+        {
+            // Allocated here rather than with the render target: the offscreen buffer is the working
+            // surface, and a window that has not painted yet - or whose buffer was dropped - should
+            // not be holding a window-sized float surface.
+            EnsureOffscreen();
+            return _offscreen ?? _surface;
+        }
+    }
 
     /// <summary>True while the retained offscreen buffer is the paint target.</summary>
     public bool HasRetainedBuffer => _offscreen is not null;
+
+    /// <summary>
+    /// Allocates the retained offscreen buffer on first use, and never after a failure.
+    /// </summary>
+    /// <remarks>
+    /// Every retry on a driver that refused the format costs a frame stall, so a failed allocation
+    /// latches <c>_offscreenUnavailable</c> and the tier presents straight into the window's own
+    /// framebuffer for the life of the window.
+    /// </remarks>
+    private void EnsureOffscreen()
+    {
+        if (_offscreen is not null
+            || _offscreenUnavailable
+            || _contextState is null
+            || _contextState.IsAbandoned
+            || _width <= 0
+            || _height <= 0
+            || !_context.MakeCurrent())
+        {
+            return;
+        }
+
+        try
+        {
+            // The resolved working space: half-float on a window that opted in, and the 8-bit sRGB
+            // surface this tier has always painted into otherwise. The window's own framebuffer is
+            // 8-bit by construction and stays the present target; the blit in Present is where the
+            // one conversion happens.
+            _offscreen = SKSurface.Create(
+                _contextState,
+                false,
+                _working.CreateImageInfo(_width, _height),
+                _samples,
+                GRSurfaceOrigin.BottomLeft);
+        }
+        catch (Exception exception)
+        {
+            _offscreen = null;
+            Win32GlTrace.Write($"offscreen surface threw {exception.GetType().Name}, presenting directly");
+        }
+
+        if (_offscreen is null)
+        {
+            _offscreenUnavailable = true;
+            Win32GlTrace.Write("offscreen surface unavailable, presenting directly");
+        }
+    }
 
     /// <summary>True when the retained buffer's contents are undefined and a full paint is owed.</summary>
     public bool NeedsFullRepaint => _needsFull;
@@ -721,6 +791,7 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
         IWin32GlProbe probe,
         int width,
         int height,
+        HdrPreference hdrPreference,
         out string reason)
     {
         ArgumentNullException.ThrowIfNull(probe);
@@ -775,7 +846,7 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
             return null;
         }
 
-        var surface = new Win32GlSurface(nativeContext);
+        var surface = new Win32GlSurface(nativeContext, WorkingColorSpace.Resolve(hdrPreference, backendCanPresentHdr: false));
 
         try
         {
@@ -922,38 +993,7 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
 
         _target = target;
         _surface = surface;
-
-        var info = new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul);
-
-        if (_offscreenUnavailable)
-        {
-            _offscreen = null;
-        }
-        else
-        {
-            try
-            {
-                _offscreen = SKSurface.Create(
-                    _contextState,
-                    false,
-                    info,
-                    samples,
-                    GRSurfaceOrigin.BottomLeft);
-            }
-            catch (Exception exception)
-            {
-                _offscreen = null;
-                Win32GlTrace.Write($"offscreen surface threw {exception.GetType().Name}, presenting directly");
-            }
-
-            if (_offscreen is null)
-            {
-                // Do not keep trying on every resize: the tier is chosen for the life of the window.
-                _offscreenUnavailable = true;
-                Win32GlTrace.Write("offscreen surface unavailable, presenting directly");
-            }
-        }
-
+        _samples = samples;
         _width = width;
         _height = height;
         _needsFull = true;
@@ -1057,10 +1097,26 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
 internal static class Win32Gfx
 {
     /// <summary>
+    /// Returns a GL surface when the application asked for acceleration and the probe succeeded, or
+    /// null with the reason the window must stay on its DIB path, with the SDR working surface for a
+    /// caller that has no preference to give: a test, or an application that never opted in.
+    /// </summary>
+    internal static Win32GlSurface? TryCreate(
+        bool hardwareAcceleration,
+        IntPtr hwnd,
+        IWin32GlProbe probe,
+        int width,
+        int height,
+        out string reason) =>
+        TryCreate(hardwareAcceleration, HdrPreference.SdrOnly, hwnd, probe, width, height, out reason);
+
+    /// <summary>
     /// Returns a GL surface when the application asked for acceleration and the probe succeeded,
     /// or null with the reason the window must stay on its DIB path.
     /// </summary>
     /// <param name="hardwareAcceleration">The application option, read once when the window exists.</param>
+    /// <param name="hdrPreference">What the window asked for. This tier has no HDR present path, so it
+    /// resolves to the SDR surface whatever is asked.</param>
     /// <param name="hwnd">The window's native handle.</param>
     /// <param name="probe">The context probe; the production one is <see cref="Win32GlProbe"/>.</param>
     /// <param name="width">The framebuffer width in physical pixels.</param>
@@ -1068,6 +1124,7 @@ internal static class Win32Gfx
     /// <param name="reason">A one-line diagnostic naming the path taken.</param>
     internal static Win32GlSurface? TryCreate(
         bool hardwareAcceleration,
+        HdrPreference hdrPreference,
         IntPtr hwnd,
         IWin32GlProbe probe,
         int width,
@@ -1080,7 +1137,7 @@ internal static class Win32Gfx
             return null;
         }
 
-        return Win32GlSurface.TryCreate(hwnd, probe, width, height, out reason);
+        return Win32GlSurface.TryCreate(hwnd, probe, width, height, hdrPreference, out reason);
     }
 
     /// <summary>
@@ -1141,6 +1198,8 @@ internal static class Win32Gfx
     /// had, and the window still falls back to its DIB when none of the three can be built.
     /// </remarks>
     /// <param name="hardwareAcceleration">The application option, read once when the window exists.</param>
+    /// <param name="hdrPreference">What the window asked for; each tier resolves it against its own
+    /// ability to present an HDR path.</param>
     /// <param name="hwnd">The window's native handle.</param>
     /// <param name="glProbe">The GL context probe; the production one is <see cref="Win32GlProbe"/>.</param>
     /// <param name="vulkanProbe">The Vulkan device probe; the production one is <see cref="Win32VulkanProbe"/>.</param>
@@ -1151,6 +1210,7 @@ internal static class Win32Gfx
     /// <param name="reason">A one-line diagnostic naming the path taken.</param>
     internal static IWin32GpuSurface? TryCreateAccelerated(
         bool hardwareAcceleration,
+        HdrPreference hdrPreference,
         IntPtr hwnd,
         IWin32GlProbe glProbe,
         IWin32VulkanProbe vulkanProbe,
@@ -1161,6 +1221,7 @@ internal static class Win32Gfx
         TryCreateAccelerated(
             EnvironmentChoice,
             hardwareAcceleration,
+            hdrPreference,
             hwnd,
             glProbe,
             vulkanProbe,
@@ -1170,10 +1231,42 @@ internal static class Win32Gfx
             out reason);
 
     /// <summary>
+    /// Picks the best tier with the SDR working surface, for a caller that has no preference to give:
+    /// a test, or an application that never opted in.
+    /// </summary>
+    internal static IWin32GpuSurface? TryCreateAccelerated(
+        bool hardwareAcceleration,
+        IntPtr hwnd,
+        IWin32GlProbe glProbe,
+        IWin32VulkanProbe vulkanProbe,
+        IWin32D3D12Probe d3d12Probe,
+        int width,
+        int height,
+        out string reason) =>
+        TryCreateAccelerated(hardwareAcceleration, HdrPreference.SdrOnly, hwnd, glProbe, vulkanProbe, d3d12Probe, width, height, out reason);
+
+    /// <summary>Picks the best tier of <paramref name="choice"/> with the SDR working surface.</summary>
+    internal static IWin32GpuSurface? TryCreateAccelerated(
+        Win32GfxChoice choice,
+        bool hardwareAcceleration,
+        IntPtr hwnd,
+        IWin32GlProbe glProbe,
+        IWin32VulkanProbe vulkanProbe,
+        IWin32D3D12Probe d3d12Probe,
+        int width,
+        int height,
+        out string reason) =>
+        TryCreateAccelerated(choice, hardwareAcceleration, HdrPreference.SdrOnly, hwnd, glProbe, vulkanProbe, d3d12Probe, width, height, out reason);
+
+    /// <summary>
     /// Picks the best tier of those <paramref name="choice"/> names, in the order it names them.
     /// </summary>
     /// <param name="choice">The order to try, and whether the CPU path was asked for.</param>
     /// <param name="hardwareAcceleration">The application option, read once when the window exists.</param>
+    /// <param name="hdrPreference">
+    /// What the window asked for. Each tier resolves it against whether it can present an HDR path at
+    /// all, so only Direct3D 12 can turn <see cref="HdrPreference.Auto"/> into a float working surface.
+    /// </param>
     /// <param name="hwnd">The window's native handle.</param>
     /// <param name="glProbe">The GL context probe.</param>
     /// <param name="vulkanProbe">The Vulkan device probe.</param>
@@ -1184,6 +1277,7 @@ internal static class Win32Gfx
     internal static IWin32GpuSurface? TryCreateAccelerated(
         Win32GfxChoice choice,
         bool hardwareAcceleration,
+        HdrPreference hdrPreference,
         IntPtr hwnd,
         IWin32GlProbe glProbe,
         IWin32VulkanProbe vulkanProbe,
@@ -1230,7 +1324,7 @@ internal static class Win32Gfx
                     var failure = "d3d12: disabled by KOLVIR_NO_D3D12";
                     var d3d12 = Win32D3D12Disabled
                         ? null
-                        : Win32D3D12Surface.TryCreate(hwnd, d3d12Probe, choice.DeviceKey, width, height, out failure);
+                        : Win32D3D12Surface.TryCreate(hwnd, d3d12Probe, choice.DeviceKey, width, height, hdrPreference, out failure);
 
                     if (d3d12 is not null)
                     {
@@ -1247,7 +1341,7 @@ internal static class Win32Gfx
                     var failure = "vulkan: disabled by KOLVIR_NO_VULKAN";
                     var vulkan = Win32VulkanDisabled
                         ? null
-                        : Win32VulkanSurface.TryCreate(hwnd, vulkanProbe, choice.DeviceKey, width, height, out failure);
+                        : Win32VulkanSurface.TryCreate(hwnd, vulkanProbe, choice.DeviceKey, width, height, hdrPreference, out failure);
 
                     if (vulkan is not null)
                     {
@@ -1261,7 +1355,7 @@ internal static class Win32Gfx
 
                 case Win32GfxTier.OpenGl:
                 {
-                    var gl = TryCreate(hardwareAcceleration, hwnd, glProbe, width, height, out var failure);
+                    var gl = TryCreate(hardwareAcceleration, hdrPreference, hwnd, glProbe, width, height, out var failure);
 
                     if (gl is not null)
                     {

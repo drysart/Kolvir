@@ -424,7 +424,7 @@ internal sealed class AppKitMetalSurface : IDisposable
             return false;
         }
 
-        if (_offscreen is not null && _width == width && _height == height)
+        if (_width == width && _height == height && _offscreen is not null)
         {
             return true;
         }
@@ -456,10 +456,13 @@ internal sealed class AppKitMetalSurface : IDisposable
 
         try
         {
+            // The SDR working surface. This backend has no HDR present path — the layer's BGRA8
+            // drawable is what reaches the screen — so HdrPreference.Auto resolves here as it does
+            // for SdrOnly. See WorkingColorSpace.Resolve.
             _offscreen = SKSurface.Create(
                 _context,
                 false,
-                new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul),
+                WorkingColorSpace.Sdr.CreateImageInfo(width, height),
                 1,
                 GRSurfaceOrigin.TopLeft);
         }
