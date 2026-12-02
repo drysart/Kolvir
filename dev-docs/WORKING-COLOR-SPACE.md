@@ -210,41 +210,40 @@ running the spike's own harness on a machine with a real adapter:
 
 ## 6. Deliverable bytes
 
-AOT publish of `Kolvir.Demo.App`, `-c Release -r win-x64 -p:PublishAot=true
--p:EmbedSkiaSharpNative=false -p:TrimmerSingleWarn=false`, two worktrees at equal path length (`C:\kv-a`,
-`C:\kv-b`), `git clean -xdf` before each row, shipped payload with `.pdb` files excluded:
+Features are measured on the **loose** row. `dev-docs/FEATURE-COST-POLICY.md` says so, and gives the
+reason: the default publish embeds the Skia blob and that fixed cost swamps the contribution being
+measured. The fixture is the policy's own — `Kolvir.Minimal`, one window and one label.
 
-| Row | Files | Shipped payload | `KolvirDemoApp.exe` | `libSkiaSharp.dll` |
-|---|---|---|---|---|
-| `display-capability-query` (65d4b0d) | 17 | 36,370,641 | 20,488,704 | 12,903,776 |
-| this branch (aa3c571) | 17 | 36,412,673 | 20,508,672 | 12,903,776 |
-| **Delta** | 0 | **+42,032** | **+19,968** | **0** |
+| Row | `develop` (`cccf91d`) | this branch (`01a7f67`) | Delta |
+|---|---|---|---|
+| **Loose**, the policy row: `-p:EmbedSkiaSharpNative=false` | 3,927,040 | 3,945,472 | **+18,432** (+18.0 KiB) |
+| **Embedded**, the shipping shape: the gz inside the executable | 9,383,936 | 9,402,880 | **+18,944** (+18.5 KiB) |
 
-`libSkiaSharp.dll` is the identical file (same size and same SHA-256) — the half-float and Rec.2020
-paths were already in the native library that ships, so there is no new native dependency, and the
-payload's file list is unchanged (17 files before and after). The two trim warnings the publish emits
-(`IL2067`/`IL2072`, from `SharpGen.Runtime`) are present and identical in both rows.
+```
+dotnet publish src/demo/Kolvir.Minimal -c Release -r win-x64 -p:PublishAot=true -p:TrimmerSingleWarn=false
+```
 
-**Where the 19,968 bytes are.** Measured by publishing the same project with pieces removed, same
-worktrees, same command:
+plus `-p:EmbedSkiaSharpNative=false` for the loose row, from two worktrees at equal path length
+(`C:\kv-la`, `C:\kv-lb`) with `git clean -xdf` before each row. The two rows are the same work: the
+embedded one is the loose one plus a fixed blob, which is why its denominator is two and a half times
+larger while its delta is 512 bytes larger.
 
-| Variant | `KolvirDemoApp.exe` | Delta |
-|---|---|---|
-| `display-capability-query` | 20,488,704 | — |
-| + the working surface only (colour type and space, three tiers) | 20,489,728 | **+1,024** |
-| + the tone map (operator, SkSL source, D3D12 wiring) | 20,504,064 | +14,336 |
-| + the gradient factory and its three call sites | 20,508,672 | +4,608 |
+**The 512 is section padding, not code.** `FEATURE-COST-POLICY.md` step 1 already names the effect: a
+delta that comes out 512 bytes apart depending on how it was built is the padding boundary moving.
+The section tables show it directly. `.text` grows by the same 9,728 bytes in both rows, `.pdata` by
+the same 512 and `.data` by the same 2,048; everything else sits in `.rdata`, where the embedded blob
+changes the section's shape and its trailing padding lands differently (54 to 6 bytes on the loose
+row, 54 to 390 on the embedded one). The code is one change and the two file sizes round it
+differently, which is why the loose row's **+18,432** is the figure the policy asks for and "about
+18 KiB" is the honest description of both.
 
-The surface change itself — the decision this branch exists for — is **1,024 bytes**, twice what
-stage 1 cost. The tone map is the largest piece because it carries a compiled-from-source shader
-string; the gradient factory and its call sites are 4,608. Nothing is per-pixel: there is no reflection,
-no LINQ, no general-purpose maths library and no new package anywhere in the new code, only
-`Math.Min`/`Max`/`Exp`/`Clamp` and `System.Globalization`, and the existing `GetType().Name` idiom the
-tiers already use for exception logging. The arithmetic: 1,024 + 14,336 + 4,608 = 19,968, and the same
-split on the shipped payload is 5,541 + 25,070 + 11,421 = 42,032.
-
-The same comparison on `Kolvir.Minimal` is +40,496 bytes shipped and +18,432 in the executable, and no
-file-count change.
+**No new native dependency.** The embedded `Kolvir.Native.libSkiaSharp.dll.gz` is byte-identical
+between `develop` and this head: the half-float and Rec.2020 paths were already in the library that
+ships, and no package, project or manifest changed. Nothing in the new code is per-pixel either — no
+reflection, no LINQ, no general-purpose maths library, only `Math.Min`/`Max`/`Exp`/`Clamp`,
+`System.Globalization` and the existing `GetType().Name` idiom the tiers already use for exception
+logging. The surface change is the part every application pays for, because it is on the render path
+rather than behind a call.
 
 ## 7. What could not be measured here
 
@@ -275,7 +274,10 @@ $env:KOLVIR_GL_OPTIONS='d3d'; $env:KOLVIR_D3D12_ALLOW_SOFTWARE='1'; $env:KOLVIR_
 $env:KOLVIR_FLIP_BUFFERS='3'   # then '2'
 KolvirDemoApp.exe --page measured-rendering --benchmark
 
-# the AOT delta
-dotnet publish src/demo/Kolvir.Demo.App -c Release -r win-x64 -p:PublishAot=true `
-    -p:EmbedSkiaSharpNative=false -p:TrimmerSingleWarn=false -o out
+# the AOT delta, loose row (policy) then embedded row (shipping shape), equal-length build roots
+dotnet publish src/demo/Kolvir.Minimal -c Release -r win-x64 -p:PublishAot=true `
+    -p:EmbedSkiaSharpNative=false -p:TrimmerSingleWarn=false -o out-loose
+dotnet publish src/demo/Kolvir.Minimal -c Release -r win-x64 -p:PublishAot=true `
+    -p:TrimmerSingleWarn=false -o out-emb
+# repeat both on the head, then compare Kolvir.Minimal.exe
 ```
