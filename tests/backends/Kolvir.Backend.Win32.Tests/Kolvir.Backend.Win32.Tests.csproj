@@ -23,6 +23,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\backends\Kolvir.Backend.Win32\Kolvir.Backend.Win32.csproj" />
+    <!-- The present-ladder report and the resize trace are tested from here, and they are in the
+         diagnostics assembly precisely because nothing that ships references it. -->
+    <ProjectReference Include="..\..\..\src\backends\Kolvir.Diagnostics\Kolvir.Diagnostics.csproj" />
 
     <!-- The sample's catalogue, for the whole-frame colour comparison: it is the only thing in the
          repository that paints every control the toolkit has, and a palette cannot stand in for it. -->

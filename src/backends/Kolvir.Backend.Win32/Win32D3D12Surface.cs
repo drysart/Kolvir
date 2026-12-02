@@ -939,7 +939,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
                         frameLatency = configuration.Waitable;
                         paced = frameLatency != IntPtr.Zero;
 
-                        Win32ResizeTrace.Configured(frameLatency, configuration.MaximumFrameLatency, buffers, "created");
+                        Win32PresentObservers.Current?.Configured(frameLatency, configuration.MaximumFrameLatency, buffers, "created");
 
                         if (Win32GlTrace.IsEnabled)
                         {
@@ -1253,51 +1253,6 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         }
 
         return surface;
-    }
-
-    /// <summary>Whether <c>KOLVIR_COLOUR_PROBE=1</c> asks each of the first frames to report its colours.</summary>
-    private readonly bool _colourProbe = IsColourProbe();
-
-    /// <summary>
-    /// Prints the same pixel as it is held by the working surface and as it reaches the chain, which is
-    /// where a colour that moves between this layer's code and the reader's eye is found.
-    /// </summary>
-    /// <param name="retained">The surface the window draws into.</param>
-    /// <param name="frame">The back buffer it is being presented through.</param>
-    /// <remarks>
-    /// Both are read back as sRGB bytes, so the two numbers are comparable whatever each surface holds:
-    /// the working surface's readback undoes its own tag, and the frame's is the chain's target. A
-    /// difference is this layer's conversion; agreement means the stage after the back buffer, which no
-    /// code in this process can measure.
-    /// </remarks>
-    private void TraceColour(SKSurface retained, SKSurface frame)
-    {
-        var (x, y) = (_width / 2, (int)(_height * 0.6f));
-
-        // Printed rather than traced: this switch exists to be read out of a console without a debugger,
-        // and a trace switch left unset would silence the one measurement that was asked for.
-        Console.WriteLine(
-            $"kolvir colour probe | frame {_frames} | rung {(int)_present.Rung} | surface {_working.Name} | working {ReadPixel(retained, x, y)} | chain {ReadPixel(frame, x, y)}");
-    }
-
-    /// <summary>One pixel of a surface, as the sRGB bytes a reader would see.</summary>
-    private static string ReadPixel(SKSurface surface, int x, int y)
-    {
-        var info = new SKImageInfo(1, 1, SKColorType.Bgra8888, SKAlphaType.Premul, SKColorSpace.CreateSrgb());
-        using var bitmap = new SKBitmap(info);
-
-        return surface.ReadPixels(info, bitmap.GetPixels(), bitmap.RowBytes, x, y)
-            ? $"{bitmap.GetPixel(0, 0).Red},{bitmap.GetPixel(0, 0).Green},{bitmap.GetPixel(0, 0).Blue}"
-            : "unreadable";
-    }
-
-    /// <summary>Reads <c>KOLVIR_COLOUR_PROBE</c>, a measurement switch that prints a pixel per frame.</summary>
-    private static unsafe bool IsColourProbe()
-    {
-        char* buffer = stackalloc char[4];
-        uint length = NativeMethods.GetEnvironmentVariableW("KOLVIR_COLOUR_PROBE", buffer, 4);
-
-        return length is > 0 and <= 4 && buffer[0] == '1';
     }
 
     /// <summary>
@@ -1678,7 +1633,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         bool retained = CreateRetained();
         double retainedIn = Elapsed(building);
 
-        Win32ResizeTrace.Applied(
+        Win32PresentObservers.Current?.Applied(
             width,
             height,
             PresentNegotiation.FormatName(_probe!.Format),
@@ -1733,7 +1688,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // chain's buffers were rebuilt, whether a surface exists afterwards, and - once a frame follows -
         // how long the window went without painting. A move that ends with no retained surface or no chain
         // is a dead window, and it says so here instead of leaving it to be inferred from a black screen.
-        Win32ResizeTrace.Moved(
+        Win32PresentObservers.Current?.Moved(
             from,
             _outputName,
             Rung(previous),
@@ -1905,9 +1860,9 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
                         };
                         frame.Canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), paint);
 
-                        if (_colourProbe && _frames < 3)
+                        if (Win32PresentObservers.WantsFrameColours && _frames < 3)
                         {
-                            TraceColour(retained, frame);
+                            Win32PresentObservers.Current?.FrameColour(_frames, (int)_present.Rung, _working.Name, _width / 2, (int)(_height * 0.6f), retained, frame);
                         }
                     }
                 }
@@ -1933,8 +1888,8 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         {
             _frames++;
             _presentedSinceWait = true;
-            Win32ResizeTrace.Frame(_width, _height, Win32ResizeTrace.LastPaintMilliseconds, 0, waitedMilliseconds, waitHitBound, Elapsed(drawnAt), Win32ResizeTrace.SizedRecently, presented: true);
-            Win32ResizeTrace.Presented(Elapsed(presentedAt));
+            Win32PresentObservers.Current?.Frame(_width, _height, Win32PresentObservers.LastPaintMilliseconds, 0, waitedMilliseconds, waitHitBound, Elapsed(drawnAt), Win32PresentObservers.SizedRecently, presented: true);
+            Win32PresentObservers.Current?.Presented(Elapsed(presentedAt));
             ReportTimings(drawnAt - drawStarted, presentTicks);
             SampleSettle();
 

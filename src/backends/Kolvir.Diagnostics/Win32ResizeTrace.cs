@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Text;
 
-namespace Kolvir.Backend.Win32;
+using Kolvir.Backend.Win32;
+
+namespace Kolvir.Diagnostics;
 
 /// <summary>
 /// A rolling record of what a resize actually costs on the machine it runs on: how many size messages
@@ -683,9 +685,15 @@ internal static class Win32ResizeTrace
 public static class Win32ResizeReport
 {
     /// <summary>Starts recording resizes. Call it before the window is shown.</summary>
+    /// <remarks>
+    /// Installing the observer is what makes the backend report at all: with nothing in the slot the
+    /// present path keeps its numbers to itself and writes nothing, which is the state every application
+    /// that references only the backend runs in.
+    /// </remarks>
     public static void Begin()
     {
         Win32ResizeTrace.Enable();
+        Win32PresentObservers.Current = new Win32PresentDiagnosticsObserver();
 
         // Reported through the console helper's own path so a windowed executable still says something.
         Console.WriteLine("Kolvir resize trace: recording. Resize the window, then close it.");
@@ -733,6 +741,7 @@ public static class Win32ResizeReport
     public static string Flush()
     {
         Win32ResizeTrace.Disable();
+        Win32PresentObservers.Current = null;
 
         string report = Win32ResizeTrace.Describe();
 

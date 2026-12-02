@@ -378,7 +378,7 @@ public sealed class Win32WindowBackend : IWindowBackend
             HdrPreferenceNote = note;
             _hdrPreferenceNote = note;
 
-            Win32ResizeTrace.Preference(before, value, adopted, surfaceBefore, _preferenceSurface, _hdrPreferenceNote);
+            Win32PresentObservers.Current?.Preference(before, value, adopted, surfaceBefore, _preferenceSurface, _hdrPreferenceNote);
         }
     }
 
@@ -2364,7 +2364,7 @@ public sealed class Win32WindowBackend : IWindowBackend
 
         // The resize trace asks each frame what the paint cost it, so the number in the report is the
         // one the UI thread actually spent rather than a second measurement of something else.
-        Win32ResizeTrace.Painted(painted);
+        Win32PresentObservers.Painted(painted);
 
         if (Win32GlTrace.IsEnabled)
         {
@@ -4060,8 +4060,8 @@ public sealed class Win32WindowBackend : IWindowBackend
         if (_gpu is not null)
         {
             // Recorded, not acted on: the trace labels the frames around a size message.
-            Win32ResizeTrace.Queued();
-            Win32ResizeTrace.Sized();
+            Win32PresentObservers.Current?.Queued();
+            Win32PresentObservers.Sized();
 
             if (_gpu.Resize(width, height))
             {
@@ -4105,7 +4105,7 @@ public sealed class Win32WindowBackend : IWindowBackend
 
                 // Recorded so the report shows what creation bought for this preference and this display,
                 // which is the pairing that once disagreed with the switch.
-                Win32ResizeTrace.Started(
+                Win32PresentObservers.Current?.Started(
                     _hdrPreference,
                     created.WorkingSurfaceName,
                     Win32D3D12Surface.ForceExtendedSurface

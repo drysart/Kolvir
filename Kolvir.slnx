@@ -8,6 +8,7 @@
     <Project Path="src/backends/Kolvir.Backend.Gtk4/Kolvir.Backend.Gtk4.csproj" />
     <Project Path="src/backends/Kolvir.Backend.Headless/Kolvir.Backend.Headless.csproj" />
     <Project Path="src/backends/Kolvir.Backend.Win32/Kolvir.Backend.Win32.csproj" />
+    <Project Path="src/backends/Kolvir.Diagnostics/Kolvir.Diagnostics.csproj" />
   </Folder>
   <Folder Name="/src/core/">
     <Project Path="src/core/Kolvir.Backend/Kolvir.Backend.csproj" />

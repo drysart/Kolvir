@@ -411,7 +411,7 @@ internal sealed class Win32PresentProbe
         Win32ChainConfig.Result configuration = Win32ChainConfig.Apply(_swapChain, _bufferCount);
         waitable = configuration.Waitable;
 
-        Win32ResizeTrace.Configured(waitable, configuration.MaximumFrameLatency, _bufferCount, "resized");
+        Win32PresentObservers.Current?.Configured(waitable, configuration.MaximumFrameLatency, _bufferCount, "resized");
         return true;
     }
 

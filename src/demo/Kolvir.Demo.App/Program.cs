@@ -13,6 +13,7 @@ using Kolvir.Feature.WoffFonts;
 
 #if WINDOWS
 using Kolvir.Backend.Win32;
+using Kolvir.Diagnostics;
 #elif MACOS
 using Kolvir.Backend.AppKit;
 #else
