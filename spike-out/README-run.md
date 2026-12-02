@@ -111,8 +111,10 @@ Three things, all of them because of what your run showed:
   so and says what it used instead.
 - **The tone-map rail** it chose, and where the number came from: 1.15× the larger reported peak, never
   below 6.00×.
-- **`CheckColorSpaceSupport`** for colour space 0, **10 (scRGB)** and 12 before anything is attempted —
-  three rows, so whether the chain can present scRGB is a reading rather than an assumption.
+- **`CheckColorSpaceSupport`** for colour space 0, 10 and 12 before anything is attempted — three rows.
+  **Read them with the correction in `RESULTS.md` §9.5 in mind: 10 is `YCBCR_STUDIO_G22_LEFT_P2020`, not
+  scRGB, so the middle row answers a question nobody meant to ask.** scRGB is colour space **1**, and the
+  harness does not query it yet, so the answer for it is unknown rather than refused.
 - On every `H`: the `HRESULT` of `ResizeBuffers`, `SetColorSpace1` and `SetHDRMetaData`, then a
   **four-second watch of the output's colour space** — a real `DXGI_COLOR_SPACE_TYPE` with its name on
   every sample, or the `HRESULT` of the failing call. If the output cannot be identified at all, it says

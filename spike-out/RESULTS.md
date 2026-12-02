@@ -32,7 +32,7 @@ Each element, and the one measurement that carries it:
 | — does it break ordinary `SKColor` controls? | **The SDR control strip is indistinguishable between HDR and SDR modes on calibrated hardware**, and mid-greys do not move — criterion 2, checked by eye on the only real panel here | §9.1.1 |
 | — does anything above white survive? | P2 carries **9.994×** while P0 clamps at **1.000×**; a 50% scrim leaves **0.498** of a 4× bar under P2 against **0.027** under PQ | §4.1, §4.2 |
 | Gradients interpolated in sRGB by default, by 17-stop expansion | **The verdict went against linear interpolation**: the user read B as the smooth one with a 50% grey middle and A as reaching mid-grey in its first 10–20%, which is the predicted **21.6%**. The API's colour-space argument does **not** fix it (bar C measures **0.5015**, identical to A); **17 pre-interpolated stops do** (**0.2157** against B's **0.2156**) at a worst-case cost of **2 codes** | §9.4, §4.1.1 |
-| Present as a negotiated ladder | **The panel answered and it went against the guess:** colour space 10 (**scRGB**) `0x0`, colour space 12 (**HDR10 PQ**) `0x1` — so HDR10 is the rung real hardware gives, and scRGB stays first only where a chain allows it | §9.5 |
+| Present as a negotiated ladder, scRGB → HDR10 PQ → 8-bit SDR | **HDR10 PQ is presentable on the real panels (`0x1`)**. The ladder's order is a **design choice, not a measured one**: the harness asked about colour space **10**, which is `YCBCR_STUDIO_G22_LEFT_P2020`, not scRGB — so **scRGB (colour space 1) has never been asked** and its support is unknown. Corrected in full in §9.5 | §9.5, §8.1 |
 | — and PQ banding, if that is the rung | Measured at source as **5.02 px per code** above white, worst run 9 px, and **judged acceptable by eye on the panel** — so dithering stays in the recommendation as cheap insurance (±0.5 code), not as a requirement | §4.3, §9.6 |
 | Capability as measured headroom, not a constant | **≈2.0× SDR white (≈406 nits), one stop**, merging at 4.00× in both rows, against a 1000-nit marketing figure and two `GetDesc1` values — a constant would have been wrong by 2.5×. A second HDR panel on the same machine reports a different ceiling (**1.92×** against **2.12×**), which is the same point from the other side; and `GetDesc1` reports `MaxLuminance == MaxFullFrame` on every display seen, so the ladder rather than the descriptor is the ABL instrument | §9.2, §9.2.1 |
 | The tone map never hands a display content above its advertised peak, and approaches it as a knee | A clamp at the ceiling is **visible on the panel that bends sharply**: it drew a dark ring at the border of every blurred dot whose content crossed it, in the mode that ships, and no shoulder at or below the peak left it (§9.7.3). The panel that reports the *lower* peak draws no contour at all, so the query cannot say who needs one — hence the defensive rule, at a measured cost of **0.9992×/1.0000× on SDR white** and **1.915×/2.110×** on a 6.00× core | §9.7.3, §8.1 |
@@ -42,8 +42,9 @@ Each element, and the one measurement that carries it:
 Three things did not survive contact with hardware and are recorded because they changed the answer:
 **P1 was disqualified** by its blend operator (a 50% scrim leaves **0.027** of the bar, §4.2); **P3 was
 disqualified** because an untagged surface locks a control developer out of tagging, whatever its
-fidelity numbers say; and **the present format could not be chosen on paper** — the F16 end-to-end path
-this report first preferred is not presentable on the display that mattered (§9.5).
+fidelity numbers say; and **the present format could not be chosen on paper** — HDR10 PQ is measured
+presentable on the real panels, while the scRGB path this report first preferred has **never actually been
+asked for** (the harness queried the wrong enumerant, §9.5), so its support is unknown rather than refused.
 
 ---
 
@@ -59,7 +60,7 @@ hardware closed part of it:
 | GPU fill-rate cost of each format | **Taken**, hardware, 200 frames per cell, median and p95 (§7.1) |
 | Whether PQ's extended-region quantisation is visible | **Judged by eye: no banding on the smooth ramp**, banding only on the deliberately stepped bar (§9.6) |
 | **The compositor's tone-mapping operator** | **Still unverifiable.** Windows tone-maps HDR into the display's range and, with a calibration profile installed as on this machine, may do so twice over. The operator is unknown and not ours; the ladder measures its effect empirically rather than reading the profile (§9.2) |
-| **scRGB present path on hardware** | **Still unverifiable here** — not because it is untested code, but because the only real HDR panel refused it (`CheckColorSpaceSupport(10) = 0x0`). Its memory cost is arithmetic, its banding advantage is measured at source (§4.3) |
+| **scRGB present path on hardware** | **Open, and previously mis-measured.** The harness asked `CheckColorSpaceSupport(10)`, which is a **YCbCr** P2020 space, and the report read the predictable `0x0` as scRGB being refused; the scRGB query is **colour space 1** and it has not been run (§9.5). Its memory cost is arithmetic, its banding advantage is measured at source (§4.3) |
 | **macOS EDR presentation** | **Still unverifiable.** The API exists and Kolvir has a layer colour-space slot, but the only macOS machine available reports EDR headroom **1.000** |
 | **Linux/Wayland colour management** | **Still unverifiable.** No stable protocol, no GTK4 support, and the only reachable Linux GPU is llvmpipe with no `VK_EXT_swapchain_colorspace` |
 | **Windows GL and Linux GL at all** | **Still unverifiable.** No tier measured; those matrix rows are inference (§2) |
@@ -487,12 +488,13 @@ Three things follow, and the third is the one that matters:
    per-column step of 0.00868, so no two columns can collide. If a working space has to carry headroom,
    the only one of these encodings that carries it without quantising it is P2.
 
-**The 5-px-per-code figure is the live case on the measured panel, not a hypothetical.** The panel
-answered the present-format question (§9.5) and said **scRGB is not presentable**: colour space 10 returned
-`0x0` while HDR10 returned `0x1`. So on that machine 10-bit PQ is the only HDR present path, and the
-5.02 px-per-code quantisation above white is what a user of it will actually see. **It was then judged by
-eye and found invisible at this scale** (§9.6), which is why the mitigation below is offered as cheap
-insurance rather than as a requirement:
+**The 5-px-per-code figure is the live case on the measured panel, not a hypothetical.** The panel's chain
+answered the present-format question (§9.5) — **HDR10 PQ is presentable (`0x1`)**, so 10-bit PQ is *a* real
+HDR present path there, and the 5.02 px-per-code quantisation above white is what a user of it will actually
+see. **It was then judged by eye and found invisible at this scale** (§9.6), which is why the mitigation
+below is offered as cheap insurance rather than as a requirement. What is *not* known is whether the other
+path — scRGB — was available there, because the harness asked about the wrong colour-space enumerant and the
+scRGB query (colour space **1**) has never been run; §9.5 records that correction in full.
 
 - **Dither when converting to PQ if it is free to do so.** A ±0.5-code ordered dither (or error-diffusion
   at present) costs a few instructions per pixel and turns a plateau into noise the eye integrates, at the
@@ -506,21 +508,26 @@ insurance rather than as a requirement:
 **Windows offers a second, PQ-free present path** — an `R16G16B16A16_FLOAT` swap chain with
 `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`, **scRGB**. It is float end to end, so it has no transfer function
 to quantise the extended region, and a `RgbaF16` working surface goes into it with no conversion at all. It
-is genuinely the better path where it exists — and on the one real HDR panel this spike could measure, it
-does not exist. That is why §8 now treats it as the first rung of a negotiated ladder rather than a
-preference: the rungs are tried against `CheckColorSpaceSupport`, in order, and the second rung is what
-real hardware actually gives.
+is genuinely the better path where it exists. **Whether it exists on the panels measured here is unknown**:
+that would be `CheckColorSpaceSupport(1)`, and it has not been asked (§9.5). That is why §8 treats it as the
+first rung of a negotiated ladder rather than a preference: the rungs are tried against
+`CheckColorSpaceSupport`, in order, and **rung 1 must ask about colour space 1**, whose answer on real
+hardware is an open question rather than a measured one.
 
-So the HDR10/QP path and scRGB should be treated as two present options behind the same working space,
+So the HDR10/PQ path and scRGB should be treated as two present options behind the same working space,
 chosen by what the display and the swap chain support, exactly as section 8 suggests — and the banding
-argument above is an argument about which present format to prefer when both are available, not about
+argument above is an argument about which present format to prefer **where both are available**, not about
 whether headroom can be carried cleanly. It is worth saying plainly because it is the one measurement in
-this section that could be read as a limit on HDR itself rather than on one way of transporting it.
+this section that could be read as a limit on HDR itself rather than on one way of transporting it. Whether
+both are available on any panel measured here is **not known**: HDR10 was answered `0x1`, scRGB was never
+asked (§9.5).
 
 The hand-over window asks the question instead of leaving it as a suggestion: `CheckColorSpaceSupport` is
 called for colour space **0, 10 and 12** and the three flags are printed together, so which rungs a given
-machine has is a reading rather than an assumption. (The panel's answer is quoted in §9.5; on the WARP box
-here colour space 10 reports `0x0` as well, which is what a software adapter should say.)
+machine has is a reading rather than an assumption — **with the caveat that `10` is the wrong enumerant for
+scRGB and the middle column therefore tests a YCbCr space** (§9.5). The scRGB rung is provable on hardware
+the moment that constant becomes `1`; on the WARP box here every one of the three reads `0x0`, which is what
+a software adapter should say and is not evidence about a panel.
 
 The rail matters here too: the ramp is clamped at the printed rail (6.00× on that machine), which is
 why the last 40% of the bar is one flat value. That flattening is the harness, is labelled on the bar,
@@ -717,14 +724,16 @@ which shifts every pixel of every existing page by a code, is a wire format bein
 - Working surface: `RgbaF16` tagged linear Rec.2020, on every tier. Present converts once, at the end.
 - **Present format: a negotiated ladder, asked of the swap chain and never assumed.** In preference order:
   1. **`R16G16B16A16_FLOAT` + `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` (scRGB)** where
-     `CheckColorSpaceSupport(10)` reports it presentable. Float end to end, no transfer function to
-     quantise the extended range (section 4.3), and no conversion from the working surface at all — at
-     8 bytes per pixel in the chain instead of 4 (82.9 MiB → 165.8 MiB of swap chain at 4K, section 5).
-  2. **`R10G10B10A2_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`** (HDR10 PQ) — **the rung real
-     hardware gives.** The G8 measured in section 9.5 answered `0x0` for scRGB and `0x1` for HDR10, so the
-     better rung was simply unavailable on the one real HDR panel this spike could test. Dither at present
-     (±0.5 code) as **cheap insurance**: the panel showed no visible banding without it (section 9.6), so
-     this guards displays less forgiving than that one rather than fixing an observed defect.
+     **`CheckColorSpaceSupport(1)`** reports it presentable — **note the 1: this report previously wrote
+     10 here, which is `YCBCR_STUDIO_G22_LEFT_P2020`, and the answer to that question was never about
+     scRGB** (§9.5). Float end to end, no transfer function to quantise the extended range (section 4.3),
+     and no conversion from the working surface at all — at 8 bytes per pixel in the chain instead of 4
+     (82.9 MiB → 165.8 MiB of swap chain at 4K, section 5). **Whether this rung is available on either
+     measured panel is unknown**, and an implementation must ask rather than assume either way.
+  2. **`R10G10B10A2_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`** (HDR10 PQ) — **measured
+     presentable on the real panels (`0x1`), so this is the rung with hardware behind it.** Dither at
+     present (±0.5 code) as **cheap insurance**: the panel showed no visible banding without it (section
+     9.6), so this guards displays less forgiving than that one rather than fixing an observed defect.
   3. **The 8-bit sRGB chain** — what four of the six tiers get anyway, and what every HDR-incapable display
      gets regardless.
   Metal takes `MTLPixelFormat.RGBA16Float` + an extended-linear layer colour space, which is rung 1.
@@ -1147,24 +1156,55 @@ two 8-bit codes. That is a default on the factory the toolkit hands out, at thre
 it is what §8 now recommends: **linear working space, sRGB gradient interpolation by default, linear
 available as an opt-in.**
 
-### 9.5 The present-format question, answered the other way from the guess
+### 9.5 The present-format question: what was actually asked, and what that turned out to mean
 
 `CheckColorSpaceSupport` on the panel's chain, reported by the user:
 
 | Colour space | Flags | Presentable |
 |---|---|---|
 | 0 `RGB_FULL_G22_NONE_P709` | `0x1` | yes |
-| **10 `RGB_FULL_G10_NONE_P709` (scRGB, F16 chain)** | **`0x0`** | **no** |
-| 12 `RGB_FULL_G2084_NONE_P2020` (HDR10 PQ) | `0x1` | yes |
+| **12 `RGB_FULL_G2084_NONE_P2020` (HDR10 PQ)** | **`0x1`** | **yes** |
+| 10 — queried, **but this is `YCBCR_STUDIO_G22_LEFT_P2020`, not scRGB** | `0x0` | not presentable, and not a question about scRGB |
 
-**scRGB is not presentable on that panel at all**, so the F16 end-to-end path — the one that needs no
-conversion from our working surface and quantises nothing — was unavailable on the only real HDR hardware
-this spike could test. HDR10 PQ is the only HDR present format there, which is why §8's ladder puts it on
-the second rung and why the dither mitigation in §4.3 is part of the recommendation rather than a note.
+**Correction, and it is the kind this report exists to make against itself.** The harness asked about
+**colour space 10** and the report read the answer as scRGB being refused. It is not: in
+`dxgicommon.h` (SDK 10.0.26100.0),
 
-This is the same "ask, do not assume" argument as everything else in this report, applied to its author's
-own guess: the assumption was that a modern QD-OLED would take scRGB, and asking the swap chain said
-otherwise.
+```
+RGB_FULL_G22_NONE_P709      = 0
+RGB_FULL_G10_NONE_P709      = 1    // scRGB
+YCBCR_STUDIO_G22_LEFT_P2020 = 10
+RGB_FULL_G2084_NONE_P2020   = 12
+```
+
+so `10` is a **YCbCr studio-gamma P2020** space, and the question asked of an RGB desktop flip chain was
+whether that was presentable. `0x0` was the only answer available, and it says nothing about scRGB.
+
+**What survives, stated precisely:**
+
+- **HDR10 PQ (`12`) is presentable — `0x1`. That finding is real** and stands.
+- **The scRGB question — colour space 1 — has never been asked.** Nothing in this report measured the
+  panel's or the compositor's support for `R16G16B16A16_FLOAT` + `RGB_FULL_G10_NONE_P709`, and nothing in
+  it should be read as saying that path was tried and refused. It is **unknown**, not unavailable.
+- The harness still queries `10` where it should query `1`; that is a one-constant fix, deliberately not
+  made here because the spike's branch is a record rather than a work in progress and re-running it on a
+  WARP adapter with no HDR display would answer a different question than a real panel does.
+
+**What this changes in the recommendation: the ladder's order is a design choice, not a measured one.**
+§8 puts scRGB first because it is the only present format with no transfer function to quantise (#4.3
+measures that advantage at source), and because a working surface that is already linear F16 needs no
+conversion to feed it. That reasoning stands on its own; what it does not have is a hardware answer to
+"does `CheckColorSpaceSupport(1)` say `0x1` on this machine", and §8 now says so at rung 1 — **the rung
+must ask about colour space 1, and its answer is unknown until someone asks on hardware.**
+
+**The candour is the point.** This is the **second** time in the spike that a wrong constant produced a
+confident wrong conclusion — the first was `DXGI_ADAPTER_DESC1`'s field layout (§9.3), where a
+mis-declared `LUID` shifted every field after it. Both were caught by **reading the SDK header**, not by
+any test: nothing in the harness could notice that it was asking the wrong question or reading the wrong
+offset, because a plausible-looking answer to a wrong question is indistinguishable from a right one.
+That is the argument for the layout and enum-name assertions the implementation branches now carry — assert
+the size and the offset you expect, name the enumerant you mean, and let the build fail rather than the
+report succeed.
 
 ### 9.6 The last question, answered: the ramp does not band, and the ramp is not the test
 The question was whether the extended region's quantisation is *visible*, which no pixels-per-code figure
