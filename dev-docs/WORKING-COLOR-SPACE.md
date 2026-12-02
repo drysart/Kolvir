@@ -231,11 +231,12 @@ larger while its delta is 512 bytes larger.
 **The 512 is section padding, not code.** `FEATURE-COST-POLICY.md` step 1 already names the effect: a
 delta that comes out 512 bytes apart depending on how it was built is the padding boundary moving.
 The section tables show it directly. `.text` grows by the same 9,728 bytes in both rows, `.pdata` by
-the same 512 and `.data` by the same 2,048; everything else sits in `.rdata`, where the embedded blob
-changes the section's shape and its trailing padding lands differently (54 to 6 bytes on the loose
-row, 54 to 390 on the embedded one). The code is one change and the two file sizes round it
-differently, which is why the loose row's **+18,432** is the figure the policy asks for and "about
-18 KiB" is the honest description of both.
+the same 512 and `.data` by the same 2,048 — identical in the loose and the embedded build. All of it
+sits in `.rdata`, whose trailing padding moves in opposite directions because the embedded blob changes
+the section's shape: **54 to 6 bytes on the loose row, a shrink of 48; 54 to 390 on the embedded row, a
+growth of 336**. The code is one change and the two file sizes round it differently, which is why the
+loose row's **+18,432** is the figure the policy asks for and "about 18 KiB" is the honest description
+of both.
 
 **No new native dependency.** The embedded `Kolvir.Native.libSkiaSharp.dll.gz` is byte-identical
 between `develop` and this head: the half-float and Rec.2020 paths were already in the library that
