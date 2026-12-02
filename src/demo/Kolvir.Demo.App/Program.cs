@@ -142,6 +142,10 @@ internal static class Program
         // round produced no file at all because the flag was not passed, and the absence read as a
         // crash. It is written after the first rebuild and the first preference change too, so a run
         // that ends badly still leaves evidence behind.
+        //
+        // Always-on here and nowhere else: the trace is in Kolvir.Diagnostics, this is the one
+        // application that references it, and installing the observer is what makes the backend report
+        // at all.
         Win32ResizeReport.Begin();
 
         // Which present path the window starts on, so the chart can be seen in HDR without pressing the

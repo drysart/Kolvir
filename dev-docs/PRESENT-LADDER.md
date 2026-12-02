@@ -782,7 +782,8 @@ measured. The fixture is the policy's own — `Kolvir.Minimal`, one window and o
 | stage 3, mid-arc head | `a6ffde5` | 4,099,072 | **+172,032** | +153,600 |
 | stage 2's base, extended container | `c06816f` | 3,958,784 | **+31,744** | — |
 | **stage 3, pre-rebase head** | `d655b01` | **4,357,120** | — | +411,648 |
-| **stage 3, this head** | `7ca7ea3` | **4,345,856** | — | **+387,072** |
+| stage 3, rebased | `8de2fb2` | 4,345,856 | — | +387,072 |
+| **stage 3, diagnostics split out** | `06d32a2` | **4,121,088** | — | **+162,304** |
 
 ```
 dotnet publish src/demo/Kolvir.Minimal -c Release -r win-x64 -p:PublishAot=true `
@@ -795,14 +796,13 @@ publish directory, and its SHA-256 is the same in all of them
 (`82F9B2EE2B2DC91F738AE4BAA54CD21FDD1181883C0FA207AB7066C708F07108`), so **none of the delta is native
 payload**.
 
-**This layer now costs 387,072 bytes on the policy row: 9.78 percent of the 3,958,784-byte base.**
+**The layer that ships costs 162,304 bytes on the policy row: 4.10 percent of the 3,958,784-byte base, and +194,048 against `develop` for the whole HDR feature.** The rows above it are what the tree measured before the diagnostic came out, and the difference between the last two is the point of §14: **224,768 of that 387,072 was the report, the bench, the resize trace and the colour probe**, which are no longer in the image at all.
 
-**The earlier rows are kept and are superseded, because the fixture reaches more of this layer than it
+**The middle rows are kept and are superseded, because the fixture reaches more of this layer than it
 did.** The +103,936 endpoint row was measured before the diagnostic console, the colour report, the
 bench and the demo pages arrived; each of those made more of the ladder reachable from a window that
-only creates one, and the last measurement of the pre-rebase head is 4,357,120 - not 4,099,072. The
-honest statement is the one the table now makes: the layer as it ships is +387,072 over stage 2's base,
-and the rows above it are what the tree measured at each point on the day.
+only creates one, and the pre-rebase head measures 4,357,120 - not 4,099,072. Each row is what the tree
+measured on the day, and the two at the bottom are the ones to quote.
 
 **The rebase and the deletions took 11,264 bytes off it.** The pre-rebase head `d655b01` measures
 4,357,120 and this head measures 4,345,856, on bases 13,312 apart in the other direction. That is the
@@ -810,18 +810,21 @@ one-pixel image route's shader cache, its per-draw conversion, the separate text
 expansion, and it is small because AOT trims what a fixture never calls: the machinery was reachable,
 so it was in the image, and it is not any more.
 
-**Where the layer's own bytes are, in one line.** About 5,300 lines of new C# across the ladder, the
-probe, the report, the resize trace, the settle window, the metadata block, the conversion shaders and
-the demo's present page - the ladder's decision logic, its diagnostic and the trace it writes are all
-reachable from any window that creates a chain, which is what makes this layer's cost behave the
-opposite way to stage 1's. Stage 1 costs **0 bytes** because the capability query is only reachable
-when something asks it a question (`TrimMode=full` removes it from an application that never does);
-this layer is asked a question by every window's creation, so it is in the image.
+**Where the layer's own bytes are, in one line.** About 3,400 lines of new C# in the shipping assemblies —
+the ladder and its refusals, the per-format probe, the settle watch, the conversions, the metadata, the
+`PresentState` snapshot and the observe seam — all reachable from any window that creates a chain, which is
+what makes this layer's cost behave the opposite way to stage 1's. Stage 1 costs **0 bytes** because the
+capability query is only reachable when something asks it a question (`TrimMode=full` removes it from an
+application that never does); this layer is asked a question by every window's creation, so it is in the
+image. The other ~1,900 lines are the diagnostic, and they are in an assembly §14 says nothing that ships
+can reach.
 
-**The endpoint is configuration-independent; an intermediate delta is not.** `develop` to this head
-is 68,096 bytes on the loose row and 68,096 on the embedded row — 133 of the 512-byte `FileAlignment`
-steps policy step 1 describes, both times. Split between stages 2 and 3 the two rows differ by exactly
-one step: embedded +18,944 / +49,152 (37 + 96 steps) against loose +18,432 / +49,664 (36 + 97). The
+**The endpoint was configuration-independent when the layer was 68,096 bytes, and an intermediate delta was
+not.** That was measured on the loose and embedded rows together and is kept as the record of that arc:
+`develop` to that head was 68,096 bytes on both rows, and the two stages split +18,944 / +49,152 embedded
+against +18,432 / +49,664 loose — one 512-byte `FileAlignment` step, which is the padding boundary landing
+in a different place rather than either stage's work differing. The rows measured this round are loose only,
+because the policy's row is the loose one.
 endpoint does not move, so the per-stage figures are the padding boundary landing in a different place
 rather than either layer's work differing. Stage 2 measured which way it moved
 (`WORKING-COLOR-SPACE.md` §6), and it is one section and nothing else: `.text` grows 9,728 bytes,
@@ -1116,12 +1119,15 @@ surface, so the tier records its own numbers instead of being asked to guess the
 
 ```
 dotnet build src\demo\Kolvir.Demo.App\Kolvir.Demo.App.csproj -c Release
-src\demo\Kolvir.Demo.App\bin\Release\net10.0-windows\KolvirDemoApp.exe --resize-report
+src\demo\Kolvir.Demo.App\bin\Release\net10.0-windows\KolvirDemoApp.exe
 ```
 
 Resize the window the way it feels wrong — drag an edge for a second or two, drag it between the two
 panels, maximise and restore — then close the window. The report is printed and written to
-`%LOCALAPPDATA%\Kolvir\resize.txt`; send that file back.
+`%LOCALAPPDATA%\Kolvir\resize.txt`; send that file back. **The demo records from the first resize, with no
+switch**, because a report that needs a flag is missing exactly when someone needs it — that was a
+debugging decision and it stays one: the trace lives in `Kolvir.Diagnostics` (§14), so the demo closes over
+it at startup and no other application carries it at all.
 
 One line per chain rebuild, with the steps separated, because they fail on different hardware for
 different reasons:
@@ -1137,8 +1143,9 @@ different reasons:
   rebuild.
 
 The summary line under the table gives the median and worst of each and the total number of size messages
-that were folded. Nothing is recorded unless `--resize-report` was passed: the trace costs two
-performance-counter reads per rebuild and nothing at all in a normal run.
+that were folded. The trace costs two performance-counter reads per rebuild in the demo, and **nothing at
+all in any application that does not reference `Kolvir.Diagnostics`** — there the observation slot is null
+and each call site is one null check.
 
 **What to suspect before reading it.** Correcting `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
 from `0x100` to `64` enabled pacing on this tier for the first time — before that the flag was refused,
@@ -1146,3 +1153,37 @@ the chain was created unpaced and no waitable object existed, so nothing ever wa
 report shows the wait dominating, that is the finding: pacing arrived with this layer and the tier had
 never been written to accommodate it, and the fix is to bound the wait and let frames be late, which is
 what §0 now requires.
+## 14. The diagnostic is not in the deliverable
+
+The reader's ruling, in their words: *"We definitely shouldn't be shipping a diagnostic as part of production Kolvir. And especially not one that adds 387K to the deliverable."* Correct on both counts, and the second number was the evidence for the first: **224,768 bytes of that 387,072 was the report, the bench, the resize trace and the colour probe**.
+
+**The rule, so the next person does not have to rediscover it: a diagnostic never ships. If a number is worth printing it is worth an assembly that production does not reference.**
+
+**The line, drawn where it actually falls.** Half of what had grown is functional and cannot go:
+
+- **Production, and it must stay reachable:** the ladder's decision and its refusals, `CheckColorSpaceSupport` asked on each rung's own chain format, the settle watch, `Win32PresentConversion`, `PresentState`, `HdrPreference` and the working-surface resolution. Without those there is no HDR at all — a window's creation asks the ladder a question, which is exactly why this layer costs bytes where stage 1 cost none.
+- **Diagnostic, and it goes:** `Win32PresentReport` and its `present-ladder.txt` writer, `Win32ColourBench` and `colour-bench.txt`, `Win32ResizeTrace` and `resize.txt`, and the `KOLVIR_COLOUR_PROBE` apparatus that prints one pixel a frame. Nothing in that list decides anything; all of it formats numbers somebody asked to see.
+
+**An assembly, not an `#if`.** Two reasons, and the second one is the reason. A preprocessor symbol would put the diagnostic back in the shipping assembly on any build that defined it, which is a build matrix rather than a boundary, and it would stop the diagnostic from being compiled in the build that ships — so it would rot. A project nobody references costs **zero** in `Kolvir.Minimal` because NativeAOT trims what nothing reaches, and the code keeps being compiled and tested on every build. `Kolvir.Diagnostics` is referenced by the demo, which is where the commands live, and by the tests, which is where the report and the trace are asserted.
+
+**The seam is one internal interface and one nullable slot.** `IWin32PresentObserver` in `Kolvir.Backend.Win32` declares what a watcher can be told, `Win32PresentObservers.Current` holds whichever one is installed, and every call site is a null-conditional call — the whole cost to an application that installs nothing, which is every application that ships. The backend keeps the two facts the frame path needs anyway (`LastPaintMilliseconds`, `SizedRecently`) rather than asking a trace for them back.
+
+**Nothing had to become public, and that is the better answer.** The coordinator's note expected the split to force public accessors on the backend, which would have been a fair price; the diagnostics assembly is a **friend assembly** instead (`InternalsVisibleTo`), so the shipped API is exactly what it was. What the report needs was already public and already the right shape — `PresentState` and `DisplayCapabilities` are facts about a window that an application may legitimately want — and the rest is internals between two assemblies of the same project.
+
+**The guard is structural.** `TheDiagnosticsAssemblyNeverShips` walks `Kolvir.Minimal`'s project references **recursively, including conditioned ones**, and fails if `Kolvir.Diagnostics` is anywhere in the graph; it also asserts the walk reaches the Win32 backend and more than five projects, so it cannot pass because the walker found nothing. A second test asserts the demo *does* reach the assembly, so the first cannot pass while the commands are broken. The next person who adds a `ProjectReference` for a debugging convenience gets a red test instead of a silent 225 KB.
+
+**What it cost to find out.**
+
+| | Loose, policy row |
+|---|---|
+| `develop`, `cccf91d` | 3,927,040 |
+| stage 2's base, `c06816f` | 3,958,784 |
+| this layer with the diagnostic inside the backend, `8de2fb2` | 4,345,856 |
+| this layer with the diagnostic split out, `06d32a2` | **4,121,088** |
+| removed by the split | **224,768** |
+| the layer's production cost against its base | **+162,304** (4.10 %) |
+| the whole HDR feature against `develop` | **+194,048** |
+
+The image is checked rather than assumed: no `Kolvir.Diagnostics` in the publish directory, and none of its strings — not the report's title, not `resize.txt`, not the bench's — are in the executable. **The user's workflow did not move**: `--present-ladder`, `--colour-report` and `--colour-bench` all still run, because they live in the demo and the demo references the assembly. The always-on resize trace the reader asked for while debugging stays always-on *in the demo*, which is the one application that wanted it, and is no longer a cost any other application pays.
+
+**One thing deliberately left alone, and reported rather than fixed.** `Win32GlTrace` — the opt-in `kolvir-gl:` / `kolvir-d3d12:` trace — is a diagnostic of the same kind and still lives in the shipping backend. It predates this layer and is reachable from the GL and D3D12 surfaces everywhere, so moving it is a change to files this PR does not otherwise touch. It should follow the same rule, and it is recorded here as the next candidate rather than done quietly at the end of this one.

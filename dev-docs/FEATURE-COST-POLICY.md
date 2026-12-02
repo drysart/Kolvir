@@ -95,6 +95,17 @@ The library ships as a small set of packages, and this rung is where the rest of
 | `Kolvir` | Everything platform-independent: the controls, the drawing model, the application and window types, and the hook seam. An application that uses only the common controls needs nothing else. |
 | `Kolvir.Backend.<platform>` | One per supported platform. Exactly one is referenced by an application, and it is the only place that platform's native code lives. |
 | `Kolvir.Feature.<feature>` | A feature that could not reach rung 1 or 2, or that is rare enough not to belong in the main package. One package covers every platform the feature supports. |
+| `Kolvir.Diagnostics` | Instruments: reports, traces and benches. Referenced by the sample application and by the tests, and by nothing that ships. |
+
+**A diagnostic never ships.** That is the rule the diagnostics package exists for, and it is worth
+stating separately from the packaging rules above because it is broken by convenience rather than by
+design: a report is written where the numbers are, which is inside the backend, and the next person who
+wants to print something adds it there too. If a number is worth printing it is worth an assembly that
+production does not reference — the numbers can stay where they are computed, behind one internal
+interface whose slot is null in every application that ships, and the formatting and the file writing go
+somewhere unreferenced. `Kolvir.Backend.Win32` and `Kolvir.Diagnostics` are the worked example: the
+seam is one interface, one nullable slot and one null check per call site, and the split removed 224,768
+bytes from the fixture (see the row below).
 
 An application references `Kolvir` and one backend. That is enough for a simple application using
 the common controls, and it is what the project templates contain. Everything else is a reference
@@ -997,6 +1008,36 @@ from build roots of equal length, for the reason step 1 gives.
 |---|---|---|---|
 | Minimal fixture, Skia loose | 3,070,976 | 4,062,656 | 4,234,528 |
 | Seam delta over the fixture without the seam | 10,240 | 4,384 | 0 |
+
+**The recorded fixture figure is a toolchain older than the one these numbers are taken on.** Publishing
+`develop` (`cccf91d`) by this method today measures **3,927,040**, not 3,070,976, and 478,720 of the
+856,064-byte difference is the code of the 504 commits since the layout import — the rest does not
+reproduce at the recording commit itself. It does not affect a delta taken on one baseline, so the rows
+below carry their own points and their own SDK pin (10.0.403 / ILCompiler 10.0.14) rather than comparing
+across the two toolchains.
+
+### The present ladder's production row
+
+The HDR present ladder is the one feature measured end to end with its diagnostics split out, because
+being told that a diagnostic is not shippable is how the split was found. Same command, same method, three
+worktrees of equal path length, `git clean -xdf` before each:
+
+| Measurement | win-x64 |
+|---|---|
+| `develop`, `cccf91d` | 3,927,040 |
+| stage 2's base, `c06816f` (extended sRGB container) | 3,958,784 |
+| stage 3, `8de2fb2` — diagnostics inside the backend | 4,345,856 |
+| **stage 3, `06d32a2` — diagnostics in `Kolvir.Diagnostics`** | **4,121,088** |
+| what the split removed | **224,768** |
+| **the layer's production cost against its base** | **+162,304** |
+| the whole feature against `develop` | +194,048 |
+
+The layer that ships is the ladder's decision, the capability query on each rung's own format, the settle
+watch, the present conversions, `PresentState` and the working-surface resolution. That is **162,304 bytes
+on the policy row, 4.10 percent of its base**, and it is the budget item to quote for HDR — not the number
+the diagnostic was costing. The image contains no `Kolvir.Diagnostics`: the assembly is not in the publish
+directory and none of its strings are in the executable, which is what a project nobody references looks
+like after trimming.
 
 The seam delta is the two interfaces, two enums and two dispatch loops of section 7, measured by publishing
 the fixture before and after they were added. It is 0.32 percent of the fixture on Windows and 0.10
