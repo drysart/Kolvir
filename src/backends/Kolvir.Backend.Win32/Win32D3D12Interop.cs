@@ -44,10 +44,17 @@ internal static unsafe class D3D12
     internal const int ColorSpaceRgbFullG22NoneP709 = 0;
 
     /// <summary>
-    /// <c>DXGI_COLOR_SPACE_TYPE</c> 10: <c>RGB_FULL_G10_NONE_P709</c>, scRGB. The format a half-float
+    /// <c>DXGI_COLOR_SPACE_TYPE</c> 1: <c>RGB_FULL_G10_NONE_P709</c>, scRGB. The format a half-float
     /// chain presents in.
     /// </summary>
-    internal const int ColorSpaceRgbFullG10NoneP709 = 10;
+    /// <remarks>
+    /// One, not ten. <c>DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020</c> is 10 and is a video format
+    /// an RGB desktop chain does not present; asking about 10 and reading the refusal as "scRGB is
+    /// unsupported" is precisely the mistake this constant exists to prevent. The HDR spike made it:
+    /// it asked <c>CheckColorSpaceSupport(10)</c>, got <c>0x0</c> and concluded scRGB was not
+    /// presentable, so the real scRGB query was never made. The present ladder must ask about 1.
+    /// </remarks>
+    internal const int ColorSpaceRgbFullG10NoneP709 = 1;
 
     /// <summary><c>DXGI_COLOR_SPACE_TYPE</c> 12: <c>RGB_FULL_G2084_NONE_P2020</c>, HDR10 PQ.</summary>
     internal const int ColorSpaceRgbFullG2084NoneP2020 = 12;

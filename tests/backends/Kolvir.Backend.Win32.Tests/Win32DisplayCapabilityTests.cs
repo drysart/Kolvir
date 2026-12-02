@@ -111,6 +111,27 @@ public sealed class Win32DisplayCapabilityTests
     }
 
     [TestMethod]
+    public void ThePresentQueryAsksAboutZeroOneAndTwelveAndNeverTen()
+    {
+        // DXGI_COLOR_SPACE_TYPE: 0 is sRGB, 1 is scRGB (RGB_FULL_G10_NONE_P709), 12 is HDR10 PQ.
+        // Ten is YCBCR_STUDIO_G22_LEFT_P2020 - a video format, not scRGB. The HDR spike asked 10,
+        // read its refusal as scRGB being unsupported, and never made the real scRGB query. These
+        // assertions pin the numbers by name, so the same mistake cannot recur silently.
+        Assert.AreEqual(0, D3D12.ColorSpaceRgbFullG22NoneP709);
+        Assert.AreEqual(1, D3D12.ColorSpaceRgbFullG10NoneP709, "scRGB is colour space 1");
+        Assert.AreEqual(12, D3D12.ColorSpaceRgbFullG2084NoneP2020);
+
+        Assert.AreEqual(0, (int)DisplayColorSpace.RgbFullG22NoneP709);
+        Assert.AreEqual(1, (int)DisplayColorSpace.RgbFullG10NoneP709, "the core enum must agree with DXGI");
+        Assert.AreEqual(10, (int)DisplayColorSpace.YcbcrStudioG22LeftP2020, "ten is YCbCr P2020, not scRGB");
+        Assert.AreEqual(12, (int)DisplayColorSpace.RgbFullG2084NoneP2020);
+
+        var asked = Win32DisplayCapabilities.PresentColorSpaces.ToArray();
+        CollectionAssert.AreEqual(new[] { 0, 1, 12 }, asked, "the query asks about 0, 1 and 12");
+        Assert.IsFalse(asked.Contains(10), "10 is a YCbCr format and must not be asked as scRGB");
+    }
+
+    [TestMethod]
     public void AKnownRecordExposesBothWhiteConventions()
     {
         // Both multiples come from the same peak but different whites: the path's SDR white level and

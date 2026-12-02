@@ -41,6 +41,24 @@ internal static unsafe class Win32DisplayCapabilities
     private const uint MaxOutputs = 16;
 
     /// <summary>
+    /// The colour spaces the present query asks about, in the order the record names them: 0
+    /// (<c>RGB_FULL_G22_NONE_P709</c>, sRGB), 1 (<c>RGB_FULL_G10_NONE_P709</c>, scRGB) and 12
+    /// (<c>RGB_FULL_G2084_NONE_P2020</c>, HDR10 PQ).
+    /// </summary>
+    /// <remarks>
+    /// One list, so the query cannot drift from the numbers and a test can pin them by name. Note
+    /// that scRGB is 1; 10 is <c>YCBCR_STUDIO_G22_LEFT_P2020</c>, a video format an RGB desktop
+    /// chain does not present. The spike asked 10 in place of scRGB, read its refusal as "scRGB is
+    /// unsupported", and never made the real scRGB query.
+    /// </remarks>
+    internal static ReadOnlySpan<int> PresentColorSpaces =>
+    [
+        D3D12.ColorSpaceRgbFullG22NoneP709,
+        D3D12.ColorSpaceRgbFullG10NoneP709,
+        D3D12.ColorSpaceRgbFullG2084NoneP2020,
+    ];
+
+    /// <summary>
     /// Reads the capabilities of the display <paramref name="hwnd"/> is on.
     /// </summary>
     /// <param name="hwnd">The window whose monitor to describe. Zero reports unknown.</param>
@@ -289,10 +307,12 @@ internal static unsafe class Win32DisplayCapabilities
 
         try
         {
+            var spaces = PresentColorSpaces;
+
             return new PresentColorSpaceSupport(
-                ReadSupport(chain4, D3D12.ColorSpaceRgbFullG22NoneP709),
-                ReadSupport(chain4, D3D12.ColorSpaceRgbFullG10NoneP709),
-                ReadSupport(chain4, D3D12.ColorSpaceRgbFullG2084NoneP2020));
+                ReadSupport(chain4, spaces[0]),
+                ReadSupport(chain4, spaces[1]),
+                ReadSupport(chain4, spaces[2]));
         }
         finally
         {
