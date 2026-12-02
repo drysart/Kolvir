@@ -456,12 +456,13 @@ internal sealed class AppKitMetalSurface : IDisposable
 
         try
         {
-            // Half-float linear Rec.2020: the working surface. The drawable stays what it is - a BGRA8
-            // texture owned by the layer - and the blit is where the one conversion happens.
+            // The SDR working surface. This backend has no HDR present path — the layer's BGRA8
+            // drawable is what reaches the screen — so HdrPreference.Auto resolves here as it does
+            // for SdrOnly. See WorkingColorSpace.Resolve.
             _offscreen = SKSurface.Create(
                 _context,
                 false,
-                WorkingColorSpace.CreateImageInfo(width, height),
+                WorkingColorSpace.Sdr.CreateImageInfo(width, height),
                 1,
                 GRSurfaceOrigin.TopLeft);
         }

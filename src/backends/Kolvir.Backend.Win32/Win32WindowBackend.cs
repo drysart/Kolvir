@@ -187,6 +187,7 @@ public sealed class Win32WindowBackend : IWindowBackend
     private int _paintedGeneration;
 
     private IWin32GpuSurface? _gpu;
+    private HdrPreference _hdrPreference = HdrPreference.SdrOnly;
     private bool _gpuUnavailable;
     private string _gfxReason = "cpu (not started)";
 
@@ -286,6 +287,26 @@ public sealed class Win32WindowBackend : IWindowBackend
     /// </remarks>
     public DisplayCapabilities DisplayCapabilities =>
         Win32DisplayCapabilities.Query(_hwnd, _gpu?.PresentChain ?? IntPtr.Zero);
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// <para>
+    /// Read when the window is created, because it picks the working surface, and a surface is not
+    /// something a chain renegotiation can change. Everything else the present path decides — which
+    /// rung the display allows, and the tone map that follows it — is decided per output and follows
+    /// the window as it moves.
+    /// </para>
+    /// <para>
+    /// The default is <see cref="HdrPreference.SdrOnly"/>, so a window that is never told otherwise
+    /// presents through the sRGB chain into the sRGB surface, which is what it did before this
+    /// existed.
+    /// </para>
+    /// </remarks>
+    public HdrPreference HdrPreference
+    {
+        get => _hdrPreference;
+        set => _hdrPreference = value;
+    }
 
     /// <inheritdoc />
     public string Title
@@ -3722,6 +3743,7 @@ public sealed class Win32WindowBackend : IWindowBackend
             var gpu = Win32Gfx.TryCreateAccelerated(
                 _selectedAcceleration ?? Win32Gfx.DefaultChoice,
                 hardwareAcceleration: true,
+                _hdrPreference,
                 _hwnd,
                 Win32GlProbe.Instance,
                 Win32VulkanProbe.Instance,

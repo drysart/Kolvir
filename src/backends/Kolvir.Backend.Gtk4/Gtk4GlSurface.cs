@@ -369,12 +369,14 @@ internal sealed unsafe class Gtk4GlSurface : IDisposable
         {
             _area.MakeCurrent();
 
-            // Half-float linear Rec.2020: the working surface. The area's framebuffer stays what it
-            // is and the blit is where the one conversion happens.
+            // The SDR working surface. This backend has no HDR present path — the area's framebuffer
+            // is what reaches the screen — so HdrPreference.Auto resolves here as it does for
+            // SdrOnly, and a half-float surface would be the memory cost with nothing above white to
+            // show for it. See WorkingColorSpace.Resolve.
             _offscreen = SKSurface.Create(
                 _context,
                 false,
-                WorkingColorSpace.CreateImageInfo(width, height),
+                WorkingColorSpace.Sdr.CreateImageInfo(width, height),
                 1,
                 GRSurfaceOrigin.BottomLeft);
         }

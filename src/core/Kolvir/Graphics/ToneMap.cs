@@ -196,12 +196,14 @@ public sealed class ToneMap
     /// </summary>
     /// <param name="destinationSpace">The colour space of the surface being drawn into.</param>
     /// <remarks>
-    /// Null for the identity, and null for a destination that is not the working space: the operator
-    /// is defined on linear light, and Skia hands a colour filter values in the destination's colour
-    /// space. A non-linear destination has already clipped at white in any case.
+    /// Null for the identity, and null for a destination that is not the linear working space: the
+    /// operator is defined on linear light, and Skia hands a colour filter values in the destination's
+    /// colour space. A non-linear destination — an sRGB working surface under
+    /// <see cref="HdrPreference.SdrOnly"/>, or an 8-bit present — has already clipped at white in any
+    /// case, which is what keeps this operator visually inert there.
     /// </remarks>
     public SKColorFilter? ColorFilterFor(SKColorSpace? destinationSpace) =>
-        WorkingColorSpace.IsWorkingSpace(destinationSpace) ? ToColorFilter() : null;
+        WorkingColorSpace.Linear.Is(destinationSpace) ? ToColorFilter() : null;
 
     private static SKColorFilter? BuildColorFilter(double knee, double span)
     {

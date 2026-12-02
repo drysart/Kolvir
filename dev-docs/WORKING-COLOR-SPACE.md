@@ -1,9 +1,34 @@
 # The working colour space
 
-Kolvir's render surfaces are **half-float RGBA, linear transfer, Rec.2020 primaries, tagged**. The
+Kolvir's HDR render surfaces are **half-float RGBA, linear transfer, Rec.2020 primaries, tagged**, and
+an application only gets one when it opts in: `HdrPreference` defaults to `HdrPreference.SdrOnly`, which
+gives the 8-bit sRGB surface every build before this one had. The
 argument for that shape — the blend operator, the memory bill, the fill cost, the panel measurements —
 is in the HDR spike's report (`spike-out/RESULTS.md` on `spike/hdr-working-space`) and is not repeated
 here. This page is what the code now does, what it measured, and what it deliberately does not do yet.
+
+## 0. What opting in buys and costs
+
+**`SdrOnly` is free and is the default.** An application that never sets the preference gets the
+`Bgra8888` sRGB working surface and presents through the sRGB chain, which is the same surface, the same
+chain and the same memory as a build without this feature. Nothing about it changes: not the memory, not
+the fill cost, not the interpolation of a gradient, not the appearance of ordinary content.
+
+**`Auto` costs the surface and, where the display allows it, the chain.** The working surface becomes
+half-float linear Rec.2020, which is +31.64 MiB for a 4K window (126.56 to 158.20 MiB per window,
+measured; see section 4), plus whatever the present ladder's rung costs. In exchange light above white
+survives to the screen on a display that can present it, the tone map has something to shape, and a
+translucent overlay composites over an HDR bar correctly instead of darkening it.
+
+**A backend that cannot present HDR resolves `Auto` to `SdrOnly`.** The surface follows the *resolved*
+preference for that backend, not the property: GTK4 and Metal have no HDR present path, so they keep the
+SDR surface however they are asked. That is why the default is free everywhere rather than only on
+Windows, and why a platform gaining an HDR path is a change to one `Resolve` argument rather than a
+change to what every application pays.
+
+The decision is made when the window is created and does not follow a monitor move: only the present
+rung follows the display. Changing it on a live window is a surface rebuild, which is a window recreate
+rather than a chain renegotiation.
 
 ## 1. What each tier holds
 
@@ -25,13 +50,16 @@ converted.
 `WorkingColorSpace` is the single place that pair is named:
 
 ```csharp
-public static SKColorType ColorType => SKColorType.RgbaF16;
-public static SKColorSpace ColorSpace { get; } = SKColorSpace.CreateRgb(
-    SKColorSpaceTransferFn.Linear, SKColorSpaceXyz.Rec2020);
+public static WorkingSpace Sdr { get; }     // Bgra8888, sRGB transfer, 4 bytes a pixel
+public static WorkingSpace Linear { get; }  // RgbaF16, linear Rec.2020, 8 bytes a pixel
 
-public static SKImageInfo CreateImageInfo(int width, int height, SKAlphaType alphaType = SKAlphaType.Premul);
-public static bool IsWorkingSpace(SKColorSpace? colorSpace);
+// The one place a window's surface is chosen, from its preference and from whether its backend can
+// present an HDR path at all.
+public static WorkingSpace Resolve(HdrPreference preference, bool backendCanPresentHdr);
 ```
+
+A tier holds the `WorkingSpace` it resolved at creation and creates its retained buffer from it, so
+`Auto` on Direct3D 12 gets the float surface and `Auto` anywhere else gets the sRGB one.
 
 **The swap chain is untouched.** What a chain presents *in* — scRGB, HDR10 PQ or 8-bit sRGB,
 negotiated per display — is the present ladder's decision and is a later change. Putting float buffers

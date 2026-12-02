@@ -359,9 +359,10 @@ internal sealed unsafe class Win32D3D12Device : IDisposable
 /// </remarks>
 internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
 {
-    private Win32D3D12Surface(Win32D3D12Device device, IntPtr hwnd, IntPtr factory, IntPtr swapChain, uint bufferCount, IntPtr frameLatency, int width, int height)
+    private Win32D3D12Surface(Win32D3D12Device device, IntPtr hwnd, IntPtr factory, IntPtr swapChain, uint bufferCount, IntPtr frameLatency, int width, int height, WorkingSpace working)
     {
         _device = device;
+        _working = working;
         _hwnd = hwnd;
         _factory = factory;
         _swapChain = swapChain;
@@ -391,6 +392,13 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// </para>
     /// </remarks>
     private static readonly uint FlipBufferCount = ResolveFlipBufferCount();
+
+    /// <summary>
+    /// What this tier paints into. Resolved from the window's preference against this tier's ability
+    /// to present an HDR path, which is what makes Direct3D 12 the only tier where
+    /// <see cref="HdrPreference.Auto"/> pays for a half-float surface.
+    /// </summary>
+    private readonly WorkingSpace _working;
 
     private readonly Win32D3D12Device _device;
     private readonly uint _bufferCount;
@@ -459,14 +467,24 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         _needsFull = true;
     }
 
-    /// <summary>Builds the whole stack or nothing: swap chain, Skia context and retained surface.</summary>
+    /// <summary>Builds the whole stack or nothing, with the SDR working surface.</summary>
     internal static Win32D3D12Surface? TryCreate(
         IntPtr hwnd,
         IWin32D3D12Probe probe,
         int width,
         int height,
         out string failure) =>
-        TryCreate(hwnd, probe, adapterKey: null, width, height, out failure);
+        TryCreate(hwnd, probe, adapterKey: null, width, height, HdrPreference.SdrOnly, out failure);
+
+    /// <summary>Builds the whole stack or nothing: swap chain, Skia context and retained surface.</summary>
+    internal static Win32D3D12Surface? TryCreate(
+        IntPtr hwnd,
+        IWin32D3D12Probe probe,
+        int width,
+        int height,
+        HdrPreference hdrPreference,
+        out string failure) =>
+        TryCreate(hwnd, probe, adapterKey: null, width, height, hdrPreference, out failure);
 
     /// <summary>Builds the whole stack or nothing, on a preferred adapter when one is named.</summary>
     /// <param name="hwnd">The window that will present.</param>
@@ -474,6 +492,10 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// <param name="adapterKey">The adapter identity to prefer, or null for the one that drives the window.</param>
     /// <param name="width">The framebuffer width in physical pixels.</param>
     /// <param name="height">The framebuffer height in physical pixels.</param>
+    /// <param name="hdrPreference">
+    /// What the window asked for. This is the one Win32 tier that can present an HDR path, so it is
+    /// the one where <see cref="HdrPreference.Auto"/> buys the half-float linear surface.
+    /// </param>
     /// <param name="failure">The step that failed.</param>
     internal static Win32D3D12Surface? TryCreate(
         IntPtr hwnd,
@@ -481,6 +503,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         string? adapterKey,
         int width,
         int height,
+        HdrPreference hdrPreference,
         out string failure)
     {
         var device = probe.TryCreate(hwnd, adapterKey, out failure);
@@ -496,7 +519,8 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
             return null;
         }
 
-        var surface = new Win32D3D12Surface(device, hwnd, factory, swapChain, bufferCount, frameLatency, width, height);
+        var surface = new Win32D3D12Surface(device, hwnd, factory, swapChain, bufferCount, frameLatency, width, height,
+            WorkingColorSpace.Resolve(hdrPreference, backendCanPresentHdr: true));
 
         surface._skia = GRContext.CreateDirect3D(new GRD3DBackendContext
         {
@@ -768,7 +792,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // Half-float linear Rec.2020, which is the working space: eight bytes a pixel and a colour
         // management conversion on every ordinary 8-bit draw, in exchange for a blend operator that
         // mixes light rather than codes and a surface that can carry the extended range at all.
-        _retained = SKSurface.Create(_skia, false, WorkingColorSpace.CreateImageInfo(_width, _height), 1, GRSurfaceOrigin.TopLeft);
+        _retained = SKSurface.Create(_skia, false, _working.CreateImageInfo(_width, _height), 1, GRSurfaceOrigin.TopLeft);
         _needsFull = true;
         return _retained is not null;
     }
