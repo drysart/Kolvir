@@ -40,6 +40,32 @@ internal static unsafe class D3D12
     /// <summary><c>DXGI_FORMAT_B8G8R8A8_UNORM</c>: the swap chain format Windows composites fastest.</summary>
     internal const int FormatBgra8Unorm = 87;
 
+    /// <summary><c>DXGI_COLOR_SPACE_TYPE</c> 0: <c>RGB_FULL_G22_NONE_P709</c>, ordinary sRGB.</summary>
+    internal const int ColorSpaceRgbFullG22NoneP709 = 0;
+
+    /// <summary>
+    /// <c>DXGI_COLOR_SPACE_TYPE</c> 1: <c>RGB_FULL_G10_NONE_P709</c>, scRGB. The format a half-float
+    /// chain presents in.
+    /// </summary>
+    /// <remarks>
+    /// One, not ten. <c>DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020</c> is 10 and is a video format
+    /// an RGB desktop chain does not present; asking about 10 and reading the refusal as "scRGB is
+    /// unsupported" is precisely the mistake this constant exists to prevent. The HDR spike made it:
+    /// it asked <c>CheckColorSpaceSupport(10)</c>, got <c>0x0</c> and concluded scRGB was not
+    /// presentable, so the real scRGB query was never made. The present ladder must ask about 1.
+    /// </remarks>
+    internal const int ColorSpaceRgbFullG10NoneP709 = 1;
+
+    /// <summary><c>DXGI_COLOR_SPACE_TYPE</c> 12: <c>RGB_FULL_G2084_NONE_P2020</c>, HDR10 PQ.</summary>
+    internal const int ColorSpaceRgbFullG2084NoneP2020 = 12;
+
+    /// <summary>
+    /// <c>DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT</c>: the bit
+    /// <c>CheckColorSpaceSupport</c> sets when the chain can present the colour space. The other bit,
+    /// <c>OVERLAY</c>, is about a scanout plane this toolkit never uses and is not read.
+    /// </summary>
+    internal const uint SwapChainColorSpaceSupportPresent = 0x1;
+
     /// <summary><c>DXGI_USAGE_RENDER_TARGET_OUTPUT</c>.</summary>
     internal const uint UsageRenderTargetOutput = 0x20;
 
@@ -118,6 +144,7 @@ internal static unsafe class D3D12
     private const int SlotAdapter3QueryVideoMemoryInfo = 14;
     private const int SlotAdapterEnumOutputs = 7;
     private const int SlotOutputGetDesc = 7;
+    private const int SlotOutput6GetDesc1 = 27;
     private const int SlotFactoryEnumAdapters1 = 12;
     private const int SlotFactory2CreateSwapChainForHwnd = 15;
     private const int SlotSwapChainPresent = 8;
@@ -125,6 +152,7 @@ internal static unsafe class D3D12
     private const int SlotSwapChainGetDesc1 = 18;
     private const int SlotSwapChainResizeBuffers = 13;
     private const int SlotSwapChain3GetCurrentBackBufferIndex = 36;
+    private const int SlotSwapChain3CheckColorSpaceSupport = 37;
     private const int SlotSwapChain2SetMaximumFrameLatency = 31;
     private const int SlotSwapChain2GetFrameLatencyWaitableObject = 33;
 
@@ -339,6 +367,29 @@ internal static unsafe class D3D12
         return true;
     }
 
+    /// <summary>Fills in an output's colour and luminance description.</summary>
+    /// <param name="output6">An <c>IDXGIOutput6</c>, obtained from <see cref="Output6Interface"/>.</param>
+    /// <param name="description">The description.</param>
+    /// <returns>False when the call failed.</returns>
+    /// <remarks>
+    /// The caller must have asked for <c>IDXGIOutput6</c> first. The older <c>IDXGIOutput</c> has no
+    /// slot 27 at all, and this call through it would land on whatever method happens to be there.
+    /// </remarks>
+    internal static bool GetOutputDesc1(IntPtr output6, out DxgiOutputDesc1 description)
+    {
+        var get = (delegate* unmanaged[Stdcall]<IntPtr, DxgiOutputDesc1*, int>)(*(IntPtr**)output6)[SlotOutput6GetDesc1];
+        description = default;
+        DxgiOutputDesc1 local;
+
+        if (get(output6, &local) != 0)
+        {
+            return false;
+        }
+
+        description = local;
+        return true;
+    }
+
     /// <summary>
     /// True when an output's desktop rectangle contains <paramref name="x"/> and
     /// <paramref name="y"/>.
@@ -381,6 +432,52 @@ internal static unsafe class D3D12
         public int AttachedToDesktop;
         public int Rotation;
         public IntPtr Monitor;
+    }
+
+    /// <summary>
+    /// <c>DXGI_OUTPUT_DESC1</c>: the output's colour and luminance description, which the older
+    /// <see cref="DxgiOutputDesc"/> does not carry.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The field types are the header's, and the ones that are not obvious are:
+    /// <c>DeviceName</c> is <c>WCHAR[32]</c>, and C#'s <c>char</c> is two bytes, so the fixed buffer
+    /// is 64 bytes - not 32; <c>AttachedToDesktop</c> is a four-byte <c>BOOL</c> and <c>Rotation</c> a
+    /// four-byte enum; <c>Monitor</c> is an <c>HMONITOR</c>, whose width follows the process, so
+    /// <c>IntPtr</c>; <c>BitsPerColor</c> is a <c>UINT</c>; <c>ColorSpace</c> is a four-byte
+    /// <c>DXGI_COLOR_SPACE_TYPE</c>; and the primaries, white point and three luminances are
+    /// <c>FLOAT</c>. The primaries and white point are declared as fixed two-element <c>float</c>
+    /// buffers, matching <c>FLOAT RedPrimary[2]</c>, so their offsets cannot drift from the SDK's.
+    /// </para>
+    /// <para>
+    /// <c>MaxFullFrameLuminance</c> is not trusted as an ABL measurement even though it is read here:
+    /// on every display measured it was exactly equal to <c>MaxLuminance</c>. Both numbers are
+    /// returned and the interpretation is left to <see cref="DisplayLuminance"/>.
+    /// </para>
+    /// <para>
+    /// <c>GetDesc1</c> is slot 27 of <c>IDXGIOutput6</c> - <c>IDXGIOutput</c>'s twelve methods follow
+    /// <c>IDXGIObject</c>'s four, then <c>IDXGIOutput1</c> through <c>IDXGIOutput5</c> add five, four,
+    /// three, two and two more before it. The interface is asked for by IID rather than assumed,
+    /// because calling this slot through an older interface would run an unrelated method.
+    /// </para>
+    /// </remarks>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DxgiOutputDesc1
+    {
+        public fixed char DeviceName[32];
+        public RECT DesktopCoordinates;
+        public int AttachedToDesktop;
+        public int Rotation;
+        public IntPtr Monitor;
+        public uint BitsPerColor;
+        public int ColorSpace;
+        public fixed float RedPrimary[2];
+        public fixed float GreenPrimary[2];
+        public fixed float BluePrimary[2];
+        public fixed float WhitePoint[2];
+        public float MinLuminance;
+        public float MaxLuminance;
+        public float MaxFullFrameLuminance;
     }
     /// <summary><c>IID_ID3D12CommandQueue</c>.</summary>
     internal static readonly Guid CommandQueueInterface = new("0EC870A6-5D7E-4C22-8CFC-5BAAE07616ED");
@@ -447,6 +544,16 @@ internal static unsafe class D3D12
     /// <summary><c>IID_IDXGISwapChain3</c>, asked for directly so the index call needs no cast.</summary>
     internal static readonly Guid SwapChain3Interface = new("94D99BDB-F1F8-4AB0-B236-7DA0170EDAB1");
 
+    /// <summary>
+    /// <c>IID_IDXGISwapChain4</c>. Its inherited <c>CheckColorSpaceSupport</c> is slot 37; the chain
+    /// this toolkit creates is an <see cref="SwapChain3Interface"/>, so the capability query asks the
+    /// same object for the newer interface before calling the inherited method.
+    /// </summary>
+    internal static readonly Guid SwapChain4Interface = new("3D585D5A-BD4A-489E-B1F4-3DBCB6452FFB");
+
+    /// <summary><c>IID_IDXGIOutput6</c>, which carries <c>GetDesc1</c> at slot 27.</summary>
+    internal static readonly Guid Output6Interface = new("068346E8-AAEC-4B21-ADD7-137F513F77A1");
+
     /// <summary>Resizes a swap chain's buffers.</summary>
     /// <param name="swapChain">The swap chain.</param>
     /// <param name="bufferCount">The buffer count to keep, which a flip-model chain insists on.</param>
@@ -477,6 +584,26 @@ internal static unsafe class D3D12
     {
         var get = (delegate* unmanaged[Stdcall]<IntPtr, uint>)(*(IntPtr**)swapChain)[SlotSwapChain3GetCurrentBackBufferIndex];
         return (int)get(swapChain);
+    }
+
+    /// <summary>Asks a swap chain whether it can present one colour space.</summary>
+    /// <param name="swapChain">
+    /// An <c>IDXGISwapChain3</c> or newer. The method is inherited by <c>IDXGISwapChain4</c>, so a
+    /// pointer obtained from <see cref="SwapChain4Interface"/> is what the capability query passes.
+    /// </param>
+    /// <param name="colorSpace">A <c>DXGI_COLOR_SPACE_TYPE</c> value.</param>
+    /// <param name="support">
+    /// The <c>DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG</c> bits the chain reported. Only
+    /// <see cref="SwapChainColorSpaceSupportPresent"/> is meaningful to a windowed chain.
+    /// </param>
+    /// <returns>The <c>HRESULT</c>. A failure means the answer is unknown, not that it is unsupported.</returns>
+    internal static int CheckColorSpaceSupport(IntPtr swapChain, int colorSpace, out uint support)
+    {
+        var check = (delegate* unmanaged[Stdcall]<IntPtr, int, uint*, int>)(*(IntPtr**)swapChain)[SlotSwapChain3CheckColorSpaceSupport];
+        uint flags = 0;
+        int result = check(swapChain, colorSpace, &flags);
+        support = flags;
+        return result;
     }
 
     /// <summary>Gets one of the swap chain's buffers, which is the texture Skia draws into.</summary>

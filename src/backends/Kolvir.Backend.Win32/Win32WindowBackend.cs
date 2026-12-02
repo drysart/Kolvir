@@ -279,6 +279,15 @@ public sealed class Win32WindowBackend : IWindowBackend
         : Win32ApplicationBackend.ScreenForWindow(_hwnd);
 
     /// <inheritdoc />
+    /// <remarks>
+    /// The values are re-read on every access, because the figures belong to the output the window is
+    /// on and move when it is dragged to another one. The query walks every adapter and output, so it
+    /// is also the answer for a machine where the device's own adapter enumerates no outputs.
+    /// </remarks>
+    public DisplayCapabilities DisplayCapabilities =>
+        Win32DisplayCapabilities.Query(_hwnd, _gpu?.PresentChain ?? IntPtr.Zero);
+
+    /// <inheritdoc />
     public string Title
     {
         get => _title;

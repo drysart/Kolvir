@@ -33,6 +33,25 @@ public interface IWindowBackend : IDisposable
     /// <summary>The display the window is on, or null before it has been shown.</summary>
     Screen? Screen { get; }
 
+    /// <summary>
+    /// What the display the window is on reports about itself, or
+    /// <see cref="DisplayCapabilities.Unknown"/> when this backend cannot ask.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Re-read it rather than caching it: the figures are per output and change when the window moves
+    /// to another display or a display changes mode. On Windows those moments are
+    /// <c>WM_DISPLAYCHANGE</c>, <c>WM_DPICHANGED</c> and <c>WM_WINDOWPOSCHANGED</c>. Acquisition is a
+    /// per-output enumeration and is safe to repeat.
+    /// </para>
+    /// <para>
+    /// The default implementation reports unknown, so a backend that has not been taught to ask keeps
+    /// compiling and keeps its old behaviour. Unknown is a real answer: a caller must not substitute a
+    /// constant ceiling for it.
+    /// </para>
+    /// </remarks>
+    DisplayCapabilities DisplayCapabilities => Kolvir.DisplayCapabilities.Unknown;
+
     /// <summary>Title bar text.</summary>
     string Title { get; set; }
 
