@@ -13,6 +13,11 @@
     <IsTestProject>true</IsTestProject>
     <IsAotCompatible>false</IsAotCompatible>
     <EnableMSTestRunner>false</EnableMSTestRunner>
+    <!-- The HDR present path is a build switch, off by default in Kolvir's own build assets. This
+         assembly is the one that tests the ladder, so it opts in: a test run that inherited the
+         stripped default would quietly test the SDR fall-through instead of the code it names. The
+         switch-off behaviour has its own guard, asserted on the published image rather than here. -->
+    <KolvirHdr>true</KolvirHdr>
   </PropertyGroup>
 
   <ItemGroup>

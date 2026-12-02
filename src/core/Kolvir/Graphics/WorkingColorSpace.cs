@@ -103,7 +103,7 @@ public static class WorkingColorSpace
     /// is always SDR" cannot be forgotten by a backend that has not been taught about HDR.
     /// </remarks>
     public static WorkingSpace Resolve(HdrPreference preference, bool backendCanPresentHdr) =>
-        preference == HdrPreference.Auto && backendCanPresentHdr ? Extended : Sdr;
+        KolvirHdrFeature.IsEnabled && preference == HdrPreference.Auto && backendCanPresentHdr ? Extended : Sdr;
 
     /// <summary>The extended surface's colour type: 16-bit half-float per channel, RGBA.</summary>
     public static SKColorType ColorType => SKColorType.RgbaF16;

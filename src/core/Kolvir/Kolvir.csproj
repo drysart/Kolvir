@@ -24,6 +24,15 @@
     <None Include="buildTransitive\Kolvir.targets" Pack="true" PackagePath="buildTransitive\" />
   </ItemGroup>
 
+  <!-- The HDR feature switch is internal, so that nothing on a public surface names the trim gate. The
+       Win32 backend reads it because that is where the present path lives; the two test assemblies read
+       it because they assert that an image without the switch carries no HDR type. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kolvir.Backend.Win32" />
+    <InternalsVisibleTo Include="Kolvir.Tests" />
+    <InternalsVisibleTo Include="Kolvir.Backend.Win32.Tests" />
+  </ItemGroup>
+
   <!-- The union analyzer. It is not a lib/ asset and the library does not reference it: it is
        packed under analyzers/dotnet/cs, the folder NuGet and the compiler look in, so a package
        consumer gets KOLVIR0001-0004 with no opt-in. Directory.Build.targets adds the

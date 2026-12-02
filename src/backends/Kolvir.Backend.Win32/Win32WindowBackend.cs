@@ -187,7 +187,7 @@ public sealed class Win32WindowBackend : IWindowBackend
     private int _paintedGeneration;
 
     private IWin32GpuSurface? _gpu;
-    private HdrPreference _hdrPreference = Win32HdrStartup.Preference;
+    private HdrPreference _hdrPreference = KolvirHdrFeature.IsEnabled ? Win32HdrStartup.Preference : HdrPreference.SdrOnly;
 
     /// <summary>The working surface the tier that exists was built with, for the toggle instrument.</summary>
     private string? _preferenceSurface;
@@ -398,6 +398,14 @@ public sealed class Win32WindowBackend : IWindowBackend
     /// <returns>True when the preference is in force afterwards.</returns>
     internal bool TrySwitchHdrPreference(HdrPreference preference, out string reason)
     {
+        if (!KolvirHdrFeature.IsEnabled)
+        {
+            // The preference is a runtime question about code that is not in this image. Saying so is
+            // better than recording a value nothing reads and reporting that it took.
+            reason = "This application was not built with the automatic present path (Kolvir.Hdr is off), so its windows present in SDR.";
+            return false;
+        }
+
         bool displayHasHdrPath = DisplayHasHdrPath();
         bool wantsFloat = DisplayPath.WorkingSurface(preference, backendCanPresentHdr: true, displayHasHdrPath) == WorkingColorSpace.Extended;
         bool rebuilds = DisplayPath.NeedsSurfaceRebuild(_hdrPreference, preference, displayHasHdrPath);
@@ -533,8 +541,9 @@ public sealed class Win32WindowBackend : IWindowBackend
     /// </para>
     /// </remarks>
     private bool DisplayHasHdrPath() =>
-        Win32D3D12Surface.ForceExtendedSurface
-        || DisplayPath.MayPresentHdr(DisplayCapabilities.Color.IsKnown, DisplayCapabilities.Color.ColorSpace);
+        KolvirHdrFeature.IsEnabled
+        && (Win32D3D12Surface.ForceExtendedSurface
+            || DisplayPath.MayPresentHdr(DisplayCapabilities.Color.IsKnown, DisplayCapabilities.Color.ColorSpace));
 
     /// <inheritdoc />
     public string Title
@@ -2518,8 +2527,11 @@ public sealed class Win32WindowBackend : IWindowBackend
     /// <param name="reason">Why it happened, when the message knew.</param>
     private void RenegotiateForDisplay(bool always, string what = "monitor move", string? reason = null)
     {
-        if (_gpu is null || _hwnd == IntPtr.Zero)
+        if (!KolvirHdrFeature.IsEnabled || _gpu is null || _hwnd == IntPtr.Zero)
         {
+            // A window whose image has no ladder does not read the monitor, start a timer, or drain the
+            // chain for a move: WM_MOVE fires for every step of a drag and this is the branch that keeps
+            // that message as cheap as it was before the present path existed.
             return;
         }
 
@@ -4104,15 +4116,19 @@ public sealed class Win32WindowBackend : IWindowBackend
                 _preferenceSurface = created.WorkingSurfaceName;
 
                 // Recorded so the report shows what creation bought for this preference and this display,
-                // which is the pairing that once disagreed with the switch.
-                Win32PresentObservers.Current?.Started(
-                    _hdrPreference,
-                    created.WorkingSurfaceName,
-                    Win32D3D12Surface.ForceExtendedSurface
-                        ? "KOLVIR_FORCE_SURFACE=extended, so the half-float surface was built whatever this display reports"
-                        : DisplayHasHdrPath()
-                            ? "this display reports a path an HDR rung could use"
-                            : "this display reports gamma 2.2, so the SDR surface is the one the preference buys");
+                // which is the pairing that once disagreed with the switch. Only an image that carries the
+                // ladder has anything to record.
+                if (KolvirHdrFeature.IsEnabled)
+                {
+                    Win32PresentObservers.Current?.Started(
+                        _hdrPreference,
+                        created.WorkingSurfaceName,
+                        Win32D3D12Surface.ForceExtendedSurface
+                            ? "KOLVIR_FORCE_SURFACE=extended, so the half-float surface was built whatever this display reports"
+                            : DisplayHasHdrPath()
+                                ? "this display reports a path an HDR rung could use"
+                                : "this display reports gamma 2.2, so the SDR surface is the one the preference buys");
+                }
             }
 
             if (gpu is not null)

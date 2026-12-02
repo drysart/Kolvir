@@ -45,6 +45,15 @@
     <ValidateXcodeVersion>false</ValidateXcodeVersion>
   </PropertyGroup>
 
+  <!-- The demo is the one application that opts into the HDR present path, and this line is the whole
+       opt-in. Kolvir's own build assets declare the switch with a false default, so every other
+       application in this repository - Kolvir.Minimal included - publishes without the ladder and
+       without paying for it. Kolvir.Demo.App is where the ladder's diagnostic commands live, so it is
+       the application that has to carry the code. -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <KolvirHdr>true</KolvirHdr>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\..\core\Kolvir\Kolvir.csproj" />
     <ProjectReference Include="..\..\backends\Kolvir.Backend.Headless\Kolvir.Backend.Headless.csproj" />

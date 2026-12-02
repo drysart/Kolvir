@@ -616,6 +616,13 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// </remarks>
     internal void NoteUpgradeRequested(string what, string? reason)
     {
+        if (!KolvirHdrFeature.IsEnabled)
+        {
+            // Nothing to negotiate and no snapshot to refresh: a window without the HDR path has no
+            // state that a monitor move or a display change could alter.
+            return;
+        }
+
         _pendingChange = what;
         _pendingChangeReason = reason;
         _upgradeRequested = true;
@@ -625,7 +632,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// <summary>Rebuilds the snapshot from the state the surface is presenting with.</summary>
     private void RebuildPresentState()
     {
-        if (_swapChain == IntPtr.Zero || _probe is null)
+        if (!KolvirHdrFeature.IsEnabled || _swapChain == IntPtr.Zero || _probe is null)
         {
             _presentState = PresentState.Unknown;
             return;
@@ -758,7 +765,13 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         var surface = new Win32D3D12Surface(device, hwnd, factory, swapChain, bufferCount, frameLatency, width, height,
             DisplayPath.WorkingSurface(hdrPreference, backendCanPresentHdr: true, displayHasHdrPath: displayCanPresentHdr), hdrPreference, displayCanPresentHdr);
 
-        surface._probe = new Win32PresentProbe(hwnd, swapChain, bufferCount, ForcedPresentChain, surface._chainFlags);
+        if (KolvirHdrFeature.IsEnabled)
+        {
+            // The probe is the ladder's whole question about the chain, so it is what the switch removes
+            // first: an image without the HDR path constructs no probe, and every method below that would
+            // ask it takes the branch that leaves the chain in the 8-bit format it was created in.
+            surface._probe = new Win32PresentProbe(hwnd, swapChain, bufferCount, ForcedPresentChain, surface._chainFlags);
+        }
 
         surface._skia = GRContext.CreateDirect3D(new GRD3DBackendContext
         {
@@ -1124,7 +1137,8 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// target only when that target is linear, so it engages on scRGB, is folded into the PQ encode on
     /// the HDR10 rung, and stays out of the way of the 8-bit one, which has already clipped at white.
     /// </remarks>
-    private SKColorSpace PresentColorSpace => Win32PresentConversion.DestinationSpace(_present.Rung);
+    private SKColorSpace? PresentColorSpace =>
+        KolvirHdrFeature.IsEnabled ? Win32PresentConversion.DestinationSpace(_present.Rung) : null;
 
     /// <summary>
     /// Runs the present ladder for the output the window is on and puts the result into force.
@@ -1160,6 +1174,15 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// </param>
     private bool NegotiateRung(int width, int height, bool? displayCanPresentHdr)
     {
+        if (!KolvirHdrFeature.IsEnabled)
+        {
+            // No ladder in this image. The fields this method would set are already at their SDR values -
+            // B8G8R8A8_UNORM, colour space 0 never set, the identity tone map, no filter, no settle
+            // window - so there is nothing to do and nothing to undo. This is the branch that makes an
+            // application that never opted in present exactly as it did before the ladder existed.
+            return true;
+        }
+
         if (_probe is null)
         {
             return false;
@@ -1320,6 +1343,13 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// </remarks>
     private void ApplyColorSpace()
     {
+        if (!KolvirHdrFeature.IsEnabled)
+        {
+            // No colour-space call at all in this image: an HWND flip chain is RGB_FULL_G22_NONE_P709 by
+            // construction, which is precisely what develop presented with and what this branch keeps.
+            return;
+        }
+
         if (_present.Rung == PresentRung.Sdr && _colorSpaceSet < 0)
         {
             return;
@@ -1347,7 +1377,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// <summary>Reports the rung in force, and what the decision was made from.</summary>
     private void TraceLadder()
     {
-        if (!Win32GlTrace.IsEnabled)
+        if (!KolvirHdrFeature.IsEnabled || !Win32GlTrace.IsEnabled)
         {
             return;
         }
@@ -1379,6 +1409,11 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// </remarks>
     private void SampleSettle()
     {
+        if (!KolvirHdrFeature.IsEnabled)
+        {
+            return;
+        }
+
         if (_settle is not { IsPending: true } settle)
         {
             return;
@@ -1494,7 +1529,32 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         _skia?.PurgeResources();
 
         long reallocating = System.Diagnostics.Stopwatch.GetTimestamp();
-        bool resized = _probe!.ResizeTo(format, width, height, out status, out IntPtr waitable);
+
+        // With the HDR path in the image the probe owns the reallocation, because it also has to replace
+        // the chain handle the ladder negotiated against. Without it there is no probe, and this is the
+        // same two calls the probe makes: ResizeBuffers, then the pacing configuration every chain is
+        // configured through. Same format, same flags, same handle - which is what makes the non-opted-in
+        // image present exactly as develop did.
+        bool resized;
+        IntPtr waitable;
+
+        if (KolvirHdrFeature.IsEnabled)
+        {
+            resized = _probe!.ResizeTo(format, width, height, out status, out waitable);
+        }
+        else
+        {
+            status = D3D12.ResizeBuffers(_swapChain, _bufferCount, width, height, format.DxgiFormat(), _chainFlags);
+            Win32ChainConfig.Result configuration = status >= 0 ? Win32ChainConfig.Apply(_swapChain, _bufferCount) : default;
+            waitable = configuration.Waitable;
+            resized = status >= 0;
+
+            if (resized)
+            {
+                Win32PresentObservers.Current?.Configured(waitable, configuration.MaximumFrameLatency, _bufferCount, "resized");
+            }
+        }
+
         _lastResizeMilliseconds = Elapsed(reallocating);
 
         if (resized)
@@ -1619,7 +1679,13 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // The format, the colour space, the tone map and the settle window belong to the output; a
         // window getting wider does not change any of them, and asking again used to mean three
         // throwaway chains built and released per WM_SIZE. Only RenegotiateOutput runs the ladder.
-        if (!Reallocate(_probe!.Format, width, height, out int status))
+        //
+        // The format the chain is already in is the probe's when there is a probe, and the tier's own
+        // field when the HDR path is not in the image - which is where that field is still the 8-bit
+        // format the chain was created in.
+        PresentChainFormat chainFormat = KolvirHdrFeature.IsEnabled ? _probe!.Format : _chainFormat;
+
+        if (!Reallocate(chainFormat, width, height, out int status))
         {
             Win32GlTrace.Write($"kolvir-d3d12: resize to {width}x{height} left no presentable chain (0x{status:X8})");
             return false;
@@ -1636,7 +1702,7 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         Win32PresentObservers.Current?.Applied(
             width,
             height,
-            PresentNegotiation.FormatName(_probe!.Format),
+            PresentNegotiation.FormatName(chainFormat),
             _lastResizeWaitMilliseconds,
             _lastResizeMilliseconds,
             retainedIn);
@@ -1666,8 +1732,10 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
     /// </param>
     internal void RenegotiateOutput(bool? displayCanPresentHdr)
     {
-        if (_skia is null || _swapChain == IntPtr.Zero)
+        if (!KolvirHdrFeature.IsEnabled || _skia is null || _swapChain == IntPtr.Zero)
         {
+            // A window whose image has no ladder has nothing to renegotiate, and must not spend a
+            // capability query on a monitor move: that query is the cost this branch exists to avoid.
             return;
         }
 
@@ -1856,11 +1924,11 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
                         using var paint = new SKPaint
                         {
                             BlendMode = SKBlendMode.Src,
-                            ColorFilter = _presentFilter,
+                            ColorFilter = KolvirHdrFeature.IsEnabled ? _presentFilter : null,
                         };
                         frame.Canvas.DrawImage(snapshot, 0f, 0f, new SKSamplingOptions(SKFilterMode.Nearest), paint);
 
-                        if (Win32PresentObservers.WantsFrameColours && _frames < 3)
+                        if (KolvirHdrFeature.IsEnabled && Win32PresentObservers.WantsFrameColours && _frames < 3)
                         {
                             Win32PresentObservers.Current?.FrameColour(_frames, (int)_present.Rung, _working.Name, _width / 2, (int)(_height * 0.6f), retained, frame);
                         }
@@ -1919,7 +1987,12 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         // still referencing them, and Skia's context holds the ones it drew into.
         WaitForPresentBuffers();
         DropRetainedBuffer();
-        _presentFilter?.Dispose();
+
+        if (KolvirHdrFeature.IsEnabled)
+        {
+            _presentFilter?.Dispose();
+        }
+
         _skia?.Flush();
         _skia?.Submit(synchronous: true);
         _skia?.Dispose();
