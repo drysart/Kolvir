@@ -71,6 +71,26 @@ public static class TextBoxMultilineExtensions
             }
         }
 
+        /// <summary>
+        /// The theme the field's scrollbars paint with, or null for the built-in appearance.
+        /// Ignored while <c>Multiline</c> is false, because the state it applies to does not exist.
+        /// </summary>
+        /// <remarks>
+        /// It applies to a bar that already exists and to one the field creates when its text first
+        /// overflows.
+        /// </remarks>
+        public ScrollbarTheme? ScrollbarTheme
+        {
+            get => textBox.MultilineFeature?.ScrollbarTheme;
+            set
+            {
+                if (textBox.MultilineFeature is { } feature)
+                {
+                    feature.ScrollbarTheme = value;
+                }
+            }
+        }
+
         /// <summary>The vertical scrollbar, or null until a multi-line field first needs one.</summary>
         public ScrollBar? VerticalScrollBar => textBox.MultilineFeature?.VerticalScrollBar;
 

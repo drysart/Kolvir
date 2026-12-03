@@ -238,6 +238,20 @@ public abstract class VirtualList : Control
         set => _scroll.Thickness = value;
     }
 
+    /// <summary>
+    /// The theme the list's scrollbars paint with, or null for the built-in appearance. Defaults
+    /// to null.
+    /// </summary>
+    /// <remarks>
+    /// It applies to a bar that already exists and to one the list creates when its rows start to
+    /// overflow.
+    /// </remarks>
+    public ScrollbarTheme? ScrollbarTheme
+    {
+        get => _scroll.ScrollbarTheme;
+        set => _scroll.ScrollbarTheme = value;
+    }
+
     /// <summary>The vertical scrollbar, or null until the control first needs one.</summary>
     public ScrollBar? VerticalScrollBar => _scroll.VerticalBar;
 

@@ -63,7 +63,7 @@ internal static class ControlMap
         new("Overlay", "busy-indicator-and-overlay"),
         new("ProgressBar", "progress-bars", Related: ["ProgressBarStyle"]),
         new("RichLabel", "rich-text", Related: ["TextSpan", "InlineAlignment", "SpanEventArgs"]),
-        new("ScrollBar", "scrolling"),
+        new("ScrollBar", "scrolling", Related: ["ScrollbarTheme"]),
         new("SplitButton", "split-buttons"),
         new("DropDownButton", "split-buttons"),
         new("SplitContainer", "split-container", Related: ["FixedPanel"]),

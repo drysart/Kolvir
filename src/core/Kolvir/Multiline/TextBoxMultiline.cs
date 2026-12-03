@@ -142,6 +142,13 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
     }
 
     /// <inheritdoc />
+    public ScrollbarTheme? ScrollbarTheme
+    {
+        get => _scroll.ScrollbarTheme;
+        set => _scroll.ScrollbarTheme = value;
+    }
+
+    /// <inheritdoc />
     public ScrollBar? VerticalScrollBar => _scroll.VerticalBar;
 
     /// <inheritdoc />
