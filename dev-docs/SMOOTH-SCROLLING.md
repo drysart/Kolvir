@@ -44,36 +44,37 @@ Verified in this tree; these are the facts every decision below rests on.
   `TextBox` itself, so the *control* that owns the helper is the `TextBox`, while the wheel and
   caret paths that drive it live in the internal feature class.
 - **The helper holds the assigned position and derives the painted one.** `_horizontalOffset` and
-  `_verticalOffset` (`ScrollBars.cs:37-38`) are what a caller asked for; `_childOffset` (`:39`) is
-  computed from them at three places - the unsized pass (`:218`), after a layout clamps the range
-  (`:284`), and in `ScrollTo` (`:330`). `ChildOffset` (`:151`) is what everything downstream reads.
+  `_verticalOffset` (`ScrollBars.cs:37-38`) are what a caller asked for; `_childOffset` (`:41`) is
+  computed from the displayed pair at three places - the unsized pass (`:228`), after a layout
+  clamps the range (`:299`), and in the tail `ScrollTo` and `SetDisplayOffset` share (`:403`).
+  `ChildOffset` (`:161`) is what everything downstream reads.
 - **Painting and hit testing read the derived value.** `Control.GetChildOffset`
   (`Core/Control.cs:785`) is the framework's question "where did you paint this child", consulted
   when mapping a point (`:1062`), when a child asks for its own position (`:3883`, `:3913`), and by
-  the host (`UiHost.cs:3234`). It is implemented by `Panel` (`Panel.cs:423`, returning
-  `ContentOffset` at `:475`) and by `VirtualList` (`VirtualList.cs:627`).
+  the host (`UiHost.cs:3234`). It is implemented by `Panel` (`Panel.cs:452`, returning
+  `ContentOffset` at `:504`) and by `VirtualList` (`VirtualList.cs:666`).
 - **A `Panel` needs no layout to scroll.** Children are arranged in content coordinates and painted
-  through the offset, which is why `ScrollTo` arranges nothing (`ScrollBars.cs:295-334`).
-- **A `VirtualList` computes geometry from the offset.** `GetItemRect` (`VirtualList.cs:397`),
-  `IndexFromPoint` (`:410`), `TopIndex` (`:195`), `EnsureVisible` (`:434`), the visible-row range
-  (`:1023`) and the paint of a single row (`:1417`) all derive from the offset. Section 7 is the
+  through the offset, which is why `ScrollTo` arranges nothing (`ScrollBars.cs:310-352`).
+- **A `VirtualList` computes geometry from the offset.** `GetItemRect` (`VirtualList.cs:418`),
+  `IndexFromPoint` (`:435`), `TopIndex` (`:199`), `EnsureVisible` (`:459`), the visible-row range
+  (`:1062`) and the paint of a single row (`:1458`) all derive from the offset. Section 7 is the
   audit of which of those may read the lagging position.
 - **The two containers disagree about the unit of the offset.** `Panel.HorizontalOffset` and
   `VerticalOffset` (`Panel.cs:168`, `:174`) are in content space, divided by `ScaleFactor` at
-  `:527`; the wheel converts its delta into that space before scrolling (`:619`, `:627`).
-  `VirtualList.VerticalOffset` and `HorizontalOffset` (`VirtualList.cs:262`, `:265`) are raw pixels.
+  `:556`; the wheel converts its delta into that space before scrolling (`:648`, `:656`).
+  `VirtualList.VerticalOffset` and `HorizontalOffset` (`VirtualList.cs:266`, `:269`) are raw pixels.
   `TextBoxMultiline`'s (`:158`, `:161`) are raw pixels too.
-- **The bars are written, not read.** `PlaceBars` assigns `bar.Value` (`ScrollBars.cs:513`), and only
+- **The bars are written, not read.** `PlaceBars` assigns `bar.Value` (`ScrollBars.cs:592`), and only
   `ScrollBar.SetValue(value, userInitiated: false)` (`Controls/ScrollBar.cs:479`) is used by the
   `Value` property (`:148`) - which deliberately does not raise the scroll handler
-  (`:62`, `:59-62`). Only a real thumb drag reaches `OnBarScrolled` (`ScrollBars.cs:517`). There is
+  (`:62`, `:59-62`). Only a real thumb drag reaches `OnBarScrolled` (`ScrollBars.cs:596`). There is
   no feedback loop to close.
 - **Layout clamps after the anchor has had its say.** `Layout` clamps both offsets after `settled`
-  (`ScrollBars.cs:280-284`), and `ScrollAnchor` calls the panel's public `ScrollTo` from inside that
+  (`ScrollBars.cs:292-297`), and `ScrollAnchor` calls the panel's public `ScrollTo` from inside that
   callback (`Controls/ScrollAnchor.cs:75`, `:140`), i.e. during a layout pass.
 - **A repeated scroll that changes nothing does nothing.** `ScrollTo` returns before touching
-  anything when the clamped target equals the assigned position (`ScrollBars.cs:308`). The
-  "re-clamp" calls a container makes after a change - `TextBoxMultiline.cs:570`, `:610`, `:614` -
+  anything when the clamped target equals the assigned position (`ScrollBars.cs:323`). The
+  "re-clamp" calls a container makes after a change - `TextBoxMultiline.cs:580`, `:620`, `:624` -
   therefore do not disturb anything when there is nothing to clamp.
 
 ## 2. The two positions
@@ -81,13 +82,13 @@ Verified in this tree; these are the facts every decision below rests on.
 **D1. `ScrollBars` keeps the assigned offset and a displayed offset, and derives `ChildOffset` from
 the displayed one.** Today one field serves both purposes. The change is a second pair -
 `_displayHorizontal`, `_displayVertical` - and the rule that `_childOffset` is computed from the
-displayed pair in all three places that compute it (`ScrollBars.cs:218`, `:284`, `:330`).
+displayed pair in all three places that compute it (`ScrollBars.cs:228`, `:299`, `:403`).
 `HorizontalOffset`/`VerticalOffset` keep reporting the assigned pair, and `CanScrollVertically`
-(`:153`) and both `Max…Offset` (`:160-164`) keep computing from the assigned pair and the extent.
+(`:163`) and both `Max…Offset` (`:168-174`) keep computing from the assigned pair and the extent.
 
 That split is not cosmetic: several call sites compare the offset before and after a scroll to
-decide whether they consumed the input (`Panel.cs:618-620`, `VirtualList.cs:791-793`,
-`TextBoxMultiline.cs:545-547`). Were the public offset to follow the display, the first frame of a
+decide whether they consumed the input (`Panel.cs:647-649`, `VirtualList.cs:830-832`,
+`TextBoxMultiline.cs:555-557`). Were the public offset to follow the display, the first frame of a
 glide would move nothing and every one of those handlers would report the wheel unhandled, and the
 turn would fall through to an ancestor. `ScrollAnchor` reads the same public offsets to decide
 whether the panel was at its end (`ScrollAnchor.cs:68`, `:75`), and the end it cares about is the
@@ -100,9 +101,9 @@ before/after comparison, including tests that pin them.
 **D2. The seam speaks in content space; `ScrollBars` speaks in the container's own space.** The
 interface below reports and accepts offsets in the space the container's existing public
 `ScrollTo`/`HorizontalOffset` already use: content space for `Panel` (divided by `ScaleFactor`,
-`Panel.cs:527`), raw pixels for `VirtualList` (`:262`) and for the text box (`TextBoxMultiline.cs:158`).
+`Panel.cs:556`), raw pixels for `VirtualList` (`:266`) and for the text box (`TextBoxMultiline.cs:158`).
 `Panel` converts on the way in and on the way out - multiplying by `ScaleFactor` to write a
-displayed position (`:529`) and dividing to report one (`:527`) - because that is where its
+displayed position (`:558`) and dividing to report one (`:556`) - because that is where its
 children, its anchors and its wheel already live.
 
 Expressing the seam in panel space instead would have made the animation's distances match the
@@ -110,7 +111,7 @@ pixel grid on a zoomed panel and mismatch nothing on the other two - at the pric
 in the public surface, and of `VirtualList` and `TextBox` needing a conversion whose factor is
 always one. Content space is one meaning for all three; the cost is that a `ScaleFactor = 2` panel
 glides twice as far on screen for the same content distance, which is what its offsets already
-mean and what its wheel already does (`Panel.cs:619`).
+mean and what its wheel already does (`Panel.cs:648`).
 
 The space must not be left implicit anywhere in the implementation: every member added by D3
 that names an offset documents which space it is in.
@@ -212,28 +213,28 @@ Every call site, and the cause it passes:
 
 | Call site | Cause |
 | --- | --- |
-| `Panel.OnMouseWheel` (`Panel.cs:603-629`) | `Wheel` on both axes |
-| `Panel.ScrollControlIntoView` (`:397`) | `Programmatic` |
-| `Panel.ScrollTo`/`ScrollBy` (`:412`, `:416`) | `Programmatic` |
-| `VirtualList.OnMouseWheel` (`VirtualList.cs:776-803`) | `Wheel` |
-| `VirtualList.OnKeyDown` → `MoveLead`/`MoveLeadTo` → `EnsureVisible` (`:809`, `:1304`, `:1315`) | `Key`, threaded as a parameter, not a field |
-| `VirtualList.MoveLeadTo` from type-ahead (`:912`) | `Key` |
-| `VirtualList.EnsureVisible` public, and from pointer selection (`:1301`, `:1327`, `:1357`) | `Programmatic` |
-| `VirtualList.TopIndex` setter (`:198`) | `Programmatic` - an assignment, and the animated assignment is D14's |
-| `TextBoxMultiline.OnMouseWheel` (`TextBoxMultiline.cs:546`) | `Wheel` |
-| `TextBoxMultiline.EnsureCaretVisible` (`:598`), and the caret-following in the control (`TextBox.cs:1465-1467`) | `Caret` |
-| `TextBoxMultiline.MoveByPage` (`:977`) | `Caret` - the view moves because the caret did |
-| `TextBoxMultiline.OnTextChanged` (`:570`), `ClampScroll` (`:610`), `ScrollTo` (`:614`) | `Programmatic` |
+| `Panel.OnMouseWheel` (`Panel.cs:632-658`) | `Wheel` on both axes |
+| `Panel.ScrollControlIntoView` (`:411`) | `Programmatic` |
+| `Panel.ScrollTo`/`ScrollBy` (`:426`, `:430`) | `Programmatic` |
+| `VirtualList.OnMouseWheel` (`VirtualList.cs:815-842`) | `Wheel` |
+| `VirtualList.OnKeyDown` → `MoveLead`/`MoveLeadTo` → `EnsureVisible` (`:848`, `:1345`, `:1356`) | `Key`, threaded as a parameter, not a field |
+| `VirtualList.MoveLeadTo` from type-ahead (`:951`) | `Key` |
+| `VirtualList.EnsureVisible` public, and from pointer selection (`:1342`, `:1368`, `:1398`) | `Programmatic` |
+| `VirtualList.TopIndex` setter (`:202`) | `Programmatic` - an assignment, and the animated assignment is D14's |
+| `TextBoxMultiline.OnMouseWheel` (`TextBoxMultiline.cs:556`) | `Wheel` |
+| `TextBoxMultiline.EnsureCaretVisible` (`:608`), and the caret-following in the control (`TextBox.cs:1486-1488`) | `Caret` |
+| `TextBoxMultiline.MoveByPage` (`:987`) | `Caret` - the view moves because the caret did |
+| `TextBoxMultiline.OnTextChanged` (`:580`), `ClampScroll` (`:620`), `ScrollTo` (`:624`) | `Programmatic` |
 | `TextBox` word-wrap toggle (`TextBoxMultiline.cs:137`) | `Programmatic` |
 | `TextBoxUndoFeature` restoring a recorded position (`Undo/TextBoxUndoFeature.cs:496`) | `Programmatic` |
-| `ScrollBars.OnBarScrolled` (`ScrollBars.cs:517`) | `Thumb` |
+| `ScrollBars.OnBarScrolled` (`ScrollBars.cs:596`) | `Thumb` |
 | `ScrollAnchor.Restore` (`ScrollAnchor.cs:75`, `:140`) | `Programmatic` - it calls the public `ScrollTo` |
 
 The subtle one is the text box. It must not claim a `Key` cause for the movement that follows the
 caret, because that would be a lie and would make it animatable by the same rule as a list; and it
 must not claim `Wheel` either. It reports `Caret`, and `Caret` is not in its `UserScrollCauses`, so
 no policy anywhere has to special-case the text box. Its `PageUp`/`PageDown` are the same shape: the
-key moved the caret a page, and the explicit `ScrollBy` at `:977` exists only to keep the caret's
+key moved the caret a page, and the explicit `ScrollBy` at `:987` exists only to keep the caret's
 row, so it is `Caret` too. Its keyboard scrolling therefore stays instant because it declares that
 it has no keyboard scrolling - which is true of the view and honest about the input.
 
@@ -258,8 +259,8 @@ display; the handler's return value says whether it has taken the display.** Exa
 `ExpanderAnimationState.cs:83-99` - the handler assigns the value the fold already has, which is what
 counts as taking the transition over), adapted to a call that has to report a decision:
 
-1. `ScrollTo` clamps the target against the current range (`ScrollBars.cs:302-313`) and returns
-   early if nothing would move (`:308`).
+1. `ScrollTo` clamps the target against the current range (`ScrollBars.cs:317-328`) and returns
+   early if nothing would move (`:323`).
 2. It assigns `_horizontalOffset`/`_verticalOffset`.
 3. It invokes the single subscribed handler, if any, with the cause and the assigned target.
 4. **`true`** means: *the displayed position is mine.* The assigned offset has moved and the
@@ -276,7 +277,7 @@ turns on - an application that never references the package keeps exactly today'
 
 The frames then arrive through `SetDisplayOffset`, which writes the displayed pair, recomputes
 `_childOffset`, places the bars, and invalidates and notifies - the same tail as `ScrollTo`, so a
-glide is, per frame, exactly what one instant scroll does today (`ScrollBars.cs:330-333`).
+glide is, per frame, exactly what one instant scroll does today (`ScrollBars.cs:401-406`).
 
 There is **one** subscriber, and the last one installed wins, in the same way the library's other
 hand-over handler pairs resolve. That is deliberate: a multi-subscriber delegate would have no
@@ -291,12 +292,12 @@ is owned is a retarget: the container does not move the display, and the feature
 displayed pair it can read (`DisplayHorizontalOffset`).
 
 **D9. No takeover happens inside a layout pass.** While `_layingOut` is set
-(`ScrollBars.cs:202`), `ScrollTo` does not invoke the handler and snaps as today. That is what
+(`ScrollBars.cs:212`), `ScrollTo` does not invoke the handler and snaps as today. That is what
 keeps `ScrollAnchor` correct without teaching the anchor anything: its `Restore` runs inside
-`Layout`'s `settled` callback (`:280`) and calls the public `ScrollTo`, so it lands on the assigned
+`Layout`'s `settled` callback (`:290`) and calls the public `ScrollTo`, so it lands on the assigned
 position and the display follows, and prepending content to a bottom-pinned log does not glide.
 
-The same rule covers the plain clamp at the end of `Layout` (`:282-284`): there is no request to
+The same rule covers the plain clamp at the end of `Layout` (`:292-297`): there is no request to
 raise there, so after clamping the assigned pair the container clamps the displayed pair into the
 new range as well. A glide whose content shrank is clamped to what exists; the feature's last frame
 lands on the assigned value and the difference never becomes visible as content painted outside the
@@ -327,14 +328,14 @@ next frame.
 
 ## 6. The thumb
 
-**D11. The bars follow the displayed position.** `PlaceBars` (`ScrollBars.cs:447`, `:468`) currently
-receives `_verticalOffset`/`_horizontalOffset`; it passes the displayed pair instead. A thumb that
+**D11. The bars follow the displayed position.** `PlaceBars` (`ScrollBars.cs:526`, `:547`) used to
+receive `_verticalOffset`/`_horizontalOffset`; it passes the displayed pair instead. A thumb that
 sat at the target while the content glided would be showing a position the content is not at, which
 is visible on any long glide and is the one thing a scrollbar is for.
 
 The cost is one `PlaceBars` per frame, and it is not free: `PlaceBar` sets the arranged bounds,
 `Minimum`, `Maximum`, `LargeChange`, `SmallChange`, `Value`, `Visible` and `Enabled` on each visible
-bar (`:468-514`), and `ScrollBar.SetValue` early-outs only when the value is unchanged to within
+bar (`:547-593`), and `ScrollBar.SetValue` early-outs only when the value is unchanged to within
 0.001 px (`ScrollBar.cs:482`). On a 200 ms glide at 60 Hz that is twelve calls over two bars. There
 is no layout in it and no feedback loop - the barrier is the `userInitiated: false` path of D1's
 last bullet - so the cost is bounded and it is counted as part of the frame in §9 rather than
@@ -349,15 +350,15 @@ later.
 
 | Read | File:line | Reads | Why |
 | --- | --- | --- | --- |
-| `GetItemRect` | `VirtualList.cs:403` | **displayed** | The rectangle a row is painted at and hit tested at |
-| `IndexFromPoint` | `:423` | **displayed** | The row under the pointer is the row the user sees |
-| `TopIndex` getter | `:197` | **displayed** | It reports the first row at the top of the viewport |
-| `VisibleRows` | `:1033` | **displayed** | The paint loop's range |
-| `GetChildOffset` | `:627` | nothing changes | It already returns `ChildOffset`, which D1 makes the displayed value |
-| `VerticalOffset`/`HorizontalOffset` | `:262`, `:265` | assigned | The public contract, and the wheel's before/after comparison |
-| `EnsureVisible` | `:434-446` | assigned | It computes the target in content coordinates (`index * ItemHeight`) and scrolls to it |
-| Wheel before/after, `TopIndex` setter, `ScrollTo`/`ScrollBy` | `:791-801`, `:198`, `:449`, `:453` | assigned | Targets, not geometry |
-| `PageSize`, `RowsRect`, `ViewportRect`, `ClipInvalidate` | `:992`, `:277`, `:271`, `:920` | viewport only | The viewport does not move when content does |
+| `GetItemRect` | `VirtualList.cs:424` | **displayed** | The rectangle a row is painted at and hit tested at |
+| `IndexFromPoint` | `:448` | **displayed** | The row under the pointer is the row the user sees |
+| `TopIndex` getter | `:201` | **displayed** | It reports the first row at the top of the viewport |
+| `VisibleRows` | `:1074` | **displayed** | The paint loop's range |
+| `GetChildOffset` | `:666` | nothing changes | It already returns `ChildOffset`, which D1 makes the displayed value |
+| `VerticalOffset`/`HorizontalOffset` | `:266`, `:269` | assigned | The public contract, and the wheel's before/after comparison |
+| `EnsureVisible` | `:459-471` | assigned | It computes the target in content coordinates (`index * ItemHeight`) and scrolls to it |
+| Wheel before/after, `TopIndex` setter, `ScrollTo`/`ScrollBy` | `:830-840`, `:202`, `:474`, `:478` | assigned | Targets, not geometry |
+| `PageSize`, `RowsRect`, `ViewportRect`, `ClipInvalidate` | `:1031`, `:293`, `:287`, `:959` | viewport only | The viewport does not move when content does |
 
 One consequence is worth stating because it is the kind of thing a pixel test will catch and a
 thought will not: during a glide the first visible row is a **fractional** one, so `VisibleRows`
@@ -534,7 +535,7 @@ assigned pair - the same numbers `Panel.VerticalOffset` and its siblings report 
 `ScrollToAnimated`. The methods mirror `ScrollTo`/`ScrollBy` by name because that is what they are -
 the same call, asked for as movement:
 `ScrollToAnimated` is `host.ScrollTo(x, y, ScrollCause.Explicit)` and `ScrollByAnimated` adds the
-deltas to the assigned pair first, exactly as `ScrollBy` does (`ScrollBars.cs:350`). `Explicit` is
+deltas to the assigned pair first, exactly as `ScrollBy` does (`ScrollBars.cs:423`). `Explicit` is
 taken by the feature whatever the container's `UserScrollCauses` says, because the caller asked for
 the movement rather than for an input path.
 

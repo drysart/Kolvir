@@ -30,7 +30,7 @@ namespace Kolvir;
 /// or above it are clipped rather than scrolled to.
 /// </para>
 /// </remarks>
-public class Panel : Control
+public class Panel : Control, IScrollHost
 {
     private const float ScrollEpsilon = 0.5f;
 
@@ -172,6 +172,20 @@ public class Panel : Control
     /// (the panel's scrolled space divided by <see cref="ScaleFactor"/>). Zero when not scrolled.
     /// </summary>
     public float VerticalOffset => ToContentSpace(_scroll.VerticalOffset);
+
+    /// <summary>
+    /// The horizontal offset the children are painted at, in the same content space
+    /// <see cref="HorizontalOffset"/> uses. It follows that offset unless something moved the paint
+    /// on its own.
+    /// </summary>
+    public float DisplayHorizontalOffset => ToContentSpace(_scroll.DisplayHorizontalOffset);
+
+    /// <summary>
+    /// The vertical offset the children are painted at, in the same content space
+    /// <see cref="VerticalOffset"/> uses. It follows that offset unless something moved the paint
+    /// on its own.
+    /// </summary>
+    public float DisplayVerticalOffset => ToContentSpace(_scroll.DisplayVerticalOffset);
 
     /// <summary>
     /// The total size of the scrollable content, in the same content space the children are laid
@@ -415,6 +429,21 @@ public class Panel : Control
     /// <summary>Scrolls by a relative amount, given in the content space the children use.</summary>
     public void ScrollBy(float horizontalDelta, float verticalDelta) =>
         _scroll.ScrollBy(ToPanelSpace(horizontalDelta), ToPanelSpace(verticalDelta));
+
+    /// <summary>
+    /// Moves the position the children are painted and hit tested at, in the content space they are
+    /// laid out in, leaving <see cref="HorizontalOffset"/> and <see cref="VerticalOffset"/> where
+    /// they are.
+    /// </summary>
+    /// <param name="horizontalOffset">The horizontal offset to paint at, clamped to the scrollable range.</param>
+    /// <param name="verticalOffset">The vertical offset to paint at, clamped to the scrollable range.</param>
+    /// <remarks>
+    /// The scroll helper works in the panel's own space, so the pair is zoomed on the way in exactly
+    /// as <see cref="ScrollTo"/> zooms it: the conversion stays at this boundary rather than inside
+    /// the helper, which also serves containers that never zoom.
+    /// </remarks>
+    public void SetDisplayOffset(float horizontalOffset, float verticalOffset) =>
+        _scroll.SetDisplayOffset(ToPanelSpace(horizontalOffset), ToPanelSpace(verticalOffset));
 
     /// <summary>
     /// The scroll translation applied to a child, in the child's own (content) space. The

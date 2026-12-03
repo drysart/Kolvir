@@ -115,6 +115,15 @@ internal interface ITextBoxMultiline
     /// <summary>How far the text is scrolled horizontally, in pixels.</summary>
     float HorizontalOffset { get; }
 
+    /// <summary>How far the text is painted vertically, in pixels, which can lag the assigned one.</summary>
+    float DisplayVerticalOffset { get; }
+
+    /// <summary>How far the text is painted horizontally, in pixels, which can lag the assigned one.</summary>
+    float DisplayHorizontalOffset { get; }
+
+    /// <summary>Moves the position the text is painted at, leaving the assigned one where it is.</summary>
+    void SetDisplayOffset(float horizontal, float vertical);
+
     /// <summary>Paints the scrollbars over the text, after the children so they are never clipped away.</summary>
     void RenderBars(SKCanvas canvas);
 
