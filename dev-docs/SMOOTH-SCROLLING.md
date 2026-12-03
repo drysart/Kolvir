@@ -1,9 +1,11 @@
 # Smooth scrolling
 
-Status: design note. Nothing described here is implemented yet. The core seam, the feature state
-and the per-control members below are what the implementation is expected to build; where a claim
-depends on a measurement it says so, and every `file:line` resolves in the tree this note was
-written against. Paths are given relative to the repository root, with `Controls/`, `Core/`,
+Status: implemented. The core seam in sections 2-7 is `ScrollBars`, `IScrollHost`, `ScrollCause` and
+the three containers; section 8 is `Kolvir.Feature.Animations`, including the bootstrap of D16, which
+is the mechanism that installs the feature on containers nobody told it about. Two claims are still
+debts and both say so where they are stated: the hardware pass in section 11 has not been run, and the
+cost of a frame in section 9 is unmeasured. Every `file:line` resolves in the tree this note was last
+edited against. Paths are given relative to the repository root, with `Controls/`, `Core/`,
 `Multiline/`, `Menus/` and `Undo/` shorthand for `src/core/Kolvir/`, `common/` for
 `src/features/Kolvir.Feature.Animations/`, and `AppKitSkiaView.cs`/`Gtk4SkiaView.cs` for the two
 backend views of those names.
@@ -441,10 +443,10 @@ halfway through the thing it describes. Immutability plus a service that swaps t
 same idea as that object, with the read made atomic.
 
 `AddAnimations()` keeps its signature and its meaning
-(`common/AnimationsServiceCollectionExtensions.cs:42`): it registers the clock and a
-`ScrollAnimationDefaults` holding the type's own values, so an application that called it before
-this feature existed goes on scrolling instantly. The overload registers the application's set
-instead:
+(`common/AnimationsServiceCollectionExtensions.cs:50`): it registers the clock, a
+`ScrollAnimationDefaults` holding the type's own values and the bootstrap of D16, so an application
+that called it before this feature existed goes on scrolling instantly. The overload registers the
+application's set instead:
 
 ```csharp
 services.AddAnimations(new ScrollAnimationOptions { Duration = TimeSpan.FromMilliseconds(200) });
@@ -549,14 +551,14 @@ the animated methods return without doing anything, and setting `AnimatedScrollO
 The package's own precedent is `ControlEffectiveInViewExtensions`, whose whole surface answers
 "false" for a control with no host rather than failing.
 
-**Where it will be documented.** [DEVELOPER-GUIDE.md](DEVELOPER-GUIDE.md) cannot be written before
-the code exists and is not part of this change, but the two places are already known: a sentence in
-`### Scrolling` (`DEVELOPER-GUIDE.md:1102`) saying that a scroll is instant unless the application
-asked for a duration, naming the three members and the `ScrollAnimationDefaults` service; and a row
-in the table of extension members (`:4971`, `| Control | Extension member | What it drives |`)
-recording that `ScrollDuration`, `ScrollEasing` and `AnimatedScrollOffset` move the displayed
-position while `HorizontalOffset` and `VerticalOffset` keep reporting the target. Both are owed with
-the implementation, in the same way the package's other members are listed there.
+**Where it is documented.** The two places, both owed and both paid by the same change that added
+the members: a paragraph in `### Scrolling` (`DEVELOPER-GUIDE.md:1102`) saying that a scroll is
+instant unless the application asked for a duration, naming `ScrollDuration`, `ScrollEasing` and
+`AnimatedScrollOffset` and the `ScrollAnimationDefaults` service; and a row in the table of extension
+members (`:4981`, `| Control | Extension member | What it drives |`) recording that the per-control
+members move the displayed position while `HorizontalOffset` and `VerticalOffset` keep reporting the
+target. Both were checked against the line numbers at the head the members landed on rather than
+copied from this note.
 
 **D15. With no scheduler, or without the package, everything snaps.** The state asks
 `AnimationScheduler.FindRegistered()` before it starts anything (`common/AnimationScheduler.cs:145`),
@@ -566,6 +568,78 @@ path never looks for one: the handler declines, the container snaps, and the app
 it does today - never a control left frozen between two positions waiting for a clock that will not
 arrive. An application that does not reference the package has no handler at all, so core takes the
 `true/false` default of D7 with no work beyond one null check.
+
+**D16. The feature installs itself at the host's input boundary, because nothing else knows a
+container exists.** Every decision above assumes a handler is on the container when a scroll it
+should animate happens. Nothing in core enumerates containers, and the feature cannot either: it
+sees `Panel`, `VirtualList` and `TextBox` only through `IScrollHost`, and every container an
+application creates appears long after the application started. The neighbouring features are no
+precedent - `ControlEffectiveInViewExtensions` and `ImageSourceLoadingState` both attach on use,
+because their whole surface is the application asking a question, while scrolling has a default
+path that must animate when the application configured the application-wide duration and touched
+nothing per control.
+
+So the feature pushes, at the one point where a scroll that has a user behind it is already coming
+through: the routed input path.
+
+`AddAnimations` registers `ScrollAnimationBootstrap` as an `IApplicationHook`
+(`common/ScrollAnimationBootstrap.cs:67`). At `ApplicationPhase.Creating` it subscribes to the
+static `UiHost.AddLayoutCompletedHandler` (`:86`, `:110`), and on the first completed pass of a host
+it puts one capture handler on that host's `UiHost.Root` (`:169-178`), re-anchoring it if the
+application replaces the root. That handler runs while the event travels root-first, before any
+container on the route handles it: on a wheel turn or a key press it walks up from
+`InputEventArgs.Target` to the root, and for each node that is an `IScrollHost` claiming that cause -
+`Wheel` for a turn, `Key` for a press - it ensures the state is there and its request handler is
+installed (`:138`, `common/ScrollAnimationState.cs:95`). The container's own handling of the *same*
+event then raises the request, so the very first turn glides, and there is no special case for the
+text box: its declaration says it claims no keys, so a caret follow never attaches anything
+(`common/ScrollAnimationState.cs:152`).
+
+Why this shape rather than the two obvious alternatives. **A tree walk on every layout pass** finds
+the containers without any core change, and pays for the whole tree on every pass - and again on
+every frame of a glide, because a scroll is a pass - to look for what has not changed. **A static
+install point in core**, a hook `ScrollBars` consults before raising a request, is the cheapest
+possible mechanism and would cost one static field and one null test; it lost because the cost
+policy says a rung-3 feature "gets no friend access" ([FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md)
+§5.3), so the hook would have to be public, and this design will not grow core's public surface - or
+its always-retained code - for a feature core must not name. The input boundary is already public,
+already every user's scroll, and already on the path of nothing else.
+
+What it costs is D16's whole price, and it is in §9 as well: one subscription per application, one
+anchor per host, one capture handler per root - the delegate is the bootstrap's, so no allocation
+per root beyond the handler list entry the root already keeps - one weak-table lookup and two
+reference comparisons per completed pass per host, and a parent-chain walk per wheel turn or key
+press that allocates nothing. **Nothing is allocated for a container that never receives one of
+those events and is never asked to animate:** no state object, no handler, no entry in the weak
+table. A state is created when a glide is actually possible - a duration that is not zero and a
+registered clock - so an application that opts in with the zero duration attaches nothing at all
+while it scrolls exactly as it does today.
+
+**Several applications in one process.** `Application` is one per process, and the tests create
+several in sequence, so the static layout event is where a dead application could observe the next
+one's window. Two rules stop it: the subscription is removed at `ApplicationPhase.Disposed`, and the
+handler compares `Application.Current` with the application it was created for before it does
+anything. The attach gate reads the bootstrap's own defaults service rather than whatever is
+current, and the values a glide inherits are the running application's - the same object, because
+the guard is what makes the only application that can be reached the one the bootstrap belongs to.
+A second application is therefore never left running the first one's values, whether or not the
+first was disposed.
+
+**What it does not reach, stated rather than implied.** The anchor is the host's root, so a control
+tree in an overlay layer - a popup drawn inside a window rather than given a host of its own - is not
+on a wheel's route and is not bootstrapped. It can still animate through `ScrollToAnimated` and
+`ScrollByAnimated`, which take the control in hand, and `ScrollDuration` set on it makes the next
+wheel after any bootstrap attaches. `MenuView` remains out of scope for the reason §12 gives.
+Keyboard scrolling reaches a panel as soon as §12's control decision gives a panel one: the panel
+would then claim `Key` and the bootstrap would attach it with no change to this mechanism.
+
+**The test that pins it.** An application configures a non-zero default, touches no per-control
+member at all, and a wheel turn on a `Panel` glides to its target and lands exactly on it
+(`tests/features/Kolvir.Feature.Animations.Tests/ScrollAnimationTests.cs`,
+`TheBootstrapGlidesWithNoPerControlMemberTouched`). Removing the bootstrap registration makes it
+fail on the first assertion, which is what makes it a test of the mechanism rather than of the
+glide; a list's `End` key and a text box's wheel are pinned the same way, and a text box's caret
+follow the other way round.
 
 ## 9. Cost
 
@@ -609,9 +683,23 @@ no scrolling container and nothing behind this seam is reachable from it. Its nu
 check that no new work became always-retained, not evidence that the per-container cost is nothing.
 The policy says the same of the scrolling code behind `GetChildOffset` - "the fixture has no panel,
 so what the number actually covers is the retained virtual, not the scrolling code behind it"
-(`:1132-1133`) - and the fixture has not gained a scrolling container since that was written. The
-expected result is **no measurable difference at 512-byte resolution** on that narrow question, and
-no number is quoted here because nothing is built yet.
+(`:1132-1133`) - and the fixture has not gained a scrolling container since that was written.
+
+Measured by the policy's §8 command on `win-x64` (`PublishAot`, `-p:EmbedSkiaSharpNative=false`),
+both build roots the same length and `git clean -xdf` before each, from the commit that added the
+feature:
+
+| Fixture | Executable | Delta |
+| --- | --- | --- |
+| No reference to the package | 3,985,920 | - |
+| Referenced, never opted in | 3,985,920 | 0, below the 512-byte resolution |
+| Referenced and `AddAnimations(duration)` | 4,030,976 | +45,056 (44 KB, +1.13%) |
+
+The middle row is the number that answers "does merely referencing the package cost anything": it
+does not, at this method's resolution, because the trimmer drops every type only the package names.
+The last row is what an application that wants animated scrolling pays, and it is the scheduler, the
+defaults service, the bootstrap and the state - not the per-container path, which the fixture cannot
+construct. `-p:TrimmerSingleWarn=false` reports no IL2xxx/IL3xxx warnings for the new code.
 
 On the feature's side, subscribing allocates one state object and one delegate per host that ever
 animates, and a frame allocates nothing beyond what `Invalidate` and `PlaceBars` already do. That is
@@ -619,6 +707,15 @@ the same shape as `ExpanderAnimationState`, whose delegate is built once when th
 The one other allocation is the `ScrollAnimationDefaults` service, one object per application,
 registered by the same `AddAnimations()` call that already registers a scheduler and a
 `TimeProvider`.
+
+D16 adds four costs the paragraph above does not cover, all of them once per application or per
+window rather than per control or per frame: one subscription to the static layout-completed event,
+one `HostAnchor` per `UiHost` that completes a pass, one capture handler per host's root control -
+the delegate is the bootstrap's own, so what a root keeps is one entry in the handler list it
+already has - and one walk up the parent chain per wheel turn or key press, which allocates nothing
+and stops at the root. The walk is the only per-event cost and it exists only while a container that
+has not been attached yet is still on somebody's path to a root; an attached container answers with
+a weak-table lookup.
 
 The measurement obligations are the policy's own §8 plus one this feature adds:
 
@@ -684,6 +781,10 @@ In `tests/features/Kolvir.Feature.Animations.Tests`, driven through the existing
   frame, with nothing running.
 - `AnimatedScrollOffset` and the two methods animating exactly like the wheel path, and doing
   nothing on a control that is not an `IScrollHost`.
+
+The bullets above are the class `ScrollAnimationTests` in that project, with D16's bootstrap test
+alongside them - the one bullet this list did not have, because it is the test that decided the
+mechanism rather than one the mechanism made possible.
 
 **What a headless test cannot prove:** that 200 ms and ease-out feel like scrolling rather than like
 lag; that the thumb following looks stable at the list's row boundary; that a continuous trackpad

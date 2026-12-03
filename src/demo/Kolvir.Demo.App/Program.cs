@@ -226,7 +226,11 @@ internal static class Program
             // that references the package without mounting anything keeps none of it.
             ConfigureServices = services => services
                 .AddDragDrop()
-                .AddAnimations()
+
+                // The sample scrolls with the 200 ms glide the smooth-scrolling pass is judged on, so a
+                // panel or a list wheeled on a real desktop is the thing the hardware pass watches. The
+                // parameterless form - what every other caller of this uses - leaves scrolling instant.
+                .AddAnimations(new ScrollAnimationOptions { Duration = TimeSpan.FromMilliseconds(200) })
                 .AddSvgImages()
                 .AddAnimatedGifImages()
                 .AddAnimatedWebpImages()
