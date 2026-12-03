@@ -133,7 +133,7 @@ of them appears on both sides of it. The whole dispatch, outermost first, reads:
 input sinks                 newest first: an open menu, a popup, an input blocker
   Host, capture             the input that manages the selection
     Window, capture         Alt+mnemonic and the menu accelerators
-      capture pass          root -> the target's parent; opt-in; may stop propagation
+      capture pass          root -> target, inclusive; opt-in; may stop propagation
       bubble pass           target -> root; the target's own handling is dispatched here
     Window, bubble          shortcut lookup for what the tree declined; focus traversal
   Host, bubble              the commands that consume the selection
@@ -152,7 +152,7 @@ could be confused - the pointer's capture overrides the target, not the phase. T
 overlap between its capture phase and `setPointerCapture`, so this is a known collision rather than a
 second mechanism.
 
-- The **capture pass** walks root -> the target's parent. A node that calls `StopPropagation()` ends
+- The **capture pass** walks root -> the target, inclusive. A node that calls `StopPropagation()` ends
   the dispatch: the rest of the path is not asked and the target's own handling does not run. This is
   where Alt+F beats a text box, and where a modal dialog keeps keys from escaping.
 - The **bubble** pass walks target -> root, and the target's own handling happens inside it. At the
@@ -161,13 +161,16 @@ second mechanism.
   what the default body of `OnInputBubble` is for (3.3). The same call stops the rest of the bubble.
   This is where a panel watches Ctrl+S, and where a split container notices a key its divider child
   did not want.
-- **Two passes, not three.** The target is a node of the bubble pass rather than a phase between the
-  passes, so a control's own handling is reached from the bubble virtual when `e.Target` is that
-  control, and there is nowhere in the dispatch where a node that is not the target could receive it.
-  It is skipped when propagation was stopped in the capture pass, or when the default was prevented.
-  The consequence for a leaf is worth naming: a control that is the target enters the dispatch once,
-  on the bubble pass. Its bubble virtual is reached and its capture virtual is not, which is what
-  makes the capture pass a container's alone.
+- **Two passes, not three.** The target is a node of both, which is the DOM's own shape: a listener on
+  the target runs in the capture phase and again in the bubble phase. What the DOM calls the default
+  action is, here, the legacy virtual that `OnInputBubble`'s default body dispatches at the target, so
+  there is still no third stage. `InputEventArgs.IsCapturing` is what tells a node which visit it is
+  in, and it is the property that keeps the two visits from being confusing.
+- The target's own handling is skipped when propagation was stopped in the capture pass, or when the
+  default was prevented. The first of those is now reachable from the target itself: a control that
+  calls `StopPropagation()` in its own `OnInputCapture` never reaches its `OnKeyDown`. That is a state
+  worth naming rather than a hazard - it is how a focused control says "nothing in here acts on this
+  key" - and it is why stopping propagation at the target is not softened into the bubble.
 
 **D23. The release follows the DOM: focus for keys, pointer capture for pointers.** The DOM keeps no
 memory of the path a press travelled. `keyup` is dispatched to the element that has the focus *now*,
@@ -284,7 +287,8 @@ public class InputEventArgs
     /// </summary>
     public Control? Target { get; }
 
-    /// <summary>True during the capture pass, false during the bubble pass.</summary>
+    /// <summary>True during the capture pass, false during the bubble pass - so a node that is the
+    /// target can tell its two visits apart.</summary>
     public bool IsCapturing { get; }
 
     /// <summary>No further node is asked. What <see cref="StopPropagation"/> sets.</summary>
@@ -310,7 +314,8 @@ public class Control
     private Action<object, InputEventArgs>? _inputBubble;
 
     /// <summary>
-    /// Capture pass: root to the target's parent. Stopping propagation ends the dispatch.
+    /// Capture pass: root to the target, inclusive. The target sees the event here before its own
+    /// handling runs, then again on the bubble pass. Stopping propagation ends the dispatch.
     /// </summary>
     protected virtual void OnInputCapture(InputEventArgs e) => _inputCapture?.Invoke(this, e);
 
@@ -660,7 +665,7 @@ the popup's path is threaded between the owner's two host tiers and the window's
 Input sinks, newest first   answers whose key this is; delivery happens at the popup's path below
 Host, capture               owner
   Host, capture             the popup's own host, for the popup's selection
-    popup capture pass      content root -> the popup's focused control's parent
+    popup capture pass      content root -> the popup's focused control, inclusive
     popup bubble pass       the popup's focused control -> content root; its own handling inside it
   Host, bubble              the popup's own host
 Window, capture             owner - reached only for a key the popup declined
@@ -779,7 +784,7 @@ who can predict a key press can predict a pointer press by changing one line:
 | 1 | Input sinks | an open menu owns the keyboard | none - a popup's outside-press is handled by the platform and the popup layer, not by a sink |
 | 2 | `Host, capture` | the keys that destroy a selection (**D17**) | the press that manages a selection (**D17**) |
 | 3 | `Window, capture` | Alt+mnemonic; menu accelerators (**D5**) | empty today (**D19**) |
-| 4 | capture pass | the focused control's ancestors, root first | the hit or captured control's ancestors, root first |
+| 4 | capture pass | the focused control and its ancestors, root first | the hit or captured control and its ancestors, root first |
 | 5 | bubble pass, first node | the focused control: its bubble handlers, then its own handling | `CapturedControl ?? HitTest(location)` |
 | 6 | bubble pass, rest | the same ancestors, nearest first | the same ancestors, nearest first |
 | 7 | `Window, bubble` | shortcut lookup; focus traversal | empty today (**D19**) |
@@ -787,8 +792,8 @@ who can predict a key press can predict a pointer press by changing one line:
 
 **D19. Pointer events use the same ladder as keys, and the capture pass is, for pointer events, a place
 nothing occupies yet.** The ordering is uniform because a ladder with two exceptions in it is not a
-model, it is three mechanisms with a diagram; the cost of uniformity is one empty loop over the
-ancestors when no control on the path overrides the pass, which is the cost the same pass has for keys.
+model, it is three mechanisms with a diagram; the cost of uniformity is one empty loop over the path
+when no control on it overrides the pass, which is the cost the same pass has for keys.
 
 The honest note is that no control in the tree overrides the pointer side of it today. A splitter's
 divider and a split container's drag both resolve to "the hit control", which the target line already
