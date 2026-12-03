@@ -39,6 +39,7 @@ internal sealed class RichLabelMarkupPage : DemoPage
     /// <summary>The markup the page starts with: one line per rule the grammar has.</summary>
     private const string Sample =
         "<b>Bold</b>, <i>italic</i> and <u>underlined</u> text, and <b><i>nested</i></b> styles.\n"
+        + "H<sub>2</sub>O is a subscript and E = mc<sup>2</sup> a superscript, both measured in ex.\n"
         + "An unknown <blink>tag</blink> is shown as typed, and so is a stray </closer>.\n"
         + "&lt; is the one escape; an unclosed <b>tag runs to the end of the text.";
 
@@ -88,6 +89,7 @@ internal sealed class RichLabelMarkupPage : DemoPage
                 Bold = run.Bold,
                 Italic = run.Italic,
                 Underline = run.Underline,
+                VerticalShift = run.Shift,
             });
         }
 
@@ -152,9 +154,10 @@ internal sealed class RichLabelMarkupPage : DemoPage
                     ForeColor = ThemeColor.MutedForeground,
                     TextAlign = ContentAlignment.TopLeft,
                     Text =
-                        "Tags: <b>bold</b>, <i>italic</i> and <u>underline</u>, nestable, with the "
-                        + "styles combining. &lt; is a literal <. An unknown, malformed or stray closing "
-                        + "tag is shown as typed; an unclosed tag runs to the end.",
+                        "Tags: <b>bold</b>, <i>italic</i>, <u>underline</u>, <sup>sup</sup> and "
+                        + "<sub>sub</sub>, nestable, with the styles combining. &lt; is a literal <. An "
+                        + "unknown, malformed or stray closing tag is shown as typed; an unclosed tag "
+                        + "runs to the end.",
                     Margin = new Thickness(0f, 0f, 0f, 8f),
                 },
                 new VTextBox

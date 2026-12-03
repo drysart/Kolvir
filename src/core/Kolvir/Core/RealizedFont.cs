@@ -149,6 +149,9 @@ internal sealed class RealizedFont
         }
     }
 
+    /// <summary>The em size this realization was built at, in logical pixels.</summary>
+    internal float Size => _font.Size;
+
     /// <summary>Distance between two baselines, in logical pixels.</summary>
     internal float LineHeight => _lineHeight;
 
