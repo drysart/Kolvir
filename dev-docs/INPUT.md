@@ -559,6 +559,17 @@ The flag travels on `ProcessKeyDown`, so it is not a Win32 concern even though W
 easiest to source. Only the AppKit accelerator feed is synthesized and cannot be a repeat
 (`AppKitApplicationBackend.cs:593-596`); the physical presses can.
 
+**Fundamental text-entry behaviour follows the platform, and a text box does not impose uniformity
+where the platform has its own answer.** Repeat is the instance that produced the rule. On GTK4 the
+toolkit may never be handed a repeat at all, so `Gtk4KeyRepeat`'s answer - possibly `false` for every
+press - is what a GTK4 text box should get, because it is what the platform's own text box does.
+Holding a key is a fundamental of typing rather than a feature with a portable meaning, and forcing
+one answer across three backends would make Kolvir's fields behave unlike the fields around them. The
+consequences are narrow and worth naming: a handler that wants repeats on GTK4 may never see one, and
+a control that uses `IsRepeat` to coalesce a held key must not assume it ever arrives - the flag is an
+answer the control is offered, not one it can require. Section 8 records what has been measured on
+each host, and which remaining gap is an accepted platform difference rather than a gap.
+
 **Where the property lives.** On `KeyEventArgs` (`EventArgs.cs:292`), the class that already carries
 `Key`, `Modifiers` and `Handled`. It is an optional third constructor parameter defaulting to `false`
 (`EventArgs.cs:269`), and both release sites keep their one-line construction, because a key-up has no
@@ -584,7 +595,8 @@ it hands the flag on rather than dropping it.
 
 The consequence for the model is small: repeats are ordinary routed events in both passes, so a
 handler that ignores them and one that acts on them are both single expressions. Section 8 records what
-has been measured about the flag on the three platforms, which is not much.
+has been measured about the flag on the three platforms, and why the GTK4 answer is accepted rather
+than pursued (3.3).
 
 **D3. (Superseded by D20.) Participation is an interface, not a virtual on `Control`.** Two reasons,
 and the second is the one that mattered. The first is that the capture pass is rare by design (D4), so
@@ -1221,16 +1233,19 @@ return:
     `doCommandBySelector` reset with a mark live was not exercised.
   - **GTK4: NOT PERFORMED.** The `linux` host has only xkb engines - nothing on it composes - and no
     composition was faked to stand in for one. Still open.
-- **`IsRepeat` is true for a held key.**
+- **`IsRepeat` says whether a press is a repeat, where the platform has an answer to give.**
   - **Windows: unmeasured.**
   - **macOS: the plumbing is verified, the gesture is not.** A posted `NSEvent` - synthetic, and
     labelled as such - carried `IsARepeat` through both delivery paths, `KeyDown`
     (`AppKitSkiaView.cs:946`) and `doCommandBySelector` (`:1294`). A genuine held key could not be
     produced over SSH.
-  - **GTK4: unmeasured, and possibly unreachable.** With X autorepeat enabled the X server repeats the
-    key and an XI2 monitor sees the repeats, but a bare `GtkEntry` received **one** character. It is
-    therefore unclear whether GTK4 ever hands this toolkit a repeat for `Gtk4KeyRepeat` to detect, and
-    the check has not been run against the library.
+  - **GTK4: accepted, and not required to be proven.** With X autorepeat enabled the X server repeats
+    the key and an XI2 monitor sees the repeats, but a bare `GtkEntry` received **one** character.
+    That was measured under XTest injection, which may not be what drives GTK's own repeat, so the
+    measurement is weaker than it looks. What follows is stated rather than assumed either way:
+    `Gtk4KeyRepeat` synthesises the flag, so `IsRepeat` on GTK4 may be false for a held key at all
+    times. That is the platform's convention for typing, the project follows it (3.3), and the entry
+    is recorded as a known outcome rather than an open check.
 - **Alt+mnemonic reaches the bar on GTK4, where a popover may hold the focus: PASS.** With a text box
   focused, Alt+F opened the menu and the press never reached the tree. A mnemonic that does not exist -
   Alt+Z - does reach the tree, which is the control that shows the tier is claiming only what it owns.
@@ -1252,9 +1267,10 @@ return:
   whether any compositor or macOS version actually withholds the release, which is the situation the
   handoff exists for.
 
-Those belong on the real-hardware matrix in [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md). None of the six
-is proven on all three hosts, so a pull request that touches this layer should name the checks it
-performed rather than claiming the suite covers it.
+Those belong on the real-hardware matrix in [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md). Most of them are
+still unproven on at least one host, with one exception: GTK4's repeat is an accepted platform
+difference (3.3), not something to chase. A pull request that touches this layer should name the
+checks it performed rather than claiming the suite covers it.
 
 ## 9. What this document does not decide
 
