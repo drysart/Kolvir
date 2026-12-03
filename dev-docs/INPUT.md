@@ -223,13 +223,13 @@ code's own vocabulary - `KeyEventArgs.Handled` is consulted twice, once by the c
 observer a swallower.
 
 **D2. `Handled` keeps its name - the one place this is not the DOM's - and its old meaning at the
-target implies the second during migration.** The DOM spells the two as `stopPropagation()` and
+target implies the second.** The DOM spells the two as `stopPropagation()` and
 `defaultPrevented`, a method and a property, and has no readable property for "propagation was
 stopped": `cancelBubble` is a legacy, half-write-only leftover. `Handled` fills that role here, every
 control's key override already reads it, and keeping it is a decision rather than an oversight.
-Section 6 has the migration half: an installed application handler that sets `Handled`
-today expects the control's built-in path to be skipped, and a release that quietly stopped skipping
-it would make text boxes insert characters the application had filtered out.
+The implication is permanent rather than a step on the way somewhere: an installed application handler
+that sets `Handled` expects the control's built-in path to be skipped, and a release that quietly
+stopped skipping it would make text boxes insert characters the application had filtered out.
 
 The rest of the vocabulary is the DOM's, deliberately, because a reader who knows `addEventListener`
 should not have to learn a second set of words for the same two phases:
@@ -397,14 +397,14 @@ and the second is the one that matters here. The first is that the capture pass 
 (D4), so the code is retained only by the types that implement it, which is what
 [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) section 5.5 asks for ("use an interface the control
 implements, never a virtual on the base class").
-The second is migration: a new virtual on `Control` that every ancestor would now receive is a
+The second is the hazard: a new virtual on `Control` that every ancestor would receive is a
 behaviour change to every existing `OnKeyDown` override at once - `TabControl`'s Left/Right cases
 would start running when a *child* has the focus, moving a selection the user did not touch. An
-interface that nothing implements changes nothing until a control opts in, which is the whole point
-of the migration path in section 6.
+interface that nothing implements changes nothing until a control opts in, which is the argument that
+decided it.
 
-D3 is kept above as written, because the argument is part of the record. Its second reason is wrong
-and is corrected here; its first - the cost - is right, and D20 pays it knowingly.
+D3 is kept above because the argument is part of the record. Its second reason is wrong and is
+corrected in the next paragraph; its first - the cost - is right, and D20 pays it knowingly.
 
 **The `TabControl` hazard belongs to a mechanism this design does not use.** Routing `OnKeyDown` up
 the tree would indeed make `TabControl`'s Left/Right cases fire from a control that was never meant
@@ -443,8 +443,8 @@ tier list has six rows and each tier appears twice. The DOM's `document` has exa
 capture listeners on it run before any element, bubble listeners run after all of them.
 
 Two decisions (D17, D18) are taken here rather than in section 6, because they are about where a tier
-sits and what it may claim, not about migrating to it. D25 at the end of the section answers where a
-popup's separate tree hangs on this ladder.
+sits and what it may claim rather than about the order in which the layer is built. D25 at the end of
+the section answers where a popup's separate tree hangs on this ladder.
 
 | Tier | Runs | What lives there | Why there |
 | --- | --- | --- | --- |
@@ -794,8 +794,8 @@ two tiers and does not have the path: it looks up the nearest ancestor with a ha
 walking every ancestor, and it is entered from the platform's own message rather than from a routed
 press. Nothing about it changes except that it should be expressed as a call into the same chain, with
 the pointer position as the target selector and the selection's Copy as `Host, bubble`'s action. If the
-chain cannot express the context menu, the chain is wrong; it should be migrated first, while it is one
-method, as the first test of the shape.
+chain cannot express the context menu, the chain is wrong; expressing it through the chain is the first
+test of the shape, while it is still one method.
 
 ### 4.5 Drag and drop
 
@@ -939,37 +939,45 @@ host would have used to begin or extend a selection - which is precisely the cas
 was pointing at - and it is the one thing a control must not be able to take away, because while a
 selection is active the selection is what the press means.
 
-## 6. Migration path
+## 6. What does not change
 
-The per-control `OnKeyDown` overrides are numerous - 19 files, 22 overrides - and cannot all change
-at once. So the layer is introduced underneath them, and each control moves when it is ready.
+The layer is additive, and that is the correction worth keeping on the record: there is no migration.
+The per-control `OnKeyDown` overrides are numerous - 19 files, 22 overrides - and the answer is not to
+walk them one at a time. It is that none of them has to move.
 
 **D12. The old path keeps working, unchanged, at the target.** The target's `RaiseKeyDown` ->
 `OnKeyDown` is still called, with the same args type, in the same place (between the capture pass and
 the bubble), and `e.Handled` from an application handler still implies `DefaultPrevented` at the
-target. Nothing that exists today needs to change to keep behaving as it does, which is what makes the
-steps below independently shippable.
+target. An existing control that overrides `OnKeyDown` and sets `e.Handled` needs no change at all:
+its override is the target stage of the path, and the new passes are the stages around it. No existing
+control needs a change to keep behaving as it does, which is what makes each stage below independently
+shippable.
 
 **D13. Only the target receives the legacy override. Ancestors receive the new virtuals and nothing
-else.** This is the rule that keeps step 1 safe: extending `RaiseKeyDown` to ancestors would make every
-existing override fire from controls that were never meant to see the event, and `TabControl`'s
-Left/Right cases are the concrete example of what that breaks. A control participates in the bubble by
-overriding `OnInputBubble`, or by having a handler subscribed to it, never by having its `OnKeyDown`
-called from above.
+else.** This is the rule that makes the addition safe: extending `RaiseKeyDown` to ancestors would
+make every existing override fire from controls that were never meant to see the event, and
+`TabControl`'s Left/Right cases are the concrete example of what that breaks. A control participates
+in the bubble by overriding `OnInputBubble`, or by having a handler subscribed to it, never by having
+its `OnKeyDown` called from above. An ancestor that does not override the new virtuals sees nothing it
+did not see before, and one that does is opted in by that act alone.
 
-| # | Step | Scope | Done when |
+**A control handles a given key in one place.** `OnKeyDown` is where a control's own handling of a key
+lives - unchanged, which is why nothing migrates - and `OnInputBubble` is where a container acts on
+behalf of its descendants, which D13 already confines to ancestors. The target is also the first node
+of the bubble pass, so both stages are reachable from it, and a control that wrote the same key into
+both would act twice. Controls are not written that way, and that convention - not a guard, because
+there is nothing to guard - is what keeps the two stages from overlapping.
+
+**The build is five stages, ordered by what depends on what rather than by what has to be rewritten.**
+Each ships on its own, and none of them touches a control that is not part of it.
+
+| # | Stage | Scope | Done when |
 | --- | --- | --- | --- |
 | 1 | The path and the bubble | `InputEventArgs`, `OnInputCapture`/`OnInputBubble` and their handler pairs, a path computed for keys; the bubble pass runs after the target's existing handling; no capture pass yet | A panel that overrides `OnInputBubble`, or has a handler subscribed, sees every key its focused child saw, and nothing else in the tree behaves differently |
 | 2 | The capture pass | the capture half, opt-in; `Tab` and the Alt+mnemonic move from host policy into it; a disabled menu item stops claiming its shortcut and the key falls through to the tree (**D24**) | Alt+F opens the File menu with a text box focused, and the text box never sees the key; with the File menu's Save disabled, Ctrl+S is delivered to the focused control instead of vanishing |
 | 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**); `KeyEventArgs.IsRepeat`, sourced or synthesised per backend (**D22**); the text and composition follow `Handled` on all three backends (**D21**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted; holding a key in a capture handler sees `IsRepeat` true after the first press |
 | 4 | The host's two sides | `Host, capture` takes the press that manages the selection (already true, now stated - **D17**, **D18**); `Host, bubble`'s Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard and a single focused text box still copies its own; the context menu's dismissal matrix is unchanged |
 | 5 | Pointer events | route press, release and move through the same ladder in the same order (**D19**), including the pointer capture override (**D7**-**D9**); merge the wheel's private walk; enter/leave onto the shared helper | A panel overriding `OnInputBubble` sees a press on its child, and a right-click still reaches the context menu unchanged |
-| 6 | Each control, on its own | move a control's built-in handling to `DefaultPrevented`, delete the dead `Key.Tab` cases, replace the `Host?.ProcessKeyDown(Key.Tab)` workaround with whatever the model provides | The control's behaviour is identical and its override no longer reads `Handled` to decide whether to act |
-
-**D14. A control migrating is a one-line change, and the difference is reviewable.** The mechanical
-part is `if (e.Handled) return;` becoming `if (e.DefaultPrevented) return;`. Every other line stays.
-That is deliberate: it means a reviewer can check a control's migration by looking for that one line
-and asking what sets each flag, rather than re-reading the whole override.
 
 **D15. Text input is not routed in this plan.** `ProcessTextInput` keeps its sinks-then-focused-control
 route, and the chain does not carry characters. Character entry is a different stream (composition,
@@ -978,12 +986,13 @@ container can do with a committed syllable - a question with no good answer toda
 require is that a key consumed in the capture pass stops the text that follows, on every backend,
 which is **D21** (and the two backends it is unverified on are on the matrix in section 8).
 
-**D16. A container that owns a key on behalf of its children should migrate to the bubble virtual and
-drop its override.** Two controls need this immediately: `TabControl` (whose Tab cases are dead) and
-`ColorPicker`'s popup fields (whose `Host?.ProcessKeyDown(Key.Tab)` is a re-entry into the host from
-inside a key handler). Both are evidence of the missing model, and both
-should be the first migrations after the layer exists, so the layer is proved by removing workarounds
-rather than by adding features.
+**Two defects become expressible, and neither is a prerequisite.** `TabControl`'s `Key.Tab` cases are
+dead because the host answers Tab before the control sees it, and `ColorPicker`'s popup fields re-enter
+the host with `Host?.ProcessKeyDown(Key.Tab)` because the model gives them no way to ask for the next
+step. Both are evidence of the missing layer, and both are better said once it exists - the dead cases
+deleted, the re-entry replaced by whatever the model provides - but the layer does not need either to
+land, and neither control changes for it. They are follow-ups, and the layer is proved by what it makes
+expressible rather than by workarounds it forces someone to remove.
 
 ## 7. Feature cost
 
@@ -1049,11 +1058,6 @@ The mitigations are structural rather than aspirational:
   (`UiHost.FindSinkForKeyDown`'s own remark) - the one place the existing code already pays for
   reentrancy and the new layer must not undo it.
 
-**Double handling during migration.** A control in the middle of step 6 can act on a key twice if its
-override runs and its new bubble handler also acts. D13 keeps the two paths disjoint per control, and
-the step 6 checklist is "the override no longer reads `Handled`" - but a reviewer should ask for the
-control's own test either way.
-
 **A parent that swallows a key is a keyboard trap.** The capture pass makes it easy to
 write a container that takes Tab, or Escape, and never gives it back. Nothing in the platform takes a
 key back once a handler has stopped its propagation, so the design's only defence is that the pass is
@@ -1063,8 +1067,9 @@ case in which it leaves the event alone.
 **Ordering changes that look like bugs.** D5 keeps accelerators at the window tier, which preserves
 today's ordering; D24 changes what a *disabled* item does there, and that is a visible behaviour change
 on three platforms at once - a key that used to vanish now reaches the tree. It is deliberate, it is
-scoped to step 2, and it needs a line in the release note rather than being discovered. Moving the
-tier itself would be a different change and should be its own pull request with its own note.
+scoped to the capture stage, and it needs a line in the release note rather than being discovered.
+Moving the tier itself would be a different change and should be its own pull request with its own
+note.
 
 **Performance.** A path allocation per key press and per pointer move is the kind of cost this
 repository measures - `ProcessMouseMove` runs at pointer rate, and the hover chain is two reusable
@@ -1110,7 +1115,7 @@ Recorded so the next reader does not look for them. The vocabulary is settled - 
 `DefaultPrevented`, `StopPropagation()`, `PreventDefault()`, `OnInputCapture`, `OnInputBubble`, and
 "capture" and "bubble" for the two passes - and so is where a popup's separate tree hangs, which is
 D25: it is not on this list. What is on it: whether `InputEventArgs` is a class or a struct, whether
-the path is stored on the host or passed to the passes, and whether step 5 keeps the wheel's
+the path is stored on the host or passed to the passes, and whether the pointer stage keeps the wheel's
 `MouseEventArgs.Handled` walk as a special case for one release while the rest moves. Those are
 implementation decisions inside the shape, and none of them change what sections 3 and 4 set out.
 
