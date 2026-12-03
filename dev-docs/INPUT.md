@@ -439,11 +439,12 @@ tier list has six rows and each tier appears twice. The DOM's `document` has exa
 capture listeners on it run before any element, bubble listeners run after all of them.
 
 Two decisions (D17, D18) are taken here rather than in section 6, because they are about where a tier
-sits and what it may claim, not about migrating to it.
+sits and what it may claim, not about migrating to it. D25 at the end of the section answers where a
+popup's separate tree hangs on this ladder.
 
 | Tier | Runs | What lives there | Why there |
 | --- | --- | --- | --- |
-| Input sinks | before everything | `IInputSink`: open menus, popups, input blockers | A stack, not a tree. A popup's tree is a different root, so the popup's sink is the only thing that knows the keyboard belongs to it |
+| Input sinks | before everything | `IInputSink`: open menus, popups, input blockers | A stack, not a tree. A popup's tree is a different root, so the popup's sink is the only thing that knows the keyboard belongs to it - and D25 makes that root the root of the key path |
 | `Host, capture` | outermost tier, before the path | the input that **manages** the selection (**D17**) | The host's entry point is what the platform calls, and it is where a press that begins, extends or clears a selection is decided |
 | `Window, capture` | next, still before the path | Alt+mnemonic; menu accelerators (**D5**) | Native platforms answer these before the focused view, and on macOS they cannot be made to answer later |
 | Path | capture, target, bubble | controls | The subject of the document |
@@ -557,6 +558,62 @@ reachable from the keyboard, which is the point of the whole arrangement. Stated
 settle in the implementation, not as a measured fact: "the aggregate wins" and "the focused control
 wins" are both wrong in a case the user will hit on the first day, and only ownership tells them
 apart.
+
+**D25. While a popup is open, the popup's content root is the root of the key path, and the window's
+control tree is not on that path at all.** The host still receives the key - no backend popup takes the
+keyboard - and it forwards it into the popup's root instead of into the window's tree. The ladder for a
+key aimed into a popup reads:
+
+```
+Input sinks, newest first   the popup's sink: the host forwards the key into the popup's root
+  popup capture pass        content root -> the popup's focused control
+    the popup's target      its own handling
+  popup bubble pass         the popup's focused control -> content root
+Host, capture               reached only when the popup declined
+  Window, capture
+    the window's path       the window's own tree, only for a key the popup declined
+  Window, bubble
+Host, bubble
+```
+
+Four things this has to pin down, because "the popup holds the focus" is true and narrow enough to be
+implemented wrong:
+
+- **The path root is the popup's content root, not the window's.** One `UiHost.FocusedControl` is
+  shared by both trees today, and `PopupInputSink.Target()` (`PopupInputSink.cs:199-226`) is what makes
+  that orderly: the popup's own focused control when it has one, else the first tab stop inside the
+  content, else the content itself when it is focusable. `Dispose()` (`:167-193`) hands the focus back
+  to the anchor when it still can, and clears it rather than leaving one pointing into a tree nobody
+  can see. So the window's control tree is **off the popup's path entirely** - not below the popup,
+  absent from it - and a capture handler on a window control does not see a key the popup received.
+- **The popup is prepended to the window's route, not substituted for it.** A key the popup's focused
+  control declines is answered false rather than swallowed, "so that the platform still turns it into
+  typed text", and the price is that such a key "still reaches the window's menu bar and shortcuts"
+  (`PopupInputSink.cs:21-36`) - in both phases, because a declined release is declined the same way.
+  Routing must not turn a declined popup key into a swallowed one: a swallowed letter is a letter
+  nobody can type. This is also why the popup's path sits **above** `Host, capture` and
+  `Window, capture` rather than in their `Path` row: the sink is what the host consults first
+  (`UiHost.cs:1769`), so a key the popup takes is never seen by the selection logic or by an
+  accelerator, which is the behaviour `PopupInputSink` has today. Moving the popup into the `Path` row
+  would let Alt+F beat a text field inside a popup - a silent behaviour change in the wrong direction.
+- **It is the innermost popup that holds the keyboard.** `FindSinkForKeyDown` walks the sink stack
+  newest-first (`UiHost.cs:2006`), and a `PopupInputSink` declines while a popup opened inside it is up
+  (`:78` for presses, `:118` for releases). "The popup" therefore means the top of a stack, and the
+  rule has to be written for a stack rather than for one popup.
+- **The popup's root gets no window tier of its own.** The popup's path is entered straight from its
+  sink, with no `Window, capture` and no `Window, bubble` belonging to the popup: a popup is not a
+  window here, and section 4.1's window pointer positions are empty for the same reason. The window's
+  own tiers are not removed by any of this - they are behind the popup, for the keys it declines.
+
+**"Holds the focus" is the logical truth, not the physical one.** No backend popup takes the keyboard:
+Win32 shows the window without activating it, AppKit's popup window cannot become key or main, and
+GTK4's popover hands keys back to the window that owns them (`PopupInputSink.cs:9-15`,
+`PopupSession.cs:135-143`). The keys keep arriving at the owning window, and `PopupInputSink` is what
+carries them into the popup's tree. An implementer who reads "the popup holds the focus" as a native
+claim will look for a way to focus a popup window and will not find one.
+
+What D25 settles is the **keyboard** half of Q9. A pointer press that lands in a popup's tree is still
+open - `IInputSink` carries keys and text and has no pointer member at all.
 
 ## 4. Mouse
 
@@ -700,7 +757,8 @@ private `HitTest` walk, so the tree has one definition of "the ancestors above t
 Stated as questions. Q1, Q2, Q3, Q4, Q5, Q6, Q7, Q8 and Q10 are settled - Q2, Q3 and Q4 by **D21**,
 **D22** and **D23** in section 3, Q5 by **D24** in section 3.4, Q6 by **D20** in section 3.3, Q1, Q7 and
 Q8 by **D17** and **D18** in section 3.4, and Q10 by **D19** in section 4 - and are kept below as the
-questions they were, so the reasoning is not lost. Q9 is still open.
+questions they were, so the reasoning is not lost. Q9 is **half** settled: **D25** answers its keyboard
+half, and its pointer half is the one thing in this section still open.
 
 **Q1. Which control's selection does Ctrl+C at `Host, bubble` copy - the focused control's,
 the aggregate's, or the aggregate only when the focused control declined?** Answered by **D18**:
@@ -795,11 +853,21 @@ line already delivers, and a modal overlay blocks presses with an `IInputSink` a
 is stated as a known gap in 4.1 rather than left to be inferred, and the first container that wants to
 see a press before its child is what would close it.
 
-**Q9. Where does this sit for a popup's separate tree?** A popup's host has its own `Root`, and the
-window's sink forwards into it (`PopupInputSink`). Inside the popup, the path is the popup's path and
-the sink is above it; that is coherent. What is not answered is whether a window-level capture handler
-(a modal dialog) can intercept a press that landed in a popup's tree - the sink chain is the only
-thing that crosses that boundary today, and it carries keys, not pointer events.
+**Q9. Where does this sit for a popup's separate tree?** Half answered, and the two halves are worth
+keeping apart. The **keyboard** half is **D25**: an open popup's content root is the root of the key
+path, the window's control tree is off that path rather than underneath it, the innermost popup holds
+the keyboard because the sink stack is walked newest-first, and "holds the focus" is the logical truth
+while the platform's keys keep arriving at the owning window. What D25 also fixes is that the popup is
+prepended to the window's tiers rather than substituted for its tree - a key the popup declines still
+reaches the menu bar and the shortcuts, which is the behaviour `PopupInputSink` already documents.
+
+The **pointer** half is not decided. A popup's host has its own `Root`, and the window's sink forwards
+into it (`PopupInputSink`); inside the popup, the path is the popup's path and the sink is above it,
+which is coherent. What is open is whether a window-level capture handler (a modal dialog) can
+intercept a *press* that landed in a popup's tree. The sink chain is the only thing that crosses that
+boundary today, and it carries keys: `IInputSink` has `ProcessKeyDown`, `ProcessKeyUp` and
+`ProcessTextInput` and no pointer member at all (`IInputSink.cs:35-51`), so `PopupInputSink` cannot
+carry a press. That is the hole, and this document does not close it.
 
 **Q10. Can the host's selection press handling move after the tree, or does it have to stay before
 it?** Answered by **D17**: it stays before the path, and it is the input `Host, capture` exists for.
