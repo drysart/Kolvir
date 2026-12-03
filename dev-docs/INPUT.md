@@ -1,9 +1,9 @@
 # Input routing - design plan
 
-One chain from the root of the tree to the control an event is aimed at, walked twice - once inward,
-where a container may take an event before the control sees it, and once outward, where each
-container may watch or claim it afterwards - with a keyboard press and a pointer press both routed
-through it.
+One chain from the root of the tree to the control an event is aimed at, walked twice - a capture pass,
+in which a container may take an event before the control sees it, and a bubble pass, in which each
+container may watch it, stop it, or refuse its default afterwards - with a keyboard press and a
+pointer press both routed through it.
 
 Status of this document: **a plan, not a record.** Nothing described here is in the tree. It is
 written to be argued with: the recommendation and its reasoning come first, decisions are marked
@@ -129,46 +129,38 @@ first:
 
 ```
 root --- ... --- container --- parent --- target
-     tunnel ---------------------->      (root first; opt-in; may end the dispatch)
-            <---------------------- bubble  (target first; opt-in; may claim)
+     capture ------------------->      (root first; opt-in; may stop propagation)
+            <-------------------- bubble   (target first; opt-in; may stop propagation)
               the target's own handling   (skipped when the default is prevented)
 ```
 
-- The **tunnel** pass walks root -> target. A node that takes the event ends the dispatch: the rest of
-  the path is not asked and the target's own handling does not run. This is where Alt+F beats a text
-  box, and where a modal dialog keeps keys from escaping.
-- The **bubble** pass walks target -> root, after the target has had its turn. A node that claims the
-  event stops the rest of the bubble. This is where a panel watches Ctrl+S, where a split container
-  notices a key its divider child did not want, and where the selection is reached last.
-- The target's own handling runs between them, and is skipped when the event was claimed in the
-  tunnel or when the default is prevented.
+- The **capture** pass walks root -> target. A node that calls `StopPropagation()` ends the dispatch:
+  the rest of the path is not asked and the target's own handling does not run. This is where Alt+F
+  beats a text box, and where a modal dialog keeps keys from escaping.
+- The **bubble** pass walks target -> root, after the target has had its turn. The same call stops
+  the rest of the bubble. This is where a panel watches Ctrl+S, where a split container notices a key its
+  divider child did not want, and where the selection is reached last.
+- The target's own handling runs between them, and is skipped when propagation was stopped in the
+  capture pass or when the default is prevented.
 
 The path is the same machinery for keyboard and mouse; only the *target* differs, and section 4 is
 the whole of that difference.
 
-### 3.2 Two axes, four answers
+### 3.2 Two axes, four combinations
 
 `Handled` and `DefaultPrevented`, independent of each other:
 
-| `Handled` | `DefaultPrevented` | The node is saying | Answer |
-| --- | --- | --- | --- |
-| clear | clear | "not mine, carry on" - the observer case | `Ignored` |
-| clear | set | "not mine, but nothing should act on it" - the modal or read-only case | `Blocked` |
-| set | clear | "stop walking; let the target do its own thing" - a handler that acts and wants the control to act too | `Claimed` |
-| set | set | "stop walking; nothing else happens" | `Handled` |
-
-`Claim()` sets both, `Block()` sets the second, and an observer sets neither. The three answers the
-design calls for are the rows of that table that have a name; the fourth row is the one a two-valued
-enumeration has to invent a fourth value to express, and a pair of flags gets for free. Those names
-are the document's vocabulary, not an enumeration: the API is the two flags plus the two helpers.
-
-The mapping to the DOM is deliberate, because the two questions are the same two questions:
-
-| DOM | Kolvir | Means here |
+| `Handled` | `DefaultPrevented` | The node is saying |
 | --- | --- | --- |
-| `stopPropagation()` | `e.Handled = true` | no further node is asked |
-| `preventDefault()` | `e.DefaultPrevented = true` | the target's own handling is skipped |
-| `cancel` / rollback | *nothing* | nothing is undone; a handler stops what has not happened yet and never undoes what has. The word "cancel" is not used for either flag, because there is nothing to roll back |
+| clear | clear | "not mine, carry on" - the observer case |
+| clear | set | "not mine, but nothing should act on it" - the modal or read-only case |
+| set | clear | "I have it; stop asking; the target may still do its own thing" |
+| set | set | "I have it, and that is the end of it" |
+
+Two flags, four combinations, and all four are useful - which is the argument against the enumeration
+this started as. `StopPropagation()` sets the first, `PreventDefault()` sets the second, and a node
+that wants both calls both. There is no combined verb, because "stop the walk" and "skip the default"
+are separate decisions and a name that bundles them hides which one the caller meant.
 
 **D1. Two flags, not one "handled" boolean.** One flag cannot express "I want this key but there is
 nothing to act on right now", which is the read-only field's Backspace and the modal overlay's
@@ -178,15 +170,30 @@ code's own vocabulary - `KeyEventArgs.Handled` is consulted twice, once by the c
 (`TextBox.cs:995`) and once by the host (`UiHost.cs:1784`) - and collapsing them is what makes every
 observer a swallower.
 
-**D2. `Handled` keeps its name, `DefaultPrevented` is new, and the old meaning of `Handled` at the
-target implies the second during migration.** Section 6 has the details, but the rule is stated here
-because it constrains the model: an installed application handler that sets `Handled` today expects
-the control's built-in path to be skipped, and a release that quietly stopped skipping it would make
-text boxes insert characters the application had filtered out.
+**D2. `Handled` keeps its name - the one place this is not the DOM's - and its old meaning at the
+target implies the second during migration.** The DOM spells the two as `stopPropagation()` and
+`defaultPrevented`, a method and a property, and has no readable property for "propagation was
+stopped": `cancelBubble` is a legacy, half-write-only leftover. `Handled` fills that role here, every
+control's key override already reads it, and keeping it is a decision rather than an oversight.
+Section 6 has the migration half: an installed application handler that sets `Handled`
+today expects the control's built-in path to be skipped, and a release that quietly stopped skipping
+it would make text boxes insert characters the application had filtered out.
 
-### 3.3 Three answers, in code
+The rest of the vocabulary is the DOM's, deliberately, because a reader who knows `addEventListener`
+should not have to learn a second set of words for the same two phases:
 
-The shape only - no implementation, and the names are the argument:
+| DOM | Kolvir | Means here |
+| --- | --- | --- |
+| `addEventListener(type, fn, true)` | `IInputObserver.OnInputCapture` | the capture pass, root first |
+| `addEventListener(type, fn)` | `IInputObserver.OnInputBubble` | the bubble pass, target first |
+| `stopPropagation()` | `StopPropagation()` | no further node is asked |
+| `defaultPrevented` | `DefaultPrevented` | the target's own handling is skipped |
+| `preventDefault()` | `PreventDefault()` | sets `DefaultPrevented` |
+| `cancel` / rollback | *nothing* | nothing is undone; a handler stops what has not happened yet and never undoes what has. The word "cancel" is not used for either flag, because there is nothing to roll back |
+
+### 3.3 The two axes, in code
+
+The shape only - no implementation:
 
 ```csharp
 namespace Kolvir;
@@ -197,20 +204,20 @@ public class InputEventArgs
     /// <summary>The control the event was aimed at.</summary>
     public Control? Target { get; }
 
-    /// <summary>True while the inward pass is running, false for the outward one.</summary>
-    public bool IsTunneling { get; }
+    /// <summary>True during the capture pass, false during the bubble pass.</summary>
+    public bool IsCapturing { get; }
 
-    /// <summary>No further node is asked. The DOM's stopPropagation, and nothing more.</summary>
+    /// <summary>No further node is asked. What <see cref="StopPropagation"/> sets.</summary>
     public bool Handled { get; set; }
 
-    /// <summary>The target's own handling is skipped. The DOM's preventDefault.</summary>
+    /// <summary>The target's own handling is skipped. The DOM's defaultPrevented.</summary>
     public bool DefaultPrevented { get; set; }
 
-    /// <summary>Handled and DefaultPrevented: this node did it and nothing else should.</summary>
-    public void Claim() { Handled = true; DefaultPrevented = true; }
+    /// <summary>No further node is asked.</summary>
+    public void StopPropagation() => Handled = true;
 
-    /// <summary>DefaultPrevented only: not this node's key, but nothing may act on it.</summary>
-    public void Block() => DefaultPrevented = true;
+    /// <summary>The target's own handling is skipped; the walk carries on.</summary>
+    public void PreventDefault() => DefaultPrevented = true;
 }
 
 /// <summary>
@@ -219,11 +226,11 @@ public class InputEventArgs
 /// </summary>
 public interface IInputObserver
 {
-    /// <summary>Inward pass: root to target. Taking the event ends the dispatch.</summary>
-    void OnInputTunneling(InputEventArgs e) { }
+    /// <summary>Capture pass: root to target. Stopping propagation ends the dispatch.</summary>
+    void OnInputCapture(InputEventArgs e) { }
 
-    /// <summary>Outward pass: target to root, after the target has handled it.</summary>
-    void OnInputBubbling(InputEventArgs e) { }
+    /// <summary>Bubble pass: target to root, after the target has handled it.</summary>
+    void OnInputBubble(InputEventArgs e) { }
 }
 ```
 
@@ -231,15 +238,17 @@ public interface IInputObserver
 `Modifiers`, `Location`, `Button`, `ClickCount`, `Delta`. Their existing `Handled` becomes the
 inherited one - the same property, with one meaning instead of two.
 
-Both interface members have default bodies, so a container that only tunnels (a modal dialog, a menu
-bar) implements one and a container that only watches (a toolbar mirroring the selection, a page that
-counts keystrokes) implements the other. This is the trick `IInputSink.ProcessKeyUp` already uses so
-that adding the release half did not break existing sinks (`IInputSink.cs:40-53`).
+Both interface members have default bodies, so a container that only needs the capture pass (a modal
+dialog, a menu bar) implements one and a container that only watches (a toolbar mirroring the
+selection, a page that counts keystrokes) implements the other. This is the trick
+`IInputSink.ProcessKeyUp` already uses so that adding the release half did not break existing sinks
+(`IInputSink.cs:40-53`).
 
 **D3. Participation is an interface, not a virtual on `Control`.** Two reasons, and the second is the
-one that matters here. The first is that capture is rare by design (D4), so the code is retained only
-by the types that implement it, which is what [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md)
-section 5.5 asks for ("use an interface the control implements, never a virtual on the base class").
+one that matters here. The first is that the capture pass is rare by design (D4), so the code is
+retained only by the types that implement it, which is what
+[FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) section 5.5 asks for ("use an interface the control
+implements, never a virtual on the base class").
 The second is migration: a new virtual on `Control` that every ancestor would now receive is a
 behaviour change to every existing `OnKeyDown` override at once - `TabControl`'s Left/Right cases
 would start running when a *child* has the focus, moving a selection the user did not touch. An
@@ -263,17 +272,18 @@ the window and host are two tiers above it:
 | Tier | Runs | What lives there | Why there |
 | --- | --- | --- | --- |
 | Sink stack | before everything | `IInputSink`: open menus, popups, input blockers | A stack, not a tree. A popup's tree is a different root, so the popup's sink is the only thing that knows the keyboard belongs to it |
-| Window, inward | after the sinks, before the path | Alt+mnemonic; menu accelerators (**D5**) | Native platforms answer these before the focused view, and on macOS they cannot be made to answer later |
-| Path | tunnel, target, bubble | controls | The subject of the document |
-| Window, outward | after the root's bubble | window-level default actions: shortcut lookup for anything the tree declined, focus traversal | What is left when nobody wanted the key |
+| Window, capture side | after the sinks, before the path | Alt+mnemonic; menu accelerators (**D5**) | Native platforms answer these before the focused view, and on macOS they cannot be made to answer later |
+| Path | capture, target, bubble | controls | The subject of the document |
+| Window, bubble side | after the root's bubble | window-level default actions: shortcut lookup for anything the tree declined, focus traversal | What is left when nobody wanted the key |
 | Host | last | the selection's Copy (**D6**); the application-wide handlers | Not a node on anyone's path, so it cannot be reached from inside the tree |
 
-**D4. Capture is opt-in, rare, and has three named owners.** Alt+mnemonic, modal scope, and focus
-traversal. If capture is a default virtual that every control implements, everything eventually
-grabs a key in it - the panel that wants the arrow keys "so scrolling works" because handling them on
-the child was more work, the form that wants Enter, the container that wants Escape. The evidence is
-in the tree already: `Tab` is captured by the host for focus traversal, so `TabControl`'s answer to
-Tab is dead code. Capture must stay a declaration that a container makes on purpose.
+**D4. The capture pass is opt-in, rare, and has three named owners.** Alt+mnemonic, modal scope, and
+focus traversal. If the capture pass were a default virtual that every control implements, everything
+would eventually grab a key in it - the panel that wants the arrow keys "so scrolling works" because
+handling them on the child was more work, the form that wants Enter, the container that wants Escape.
+The evidence is in the tree already: `Tab` is answered by the host for focus traversal, so
+`TabControl`'s answer to Tab is dead code. Implementing the capture pass must stay a declaration a
+container makes on purpose.
 
 **D5. Accelerators are window-tier capture, not a late default action.** The DOM's ordering would put
 them last: a text box that handles Ctrl+S wins, and the accelerator is the browser's default when
@@ -282,7 +292,7 @@ AppKit dispatches a menu item's key equivalent before the view ever sees the key
 (`Shortcut.cs:9-22`), and the backend's answer is to feed the editing accelerators *back* into the
 host with a synthesized `Modifiers.Control` (`AppKitApplicationBackend.cs:588-597`). An accelerator
 that ran last on Windows and Linux would run first on macOS, so the same application would have two
-behaviours. Keeping accelerators in the inward pass matches every native platform and keeps one
+behaviours. Keeping accelerators in the capture pass matches every native platform and keeps one
 story. What it does not fix, and this document does not fix, is the disabled item claiming the key -
 see Q5.
 
@@ -303,15 +313,15 @@ and are here as the proof of it.
 
 A key event's target is the focused control, which the model reads from the host. A pointer event's
 target is the result of `HitTest`, or the captured control when there is one. That is the only change
-to the shape: the path, the two passes, the two axes, the three answers and the tiers are the same
-machinery, and the same `InputEventArgs`-derived args travel it.
+to the shape: the path, the two passes, the two axes and the tiers are the same machinery, and the
+same `InputEventArgs`-derived args travel it.
 
 | | Keyboard | Mouse |
 | --- | --- | --- |
 | Target | `FocusedControl` | `CapturedControl ?? HitTest(location)` |
 | Path | focused control and its ancestors | hit control and its ancestors |
 | Sink stack first | yes - an open menu owns the keyboard | no - a popup's outside-press is handled by the platform and the popup layer, not by a sink |
-| Window inward tier | Alt+mnemonic, accelerators | none (**Q7**) |
+| Window, capture side | Alt+mnemonic, accelerators | none (**Q7**) |
 | Host tier, last | selection Copy, application handlers | the host's selection press handling (**Q10**), the context menu's host fallback |
 
 A pointer event has no equivalent of the window's keyboard tiers, and it should not grow one: a
@@ -320,7 +330,10 @@ which is the thing the path exists to avoid.
 
 ### 4.2 Pointer capture is a path override
 
-`CaptureMouse` exists and is used (`Button.cs:164`, `ColorPicker.cs:846`, `ColorPicker.cs:1164`), and
+"Capture" here means `CaptureMouse`, which is a different thing from the capture pass in 3.1: the DOM
+has the same collision (`setPointerCapture` next to the capture phase) and lives with it, so the
+document spells this one "pointer capture" wherever the two could be confused. It is real and in use
+(`Button.cs:164`, `ColorPicker.cs:846`, `ColorPicker.cs:1164`), and
 the host sets it on *every* press as well (`UiHost.cs:1516`), so the pressed control keeps receiving
 moves and the release even when the pointer leaves it. In this model that is not an exception to
 routing; it is an input to it:
@@ -332,17 +345,17 @@ path   = target and its ancestors
 
 Three decisions fall out, and they are the interesting part:
 
-**D7. A captured control's ancestors stay on the path.** Capture overrides *which* control is the
-target; it must not remove that control's containers from the walk, or a drag that escapes a panel
+**D7. A captured control's ancestors stay on the path.** Pointer capture overrides *which* control is
+the target; it must not remove that control's containers from the walk, or a drag that escapes a panel
 would be invisible to the panel and to any modal scope above it. The DOM's `setPointerCapture`
 behaves the same way for the same reason.
 
-**D8. Capture does not suppress the inward pass.** A modal dialog that captured the pointer must still
-be able to see a press its child is about to receive; ending the dispatch on behalf of a capture is
-how a keyboard trap becomes a pointer trap as well.
+**D8. Pointer capture does not suppress the capture pass.** A modal dialog that captured the pointer
+must still be able to see a press its child is about to receive; ending the dispatch on behalf of a
+pointer capture is how a keyboard trap becomes a pointer trap as well.
 
-**D9. A lost capture ends the path, and does not synthesize a release.** `ProcessCaptureLost`
-(`UiHost.cs:1607`) already clears the capture without raising a release, and its remark says why: the
+**D9. A lost pointer capture ends the path, and does not synthesize a release.** `ProcessCaptureLost`
+(`UiHost.cs:1607`) already clears the pointer capture without raising a release, and its remark says why: the
 platform owns the gesture, and a control told its drag ended would act on an ending the user never
 performed. The routing layer must not "helpfully" deliver a release to close the gesture - the
 existing comment is a bug fix, not an oversight (`Win32WindowBackend.cs:2078` for the trigger).
@@ -353,19 +366,19 @@ Hover is already a chain, and it is the one pointer path that is derived rather 
 `SetHovered` builds the ancestor chain from `HoverIncludesChildren` and raises leave deepest-first and
 enter shallowest-first (`UiHost.cs:1625-1655`). That is the right shape and it stays.
 
-**D10. Enter and leave are state, not routed events.** They get no tunnel pass, no `Handled`, and no
-`DefaultPrevented`. A container cannot claim "the pointer entered my descendant", because the answer
-is a property of the pointer's position, not of who acted on it - and a cancellable enter/leave pair
-is how a toolkit ends up with a control that keeps its hover highlight after the pointer has left.
-What changes is only that the chain is computed by the same helper the paths are: one walk, three
-users.
+**D10. Enter and leave are state, not routed events.** They get no capture pass, no `Handled`, and no
+`DefaultPrevented`. A container cannot stop propagation for "the pointer entered my descendant": the
+answer is a property of where the pointer is, not of who acted on it, and an enter/leave pair that
+could be refused is how a toolkit ends up with a control that keeps its hover highlight after the
+pointer has left. What changes is only that the chain is computed by the same helper the paths are:
+one walk, three users.
 
-**D11. Hover keeps tracking while a capture is held, and that is a known inconsistency to keep.** A
-held button that is dragged out of receives move events from the capture while the hover chain
-already reports the pointer as having left it. It is observable today, and the alternative - freezing
-hover for the duration of a capture - would take the highlight off every other control for as long as
-the user holds the button down. Named here so that it is not later "fixed" as a bug in the routing
-layer.
+**D11. Hover keeps tracking while a pointer capture is held, and that is a known inconsistency to
+keep.** A held button that is dragged out of receives move events from the pointer capture while the hover
+chain already reports the pointer as having left it. It is observable today, and the alternative -
+freezing hover for the duration of a pointer capture - would take the highlight off every other
+control for as long as the user holds the button down. Named here so that it is not later "fixed" as
+a bug in the routing layer.
 
 ### 4.4 The context menu
 
@@ -381,7 +394,7 @@ the first test of the shape.
 `DragDropRouter` already walks upward from the hit control until a container accepts the payload,
 treating `DragDropEffects.None` as "declined, ask my parent" (`DragDropRouter.cs:186-232`). That is a
 bubble pass with an accept predicate, written before any of this was proposed, and it is the second
-proof of concept. It does not need the tunnel: a drop target has nothing above it that must act
+proof of concept. It does not need the capture pass: a drop target has nothing above it that must act
 first. It also shows that the shape works without any member on `Control` - the whole feature is a
 package with per-control state in a `ConditionalWeakTable` ([FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) section 5.6).
 
@@ -400,15 +413,16 @@ makes a multi-control selection reachable from the keyboard and leaves a single 
 copying what it always copied. What is not answered is what an aggregate *masked* by a focused
 control's own selection should do - the user can see two highlights and only one of them copies.
 
-**Q2. Does a tunnel that claims a key stop the text that would have followed it, and can it say no?**
-Returning true from `ProcessKeyDown` today prevents `WM_CHAR` (`Win32ApplicationBackend.cs:587-609`)
-and cancels a live IME composition (`Win32WindowBackend.cs:1440-1451`). A tunnel node that sets
-`Handled` alone therefore silently changes what a text box receives, on one platform, in a way that is
-not visible in the event. Is `Handled` the right thing to hang that on, or does the inward pass need
-its own answer for "you may see this key, but the text that follows is still the target's"?
+**Q2. Does a capture handler that stops propagation stop the text that would have followed the key,
+and can it say no?** Returning true from `ProcessKeyDown` today prevents `WM_CHAR`
+(`Win32ApplicationBackend.cs:587-609`) and cancels a live IME composition
+(`Win32WindowBackend.cs:1440-1451`). A capture handler that calls `StopPropagation()` alone therefore
+silently changes what a text box receives, on one platform, in a way that is not visible in the
+event. Is `Handled` the right thing to hang that on, or does the capture pass need its own answer for
+"you may see this key, but the text that follows is still the target's"?
 
 **Q3. Does auto-repeat run the chain, and is there a repeat flag?** Windows sends repeated
-`WM_KEYDOWN` for a held key and the host routes each one identically, so a tunnelling node sees a
+`WM_KEYDOWN` for a held key and the host routes each one identically, so a capture handler sees a
 held key as a stream and must dedupe itself. Does `KeyEventArgs` grow an `IsRepeat`, or does the
 routing layer stay a pure function of the key and leave repeat to the handler? Note that a control's
 built-in handling already depends on the absence of a flag: `Button` presses on key-down and clicks on
@@ -428,11 +442,12 @@ silently do something else" - the current documented rationale), or should a dis
 key *and* let the tree see it? The second is a small change to `MenuBar.TryInvokeShortcut` and a
 large change in what a shortcut means.
 
-**Q6. How does a control opt into capture?** The candidates are an interface the container implements
-(D3), a per-control registration on the host, or a property analogous to `HoverIncludesChildren`. The
-first is the recommendation and has a cost: a container cannot decide at run time, so "capture while
-this dialog is modal" needs either a second container or a boolean inside the handler. What does a
-control that wants to capture for one window only, or for the lifetime of one gesture only, write?
+**Q6. How does a container opt into the capture pass?** The candidates are an interface the container
+implements (D3), a per-control registration on the host, or a property analogous to
+`HoverIncludesChildren`. The first is the recommendation and has a cost: a container cannot decide at
+run time, so "capture while this dialog is modal" needs either a second container or a boolean inside
+the handler. What does a control that wants to capture for one window only, or for the lifetime of one
+gesture only, write?
 
 **Q7. Does a pointer event have a window tier at all?** `ProcessContextMenu` is called by the adapter
 from the platform's own context menu message, which is a window-level entry point that bypasses the
@@ -440,7 +455,7 @@ path entirely. Is that the only one, or is a window-level pointer tier wanted fo
 "the window is dragging"? The recommendation is no, and the question is worth answering in writing
 before someone adds one.
 
-**Q8. Does the inward pass exist for pointer events in practice?** Nothing in the tree needs it today.
+**Q8. Does the capture pass exist for pointer events in practice?** Nothing in the tree needs it today.
 A splitter's divider and a split container's drag both resolve to "the hit control", which the path
 already delivers, and a modal overlay blocks presses with an `IInputSink` rather than by intercepting
 them in the tree. The pass is proposed for symmetry with keys; if nothing implements it after the
@@ -448,9 +463,9 @@ first migrations, the honest answer is that mouse has one pass and the document 
 
 **Q9. Where does this sit for a popup's separate tree?** A popup's host has its own `Root`, and the
 window's sink forwards into it (`PopupInputSink`). Inside the popup, the path is the popup's path and
-the sink is above it; that is coherent. What is not answered is whether a window-level tunnel (a modal
-dialog) can intercept a press that landed in a popup's tree - the sink chain is the only thing that
-crosses that boundary today, and it carries keys, not pointer events.
+the sink is above it; that is coherent. What is not answered is whether a window-level capture handler
+(a modal dialog) can intercept a press that landed in a popup's tree - the sink chain is the only
+thing that crosses that boundary today, and it carries keys, not pointer events.
 
 **Q10. Can the host's selection press handling move after the tree, or does it have to stay before
 it?** Today `ProcessMouseDown` decides whether a press starts, extends or clears the host selection,
@@ -466,10 +481,10 @@ The per-control `OnKeyDown` overrides are numerous - 19 files, 22 overrides - an
 at once. So the layer is introduced underneath them, and each control moves when it is ready.
 
 **D12. The old path keeps working, unchanged, at the target.** The target's `RaiseKeyDown` ->
-`OnKeyDown` is still called, with the same args type, in the same place (between tunnel and bubble),
-and `e.Handled` from an application handler still implies `DefaultPrevented` at the target. Nothing
-that exists today needs to change to keep behaving as it does, which is what makes the steps below
-independently shippable.
+`OnKeyDown` is still called, with the same args type, in the same place (between the capture pass and
+the bubble), and `e.Handled` from an application handler still implies `DefaultPrevented` at the
+target. Nothing that exists today needs to change to keep behaving as it does, which is what makes the
+steps below independently shippable.
 
 **D13. Only the target receives the legacy override. Ancestors receive the new interface and nothing
 else.** This is the rule that keeps step 1 safe: extending `RaiseKeyDown` to ancestors would make every
@@ -479,11 +494,11 @@ implementing `IInputObserver`, never by having its `OnKeyDown` called from above
 
 | # | Step | Scope | Done when |
 | --- | --- | --- | --- |
-| 1 | The path and the bubble | `InputEventArgs`, `IInputObserver`, a path computed for keys; the bubble pass runs after the target's existing handling; no tunnel yet | A panel that implements `IInputObserver` sees every key its focused child saw, and nothing else in the tree behaves differently |
-| 2 | The tunnel | the inward pass, opt-in; `Tab` and the Alt+mnemonic move from host policy into it | Alt+F opens the File menu with a text box focused, and the text box never sees the key |
-| 3 | The vocabulary | `Claim()` / `Block()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**) | A text box's read-only state is expressed as `Block()` instead of a `Handled` that lies about having acted |
+| 1 | The path and the bubble | `InputEventArgs`, `IInputObserver`, a path computed for keys; the bubble pass runs after the target's existing handling; no capture pass yet | A panel that implements `IInputObserver` sees every key its focused child saw, and nothing else in the tree behaves differently |
+| 2 | The capture pass | the capture half, opt-in; `Tab` and the Alt+mnemonic move from host policy into it | Alt+F opens the File menu with a text box focused, and the text box never sees the key |
+| 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted |
 | 4 | The host tier | the selection's Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard, and the context menu's dismissal matrix is unchanged |
-| 5 | Pointer events | route press, release and move through the same path with the capture override (**D7**-**D9**); merge the wheel's private walk; enter/leave onto the shared helper | A panel implementing `IInputObserver` sees a press on its child; the wheel, the split container and the scrollbar are unchanged |
+| 5 | Pointer events | route press, release and move through the same path with the pointer-capture override (**D7**-**D9**); merge the wheel's private walk; enter/leave onto the shared helper | A panel implementing `IInputObserver` sees a press on its child; the wheel, the split container and the scrollbar are unchanged |
 | 6 | Each control, on its own | move a control's built-in handling to `DefaultPrevented`, delete the dead `Key.Tab` cases, replace the `Host?.ProcessKeyDown(Key.Tab)` workaround with whatever the model provides | The control's behaviour is identical and its override no longer reads `Handled` to decide whether to act |
 
 **D14. A control migrating is a one-line change, and the difference is reviewable.** The mechanical
@@ -495,13 +510,13 @@ and asking what sets each flag, rather than re-reading the whole override.
 route, and the chain does not carry characters. Character entry is a different stream (composition,
 dead keys, multi-character commits), and routing it "the same way" would mean deciding what a
 container can do with a committed syllable - a question with no good answer today. What the plan does
-require is that a key consumed in the tunnel stops the text that follows, on every backend, which is
-Q2.
+require is that a key consumed in the capture pass stops the text that follows, on every backend,
+which is Q2.
 
 **D16. A container that owns a key on behalf of its children should migrate to the interface and drop
-its override.** Two controls need this immediately: `TabControl`
-(whose Tab cases are dead) and `ColorPicker`'s popup fields (whose `Host?.ProcessKeyDown(Key.Tab)` is
-a re-entry into the host from inside a key handler). Both are evidence of the missing model, and both
+its override.** Two controls need this immediately: `TabControl` (whose Tab cases are dead) and
+`ColorPicker`'s popup fields (whose `Host?.ProcessKeyDown(Key.Tab)` is a re-entry into the host from
+inside a key handler). Both are evidence of the missing model, and both
 should be the first migrations after the layer exists, so the layer is proved by removing workarounds
 rather than by adding features.
 
@@ -528,13 +543,13 @@ The obligations the policy puts on the implementing pull request:
 ## 8. Risks
 
 **A routing layer is easy to design and hard to prove.** This is the risk that matters, and the
-codebase says so in its own comments: the capture-lost path exists because a capture outliving its
-press meant "the window dragged by its own drag region stops scrolling until something else presses
-and releases inside the UI" (`UiHost.cs:1594-1619`), which is a bug found on hardware, in a
-combination nobody wrote a test for. The equivalent failure mode here is a node that claims an event
-in the tunnel in a situation the author did not picture - a menu that stays open, a popup that closes
-during the walk, a control removed by a handler - and the symptom is a key that stops doing anything
-in one control, on one platform, after a sequence of three actions.
+codebase says so in its own comments: the capture-lost path exists because a pointer capture
+outliving its press meant "the window dragged by its own drag region stops scrolling until something
+else presses and releases inside the UI" (`UiHost.cs:1594-1619`), which is a bug found on hardware, in
+a combination nobody wrote a test for. The equivalent failure mode here is a node that stops
+propagation in the capture pass in a situation the author did not picture - a menu that stays open, a
+popup that closes during the walk, a control removed by a handler - and the symptom is a key that
+stops doing anything in one control, on one platform, after a sequence of three actions.
 
 The mitigations are structural rather than aspirational:
 
@@ -551,10 +566,11 @@ override runs and its new bubble handler also acts. D13 keeps the two paths disj
 the step 6 checklist is "the override no longer reads `Handled`" - but a reviewer should ask for the
 control's own test either way.
 
-**A parent that swallows a key is a keyboard trap.** Capture-adjacent machinery makes it easy to
+**A parent that swallows a key is a keyboard trap.** The capture pass makes it easy to
 write a container that takes Tab, or Escape, and never gives it back. Nothing in the platform takes a
-captured key back, so the design's only defence is that capture is opt-in and named. It is worth
-saying in the developer guide that a container capturing a key must have a case in which it does not.
+key back once a handler has stopped its propagation, so the design's only defence is that the pass is
+opt-in and named. It is worth saying in the developer guide that a container implementing the capture
+pass must have a case in which it leaves the event alone.
 
 **Ordering changes that look like bugs.** D5 keeps accelerators where they are, which preserves
 today's behaviour but means the model does not fix the disabled-item case. Moving them would be a
@@ -579,17 +595,18 @@ to matter.
 **Testing.** A headless scene can drive `ProcessKeyDown`/`ProcessMouseDown` and assert on what each
 node saw, which is the right place for the routing rules - `ControlModelTests`' Tab-order cases and
 `ColorPickerTests`' focus-out case are the template. What a headless test cannot prove is the
-platform half: that a key consumed in the tunnel stops the composition, that a capture lost to the
-system does not deliver a release, that Alt+F reaches the bar on GTK4 where the popup's popover may
-hold the focus. Those belong on the real-hardware matrix in
+platform half: that a key consumed in the capture pass stops the composition, that a pointer capture
+lost to the system does not deliver a release, that Alt+F reaches the bar on GTK4 where the popup's
+popover may hold the focus. Those belong on the real-hardware matrix in
 [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md), and the pull request should name the checks it performed
 rather than claiming the suite covers it.
 
 ## 9. What this document does not decide
 
-Recorded so the next reader does not look for them: the exact member names (`OnInputTunneling` /
-`OnInputBubbling` are placeholders), whether `InputEventArgs` is a class or a struct, whether the path
-is stored on the host or passed to the passes, whether `IInputObserver` is one interface or two, and
-whether step 5 keeps the wheel's `MouseEventArgs.Handled` walk as a special case for one release while
-the rest moves. Those are implementation decisions inside the shape, and none of them change the
-answers to sections 3 and 4.
+Recorded so the next reader does not look for them. The vocabulary is settled - `Handled`,
+`DefaultPrevented`, `StopPropagation()`, `PreventDefault()`, `OnInputCapture`, `OnInputBubble`, and
+"capture" and "bubble" for the two passes - and these are not: whether `InputEventArgs` is a class or
+a struct, whether the path is stored on the host or passed to the passes, whether `IInputObserver` is
+one interface or two, and whether step 5 keeps the wheel's `MouseEventArgs.Handled` walk as a special
+case for one release while the rest moves. Those are implementation decisions inside the shape, and
+none of them change what sections 3 and 4 set out.
