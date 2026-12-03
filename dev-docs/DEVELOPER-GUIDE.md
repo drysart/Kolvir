@@ -120,7 +120,7 @@ has to read `--classic-menus` before it can build a backend.
 
 | Concept | WinForms equivalent | Notes |
 | --- | --- | --- |
-| `Control` | `Control` | Bounds, `Margin`/`Padding`, `Dock`, `Visible`/`Enabled` as the raw flags, with `EffectiveVisible`/`EffectiveEnabled`/`IsDisplayed` answering for the whole chain (a disabled container disables its subtree), `Font`/`ForeColor`/`BackColor` inherited down the tree, with `EffectiveFont`/`EffectiveForeColor`/`EffectiveBackColor` giving the resolved value, focus, mouse/keyboard events; any control can host children |
+| `Control` | `Control` | Bounds, `Margin`/`Padding`, `Dock`, `Visible`/`Enabled` as the raw flags, with `EffectiveVisible`/`EffectiveEnabled`/`IsDisplayed` answering for the whole chain (a disabled container disables its subtree), `Inert` with `EffectiveInert` for a control that paints but cannot be reached (a disabled one is always inert), `Font`/`ForeColor`/`BackColor` inherited down the tree, with `EffectiveFont`/`EffectiveForeColor`/`EffectiveBackColor` giving the resolved value, focus, mouse/keyboard events; any control can host children |
 | `BackColor` | `BackColor` | The background a control assigned: a colour, a palette role, or inherit; a transparent class default paints nothing |
 | `UiHost` | the window/`Form` | Owns the root control, lays out, paints into an `SKCanvas`, routes input, tracks hover/capture/focus |
 | `Panel` | `Panel` | Docking layout, `None`/`Automatic`/`Always` scrolling per axis, a `ScrollbarTheme` for its bars, and `ScaleFactor` to zoom the subtree. It paints no background and draws no border of its own - assign `BackColor` and `Border` for a card |
@@ -490,8 +490,9 @@ update the native cursor.
 ### Focus and tab order
 
 `Tab` and `Shift+Tab` walk the controls that are both `TabStop` and `Focusable`, skipping anything
-invisible or disabled and anything inside an invisible or disabled container. The order is the one
-WinForms has, because an application author coming from it will expect it:
+invisible or inert - which includes anything disabled, and anything inside an invisible, inert or
+disabled container. The order is the one WinForms has, because an application author coming from it
+will expect it:
 
 - **Per container.** Each container visits its own children in `TabIndex` order, so a control inside
   a nested panel is ordered against its siblings there and never against the controls outside that
@@ -550,6 +551,51 @@ card.Visible = true;   // and starts again from the phase it stopped at
 
 `IsDisplayed` is about being shown, not about being on-screen: a minimized or fully covered window
 still counts as displayed, because no window system reports occlusion to a client portably.
+
+### Inertness
+
+`Inert` is the state for a control that is *there* and *drawn* and cannot be reached. It paints
+exactly as it would, it occupies its layout slot, and it takes part in the render walk; what it does
+not take part in is anything that goes looking for a control - the pointer, the keyboard, the focus,
+Tab, the selection, a context menu, a drag and drop:
+
+```csharp
+// A preview pane: real controls, real paint, and no way to touch any of it.
+preview.Inert = true;
+```
+
+| Member | Meaning |
+| --- | --- |
+| `Inert` | The inert state assigned here: `true`, `false`, or `PropertyValue.Inherited` for "ask the parent" |
+| `EffectiveInert` | That answer, OR `!EffectiveEnabled` for this control, OR every container above it being inert - the answer to "can anything reach this" |
+| `AddInertChangedHandler` / `OnInertChanged()` | Run when `EffectiveInert` changes, including when an ancestor is made inert or is disabled; a change that resolves to the same answer fires nothing |
+
+Being inert and being disabled are two statements, and only one of them implies the other:
+
+- **A disabled control is inert.** A control that cannot act is not something the pointer or the
+  keyboard should be offered, so `EffectiveInert` is true for it - and for everything inside it.
+- **An inert control is not disabled.** `EffectiveEnabled` still answers true for it, so it paints as
+  a live control and nothing that asks "can this act" is misled. The difference is what each state is
+  for: `Enabled` is about function, and a disabled control paints itself differently because that is
+  how it shows it cannot act; `Inert` says nothing about function and changes nothing about paint.
+
+So `EffectiveInert` is the superset, and it is the condition every interaction path asks:
+
+| Path | What happens with an inert control |
+| --- | --- |
+| Hit testing | `HitTest` answers null for the control and for everything inside it, so the pointer reaches whatever is behind it - which is what a press, the hover chain, the context menu and drag and drop all follow from |
+| The input route | The capture pass stops before the first inert node and the bubble pass starts after it, so neither the node nor its subtree is offered the event at all ([INPUT.md](INPUT.md), **D26**) |
+| Focus | `Focus()` does nothing, `IsReachable` is false, and a control that becomes inert while it holds the focus gives it up - which also ends a composition and the caret blink |
+| Tab order | An inert control is not a stop, and Tab never enters an inert subtree |
+| Selection | An inert control is not a selection target and does not contribute text to the clipboard |
+| Hover | The hover chain skips the subtree, so the control behind it is the hovered one |
+| Layout, arrange, paint | Unchanged. This is the whole point: an inert control is still there |
+
+Inheritance works the way `EffectiveEnabled`'s does: the answer is walked up the parent chain on every
+read, `UpdateEffectiveInert` is what notices a change and fires `OnInertChanged` down the subtree, and
+reparenting a subtree under an inert container makes it inert without a flag being set. Both cascades
+come from one assignment - disabling a container runs the inert update too - so a tree does not have
+two notions of "reachable" that can drift apart.
 
 ### Handlers
 
@@ -653,6 +699,14 @@ control it lands on, and a control can capture deliberately for a drag - and set
 either pass stops the event exactly as it does for a key. Each node is offered the event in its own
 coordinates: `MouseEventArgs.Location` is relative to the control that is being asked, so a handler
 can test the position against `Bounds` without converting anything.
+
+The path stops at an inert control. A control whose `EffectiveInert` is true - one that is `Inert`,
+and one that is disabled, since a disabled control cannot be reached either - is never offered the
+event, and neither is anything between it and the target: the capture pass stops before it and the
+bubble pass starts after it. A handler inside a disabled or inert subtree therefore does not fire at
+all, which is the difference from a control that is merely gated at the leaf; a handler that needs to
+observe input aimed at such a subtree belongs above it. `EffectiveInert` is inherited, so disabling a
+container takes its whole subtree off the route in one step.
 
 Pointer capture overrides the **target** and nothing else. The captured control's ancestors stay on
 the path, so a drag that leaves a panel is still seen by that panel and by any modal scope above it,

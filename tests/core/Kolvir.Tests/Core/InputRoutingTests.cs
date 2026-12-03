@@ -164,7 +164,9 @@ public sealed class InputRoutingTests : HeadlessTestBase
 
         // Disabling a control that holds the focus clears it, so the host has no target to aim a
         // key at; what is left to check is the rule the route itself relies on - the handlers run
-        // and the legacy virtual, which is where the enabled gate lives, does not.
+        // and the legacy virtual, which is where the enabled gate lives, does not. The route is what
+        // keeps a disabled subtree off an event (the tests below), so this one calls the dispatcher
+        // directly: a disabled node the route would have skipped still cannot act.
         child.Enabled = false;
         Assert.IsNull(scene.Host.FocusedControl, "disabling the focused control gives up the focus");
 
@@ -174,8 +176,247 @@ public sealed class InputRoutingTests : HeadlessTestBase
         var e = new KeyEventArgs(Key.A) { Target = child, Kind = InputEventKind.KeyPress };
         child.RaiseInputBubble(e);
 
-        Assert.AreEqual(1, onChild, "a disabled control is still on the route and its handlers still run");
+        Assert.AreEqual(1, onChild, "the dispatcher is not gated on enabled, and its handlers still run");
         Assert.AreEqual(0, child.Events.Count, "but its own handling does not");
+    }
+
+    [TestMethod]
+    public void ADisabledControlStopsTheEventAtItselfAndItsSubtree()
+    {
+        var child = new PointerLog { Dock = DockStyle.Fill };
+        var disabled = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        disabled.Controls.Add(child);
+        root.Controls.Add(disabled);
+        using var scene = HeadlessScene.Create(root, 200f, 80f);
+
+        var order = new List<string>();
+        Control? seenTarget = null;
+        root.AddInputCaptureHandler((_, _) => order.Add("root capture"));
+        root.AddInputBubbleHandler((_, e) =>
+        {
+            order.Add("root bubble");
+            seenTarget = e.Target;
+        });
+        disabled.AddInputCaptureHandler((_, _) => order.Add("disabled capture"));
+        disabled.AddInputBubbleHandler((_, _) => order.Add("disabled bubble"));
+        child.AddInputCaptureHandler((_, _) => order.Add("child capture"));
+        child.AddInputBubbleHandler((_, _) => order.Add("child bubble"));
+        child.AddMouseMoveHandler((_, _) => order.Add("child handling"));
+
+        // A disabled subtree is already invisible to the hit test, so the only way a press is aimed
+        // inside one is a pointer capture taken before the container was disabled - a control that
+        // becomes disabled while it holds the pointer. That is the path this test routes.
+        scene.Press(child);
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                "root capture", "disabled capture", "child capture",
+                "child bubble", "disabled bubble", "root bubble",
+            },
+            order,
+            "the whole path is walked while nothing is disabled");
+
+        order.Clear();
+        seenTarget = null;
+        child.Events.Clear();
+        disabled.Enabled = false;
+
+        scene.MoveTo(child);
+
+        CollectionAssert.AreEqual(
+            new[] { "root capture", "root bubble" },
+            order,
+            "the capture walk stops before the disabled container and the bubble walk starts at the "
+            + "first control above it, so neither the container nor the control inside it is offered the move");
+        Assert.AreEqual(0, child.Events.Count, "and the target's own handling never runs");
+        Assert.AreSame(
+            child,
+            seenTarget,
+            "the event still names the control it was aimed at, which is why the legacy virtual was never dispatched");
+    }
+
+    [TestMethod]
+    public void AControlUnderADisabledAncestorGetsNothingEither()
+    {
+        // Only the outermost container is disabled. The panel inside it is nominally enabled, so a
+        // walk that asked each control's own flag instead of EffectiveInert would let it through
+        // and offer it - and its child - an event the disabled subtree is meant to keep out.
+        var child = new PointerLog { Dock = DockStyle.Fill };
+        var inner = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        var disabled = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        var outer = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        inner.Controls.Add(child);
+        disabled.Controls.Add(inner);
+        outer.Controls.Add(disabled);
+        root.Controls.Add(outer);
+        using var scene = HeadlessScene.Create(root, 200f, 80f);
+
+        var order = new List<string>();
+        root.AddInputCaptureHandler((_, _) => order.Add("root capture"));
+        outer.AddInputCaptureHandler((_, _) => order.Add("outer capture"));
+        disabled.AddInputCaptureHandler((_, _) => order.Add("disabled capture"));
+        inner.AddInputCaptureHandler((_, _) => order.Add("inner capture"));
+        child.AddInputCaptureHandler((_, _) => order.Add("child capture"));
+        child.AddInputBubbleHandler((_, _) => order.Add("child bubble"));
+        inner.AddInputBubbleHandler((_, _) => order.Add("inner bubble"));
+        disabled.AddInputBubbleHandler((_, _) => order.Add("disabled bubble"));
+        outer.AddInputBubbleHandler((_, _) => order.Add("outer bubble"));
+        root.AddInputBubbleHandler((_, _) => order.Add("root bubble"));
+
+        scene.Press(child);
+        order.Clear();
+        child.Events.Clear();
+        disabled.Enabled = false;
+
+        scene.MoveTo(child);
+
+        CollectionAssert.AreEqual(
+            new[] { "root capture", "outer capture", "outer bubble", "root bubble" },
+            order,
+            "the event is confined to the reachable prefix of the path: the enabled ancestors above the "
+            + "disabled container see both passes, and nothing from the container down sees anything");
+        Assert.IsTrue(
+            inner.Enabled.TryGetValue<InheritedValue>(out _),
+            "the inner panel's own flag was never touched");
+        Assert.IsTrue(inner.EffectiveInert, "but it is inert all the same, which is what keeps it out");
+        Assert.AreEqual(0, child.Events.Count, "nothing inside the disabled subtree acted on the move");
+    }
+
+    [TestMethod]
+    public void AnInertControlStopsTheEventAtItselfAndItsSubtree()
+    {
+        var child = new PointerLog { Dock = DockStyle.Fill };
+        var inert = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        inert.Controls.Add(child);
+        root.Controls.Add(inert);
+        using var scene = HeadlessScene.Create(root, 200f, 80f);
+
+        var order = new List<string>();
+        root.AddInputCaptureHandler((_, _) => order.Add("root capture"));
+        root.AddInputBubbleHandler((_, _) => order.Add("root bubble"));
+        inert.AddInputCaptureHandler((_, _) => order.Add("inert capture"));
+        inert.AddInputBubbleHandler((_, _) => order.Add("inert bubble"));
+        child.AddInputCaptureHandler((_, _) => order.Add("child capture"));
+        child.AddInputBubbleHandler((_, _) => order.Add("child bubble"));
+
+        scene.Press(child);
+        order.Clear();
+        child.Events.Clear();
+
+        inert.Inert = true;
+
+        scene.MoveTo(child);
+
+        Assert.IsTrue(child.EffectiveEnabled, "inertness says nothing about what the control can do");
+        CollectionAssert.AreEqual(
+            new[] { "root capture", "root bubble" },
+            order,
+            "the passes stop at an inert node exactly as they do at a disabled one");
+        Assert.AreEqual(0, child.Events.Count, "and the control inside it is never offered the event");
+    }
+
+    [TestMethod]
+    public void ADisabledRootLeavesNoHandlerOnThePath()
+    {
+        var child = new PointerLog { Dock = DockStyle.Fill };
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        root.Controls.Add(child);
+        using var scene = HeadlessScene.Create(root, 200f, 80f);
+
+        var order = new List<string>();
+        root.AddInputCaptureHandler((_, _) => order.Add("root capture"));
+        root.AddInputBubbleHandler((_, _) => order.Add("root bubble"));
+        child.AddInputCaptureHandler((_, _) => order.Add("child capture"));
+        child.AddInputBubbleHandler((_, _) => order.Add("child bubble"));
+        child.AddMouseMoveHandler((_, _) => order.Add("child handling"));
+
+        // The press captures the pointer, so the move afterwards is aimed at the child without the
+        // hit test having a say: the path is root > child with the root disabled, which is the one
+        // path the rule leaves entirely unvisited.
+        scene.Press(child);
+        CollectionAssert.AreEqual(
+            new[] { "root capture", "child capture", "child bubble", "root bubble" },
+            order,
+            "the reachable round trip is the whole path, which is what the disabled one is about to lose");
+
+        order.Clear();
+        child.Events.Clear();
+        root.Enabled = false;
+
+        scene.MoveTo(child);
+
+        Assert.AreEqual(0, order.Count, "a disabled root means neither pass visits any node, the root included");
+        Assert.AreEqual(0, child.Events.Count, "and the target's own handling never runs");
+    }
+
+    [TestMethod]
+    public void AnAllEnabledPathStillWalksEveryNodeOnBothPasses()
+    {
+        var child = new PointerLog { Dock = DockStyle.Fill };
+        var middle = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        middle.Controls.Add(child);
+        root.Controls.Add(middle);
+        using var scene = HeadlessScene.Create(root, 200f, 80f);
+
+        var order = new List<string>();
+        root.AddInputCaptureHandler((_, _) => order.Add("root capture"));
+        middle.AddInputCaptureHandler((_, _) => order.Add("middle capture"));
+        child.AddInputCaptureHandler((_, _) => order.Add("child capture"));
+        child.AddInputBubbleHandler((_, _) => order.Add("child bubble"));
+        child.AddMouseDownHandler((_, _) => order.Add("child handling"));
+        middle.AddInputBubbleHandler((_, _) => order.Add("middle bubble"));
+        root.AddInputBubbleHandler((_, _) => order.Add("root bubble"));
+
+        scene.Press(child);
+
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                "root capture", "middle capture", "child capture",
+                "child bubble", "child handling", "middle bubble", "root bubble",
+            },
+            order,
+            "with nothing disabled the capture pass covers the whole path down and the bubble pass the whole path back up");
+    }
+
+    [TestMethod]
+    public void ADisabledSubtreeIsSkippedByTheWheelToo()
+    {
+        var child = new PointerLog { Dock = DockStyle.Fill };
+        var disabled = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        disabled.Controls.Add(child);
+        root.Controls.Add(disabled);
+        using var scene = HeadlessScene.Create(root, 200f, 120f);
+
+        var order = new List<string>();
+        root.AddInputCaptureHandler((_, _) => order.Add("root capture"));
+        root.AddMouseWheelHandler((_, _) => order.Add("root handling"));
+        root.AddInputBubbleHandler((_, _) => order.Add("root bubble"));
+        disabled.AddInputCaptureHandler((_, _) => order.Add("disabled capture"));
+        disabled.AddInputBubbleHandler((_, _) => order.Add("disabled bubble"));
+        child.AddInputCaptureHandler((_, _) => order.Add("child capture"));
+        child.AddInputBubbleHandler((_, _) => order.Add("child bubble"));
+
+        scene.Press(child);
+        order.Clear();
+        child.Events.Clear();
+        disabled.Enabled = false;
+
+        Assert.IsFalse(
+            scene.WindowBackend.SimulateMouseWheel(new SKPoint(50f, 40f), -48f),
+            "a turn inside a disabled subtree is claimed by nobody");
+
+        CollectionAssert.AreEqual(
+            new[] { "root capture", "root bubble", "root handling" },
+            order,
+            "the wheel's own handling is still dispatched at every node on the pass, but only on the "
+            + "reachable prefix: the root's bubble handlers run before its own handling, the way they do at the target");
+        Assert.AreEqual(0, child.Events.Count, "the control inside the disabled subtree was never offered the turn");
     }
 
     [TestMethod]

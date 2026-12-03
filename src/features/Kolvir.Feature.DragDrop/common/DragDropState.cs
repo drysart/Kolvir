@@ -36,44 +36,44 @@ internal sealed class DragDropState
     public static DragDropState? Find(Control control) =>
         States.TryGetValue(control, out var state) ? state : null;
 
-    /// <summary>Runs the drag enter handlers, unless the control is disabled.</summary>
+    /// <summary>Runs the drag enter handlers, unless the control is inert or disabled.</summary>
     /// <param name="control">The control the drag is over.</param>
     /// <param name="e">The event data.</param>
     public void RaiseDragEnter(Control control, DragEventArgs e)
     {
-        if (control.EffectiveEnabled)
+        if (!control.EffectiveInert)
         {
             DragEnter?.Invoke(control, e);
         }
     }
 
-    /// <summary>Runs the drag over handlers, unless the control is disabled.</summary>
+    /// <summary>Runs the drag over handlers, unless the control is inert or disabled.</summary>
     /// <param name="control">The control the drag is over.</param>
     /// <param name="e">The event data.</param>
     public void RaiseDragOver(Control control, DragEventArgs e)
     {
-        if (control.EffectiveEnabled)
+        if (!control.EffectiveInert)
         {
             DragOver?.Invoke(control, e);
         }
     }
 
-    /// <summary>Runs the drag leave handlers, unless the control is disabled.</summary>
+    /// <summary>Runs the drag leave handlers, unless the control is inert or disabled.</summary>
     /// <param name="control">The control the drag left.</param>
     public void RaiseDragLeave(Control control)
     {
-        if (control.EffectiveEnabled)
+        if (!control.EffectiveInert)
         {
             DragLeave?.Invoke(control);
         }
     }
 
-    /// <summary>Runs the drop handlers, unless the control is disabled.</summary>
+    /// <summary>Runs the drop handlers, unless the control is inert or disabled.</summary>
     /// <param name="control">The control the drop landed on.</param>
     /// <param name="e">The event data.</param>
     public void RaiseDragDrop(Control control, DragEventArgs e)
     {
-        if (control.EffectiveEnabled)
+        if (!control.EffectiveInert)
         {
             DragDrop?.Invoke(control, e);
         }

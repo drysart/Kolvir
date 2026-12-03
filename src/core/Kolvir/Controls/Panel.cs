@@ -557,7 +557,7 @@ public class Panel : Control
     /// </remarks>
     public override Control? HitTest(SKPoint pointInParent)
     {
-        if (!Visible)
+        if (!Visible || EffectiveInert)
         {
             return null;
         }
@@ -582,7 +582,7 @@ public class Panel : Control
         // where the two bars meet) must not reach them even though it is inside the client area.
         if (!Geometry.Contains(ContentViewport, local))
         {
-            return EffectiveEnabled ? this : null;
+            return this;
         }
 
         // Everything above is panel space, including both bars. The children live in the zoomed
@@ -591,7 +591,7 @@ public class Panel : Control
             ? local
             : new SKPoint(local.X / _scaleFactor, local.Y / _scaleFactor);
 
-        return HitTestChildren(contentPoint) ?? (EffectiveEnabled ? this : null);
+        return HitTestChildren(contentPoint) ?? this;
     }
 
     /// <summary>
