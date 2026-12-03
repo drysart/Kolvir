@@ -2444,6 +2444,18 @@ public sealed class UiHost
     /// bubble pass starts.
     /// </para>
     /// <para>
+    /// An inert control - or a disabled one, which is inert too - is a wall rather than a gate: the
+    /// capture pass stops before the first node whose <see cref="Control.EffectiveInert"/> is true,
+    /// and the bubble pass starts at the node before it. A target inside an inert subtree is
+    /// therefore never visited by either pass, and neither is anything between it and the inert
+    /// control - the subtree is transparent to the event, which is the rule the whole span below it
+    /// would otherwise only have had at the leaf. The capture pass returns where it stopped so the
+    /// bubble pass can use the same bound; when nothing on the path is inert the bound is the path's
+    /// length and the walk is the whole path, as before. The event's
+    /// <see cref="InputEventArgs.Target"/> is left as it was, so the legacy virtual is never
+    /// dispatched for an event whose target was skipped.
+    /// </para>
+    /// <para>
     /// Each node is offered its own view of the event,
     /// <see cref="InputEventArgs.ForControl"/>, which for a pointer event carries the position in
     /// that node's coordinates. The flags are copied back after every visit, so the two axes travel
@@ -2461,14 +2473,17 @@ public sealed class UiHost
 
         try
         {
-            RouteCapture(e, path, length);
+            // The capture pass reports where it stopped, which is the first inert node's index or
+            // the path's length. That is the bubble pass's bound as well: the reachable prefix is
+            // the whole of the event's route in both directions.
+            int reachable = RouteCapture(e, path, length);
 
             if (e.Handled)
             {
                 return;
             }
 
-            RouteBubble(e, path, length);
+            RouteBubble(e, path, reachable);
         }
         finally
         {
@@ -2538,7 +2553,13 @@ public sealed class UiHost
     /// node visited. A node that stops propagation ends the walk, and because the bubble pass then
     /// never runs the target's own handling does not happen either.
     /// </summary>
-    private static void RouteCapture(InputEventArgs e, Control[] path, int length)
+    /// <returns>
+    /// The number of nodes the walk covers on both passes: the index of the first node that is
+    /// <see cref="Control.EffectiveInert"/>, or <paramref name="length"/> when there is none. The
+    /// inert node itself is not visited, so its capture handlers do not run and neither do those of
+    /// anything between it and the target.
+    /// </returns>
+    private static int RouteCapture(InputEventArgs e, Control[] path, int length)
     {
         e.IsCapturing = true;
 
@@ -2546,13 +2567,18 @@ public sealed class UiHost
         {
             for (int i = 0; i < length; i++)
             {
+                if (path[i].EffectiveInert)
+                {
+                    return i;
+                }
+
                 var node = e.ForControl(path[i]);
                 path[i].RaiseInputCapture(node);
                 e.CopyFlagsFrom(node);
 
                 if (e.Handled)
                 {
-                    return;
+                    return length;
                 }
             }
         }
@@ -2560,6 +2586,8 @@ public sealed class UiHost
         {
             e.IsCapturing = false;
         }
+
+        return length;
     }
 
     /// <summary>
@@ -2568,6 +2596,12 @@ public sealed class UiHost
     /// propagation ends the walk, so an event the target claimed is not seen by the containers
     /// above it.
     /// </summary>
+    /// <param name="e">The event, whose flags carry what each node said between visits.</param>
+    /// <param name="path">The path, root first, as <see cref="RentInputPath"/> filled it.</param>
+    /// <param name="length">
+    /// How many of the path's nodes are on the event's route - the bound <see cref="RouteCapture"/>
+    /// returned, which excludes an inert node and everything below it.
+    /// </param>
     private static void RouteBubble(InputEventArgs e, Control[] path, int length)
     {
         e.IsCapturing = false;
@@ -2848,11 +2882,22 @@ public sealed class UiHost
     /// control it hit on its own; this is for a drag a control starts deliberately, so a scrollbar
     /// thumb keeps tracking the pointer outside the bar.
     /// </summary>
+    /// <remarks>
+    /// An inert control cannot take a new capture, for the same reason nothing else can reach it; a
+    /// control that becomes inert after it took one keeps it, and the route cuts the path at the
+    /// inert node instead, so the capture ends where it should - at the release.
+    /// </remarks>
     /// <param name="control">The control to capture the pointer for.</param>
     /// <exception cref="ArgumentNullException"><paramref name="control"/> is null.</exception>
     public void CaptureMouse(Control control)
     {
         ArgumentNullException.ThrowIfNull(control);
+
+        if (control.EffectiveInert)
+        {
+            return;
+        }
+
         _captured = control;
     }
 
@@ -3137,7 +3182,7 @@ public sealed class UiHost
         ref Control? best,
         ref float bestDistance)
     {
-        if (control is null || !control.Visible || !control.EffectiveEnabled)
+        if (control is null || !control.Visible || control.EffectiveInert)
         {
             return;
         }
@@ -3300,8 +3345,9 @@ public sealed class UiHost
     /// <para>
     /// Only the order changes here. Which controls are eligible is unchanged: a control is a stop
     /// when it is <see cref="Control.TabStop"/> and <see cref="Control.Focusable"/>, and
-    /// an invisible or disabled control - or one inside an invisible or disabled container, or one
-    /// inside a container that has stopped showing its content - takes no part in the walk at all.
+    /// an invisible or inert control - or one inside an invisible or inert subtree, which includes
+    /// every subtree a container above it disabled, or one inside a container that has stopped
+    /// showing its content - takes no part in the walk at all.
     /// That last case is a collapsed <see cref="Expander"/>: its section stays in the tree but
     /// is showing nothing, so nothing inside it is a stop. The walk asks the control rather than
     /// knowing what kind of container it is looking at, which is what lets any container that

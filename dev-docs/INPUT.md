@@ -256,6 +256,16 @@ capture listeners on it run before any element, bubble listeners run after all o
   key its divider child did not want. The wheel is the one event whose own handling is dispatched at
   every node on the pass rather than at the target, because the containers above the pointer are what
   act on a turn; D13 carries that carve-out and the reason it exists.
+- **An inert control is a wall across both passes.** The capture walk stops *before* the first node
+  whose `EffectiveInert` is true - that node's capture handlers do not run, and neither do the handlers
+  of anything between it and the target - and the bubble walk then starts at the node before it, so if
+  the first inert node is at index `d` the capture pass covers `0..d-1` and the bubble pass `d-1..0`.
+  `EffectiveInert` is true for a control that is inert and for one that is disabled, and it is
+  inherited, so a disabled or inert container takes its whole subtree off the route as a subtree. The
+  event is confined to the contiguous reachable prefix of the path, and `InputEventArgs.Target` is left
+  pointing where it always did, which means the legacy virtual is never dispatched for an event whose
+  target was skipped. The capture pass returns where it stopped, and the bubble pass uses that as its
+  bound: one scan, one buffer (**D26**).
 - **Two passes, not three.** The target is a node of both, which is the DOM's own shape: a listener on
   the target runs in the capture phase and again in the bubble phase. What the DOM calls the default
   action is, here, the legacy virtual that `OnInputBubble`'s default body dispatches at the target, so
@@ -460,17 +470,17 @@ without converting anything.
 Five rules are readable from that body, and each of them is why the dispatch belongs there.
 
 **The body dispatches with `Raise*`, not with `On*`, because `Raise*` is the entry point that applies
-the `EffectiveEnabled` gate.** Every member of that family has the same shape - `RaiseKeyDown`
-(`Control.cs:4012`), `RaiseKeyUp` (`:4021`), `RaiseMouseDown` (`:3937`), `RaiseMouseUp` (`:3945`),
-`RaiseMouseMove` (`:3953`), `RaiseMouseWheel` (`:3962`) - and each one runs its `On*` only while the
-control is effectively enabled. A default body that called `OnKeyDown` directly would let a disabled
-control act on input, which is a behavioural difference and not a naming preference. The rule that
+the `EffectiveInert` gate.** Every member of that family has the same shape - `RaiseKeyDown`
+(`Control.cs:4132`), `RaiseKeyUp` (`:4141`), `RaiseMouseDown` (`:4057`), `RaiseMouseUp` (`:4065`),
+`RaiseMouseMove` (`:4073`), `RaiseMouseWheel` (`:4082`) - and each one runs its `On*` only while the
+control is reachable. A default body that called `OnKeyDown` directly would let an inert control act on
+input, which is a behavioural difference and not a naming preference. The rule that
 follows is worth stating once, because it is the kind of thing an implementer gets wrong once:
 **`Raise*` dispatches and `On*` is overridden.** The default bubble body is a dispatcher, so it
 belongs on the `Raise*` side, and a control that overrides `OnInputBubble` and wants its own handling
-reached should reach it the same way. The dispatch is *not* gated on enabled at the routing level: a
-disabled ancestor is still on the route and still sees an event aimed at its descendants, and the gate
-that stops it acting is the one inside `Raise*` (`Control.cs:4039-4053`, and
+reached should reach it the same way. The route is what keeps an inert subtree off an event in the
+first place (3.1, **D26**); the gate inside `Raise*` is the second line, for a dispatcher called
+directly and for a node a handler made inert earlier in the same walk (`Control.cs:4160-4173`, and
 `InputRoutingTests.ADisabledControlRaisesItsHandlersAndDoesNotActOnTheKey`).
 
 **The args are the channel, and the whole family returns `void`.** The outcome rides on the args: the
@@ -875,6 +885,32 @@ there. Recording that as a clause rather than leaving it to be inferred is the p
 is a path root, and a tooltip-like popup is the counter-example. See the follow-up at the end of
 section 9; nothing about it is designed here.
 
+**D26. An inert subtree is off the route as a subtree, not gated at the leaf.** Before this, a
+disabled control was on the path like any other: `Raise*` refused to *act* for it, so its own handling
+did not run, but its handlers did - and so did the handlers of everything inside it. That is a gate at
+the leaf, and it says the wrong thing: a control the user cannot reach still hears every key aimed at
+its contents. The rule is the sharper one - a disabled control, and everything inside it, is completely
+inert - so the route is cut instead of gated:
+
+- the **capture walk stops before the first inert node** and remembers where, so that node's capture
+  handlers do not run and neither do the handlers of anything between it and the target;
+- the **bubble walk starts at the node before it**, which is the first reachable control on the way
+  back up, so the same subtree is skipped there too;
+- `RouteCapture` returns that bound and `RouteBubble` takes it, so it is one scan of the one pooled
+  path and no second path is built (`UiHost.Route`, `UiHost.cs:2465`);
+- `InputEventArgs.Target` is *not* rewritten. A target inside an inert subtree is simply never visited,
+  so the legacy virtual - dispatched only where `e.Target` is the node running the pass - is never
+  dispatched for that event at all. Nothing has to know the target was unreachable to get the right
+  answer.
+
+`EffectiveInert` is the condition rather than `EffectiveEnabled`, because the rule is about what can be
+reached: it is true for a control that is inert and for one that is disabled, it is inherited down the
+tree, and disabling a control is what most often produces it. `Control` carries both states and they
+are not the same statement - see `Inert` in [DEVELOPER-GUIDE.md](DEVELOPER-GUIDE.md). The visible
+behaviour change is that a handler inside a disabled subtree no longer fires, on either pass; an
+application that was relying on one to observe input aimed at a disabled subtree has to put its
+handler above the disabled control instead.
+
 ## 4. Mouse
 
 Three of the shapes genuinely differ from the keyboard: targeting, pointer capture, and hover.
@@ -1054,7 +1090,7 @@ overrides are numerous - 19 files, 22 overrides - and not one of them knows the 
 
 **D12. The legacy path runs unchanged at the target.** The target's `RaiseKeyDown` ->
 `OnKeyDown` is called with the same args type, from the bubble pass's default body at the node that is
-the target - through `RaiseKeyDown` rather than `OnKeyDown`, so the `EffectiveEnabled` gate still
+the target - through `RaiseKeyDown` rather than `OnKeyDown`, so the `EffectiveInert` gate still
 applies - and `e.Handled` from an application handler still implies `DefaultPrevented` there. A control
 that overrides `OnKeyDown` and sets `e.Handled` needs no change: its override is what the default
 bubble body dispatches, and the bubble handlers around it are the only thing that appeared. No control
@@ -1154,11 +1190,15 @@ The mitigations are structural rather than aspirational:
   focus or closes a popup cannot make the walk visit a node twice or skip one. The path is a buffer
   on the host rather than a fresh array, so the walk reads a buffer that only a *nested* route could
   write, and a nested route gets a buffer of its own - see **Performance** below;
-- the walk finishes the path it started: a node a handler detached or disabled mid-walk is still on
-  the buffer and is still offered the event, and what the change does is stop it acting, which is the
-  `EffectiveEnabled` gate inside `Raise*` (3.3). A buffer is cleared past the path before it is reused,
-  so one that outlives the tree it was filled from does not keep a detached control alive
-  (`RentInputPath`'s remark, `UiHost.cs:2495`);
+- the walk finishes the path it started: a node a handler detached mid-walk is still on the buffer and
+  is still offered the event, because nothing recomputes the path under a handler's feet. What a
+  handler *can* do is make a node it has not reached yet inert - by disabling it, or by setting
+  `Inert` - and the walk then cuts the path there rather than gating the leaf: the capture pass stops
+  before that node and the bubble pass starts after it, so the node and everything below it receive
+  nothing on either pass (**D26**, 3.1). A node made inert after the passes have already visited it
+  still runs its handlers, and the `EffectiveInert` gate inside `Raise*` is what stops it acting (3.3).
+  A buffer is cleared past the path before it is reused, so one that outlives the tree it was filled
+  from does not keep a detached control alive (`RentInputPath`'s remark, `UiHost.cs:2510`);
 - the sink stack is still re-read live, because a sink that handles a key may close the popup whose
   sink it is and take itself off the list mid-walk (`UiHost.cs:2743`) - the one place the existing
   code already pays for reentrancy and the layer must not undo it.
@@ -1212,9 +1252,10 @@ boundary; the pass stays inside `Guard`, and a throwing observer aborts the walk
 **Testing.** A headless scene drives `ProcessKeyDown`/`ProcessMouseDown` and asserts on what each node
 saw, which is the right place for the routing rules: `InputRoutingTests`
 (`tests/core/Kolvir.Tests/Core/InputRoutingTests.cs`) pins the walk, the two flags, the target-only
-dispatch, the disabled-target rule, the capture pass's two stops, the nested-route buffer and the move
-allocation, and `ControlModelTests`' Tab-order cases and `ColorPickerTests`' focus-out case cover the
-focus behaviour around it.
+dispatch, the inert-subtree cut and the disabled-target rule, the capture pass's two stops, the
+nested-route buffer and the move allocation; `InertTests` pins the reachability rules the cut relies
+on - hit testing, focus, Tab order and the selection walk - and `ControlModelTests`' Tab-order cases and
+`ColorPickerTests`' focus-out case cover the focus behaviour around it.
 
 What a headless test cannot prove is the platform half. These were run on the real hosts in
 [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md) - `linux` is Ubuntu 24.04 on X11 with GTK4, `macvm` is macOS

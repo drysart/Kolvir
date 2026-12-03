@@ -592,7 +592,7 @@ public abstract class VirtualList : Control
     /// <inheritdoc />
     public override Control? HitTest(SKPoint pointInParent)
     {
-        if (!Visible)
+        if (!Visible || EffectiveInert)
         {
             return null;
         }
@@ -617,7 +617,7 @@ public abstract class VirtualList : Control
         // rows - belongs to the control itself rather than to an item.
         if (!Geometry.Contains(_scroll.EffectiveViewport(ScrollClient), local))
         {
-            return EffectiveEnabled ? this : null;
+            return this;
         }
 
         return base.HitTest(pointInParent);

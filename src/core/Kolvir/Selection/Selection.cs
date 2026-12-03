@@ -245,7 +245,7 @@ public sealed class Selection
 
     private void CollectOrder(Control? control)
     {
-        if (control is null || !control.Visible || !control.EffectiveEnabled)
+        if (control is null || !control.Visible || control.EffectiveInert)
         {
             return;
         }

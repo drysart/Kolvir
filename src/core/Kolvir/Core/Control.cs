@@ -33,6 +33,7 @@ public class Control : IDisposable
     private Action<object>? _textChanged;
     private Action<object>? _visibleChanged;
     private Action<object>? _enabledChanged;
+    private Action<object>? _inertChanged;
     private Action<object>? _addedToTree;
     private Action<object>? _removedFromTree;
     private Action<object>? _disposing;
@@ -51,6 +52,11 @@ public class Control : IDisposable
     // The answer last announced through OnEnabledChanged. EffectiveEnabled walks the tree on every
     // read; this field exists only to decide whether a handler has to run.
     private bool _effectiveEnabled = true;
+
+    // The same pair for Inert, which is about being reachable rather than about function: disabled
+    // is a kind of inert, so this answer is the wider one.
+    private Union<bool, InheritedValue> _inert = PropertyValue.Inherited;
+    private bool _effectiveInert;
     private bool _effectiveVisible;
     private bool _displayed;
     private Action<object>? _displayedChanged;
@@ -467,6 +473,26 @@ public class Control : IDisposable
     }
 
     /// <summary>
+    /// Adds a handler that runs when the control's <see cref="EffectiveInert"/> answer changes,
+    /// which includes a container above it becoming inert or disabled.
+    /// </summary>
+    /// <param name="handler">The handler, which receives the control.</param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    public IDisposable AddInertChangedHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _inertChanged += handler;
+        return new HandlerToken<Action<object>>(RemoveInertChangedHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddInertChangedHandler"/> added.</summary>
+    public void RemoveInertChangedHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _inertChanged -= handler;
+    }
+
+    /// <summary>
     /// Adds a handler that runs when the control joins a tree, which is the moment
     /// <see cref="Parent"/> goes from null to a control. Work that was started for a control and
     /// outlives the render that created it - an asset load, for one - starts here.
@@ -878,6 +904,10 @@ public class Control : IDisposable
             // enabled without touching a single Enabled flag, so re-read it here. The same goes
             // for a hidden container, and for a host that belongs to a different window.
             UpdateEffectiveEnabled();
+
+            // An inert container is the same kind of move: the answer is inherited, so where the
+            // control sits decides it.
+            UpdateEffectiveInert();
             UpdateDisplayed();
 
             // A frosted control's membership of a host's frosted list follows where it sits, so
@@ -1482,18 +1512,19 @@ public class Control : IDisposable
         && (Window is not { } window || (window.IsShown && !window.IsClosed));
 
     /// <summary>
-    /// Whether the control can be reached right now: it is <see cref="EffectiveVisible"/> and
-    /// <see cref="EffectiveEnabled"/>, and no container above it has stopped showing its content.
+    /// Whether the control can be reached right now: it is <see cref="EffectiveVisible"/> and not
+    /// <see cref="EffectiveInert"/>, and no container above it has stopped showing its content.
     /// </summary>
     /// <remarks>
     /// This is the tree walk the Tab order and <see cref="UiHost.SetFocus"/> both ask, so a
     /// control inside a collapsed section is left out of the order and cannot be focused by
-    /// anything else either. It is answered from the tree every time rather than cached, because a
-    /// section can be folded while a control inside it holds the focus.
+    /// anything else either, and so is a control that is inert or inside an inert or disabled
+    /// subtree. It is answered from the tree every time rather than cached, because a section can be
+    /// folded while a control inside it holds the focus.
     /// </remarks>
     internal bool IsReachable =>
         EffectiveVisible
-        && EffectiveEnabled
+        && !EffectiveInert
         && (Parent is not { } parent || (parent.IsReachable && parent.IsContentReachable));
 
     /// <summary>
@@ -1636,6 +1667,89 @@ public class Control : IDisposable
 
             bool local = !_enabled.TryGetValue<bool>(out var assigned) || assigned;
             return local && (Parent?.EffectiveEnabled ?? true);
+        }
+    }
+
+    /// <summary>
+    /// The inert state assigned to this control: <c>true</c>, <c>false</c>, or
+    /// <see cref="PropertyValue.Inherited"/> to take the parent's answer.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// An inert control is transparent to interaction and nothing more: it paints exactly as it
+    /// would, it is laid out and measured as usual, and it still takes part in the render walk. What
+    /// it does not do is take part in input or in anything that reaches a control through the
+    /// pointer - it is not hit tested, it cannot take the focus, the hover chain steps over it, and
+    /// the routed passes stop at it, so it and its subtree receive no routed event at all.
+    /// </para>
+    /// <para>
+    /// This is the state for a control that mirrors something else rather than waiting to be
+    /// used: a preview, an overlay's own decoration, a read-only projection of the tree. A disabled
+    /// control is a different statement - it says "this cannot act", and painting itself differently
+    /// is how it says so - which is why <see cref="EffectiveInert"/> implies nothing about
+    /// <see cref="EffectiveEnabled"/>, while a disabled control is always inert too.
+    /// </para>
+    /// <para>
+    /// The property reports what was assigned, not what the tree resolves. Read
+    /// <see cref="EffectiveInert"/> for that. The initial value is
+    /// <see cref="PropertyValue.Inherited"/>, so a control is inert exactly when it or a container
+    /// above it was made inert.
+    /// </para>
+    /// </remarks>
+    public Union<bool, InheritedValue> Inert
+    {
+        get => _inert;
+        set
+        {
+            if (_inert == value)
+            {
+                return;
+            }
+
+            _inert = value;
+
+            // A union with no case is stored so the refusal comes from the getter, matching the
+            // other inherited properties.
+            if (!value.IsUnspecified)
+            {
+                UpdateEffectiveInert();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether nothing can reach this control: it or a container above it is <see cref="Inert"/>,
+    /// or it is <see cref="EffectiveEnabled">not effectively enabled</see>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The implication runs one way. Disabling a control makes it inert, because a control that
+    /// cannot act is not something the pointer or the keyboard should be offered; making a control
+    /// inert leaves <see cref="EffectiveEnabled"/> alone, because it says nothing about what the
+    /// control can do - only that nothing may ask it.
+    /// </para>
+    /// <para>
+    /// This is the answer every interaction path asks: <see cref="HitTest"/>, <see cref="IsReachable"/>
+    /// and so the focus and the Tab order, the hover chain, and the routed input passes, which stop
+    /// at the first node that answers true. Inheritance is the same shape as
+    /// <see cref="EffectiveEnabled"/>'s - a walk up the parent chain on every read, with
+    /// <see cref="UpdateEffectiveInert"/> firing <see cref="AddInertChangedHandler"/> down the
+    /// subtree when the answer changes - so a subtree moved under an inert container answers
+    /// correctly the moment it is attached, without its own flag being touched.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// <see cref="Inert"/> or <see cref="Enabled"/> was assigned <c>default</c>, so it holds no case.
+    /// </exception>
+    public bool EffectiveInert
+    {
+        get
+        {
+            _inert.ThrowIfUnspecified();
+            _enabled.ThrowIfUnspecified();
+
+            bool local = _inert.TryGetValue<bool>(out var assigned) && assigned;
+            return local || !EffectiveEnabled || (Parent?.EffectiveInert ?? false);
         }
     }
 
@@ -3352,11 +3466,17 @@ public class Control : IDisposable
     /// </remarks>
     internal virtual bool HoldsPressesAgainstPopups => false;
 
-    /// <summary>Returns the deepest visible, enabled control containing the point.</summary>
+    /// <summary>Returns the deepest visible, reachable control containing the point.</summary>
+    /// <remarks>
+    /// A control that is <see cref="EffectiveInert"/> answers null for itself and for everything
+    /// inside it, so the pointer reaches whatever is behind it rather than stopping on a control
+    /// that paints but cannot be used. That is what makes an inert overlay - a busy indicator, a
+    /// preview pane - transparent to the mouse without being hidden.
+    /// </remarks>
     /// <param name="pointInParent">Point expressed in the parent's coordinate space.</param>
     public virtual Control? HitTest(SKPoint pointInParent)
     {
-        if (!Visible)
+        if (!Visible || EffectiveInert)
         {
             return null;
         }
@@ -3367,7 +3487,7 @@ public class Control : IDisposable
             return null;
         }
 
-        return HitTestChildren(local) ?? (EffectiveEnabled ? this : null);
+        return HitTestChildren(local) ?? this;
     }
 
     /// <summary>
@@ -3936,7 +4056,7 @@ public class Control : IDisposable
 
     internal void RaiseMouseDown(MouseEventArgs e)
     {
-        if (EffectiveEnabled)
+        if (!EffectiveInert)
         {
             OnMouseDown(e);
         }
@@ -3944,7 +4064,7 @@ public class Control : IDisposable
 
     internal void RaiseMouseUp(MouseEventArgs e)
     {
-        if (EffectiveEnabled)
+        if (!EffectiveInert)
         {
             OnMouseUp(e);
         }
@@ -3952,7 +4072,7 @@ public class Control : IDisposable
 
     internal void RaiseMouseMove(MouseEventArgs e)
     {
-        if (EffectiveEnabled)
+        if (!EffectiveInert)
         {
             OnMouseMove(e);
         }
@@ -3961,7 +4081,7 @@ public class Control : IDisposable
     /// <summary>Delivers a wheel turn to the control. The args carry whether it was consumed.</summary>
     internal void RaiseMouseWheel(MouseEventArgs e)
     {
-        if (EffectiveEnabled)
+        if (!EffectiveInert)
         {
             OnMouseWheel(e);
         }
@@ -4011,7 +4131,7 @@ public class Control : IDisposable
     /// <summary>Delivers a key press to the control. The args carry whether it was consumed.</summary>
     internal void RaiseKeyDown(KeyEventArgs e)
     {
-        if (EffectiveEnabled)
+        if (!EffectiveInert)
         {
             OnKeyDown(e);
         }
@@ -4020,7 +4140,7 @@ public class Control : IDisposable
     /// <summary>Delivers a key release to the control. The args carry whether it was consumed.</summary>
     internal void RaiseKeyUp(KeyEventArgs e)
     {
-        if (EffectiveEnabled)
+        if (!EffectiveInert)
         {
             OnKeyUp(e);
         }
@@ -4032,9 +4152,10 @@ public class Control : IDisposable
     /// then for every ancestor, target first.
     /// </summary>
     /// <remarks>
-    /// This is the dispatcher, so it is deliberately not gated on the control being enabled: an
-    /// ancestor that is disabled still sees an event aimed at one of its descendants, and the gate
-    /// that stops the control acting is the one inside <see cref="RaiseKeyDown"/> and its siblings.
+    /// This is the dispatcher, so it is deliberately not gated on the control being reachable. The
+    /// route is what leaves an inert subtree out - it stops its capture walk at the first inert node
+    /// and starts the bubble walk after it - and the gate that stops a control acting lives inside
+    /// <see cref="RaiseKeyDown"/> and its siblings.
     /// </remarks>
     internal void RaiseInputBubble(InputEventArgs e) => OnInputBubble(e);
 
@@ -4045,14 +4166,15 @@ public class Control : IDisposable
     /// </summary>
     /// <remarks>
     /// Like <see cref="RaiseInputBubble"/> this is the dispatcher, so it is not gated on the control
-    /// being enabled: an ancestor that is disabled is still on the route, and the gate that stops a
-    /// control acting lives inside <see cref="RaiseKeyDown"/> and its siblings.
+    /// being reachable; the route stops its capture walk before reaching an inert node, which is
+    /// what keeps that node and its subtree off the event, and the gate that stops a control acting
+    /// lives inside <see cref="RaiseKeyDown"/> and its siblings.
     /// </remarks>
     internal void RaiseInputCapture(InputEventArgs e) => OnInputCapture(e);
 
     internal void RaiseTextInput(TextInputEventArgs e)
     {
-        if (EffectiveEnabled)
+        if (!EffectiveInert)
         {
             OnTextInput(e);
         }
@@ -4060,11 +4182,11 @@ public class Control : IDisposable
 
     /// <summary>Asks the control to take a composition. Returns true when it does.</summary>
     internal bool RaiseCompositionStarted() =>
-        EffectiveEnabled && OnCompositionStarted();
+        !EffectiveInert && OnCompositionStarted();
 
     /// <summary>Offers the control the preedit of a composition. Returns true when it is composing.</summary>
     internal bool RaiseCompositionUpdated(string text, int caretIndex) =>
-        EffectiveEnabled && OnCompositionUpdated(text, caretIndex);
+        !EffectiveInert && OnCompositionUpdated(text, caretIndex);
 
     /// <summary>
     /// Drops any composition the control holds. It runs even on a disabled control, so a field that
@@ -4261,9 +4383,12 @@ public class Control : IDisposable
     /// </para>
     /// <para>
     /// The dispatch goes through the Raise method rather than the virtual, because that is where the
-    /// effective-enabled gate lives: a disabled control raises its handlers and does not act. An
-    /// override that does not call base suppresses the handlers and that dispatch together, the way
-    /// every other override on this class hides what the default does.
+    /// inert gate lives: a control that is inert, or that is reached after a handler made it inert,
+    /// raises its handlers and does not act. A control that was already inert when the event began
+    /// is normally not reached at all, because the route stops at the first inert node; the gate is
+    /// what covers a dispatcher called directly, and a node made inert by a handler earlier in the
+    /// same walk. An override that does not call base suppresses the handlers and that dispatch
+    /// together, the way every other override on this class hides what the default does.
     /// </para>
     /// </remarks>
     protected virtual void OnInputBubble(InputEventArgs e)
@@ -4426,6 +4551,19 @@ public class Control : IDisposable
     }
 
     /// <summary>
+    /// Called when the control's <see cref="EffectiveInert"/> answer changed, which includes a
+    /// container above it being made inert or disabled while its own flag stayed as it was. The
+    /// default raises <see cref="AddInertChangedHandler"/>.
+    /// </summary>
+    /// <remarks>
+    /// Nothing is invalidated: inertness is not a matter of appearance, and a control that becomes
+    /// inert paints exactly as it did before. A change that leaves this answer alone - a local
+    /// assignment under an already-inert or already-disabled ancestor, or between
+    /// <see cref="PropertyValue.Inherited"/> and <c>false</c> - does not call it.
+    /// </remarks>
+    protected virtual void OnInertChanged() => _inertChanged?.Invoke(this);
+
+    /// <summary>
     /// Adds a handler that runs when <see cref="EffectiveVisible"/> or <see cref="IsDisplayed"/>
     /// changed, for a collaborator that is not a control and cannot override the method.
     /// </summary>
@@ -4514,6 +4652,11 @@ public class Control : IDisposable
 
         OnEnabledChanged();
 
+        // Disabled is a kind of inert, so this answer moved with it and the subtree has to hear
+        // about that as well. The walk down is the inert update's own, so it is run once here rather
+        // than repeated for each child below.
+        UpdateEffectiveInert();
+
         if (_controls is not { Count: > 0 } children)
         {
             return;
@@ -4522,6 +4665,44 @@ public class Control : IDisposable
         for (int i = 0; i < children.Count; i++)
         {
             children[i].UpdateEffectiveEnabled();
+        }
+    }
+
+    /// <summary>
+    /// Re-reads <see cref="EffectiveInert"/> and, when it changed, tells this control and then its
+    /// whole subtree - and gives up the focus if this control held it, because a control nothing
+    /// can reach must not keep it.
+    /// </summary>
+    /// <remarks>
+    /// Every path that can change the answer - the local <see cref="Inert"/> value, the parent link,
+    /// and <see cref="EffectiveEnabled"/> moving with it - ends here, so a child never has to watch
+    /// its ancestors. A change that resolves to the same answer returns before notifying or
+    /// recursing, which is why a disabled container's own cascade does not walk its subtree twice.
+    /// </remarks>
+    private void UpdateEffectiveInert()
+    {
+        bool inert = EffectiveInert;
+        if (inert == _effectiveInert)
+        {
+            return;
+        }
+
+        _effectiveInert = inert;
+        if (inert && IsFocused)
+        {
+            Host?.SetFocus(null);
+        }
+
+        OnInertChanged();
+
+        if (_controls is not { Count: > 0 } children)
+        {
+            return;
+        }
+
+        for (int i = 0; i < children.Count; i++)
+        {
+            children[i].UpdateEffectiveInert();
         }
     }
 

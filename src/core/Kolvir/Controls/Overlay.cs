@@ -114,7 +114,7 @@ public class Overlay : Panel, IInputSink
     internal override bool HoldsPressesAgainstPopups => BlocksInput;
 
     /// <summary>True while the layer is really able to hold the window still.</summary>
-    private bool BlocksInput => IsDisplayed && EffectiveEnabled;
+    private bool BlocksInput => IsDisplayed && !EffectiveInert;
 
     /// <summary>
     /// Paints the dimming: <see cref="Theme.Background"/> at <see cref="Dim"/> alpha, read from the
