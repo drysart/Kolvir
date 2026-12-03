@@ -1518,10 +1518,12 @@ public sealed class UiHost
     /// When this host is a popup's, the owner's two host tiers wrap the press (**D25**, Q9's pointer
     /// half). A popup has its own <see cref="UiHost"/> and its own window procedure, so without the
     /// crossing a press in a popup's tree would never reach the window that opened it: a
-    /// window-level capture handler would not see it, the input that manages the owner's selection
-    /// would not get its turn, and a modal layer over the window could not hold it. What stays the
-    /// popup's is what belongs to the popup - its own host tiers, for its own selection, and its
-    /// tree's own path.
+    /// window-level capture handler would not see it and a modal layer over the window could not
+    /// hold it. The owner's capture side therefore runs first - and leaves the owner's selection
+    /// alone, because a popup's press is not a press on the owner's surface and the context menu is
+    /// a popup whose command is about that selection (**§4.4**); what it owns there is the modal
+    /// hold. What stays the popup's is what belongs to the popup - its own host tiers, for its own
+    /// selection, and its tree's own path.
     /// </para>
     /// <para>
     /// A press that cannot take the focus - the scrollbar a panel owns for itself, a plain label -
@@ -1541,16 +1543,13 @@ public sealed class UiHost
 
         if (_windowHost is { } ownerHost)
         {
-            // The owner's Host, capture. A press into a popup is not over any of the owner's
-            // controls, so the selection behind the popup is cleared and no owner drag begins;
-            // that is the owner's selection input getting its turn on a press that starts inside a
-            // popup, rather than the popup's host being the whole story.
-            ownerHost.RunHostCaptureForPopupPress(ToWindowHostLocation(location));
-
-            // A modal layer of the owner's own tree covers this point, so the press is the layer's
-            // and nothing enters the popup. IInputSink carries keys and typed text only, so the
-            // host tier is the one route a press into a popup can be stopped on (**D25**).
-            if (ownerHost.HoldsPressAgainstPopup(ToWindowHostLocation(location)))
+            // The owner's Host, capture. It runs for a press into a popup, and what it says is that
+            // the press is not the owner's to manage: no owner selection begins, extends or
+            // clears. A press that means "pick this command for the selection" - the context
+            // menu's Copy row, which is the ladder's own proof in section 4.4 - cannot also mean
+            // "there is no selection". The tier's own business here is the modal hold: a layer of
+            // the owner's tree that covers this point holds the press so nothing enters the popup.
+            if (ownerHost.RunHostCaptureForPopupPress(ToWindowHostLocation(location)))
             {
                 return;
             }
@@ -1562,7 +1561,12 @@ public sealed class UiHost
 
         if (button == MouseButtons.Left)
         {
-            RunHostCapture(location, hit, takesFocus);
+            // A press into a popup drawn in this host's overlay layer is a press into a popup, so it
+            // does not manage the owner's selection either: the two presentations answer the same
+            // way, and pressing a popup's Copy row cannot clear the text the row copies (**D25**,
+            // §4.4). Selection of the popup's own content still begins, because that is what the
+            // hit control's own units make the press mean.
+            RunHostCapture(location, hit, takesFocus && !IsInsideOverlay(hit));
         }
 
         if (hit is null)
@@ -1676,15 +1680,49 @@ public sealed class UiHost
     /// (**D25**).
     /// </summary>
     /// <remarks>
-    /// The press is not over any of the owner's controls, because a popup covers them, so the
-    /// selection behind the popup is what a press elsewhere means: it is cleared, and no owner drag
-    /// begins. That is the owner's selection input getting its turn on a press that started inside a
-    /// popup, which is the half Q9 asks about; the popup's own capture side still runs, inside this
-    /// one, for the popup's own selection.
+    /// <para>
+    /// The tier runs, and its answer on a press that landed in a popup is that the press is not the
+    /// owner's to manage: it does not begin, extend or clear the owner's selection. That is not an
+    /// omission, it is the case the ladder has to get right. The context menu is a popup whose
+    /// command is *about* the selection (**§4.4** is the proof of the ladder), so right-clicking a
+    /// selection and pressing its Copy row is a press that means "pick this command for the
+    /// selection" - a press that cleared the selection first would destroy exactly the text the
+    /// command exists to copy. A drop-down opened over a selection is the same shape. The popup's
+    /// own capture side still runs, inside this one, for the popup's own selection.
+    /// </para>
+    /// <para>
+    /// What the tier does own here is the modal hold. A key reaches a modal through the sink chain,
+    /// because a modal can be an <see cref="IInputSink"/> - an <see cref="Overlay"/> is one. A press
+    /// cannot: the sink chain carries keys and typed text and nothing else. So a modal that has to
+    /// cover a popup claims presses at this tier, by covering the point in the owner's own tree. A
+    /// modal written as a container capture handler alone sees no popup at all, and one written only
+    /// as a sink sees its keys and not its presses - this is the tier that closes both gaps.
+    /// </para>
+    /// <para>
+    /// The owner's <em>tree</em> is what is tested for the hold, not the overlay layer: the dismiss
+    /// catcher that covers a window under an open popup is an overlay rather than part of the tree,
+    /// and the popup's own surface is above both - neither of them is a modal layer.
+    /// </para>
     /// </remarks>
     /// <param name="windowLocation">The press, in the owner window's client coordinates.</param>
-    internal void RunHostCaptureForPopupPress(SKPoint windowLocation) =>
-        RunHostCapture(windowLocation, hit: null, takesFocus: true);
+    /// <returns>True when the owner holds the press and it must not reach the popup.</returns>
+    internal bool RunHostCaptureForPopupPress(SKPoint windowLocation)
+    {
+        if (_layoutPending)
+        {
+            PerformLayout();
+        }
+
+        for (var hit = _root?.HitTest(windowLocation); hit is not null; hit = hit.Parent)
+        {
+            if (hit.HoldsPressesAgainstPopups)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// The owner's host tier around a press that landed in a popup's tree - the bubble side
@@ -1701,36 +1739,24 @@ public sealed class UiHost
     }
 
     /// <summary>
-    /// Whether a modal layer of this host's own tree covers <paramref name="windowLocation"/> and
-    /// therefore holds a press against a popup above it (**D25**).
+    /// Whether <paramref name="control"/> is a popup drawn in this host's overlay layer, or is inside
+    /// one.
     /// </summary>
     /// <remarks>
-    /// <para>
-    /// A key reaches a modal through the sink chain, because a modal can be an
-    /// <see cref="IInputSink"/> - an <see cref="Overlay"/> is one. A press cannot: the sink chain
-    /// carries keys and typed text and nothing else. So a modal that has to cover a popup claims
-    /// presses here, at the owner's host tier, by covering the point in the owner's own tree. A
-    /// modal written as a container capture handler alone sees no popup at all, and one written
-    /// only as a sink sees its keys and not its presses - this is the tier that closes both gaps.
-    /// </para>
-    /// <para>
-    /// The owner's <em>tree</em> is what is tested, not the overlay layer: the dismiss catcher that
-    /// covers a window under an open popup is an overlay rather than part of the tree, and the
-    /// popup's own surface is above both - neither of them is a modal layer.
-    /// </para>
+    /// The overlay layer is how a popup is presented when the platform has no surface to give it, so
+    /// "the press landed in a popup" has to be recognisable there too - otherwise the same gesture
+    /// answers differently on a backend with popup windows and one without (**D25**).
     /// </remarks>
-    /// <param name="windowLocation">The press, in this host's client coordinates.</param>
-    /// <returns>True when a modal layer holds the press.</returns>
-    internal bool HoldsPressAgainstPopup(SKPoint windowLocation)
+    private bool IsInsideOverlay(Control? control)
     {
-        if (_layoutPending)
+        if (control is null || _overlays is not { Count: > 0 } overlays)
         {
-            PerformLayout();
+            return false;
         }
 
-        for (var hit = _root?.HitTest(windowLocation); hit is not null; hit = hit.Parent)
+        for (var current = control; current is not null; current = current.Parent)
         {
-            if (hit.HoldsPressesAgainstPopups)
+            if (overlays.Contains(current))
             {
                 return true;
             }

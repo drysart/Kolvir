@@ -753,10 +753,22 @@ application that subscribed to its own host should not hear about it twice.
 wholly by the popup's own host: `Win32PopupWindow.cs:577` and `:582` are the popup host's
 `ProcessMouseDown`/`ProcessMouseUp`, and they are reached from the popup's own window procedure, so the
 owner's tiers never see the press at all. That is the hole Q9 describes. Under D25 the owner's
-`Host, capture` and `Host, bubble` wrap it: a window-level capture handler sees the press, the input
-that manages the owner's selection gets its turn on a press that starts inside a popup, and
-`Host, bubble`'s Copy can reach a selection that lives behind the popup. What stays the popup's is what
-belongs to the popup - its own host tiers, for its own selection, and its tree's own path.
+`Host, capture` and `Host, bubble` wrap it: a window-level capture handler sees the press, the owner's
+capture side runs on a press that starts inside a popup, and `Host, bubble`'s Copy can reach a
+selection that lives behind the popup. What stays the popup's is what belongs to the popup - its own
+host tiers, for its own selection, and its tree's own path.
+
+**The owner's capture side runs on that press and leaves the selection alone.** This is the one place
+D25 and section 4.4 pull against each other, and section 4.4 wins: the context menu is a popup whose
+command is *about* the selection, so a press on its Copy row is a press that means "pick this command
+for the selection", and a press that cleared the selection first would destroy exactly the text Copy
+reads. A drop-down opened over a selection is the same shape. So the tier's answer on a press that
+landed in a popup is that the press is not the owner's to manage - no owner selection begins, extends
+or clears - and what the tier owns there is the modal hold below. That also keeps the two copy routes
+the same command: Ctrl+C reaches `Host, bubble` without ever touching this tier, and the Copy row must
+copy the same text through a press that does touch it. D17's closed set is about what may pre-empt a
+window key, which a popup's press does not; the popup crossing is what D25 adds, and it adds exactly
+these two things - the hold, and a tier that declines to manage.
 
 - **The path root is the popup's content root, not the window's.** One `UiHost.FocusedControl` is
   shared by both trees today, and `PopupInputSink.Target()` (`PopupInputSink.cs:199-226`) is what makes
@@ -787,7 +799,9 @@ belongs to the popup - its own host tiers, for its own selection, and its tree's
 
   That is a rule the implementation has to honour, not a preference: a modal written as a container
   capture handler alone will not see a popup at all, and a modal that is only a sink will see its keys
-  and not its presses. Both sides are worth a test.
+  and not its presses. Both sides are worth a test. The hold is the whole of what the owner's capture
+  side may claim on a press that landed in a popup: it does not clear or extend the owner's selection,
+  which is the conflict above and section 4.4's case.
 
 **"Holds the focus" is the logical truth, not the physical one.** No backend popup takes the keyboard:
 Win32 shows the window without activating it, AppKit's popup window cannot become key or main, and
@@ -1064,10 +1078,12 @@ The pointer half is where D25 is a **change** and not a description. A popup has
 (`Win32PopupWindow.cs:53`, `AppKitPopupWindow.cs:46`, `Gtk4PopupWindow.cs:72`), and today a press in a
 popup's tree is handled wholly by that host - `Win32PopupWindow.cs:577`/`:582` - so the owner's tiers
 never see it. Under D25 the owner's host tiers wrap the press, which is how a window-level capture
-handler comes to intercept a popup it did not open. It needs no new sink member either: `IInputSink`
-keeps its three key-and-text members and the crossing is the host's job. What the answer excludes is
-worth stating so it cannot be read too broadly - see D25's last bullet on what wrapping the path does
-and does not include.
+handler comes to intercept a popup it did not open, and how a modal layer holds a press aimed at one.
+What the owner's capture side does *not* do on that press is manage its selection: a press that picks
+a command for the selection cannot also mean there is none (**§4.4** is the proof, and D25 records the
+resolution). It needs no new sink member either: `IInputSink` keeps its three key-and-text members and
+the crossing is the host's job. What the answer excludes is worth stating so it cannot be read too
+broadly - see D25's last bullet on what wrapping the path does and does not include.
 
 **Q10. Can the host's selection press handling move after the tree, or does it have to stay before
 it?** Answered by **D17**: it stays before the path, and it is the input `Host, capture` exists for.
@@ -1138,7 +1154,7 @@ Each ships on its own, and none of them touches a control that is not part of it
 | 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**); `KeyEventArgs.IsRepeat`, sourced or synthesised per backend (**D22**); the text and composition follow `Handled` on all three backends (**D21**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted; holding a key in a capture handler sees `IsRepeat` true after the first press |
 | 4 | The host's two sides | `Host, capture` takes the press that manages the selection (already true, now stated - **D17**, **D18**); `Host, bubble`'s Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard and a single focused text box still copies its own; the context menu's dismissal matrix is unchanged |
 | 5 | Pointer events | route press, release and move through the same ladder in the same order (**D19**), including the pointer capture override (**D7**-**D9**); merge the wheel's private walk, keeping its per-container dispatch (**D13**'s carve-out); enter/leave onto the shared helper | A panel overriding `OnInputBubble` sees a press on its child, and a right-click still reaches the context menu unchanged |
-| 6 | Popups and menus | the sink row names whose key it is rather than delivering it: `PopupInputSink` and `MenuView` answer with the path they own, and the host walks it - the popup's content root down to its focused control, inside the owner's `Host, capture`/`Host, bubble` and ahead of the window tiers (**D25**); the popup's own host supplies the two tiers just inside the owner's, and the window's control tree is off the popup's path; a press into a popup's tree runs the owner's host tiers too, with a modal layer holding it at the host tier because `IInputSink` carries no pointer member; a popup that takes no input never becomes a path root | A key inside a popup reaches the popup's ancestors and the owner's host tiers, and the popup's own host bubble side copies a selection that lives inside it; a popup opened inside another takes the keyboard from it; an `Overlay` stops a popup's key and, through the host tier, its press; a press inside a popup is seen by the owner's `Host, capture`; a control hosted in a menu row behaves like one in a popup |
+| 6 | Popups and menus | the sink row names whose key it is rather than delivering it: `PopupInputSink` and `MenuView` answer with the path they own, and the host walks it - the popup's content root down to its focused control, inside the owner's `Host, capture`/`Host, bubble` and ahead of the window tiers (**D25**); the popup's own host supplies the two tiers just inside the owner's, and the window's control tree is off the popup's path; a press into a popup's tree runs the owner's host tiers too, with a modal layer holding it at the host tier because `IInputSink` carries no pointer member, and with the owner's capture side leaving its selection alone so the context menu's Copy still has something to copy; a popup that takes no input never becomes a path root | A key inside a popup reaches the popup's ancestors and the owner's host tiers, and the popup's own host bubble side copies a selection that lives inside it; a popup opened inside another takes the keyboard from it; an `Overlay` stops a popup's key and, through the host tier, its press; pressing a context menu's Copy row copies the selection the menu was opened on, and a press inside a popup leaves that selection intact; a control hosted in a menu row behaves like one in a popup |
 
 **D15. Text input is not routed in this plan.** `ProcessTextInput` keeps its sinks-then-focused-control
 route, and the chain does not carry characters. Character entry is a different stream (composition,

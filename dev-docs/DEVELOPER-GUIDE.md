@@ -714,12 +714,16 @@ so a control hosted in a row is the target and the menu's own navigation runs fr
 after it, rather than the two being separate deliveries.
 
 The same wrapping applies to a press. A press that lands in a popup's tree runs the owner's host tiers
-around the popup's own, so a window-level capture handler sees a press it did not open and the owner's
-selection is managed on it. A modal that has to cover a popup therefore has two routes, and they are
-not interchangeable: a key is stopped by being an `IInputSink`, which sits above everything, while a
-press can only be stopped at the host tier, because `IInputSink` carries keys and typed text and no
-pointer member. An `Overlay` is both - a sink for the keys, and a layer that covers the point in the
-owner's own tree for the presses.
+around the popup's own, so a window-level capture handler sees a press it did not open - and the
+owner's capture side *declines to manage* it: a press into a popup is not a press on the owner's
+surface, so it neither begins nor clears the owner's selection. That is deliberate and load-bearing.
+The context menu is a popup whose command is about the selection, so pressing Copy must not clear the
+text Copy is about to read; Ctrl+C and the Copy row have to copy the same thing. What the owner's
+capture side does claim there is the modal hold. A modal that has to cover a popup therefore has two
+routes, and they are not interchangeable: a key is stopped by being an `IInputSink`, which sits above
+everything, while a press can only be stopped at the host tier, because `IInputSink` carries keys and
+typed text and no pointer member. An `Overlay` is both - a sink for the keys, and a layer that covers
+the point in the owner's own tree for the presses.
 
 ### Sizes and positions
 

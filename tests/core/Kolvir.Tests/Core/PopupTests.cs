@@ -2170,7 +2170,7 @@ public sealed class PopupTests : HeadlessTestBase
     }
 
     [TestMethod]
-    public void APressInsideAPopupIsSeenByTheOwnersHostCaptureTier()
+    public void APressInsideAPopupLeavesTheOwnersSelectionAlone()
     {
         var (root, anchor, _) = CreatePopupTree();
         using var scene = HeadlessScene.Create(root, 480f, 320f);
@@ -2195,10 +2195,144 @@ public sealed class PopupTests : HeadlessTestBase
 
         service.Windows[0].Host.ProcessMouseDown(new SKPoint(8f, 8f), MouseButtons.Left);
 
-        Assert.IsTrue(
-            scene.Host.Selection.IsEmpty,
-            "the owner's Host, capture ran before the popup's own host: a press in a popup clears the selection behind it");
+        Assert.AreEqual(
+            "One\nTwo",
+            scene.Host.Selection.GetText(),
+            "a press that landed in a popup is not a press on the owner's surface, so it leaves the selection alone");
         Assert.AreEqual(1, pressSpy.Presses, "and the press still reaches the control in the popup");
+    }
+
+    [TestMethod]
+    public void APressInsideAnOverlayPopupLeavesTheOwnersSelectionAlone()
+    {
+        var (root, anchor, _) = CreatePopupTree();
+        using var scene = HeadlessScene.Create(root, 480f, 320f);
+
+        // No popup service is overridden here, so this popup is drawn in the window's overlay layer
+        // - the second presentation of the same thing, and it has to answer the same way.
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
+        root.Controls.Add(one);
+        root.Controls.Add(two);
+        scene.Host.PerformLayout();
+
+        scene.Host.Selection.Begin(new SelectionPosition(one, 0f), new SelectionPosition(two, two.Text.Length));
+
+        var pressSpy = new PressSpy { Bounds = new SKRect(0f, 0f, 120f, 80f) };
+        var content = new Panel { Padding = Thickness.Empty };
+        content.Controls.Add(pressSpy);
+
+        anchor.ShowPopupAsync(content, SizedPopup());
+
+        var origin = content.GetPositionInHost();
+        scene.Host.ProcessMouseDown(new SKPoint(origin.X + 8f, origin.Y + 8f), MouseButtons.Left);
+
+        Assert.AreEqual(
+            "One\nTwo",
+            scene.Host.Selection.GetText(),
+            "a popup drawn in the overlay layer is still a popup, so a press in it does not clear the selection behind it");
+        Assert.AreEqual(1, pressSpy.Presses, "and the press reaches the control in the popup");
+    }
+
+    [TestMethod]
+    public void PressingTheCopyRowOfTheSelectionMenuCopiesTheSelection()
+    {
+        Clipboard.Current = null!;
+
+        var panel = new Panel { Dock = DockStyle.Fill };
+        var label = new Label { Text = "Read the docs", Dock = DockStyle.Top, Selectable = true };
+        panel.Controls.Add(label);
+
+        using var scene = HeadlessScene.Create(panel, 320f, 200f);
+
+        // The menu is shown the way a platform shows it - a popup surface above the window - because
+        // the press that broke this landed in the popup's own host, not in the window's overlay.
+        var service = new RecordingPopupService(new SKRect(0f, 0f, 320f, 200f), serveWindows: true);
+        OverridePopupService(scene, service);
+
+        scene.Host.Selection.Begin(new SelectionPosition(label, 0f), new SelectionPosition(label, 4f));
+        Assert.AreEqual("Read", scene.Host.Selection.GetText(), "the user has selected some text");
+
+        var previous = ContextMenuPresenter.Current;
+        ContextMenuPresenter.Current = new MenuPresenter();
+
+        try
+        {
+            Assert.IsTrue(
+                scene.Host.ProcessContextMenu(scene.CenterOf(label)),
+                "right-clicking the selection offers the menu whose Copy is about it");
+
+            var popupHost = service.Windows[0].Host;
+            var menu = popupHost.Root as MenuView;
+            Assert.IsNotNull(menu, "the menu is drawn in the popup surface");
+
+            menu.MeasureSurface(320f);
+
+            int row = -1;
+            for (int i = 0; i < menu.Items.Count; i++)
+            {
+                if (menu.Items[i].Text == "Copy")
+                {
+                    row = i;
+                }
+            }
+
+            Assert.IsTrue(row >= 0, "the menu offers Copy");
+
+            var bounds = menu.Layout!.Rows[row].Bounds;
+            var point = new SKPoint(bounds.MidX, bounds.MidY);
+
+            popupHost.ProcessMouseDown(point, MouseButtons.Left);
+            popupHost.ProcessMouseUp(point, MouseButtons.Left);
+        }
+        finally
+        {
+            ContextMenuPresenter.Current = previous;
+        }
+
+        Assert.AreEqual(
+            "Read",
+            Clipboard.GetText(),
+            "the press that picks Copy must not destroy the selection Copy reads");
+    }
+
+    [TestMethod]
+    public void CopyingASelectionWithTheKeyboardWhileAPopupIsOpenStillCopies()
+    {
+        Clipboard.Current = null!;
+
+        var (root, anchor, _) = CreatePopupTree();
+        using var scene = HeadlessScene.Create(root, 480f, 320f);
+
+        var service = new RecordingPopupService(new SKRect(0f, 0f, 480f, 320f), serveWindows: true);
+        OverridePopupService(scene, service);
+
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
+        var owner = new KeySpy(handlesKeys: false) { Bounds = new SKRect(240f, 240f, 340f, 270f) };
+        root.Controls.Add(one);
+        root.Controls.Add(two);
+        root.Controls.Add(owner);
+
+        owner.Focus();
+        scene.Host.Selection.Begin(new SelectionPosition(one, 0f), new SelectionPosition(two, two.Text.Length));
+
+        var popupSpy = new KeySpy(handlesKeys: false);
+        var content = new Panel { Padding = Thickness.Empty };
+        content.Controls.Add(popupSpy);
+        anchor.ShowPopupAsync(content, SizedPopup());
+
+        // The keyboard never enters the owner's capture tier - it goes sinks, popup path, window
+        // tiers, Host, bubble - so the selection is untouched and the tier at the end copies it.
+        Assert.IsTrue(scene.Host.ProcessKeyDown(Key.C, Modifiers.Control), "Ctrl+C is the host's");
+        Assert.AreEqual("One\nTwo", Clipboard.GetText(), "and it copies the same selection the Copy row does");
+
+        scene.KeyUp(Key.C, Modifiers.Control);
+
+        Clipboard.Current = null!;
+        Assert.IsTrue(scene.Host.ProcessKeyDown(Key.C, Modifiers.Control | Modifiers.Shift), "the plain shortcut too");
+        Assert.IsNull(Clipboard.GetHtml(), "it copies text without markup");
+        Assert.AreEqual("One\nTwo", Clipboard.GetText());
     }
 
     /// <summary>A sink with a counter, so a test can see the order the window's walk reached it in.</summary>
