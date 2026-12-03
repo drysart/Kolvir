@@ -8396,6 +8396,32 @@ the selection. The two **Performance** pages are the ones to watch scroll: **Per
 loads 1 to 100,000 rows into a list, **Performance: controls** stacks 1 to 100,000 buttons in a
 stack panel, and both report what the last frame cost to draw them.
 
+### On Windows
+
+The Win32 backend supplies the **frame request service** too (see
+[Frame requests](#frame-requests)), and it is the one that has to make do with a per-desktop clock:
+`DwmFlush` waits on the desktop's composition pass rather than on the display a window happens to be
+on, so `Win32FrameRequestManager` is registered window-scoped and joins one application-wide frame
+thread, `Win32FrameClock` - created by the first handler registered anywhere in the application and
+joined, not idled, when the last one anywhere is released, so an application that animates nothing
+has no thread of ours at all. Each frame is queued to the UI thread with `Application.BeginInvoke`,
+one at a time, and the frame thread waits for that frame's handlers to return before its next
+`DwmFlush`: a slow handler lowers the rate to what the machine sustains instead of letting the clock
+run ahead of the screen.
+
+The gate is `IsIconic` and `DwmGetWindowAttribute(DWMWA_CLOAKED)`, asked before a frame is queued and
+again before its handlers run, so a minimised window and a window on another virtual desktop are not
+delivered to and a frame that was in flight while a window closed is dropped. Visibility is never
+cached: restoring the window resumes delivery, and a switch of present tier - which replaces the
+native window outright - republishes the handle the gate asks about, so nothing has to be re-hooked.
+The manager is registered only when `DwmIsCompositionEnabled` is true and `dwmapi.dll` exports
+`DwmFlush`: with composition off `DwmFlush` returns immediately and a worker looping on it would
+free-run, so the backend registers no manager and the scheduler keeps its timer, which is the same
+fallback the headless backend takes for having none. The Win32 window is created lazily on the first
+`Show`, later than the model's `Created` phase, and that costs nothing here: the facility is a thread
+and a wait, and a registration made before the window exists attaches both and is simply gated until
+the handle exists.
+
 ### Measuring the Win32 GPU path by hand
 
 The footer always names the live path - `gfx: gl - <vendor> / <renderer>` or
