@@ -61,6 +61,35 @@ internal sealed class RichTextPage : DemoPage
         rich.AddText(" ");
         rich.AddInlineControl(Chip("bottom"), InlineAlignment.Bottom);
 
+        // Sub- and superscript: one run moves off the line's natural baseline while the rest of the
+        // line stays on it. The line box grows to contain the run, so a raised one is not clipped.
+        rich.AddText("\nH");
+        rich.AddSpan(new TextSpan("2") { VerticalShift = VerticalShift.Ex(-0.45f) });
+        rich.AddText("O and E = mc");
+        rich.AddSpan(new TextSpan("2") { VerticalShift = VerticalShift.Ex(0.75f) });
+        rich.AddText(", with the digits kept at the text size.");
+
+        // Each font-relative unit, one of its own, so the three distances are visibly different and
+        // the label after each run says which unit it is.
+        rich.AddText("\nEach unit, raised by one of itself: ");
+        rich.AddSpan(new TextSpan("ex") { VerticalShift = VerticalShift.Ex(1f) });
+        rich.AddText(" = 1ex, ");
+        rich.AddSpan(new TextSpan("cap") { VerticalShift = VerticalShift.CapHeight(1f) });
+        rich.AddText(" = 1 cap height, ");
+        rich.AddSpan(new TextSpan("em") { VerticalShift = VerticalShift.Em(1f) });
+        rich.AddText(" = 1em, and ");
+        rich.AddSpan(new TextSpan("down") { VerticalShift = VerticalShift.Ex(-0.75f) });
+        rich.AddText(" = below the baseline.");
+
+        // The composition the guide recommends: a conventional superscript is a shift and a smaller
+        // size written together, which reads differently from the same shift on a full-size run.
+        float scriptSize = Theme.DefaultFont.Size * 0.7f;
+        rich.AddText("\nClassic superscript: x");
+        rich.AddSpan(new TextSpan("2") { FontSize = scriptSize, VerticalShift = VerticalShift.Ex(0.6f) });
+        rich.AddText(" shifted and smaller, beside x");
+        rich.AddSpan(new TextSpan("2") { VerticalShift = VerticalShift.Ex(0.6f) });
+        rich.AddText(" shifted alone.");
+
         // Shown on right-click while nothing is selected; once a range is selected the host swaps
         // in the Copy menu instead, so both paths are reachable from this one control.
         rich.ContextMenu = BuildRichTextMenu();
