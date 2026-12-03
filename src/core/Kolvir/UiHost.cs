@@ -51,6 +51,32 @@ public sealed class UiHost
     private Control? _hovered;
     private readonly List<Control> _hoverChain = [];
     private readonly List<Control> _previousHoverChain = [];
+
+    /// <summary>
+    /// The buffers a routed event's path is built in, one per nesting level of <see cref="Route"/>,
+    /// kept between events and grown only when a path is deeper than that level has seen.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <see cref="ProcessMouseMove"/> runs at pointer rate and a move is routed like any other event,
+    /// so a fresh array per route would be an allocation per pointer move - the cost section 8 of
+    /// `dev-docs/INPUT.md` names. The buffers therefore live on the host, the same way the hover
+    /// chain above does, and a steady pointer or keyboard stream allocates none of them.
+    /// </para>
+    /// <para>
+    /// They are one per nesting level rather than one, because <see cref="Route"/> is not
+    /// reentrancy-free: a key or bubble handler can call <see cref="ProcessKeyDown"/>,
+    /// <see cref="ProcessMouseDown"/> or <see cref="ProcessContextMenu"/> again, and the inner walk
+    /// must not rewrite the path the outer walk is still reading. That is the same separation the
+    /// two hover chains keep between the previous and the current one, extended to as many levels as
+    /// handlers actually nest. Each buffer is only overwritten by a walk of its own level, which
+    /// starts after the previous walk at that level has finished.
+    /// </para>
+    /// </remarks>
+    private readonly List<Control[]?> _inputPaths = [];
+
+    /// <summary>How many <see cref="Route"/> walks are running on this host, nested ones included.</summary>
+    private int _inputPathDepth;
     private Control? _captured;
     private Control? _focused;
     private SKPoint? _mousePosition;
@@ -1830,13 +1856,26 @@ public sealed class UiHost
         {
             // The same walk the routed events use, so the tree has one definition of the chain
             // above a control. Enter and leave are state rather than routed events (**D10**), which
-            // is why the chain is read here rather than offered the two passes.
-            foreach (var control in hit.BuildInputPath())
+            // is why the chain is read here rather than offered the two passes. The buffer is given
+            // back before the events below are raised, so a handler that routes cannot see a path
+            // this walk is still holding.
+            var path = RentInputPath(hit, out int length);
+
+            try
             {
-                if (ReferenceEquals(control, hit) || control.HoverIncludesChildren)
+                for (int i = 0; i < length; i++)
                 {
-                    _hoverChain.Add(control);
+                    var control = path[i];
+
+                    if (ReferenceEquals(control, hit) || control.HoverIncludesChildren)
+                    {
+                        _hoverChain.Add(control);
+                    }
                 }
+            }
+            finally
+            {
+                ReleaseInputPath();
             }
         }
 
@@ -2398,9 +2437,11 @@ public sealed class UiHost
     /// </param>
     /// <remarks>
     /// <para>
-    /// The path is built once and read by both passes, in opposite directions, so an event costs one
-    /// allocation rather than one per pass. <see cref="InputEventArgs.IsCapturing"/> is set by the
-    /// capture pass and cleared before the bubble pass starts.
+    /// The path is built once into a buffer this host keeps and read by both passes, in opposite
+    /// directions, so a routed event allocates no array at all once its depth has been seen -
+    /// including a pointer move, which runs at pointer rate.
+    /// <see cref="InputEventArgs.IsCapturing"/> is set by the capture pass and cleared before the
+    /// bubble pass starts.
     /// </para>
     /// <para>
     /// Each node is offered its own view of the event,
@@ -2409,37 +2450,101 @@ public sealed class UiHost
     /// with the event rather than with the copy a node happened to be handed.
     /// </para>
     /// </remarks>
-    private static void Route(InputEventArgs e)
+    private void Route(InputEventArgs e)
     {
         if (e.Target is not { } target)
         {
             return;
         }
 
-        var path = target.BuildInputPath();
+        var path = RentInputPath(target, out int length);
 
-        RouteCapture(e, path);
-
-        if (e.Handled)
+        try
         {
-            return;
+            RouteCapture(e, path, length);
+
+            if (e.Handled)
+            {
+                return;
+            }
+
+            RouteBubble(e, path, length);
+        }
+        finally
+        {
+            ReleaseInputPath();
+        }
+    }
+
+    /// <summary>
+    /// Fills this host's path buffer for the nesting level the caller is at with
+    /// <paramref name="target"/>'s path, root first, and returns it with the number of nodes in it.
+    /// </summary>
+    /// <param name="target">The control the event is aimed at, which is the path's last node.</param>
+    /// <param name="length">The number of nodes in the returned buffer.</param>
+    /// <returns>
+    /// The buffer, valid until the matching <see cref="ReleaseInputPath"/>. Its length may exceed
+    /// <paramref name="length"/>; only the first that many entries are the path.
+    /// </returns>
+    /// <remarks>
+    /// The first walk at a nesting level allocates its buffer, and so does a walk that is deeper than
+    /// the deepest one that level has seen. Everything else - every key press, every pointer move -
+    /// reuses what is there. The entries past the path are cleared, because a buffer outlives the
+    /// tree it was filled from and stale entries would keep detached controls alive.
+    /// </remarks>
+    private Control[] RentInputPath(Control target, out int length)
+    {
+        int depth = 0;
+
+        for (Control? current = target; current is not null; current = current.Parent)
+        {
+            depth++;
         }
 
-        RouteBubble(e, path);
+        int level = _inputPathDepth++;
+
+        if (level == _inputPaths.Count)
+        {
+            _inputPaths.Add(null);
+        }
+
+        var buffer = _inputPaths[level];
+
+        if (buffer is null || buffer.Length < depth)
+        {
+            buffer = new Control[depth];
+            _inputPaths[level] = buffer;
+        }
+        else if (buffer.Length > depth)
+        {
+            Array.Clear(buffer, depth, buffer.Length - depth);
+        }
+
+        length = depth;
+
+        for (Control? current = target; current is not null; current = current.Parent)
+        {
+            buffer[--depth] = current;
+        }
+
+        return buffer;
     }
+
+    /// <summary>Ends the walk that <see cref="RentInputPath"/> started at the current nesting level.</summary>
+    private void ReleaseInputPath() => _inputPathDepth--;
 
     /// <summary>
     /// Runs the capture pass: the root first, then each node down to the target, which is the last
     /// node visited. A node that stops propagation ends the walk, and because the bubble pass then
     /// never runs the target's own handling does not happen either.
     /// </summary>
-    private static void RouteCapture(InputEventArgs e, Control[] path)
+    private static void RouteCapture(InputEventArgs e, Control[] path, int length)
     {
         e.IsCapturing = true;
 
         try
         {
-            for (int i = 0; i < path.Length; i++)
+            for (int i = 0; i < length; i++)
             {
                 var node = e.ForControl(path[i]);
                 path[i].RaiseInputCapture(node);
@@ -2463,11 +2568,11 @@ public sealed class UiHost
     /// propagation ends the walk, so an event the target claimed is not seen by the containers
     /// above it.
     /// </summary>
-    private static void RouteBubble(InputEventArgs e, Control[] path)
+    private static void RouteBubble(InputEventArgs e, Control[] path, int length)
     {
         e.IsCapturing = false;
 
-        for (int i = path.Length - 1; i >= 0; i--)
+        for (int i = length - 1; i >= 0; i--)
         {
             var node = e.ForControl(path[i]);
             path[i].RaiseInputBubble(node);
