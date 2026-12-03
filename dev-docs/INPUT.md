@@ -1228,7 +1228,9 @@ stops doing anything in one control, on one platform, after a sequence of three 
 The mitigations are structural rather than aspirational:
 
 - the path is computed once per event and is not mutated during the walk, so a handler that moves the
-  focus or closes a popup cannot make the walk visit a node twice or skip one;
+  focus or closes a popup cannot make the walk visit a node twice or skip one. The path is a buffer
+  on the host rather than a fresh array, so the walk reads a buffer that only a *nested* route could
+  write, and a nested route gets a buffer of its own - see **Performance** below;
 - a node that has been detached, disabled or hidden since the path was computed is skipped rather than
   called, which is the same rule `SetFocus` and `MoveFocus` already apply;
 - the sink stack is still re-read live, because a sink may remove itself while handling the event
@@ -1251,8 +1253,23 @@ note.
 **Performance.** A path allocation per key press and per pointer move is the kind of cost this
 repository measures - `ProcessMouseMove` runs at pointer rate, and the hover chain is two reusable
 lists allocated once per host (`_hoverChain`, `_previousHoverChain`, `UiHost.cs:52-53`) for exactly
-that reason. The path must be a pooled array per host, like the hover chain, and not a `List<Control>`
-allocated per event. Skipping the path when nothing can see the event is harder than it was under D3:
+that reason. The path is a buffer per host for the same reason: `_inputPaths` (`UiHost.cs`) keeps one
+`Control[]` per nesting level of the route, a walk fills the buffer of its own level and reuses it for
+every event that level sees, and a buffer is only replaced when a path is deeper than that level has
+ever been. The levels are what makes the reuse safe. A route is not reentrancy-free - a key or bubble
+handler can call `ProcessKeyDown`, `ProcessMouseDown` or `ProcessContextMenu` again - so a single
+shared buffer would be rewritten under the outer walk and the rest of that walk would visit the wrong
+nodes, silently, and only under a handler that routes. Giving each nesting level its own buffer is
+the separation the two hover lists keep between previous and current, extended to as many levels as
+handlers actually nest. Measured over 10,000 `ProcessMouseMove` calls with
+`GC.GetAllocatedBytesForCurrentThread()`, a move on an eight-node path went from **248 bytes to 160**,
+and the 160 is the same on a two-node path - the residual is the event object and the entry point's
+closure, not the path, so the cost no longer grows with the tree. The first event at a depth a level
+has not seen, or at a nesting level that has not run yet, does allocate that one buffer; the steady
+state allocates nothing. `InputRoutingTests` pins both halves: the move allocation is asserted equal
+at two depths, and a handler that routes a second event is asserted not to disturb the outer walk.
+
+Skipping the path when nothing can see the event is harder than it was under D3:
 a virtual on every control cannot be asked "does anything on this path participate", so the flag has
 to move from "is any observer registered" to "has this host allocated its path yet", and the cheap case
 is a virtual call whose default body is a null check and a target comparison. The per-subtype

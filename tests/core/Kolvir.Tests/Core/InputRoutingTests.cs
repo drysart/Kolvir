@@ -1,5 +1,6 @@
 using SkiaSharp;
 using Kolvir;
+using System.Runtime.CompilerServices;
 
 namespace Kolvir.Tests;
 
@@ -189,12 +190,14 @@ public sealed class InputRoutingTests : HeadlessTestBase
 
         inner.Focus();
 
-        CollectionAssert.AreEqual(
-            new Control[] { outer, middle, inner },
-            inner.BuildInputPath(),
-            "the path runs from the root down to the target");
-
+        // The path itself is a buffer on the host now rather than a fresh array per event, so the
+        // order is pinned where it is observable: the capture pass is the path read front to back,
+        // and the bubble pass is the same path read back to front.
+        var capture = new List<Control>();
         var order = new List<Control>();
+        outer.AddInputCaptureHandler((sender, _) => capture.Add((Control)sender));
+        middle.AddInputCaptureHandler((sender, _) => capture.Add((Control)sender));
+        inner.AddInputCaptureHandler((sender, _) => capture.Add((Control)sender));
         outer.AddInputBubbleHandler((sender, _) => order.Add((Control)sender));
         middle.AddInputBubbleHandler((sender, _) => order.Add((Control)sender));
         inner.AddInputBubbleHandler((sender, _) => order.Add((Control)sender));
@@ -202,9 +205,160 @@ public sealed class InputRoutingTests : HeadlessTestBase
         scene.Key(Key.A);
 
         CollectionAssert.AreEqual(
+            new Control[] { outer, middle, inner },
+            capture,
+            "the path runs from the root down to the target, which is the order the capture pass walks it in");
+
+        CollectionAssert.AreEqual(
             new Control[] { inner, middle, outer },
             order,
             "and the bubble pass visits the target first, then each ancestor, in the reverse of the path");
+    }
+
+    [TestMethod]
+    public void ARouteStartedFromAHandlerDoesNotRewriteTheOuterWalksPath()
+    {
+        // The outer key is aimed at inner, whose path is outer > middle > inner. A handler on it
+        // moves the focus and presses a key aimed at other, whose path is only outer > other. The
+        // two paths disagree at index 1, which is where the outer walk still has to go when the
+        // nested route returns - so a buffer shared by both walks would send it to the wrong node,
+        // silently, for the rest of the outer event.
+        var inner = new KeyLog { Dock = DockStyle.Fill };
+        var middle = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        middle.Controls.Add(inner);
+        var other = new KeyLog { Dock = DockStyle.Fill };
+        var outer = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        outer.Controls.Add(middle);
+        outer.Controls.Add(other);
+        using var scene = HeadlessScene.Create(outer, 200f, 120f);
+
+        var outerWalk = new List<string>();
+        var nestedWalk = new List<string>();
+        var nested = false;
+
+        inner.AddInputBubbleHandler((_, e) =>
+        {
+            if (e.Target != inner)
+            {
+                return;
+            }
+
+            outerWalk.Add("inner");
+
+            if (nested)
+            {
+                return;
+            }
+
+            nested = true;
+            other.Focus();
+            scene.Host.ProcessKeyDown(Key.B);
+        });
+
+        middle.AddInputBubbleHandler((_, e) =>
+        {
+            if (e.Target == inner)
+            {
+                outerWalk.Add("middle");
+            }
+        });
+
+        outer.AddInputBubbleHandler((_, e) =>
+        {
+            if (e.Target == inner)
+            {
+                outerWalk.Add("outer");
+            }
+            else if (e.Target == other)
+            {
+                nestedWalk.Add("outer");
+            }
+        });
+
+        inner.Focus();
+        scene.Host.ProcessKeyDown(Key.A);
+
+        CollectionAssert.AreEqual(
+            new[] { "outer" },
+            nestedWalk.ToArray(),
+            "the handler really did route a second key, aimed at the control it moved the focus to");
+
+        CollectionAssert.AreEqual(
+            new[] { "down B" },
+            other.Events.ToArray(),
+            "and that key reached its own target");
+
+        CollectionAssert.AreEqual(
+            new[] { "inner", "middle", "outer" },
+            outerWalk.ToArray(),
+            "the outer walk still visits its own nodes, in its own order, after the nested one ran");
+    }
+
+    [TestMethod]
+    public void ARoutedPointerMovesAllocationDoesNotGrowWithThePath()
+    {
+        // A pointer move is routed like any other event, and ProcessMouseMove runs at pointer rate,
+        // so an array per route is an allocation per move - the cost section 8 of dev-docs/INPUT.md
+        // names. The path is a buffer per host now, so a move must not cost more in a deeper tree.
+        // Measuring two depths rather than asserting a byte count keeps the test about the path:
+        // whatever else a move allocates, it allocates the same amount at both depths.
+        long shallow = SteadyStateMoveAllocation(pathDepth: 2);
+        long deep = SteadyStateMoveAllocation(pathDepth: 8);
+
+        Assert.AreEqual(
+            shallow,
+            deep,
+            $"10,000 routed pointer moves allocated {shallow} bytes on a 2-node path and {deep} bytes on an 8-node one");
+    }
+
+    /// <summary>
+    /// Builds a chain of <paramref name="pathDepth"/> panels in a real scene, then reports the bytes
+    /// 10,000 routed pointer moves over the deepest one allocate in the steady state.
+    /// </summary>
+    /// <param name="pathDepth">How many nodes the routed event's path has, the target included.</param>
+    /// <returns>The bytes the measured moves allocated on this thread.</returns>
+    private static long SteadyStateMoveAllocation(int pathDepth)
+    {
+        Panel root = new() { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+
+        for (int i = 1; i < pathDepth; i++)
+        {
+            var parent = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+            parent.Controls.Add(root);
+            root = parent;
+        }
+
+        using var scene = HeadlessScene.Create(root, 200f, 80f);
+
+        var point = scene.CenterOf(root);
+
+        // The first walk at a depth is the one that grows the host's buffer, and the loop is run
+        // twice so that a one-off cost - a tier-up JIT, the first hit test - lands in the warm
+        // window. Neither the warm-up nor the discarded window is folded into the measured one.
+        scene.MoveTo(point);
+        scene.MoveTo(point);
+
+        _ = MoveAllocation(scene.Host, point, 10_000);
+
+        return MoveAllocation(scene.Host, point, 10_000);
+    }
+
+    /// <summary>Moves the pointer <paramref name="count"/> times and reports the bytes that allocated.</summary>
+    /// <param name="host">The host to drive.</param>
+    /// <param name="point">Where to move to.</param>
+    /// <param name="count">How many moves to measure.</param>
+    /// <returns>The bytes allocated on this thread by the loop.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static long MoveAllocation(UiHost host, SKPoint point, int count)
+    {
+        long before = GC.GetAllocatedBytesForCurrentThread();
+
+        for (int i = 0; i < count; i++)
+        {
+            host.ProcessMouseMove(point);
+        }
+
+        return GC.GetAllocatedBytesForCurrentThread() - before;
     }
 
     [TestMethod]

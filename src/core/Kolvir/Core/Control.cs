@@ -4050,31 +4050,6 @@ public class Control : IDisposable
     /// </remarks>
     internal void RaiseInputCapture(InputEventArgs e) => OnInputCapture(e);
 
-    /// <summary>
-    /// The route a routed input event aimed at this control travels: this control and its
-    /// ancestors, root first, with this control last. The capture pass reads it front to back and
-    /// the bubble pass back to front, so a node is reached in either direction without the walk
-    /// asking for a parent.
-    /// </summary>
-    internal Control[] BuildInputPath()
-    {
-        int depth = 0;
-
-        for (Control? current = this; current is not null; current = current.Parent)
-        {
-            depth++;
-        }
-
-        var path = new Control[depth];
-
-        for (Control? current = this; current is not null; current = current.Parent)
-        {
-            path[--depth] = current;
-        }
-
-        return path;
-    }
-
     internal void RaiseTextInput(TextInputEventArgs e)
     {
         if (EffectiveEnabled)
