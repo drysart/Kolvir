@@ -141,8 +141,8 @@ public static class Win32PresentReport
     /// Points this process's standard output at a console, whether it was started from one or not.
     /// </summary>
     /// <remarks>
-    /// Kept as a name this command can call for itself, but the binding now happens once at the top of
-    /// the demo's <c>Main</c>, so no command added later can print into nothing. See
+    /// Kept as a name this command can call for itself. Commands bind when they print rather than at the
+    /// top of the demo's <c>Main</c>, so a launch that prints nothing never attaches a console. See
     /// <see cref="ConsoleAttachment.Attach"/> for what the rebind actually takes.
     /// </remarks>
     internal static void BindConsole() => ConsoleAttachment.Attach();

@@ -12,8 +12,12 @@ namespace Kolvir.Backend.Win32.HdrDiagnostics;
 /// it from a shell. The present-ladder report bound a console for itself from the first version, which is
 /// why that command worked; the colour report did not, returned from <c>Main</c> before the application
 /// options were even constructed, and printed nothing at all. One command that cannot be read is one
-/// instrument of the three-file protocol missing, so the binding is done once at the top of <c>Main</c>
-/// instead of by each command that happens to print.
+/// instrument of the three-file protocol missing, so every diagnostic command binds when it prints rather
+/// than relying on a binding at start-up: <see cref="Win32PresentReport"/> and
+/// <see cref="Win32ColourBench"/> call this for themselves, and the demo's own output goes through its
+/// <c>DiagnosticOutput</c> helper, which calls this on the first write. A launch that prints nothing
+/// therefore never attaches - which is what an ordinary windowed run, with nothing to report, should
+/// get.
 /// </para>
 /// <para>
 /// <b>The standard handles are reset rather than assumed.</b> A <c>WinExe</c> was created with invalid
