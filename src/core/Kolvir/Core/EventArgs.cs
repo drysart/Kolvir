@@ -74,6 +74,9 @@ public class InputEventArgs
 /// <summary>Which legacy input virtual an event reaches at the target.</summary>
 internal enum InputEventKind
 {
+    /// <summary>A kind the bubble body does not dispatch; the default value.</summary>
+    None = 0,
+
     /// <summary>A key going down, which reaches <see cref="Control.OnKeyDown"/> at the target.</summary>
     KeyPress,
 

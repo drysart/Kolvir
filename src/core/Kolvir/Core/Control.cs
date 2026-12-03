@@ -4277,13 +4277,15 @@ public class Control : IDisposable
             return;
         }
 
-        if (e.Kind == InputEventKind.KeyRelease)
+        switch (e.Kind)
         {
-            RaiseKeyUp(key);
-        }
-        else
-        {
-            RaiseKeyDown(key);
+            case InputEventKind.KeyPress:
+                RaiseKeyDown(key);
+                break;
+
+            case InputEventKind.KeyRelease:
+                RaiseKeyUp(key);
+                break;
         }
     }
 
