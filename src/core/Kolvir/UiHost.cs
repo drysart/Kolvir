@@ -1498,9 +1498,17 @@ public sealed class UiHost
     /// <param name="modifiers">The modifier keys held while the button was pressed.</param>
     /// <param name="clickCount">How many clicks the platform counts this press as; 2 is a double click.</param>
     /// <remarks>
+    /// <para>
+    /// The selection decision runs first, as the host tier's capture side: the press is what begins,
+    /// extends or clears the selection, and the control under the pointer is told afterwards, so a
+    /// control cannot swallow the press that was going to extend or clear a selection (**D17**,
+    /// Q10).
+    /// </para>
+    /// <para>
     /// A press that cannot take the focus - the scrollbar a panel owns for itself, a plain label -
     /// leaves the selection and the caret of the focused text box alone, rather than clearing
     /// something the user is still typing into.
+    /// </para>
     /// </remarks>
     public void ProcessMouseDown(
         SKPoint location,
@@ -1518,28 +1526,7 @@ public sealed class UiHost
 
         if (button == MouseButtons.Left)
         {
-            var selectionTarget = FindSelectionTarget(hit);
-            if (selectionTarget is null)
-            {
-                _selecting = false;
-                _draggingSelection = false;
-
-                // A press that cannot move the focus - the scrollbar a panel owns for itself, a
-                // plain label - leaves the selection and the caret of the focused text box alone.
-                // Clearing them here would take the caret away from a control that still has the
-                // focus and is still receiving what the user types.
-                if (takesFocus)
-                {
-                    ClearSelection();
-                }
-            }
-            else
-            {
-                _selectionOrigin = location;
-                _selecting = true;
-                _draggingSelection = false;
-                BeginSelection(selectionTarget, location);
-            }
+            RunHostCapture(location, hit, takesFocus);
         }
 
         if (hit is null)
@@ -1555,6 +1542,50 @@ public sealed class UiHost
 
         hit.RaiseMouseDown(new MouseEventArgs(ToLocal(hit, location), button, modifiers, clickCount));
     });
+
+    /// <summary>
+    /// The host tier's capture side for a press: decides whether it begins, extends or clears the
+    /// selection, and does so before the control under the pointer is told about it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This is the host tier's capture side, whose set is closed: the input that manages the
+    /// selection, and nothing else. For a press that is the whole set, and it stays ahead of the
+    /// path that <see cref="ProcessKeyDown"/> walks: while a selection exists the selection is what
+    /// a press means, so a control must not be able to swallow the press that was going to extend
+    /// or clear it (**D17**, Q10). Moving it after the control would give a control exactly that
+    /// power, which is why the call sits where it does rather than wherever it is convenient.
+    /// </para>
+    /// <para>
+    /// A press that cannot take the focus - the scrollbar a panel owns for itself, a plain label -
+    /// leaves the selection and the caret of the focused text box alone, rather than clearing
+    /// something the user is still typing into.
+    /// </para>
+    /// </remarks>
+    /// <param name="location">The pointer position, in logical client pixels.</param>
+    /// <param name="hit">The control under the pointer, or null over empty surface.</param>
+    /// <param name="takesFocus">Whether this press moves the focus to <paramref name="hit"/>.</param>
+    private void RunHostCapture(SKPoint location, Control? hit, bool takesFocus)
+    {
+        var selectionTarget = FindSelectionTarget(hit);
+        if (selectionTarget is null)
+        {
+            _selecting = false;
+            _draggingSelection = false;
+
+            if (takesFocus)
+            {
+                ClearSelection();
+            }
+        }
+        else
+        {
+            _selectionOrigin = location;
+            _selecting = true;
+            _draggingSelection = false;
+            BeginSelection(selectionTarget, location);
+        }
+    }
 
     /// <summary>
     /// Routes a button release, ending any selection drag and raising the release on the captured
@@ -1704,9 +1735,11 @@ public sealed class UiHost
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The control under the pointer composes the menu: its own <see cref="Control.ContextMenu"/>
-    /// (or the nearest ancestor's, or whatever it builds from its own state) is the starting point,
-    /// and the handlers it, its ancestors and finally this host added all receive that same
+    /// The pointer position selects the target, the way the focused control does for a key, and the
+    /// three turns are the ones <see cref="ProcessKeyDown"/> walks. The control under the pointer
+    /// composes the menu: its own <see cref="Control.ContextMenu"/> (or the nearest ancestor's, or
+    /// whatever it builds from its own state) is the starting point, and the handlers it, its
+    /// ancestors and finally this host added all receive that same
     /// <see cref="ContextMenuEventArgs.Menu"/> instance to add to. A text box contributes Cut,
     /// Copy, Paste and Select All, so an annotation menu sits beside the ordinary editing commands
     /// instead of replacing them.
@@ -1714,10 +1747,10 @@ public sealed class UiHost
     /// <para>
     /// A handler that wants a menu of its own assigns a new menu to
     /// <see cref="ContextMenuEventArgs.Menu"/> (or clears the one it was given), which is how
-    /// the control's contribution is suppressed. The handlers on the host are the application-wide
-    /// fallback: they run only when the control under the pointer ran no handler and supplied no
-    /// menu, so a text box's editing commands are never shadowed by a page menu. The selection's
-    /// **Copy** item is offered last, when nothing else has anything to show.
+    /// the control's contribution is suppressed. When the control has nothing to show, the host
+    /// tier's bubble side is reached - <see cref="RunHostBubble(ContextMenuEventArgs, bool)"/> - and
+    /// that is the same tier, in the same order, that reaches the application-wide handlers and then
+    /// the selection's **Copy**: the control's turn, the application's handlers, the selection.
     /// </para>
     /// </remarks>
     public bool ProcessContextMenu(SKPoint location) => Guard(() =>
@@ -1731,19 +1764,46 @@ public sealed class UiHost
         bool handled = hit?.RaiseContextMenuOpening(args) ?? false;
 
         var menu = args.Menu;
-        if (!handled && (menu is null || menu.IsEmpty))
-        {
-            _contextMenuOpening?.Invoke(this, args);
-            menu = args.Menu;
-        }
-
         if (menu is null || menu.IsEmpty)
         {
-            menu = _selection.IsEmpty ? null : ContextMenu.CreateCopyMenu(this);
+            // The control's turn ended without a menu, so the host's bubble side is offered: the
+            // application-wide handlers - unless the control ran one of its own - and then the
+            // selection's Copy.
+            menu = RunHostBubble(args, offerToApplication: !handled);
         }
 
         return menu is not null && menu.Show(this, hit, location);
     }, false);
+
+    /// <summary>
+    /// The host tier's bubble side for a context menu: the application-wide handlers, then - when
+    /// they leave nothing to show - the selection's Copy.
+    /// </summary>
+    /// <remarks>
+    /// This is the context menu's arm of <see cref="RunHostBubble(KeyEventArgs)"/>: the same tier,
+    /// the same order, with the application handlers offered first because the control has already
+    /// had its turn. The Copy row is the tier's own action rather than a fourth step bolted on, which
+    /// is why a right-click with nothing nearer to answer produces exactly the menu Ctrl+C is the
+    /// keyboard's way of asking for.
+    /// </remarks>
+    /// <param name="args">The event the control's own turn already ran.</param>
+    /// <param name="offerToApplication">
+    /// Whether the host's own handlers are offered. They are the fallback for a control that ran no
+    /// handler and supplied no menu, so a control that answered has already had its turn.
+    /// </param>
+    /// <returns>The menu to show, or null when nothing has anything to show.</returns>
+    private ContextMenu? RunHostBubble(ContextMenuEventArgs args, bool offerToApplication)
+    {
+        if (offerToApplication)
+        {
+            _contextMenuOpening?.Invoke(this, args);
+        }
+
+        var menu = args.Menu;
+        return menu is null || menu.IsEmpty
+            ? (_selection.IsEmpty ? null : ContextMenu.CreateCopyMenu(this))
+            : menu;
+    }
 
     /// <summary>
     /// Routes a key press along the input ladder and returns true when something consumed it,
@@ -1751,13 +1811,20 @@ public sealed class UiHost
     /// </summary>
     /// <remarks>
     /// <para>
-    /// An input sink sees the key first - an open menu owns the keyboard while it is down. Then come
-    /// the window tier's capture side: the menu bar's Alt+mnemonic, the menu shortcuts, and focus
-    /// traversal. They answer before the path, the way a native menu and a native focus ring do, so a
-    /// shortcut is not shadowed by whichever control happens to have the focus, and Tab is never
-    /// offered to the tree. macOS dispatches Command combinations through its own menu bar before a
-    /// view sees them at all, so the same lookup there only ever covers the modifiers AppKit does
-    /// not claim; a disabled menu item declines and the key carries on (D24).
+    /// An input sink sees the key first - an open menu owns the keyboard while it is down. The host
+    /// tier's capture side is next, and for a key it has nothing to claim: its set is closed to the
+    /// input that manages the selection, and of that set only the press exists today - no key
+    /// destroys the selection. The key therefore reaches the window tier untouched, which is also
+    /// what keeps the ordering from shadowing a mnemonic or an accelerator, because Alt+F and Ctrl+S
+    /// are not in the set. The tier's one occupant is
+    /// <see cref="RunHostCapture(SKPoint, Control?, bool)"/> inside <see cref="ProcessMouseDown"/>,
+    /// ahead of the control the press landed on (D17). Then come the window tier's capture side: the
+    /// menu bar's Alt+mnemonic, the menu shortcuts, and focus traversal. They answer before the path,
+    /// the way a native menu and a native focus ring do, so a shortcut is not shadowed by whichever
+    /// control happens to have the focus, and Tab is never offered to the tree. macOS dispatches
+    /// Command combinations through its own menu bar before a view sees them at all, so the same
+    /// lookup there only ever covers the modifiers AppKit does not claim; a disabled menu item
+    /// declines and the key carries on (D24).
     /// </para>
     /// <para>
     /// The focused control's turn is a path rather than a single node. The press travels the capture
@@ -1768,13 +1835,14 @@ public sealed class UiHost
     /// handling never runs at all.
     /// </para>
     /// <para>
-    /// The last stop is the selection: when nothing above took the key, and only while something is
-    /// selected, <see cref="CopySelectionShortcut"/> and <see cref="CopySelectionAsPlainTextShortcut"/>
-    /// do what their menu rows do. Running it after the focused control is what lets a
-    /// <see cref="TextBox"/> keep its own Ctrl+C, and asking only with a selection is what stops the
-    /// key being swallowed when there is nothing to copy. The two shortcuts are matched as
-    /// <see cref="Shortcut"/>s rather than compared against <see cref="Modifiers.Control"/> directly,
-    /// so Ctrl+Shift+C cannot be taken by the Ctrl+C path and macOS reaches both through Cmd.
+    /// The last stop is the host tier's bubble side, <see cref="RunHostBubble(KeyEventArgs)"/>: the
+    /// commands that consume the selection. Reaching it means the whole path declined the key, which
+    /// is what lets a focused <see cref="TextBox"/> keep its own Ctrl+C for its own caret - a control
+    /// claims such a command only when it performed it, so the aggregate is offered only what the
+    /// tree did not take. Asking only with a selection is what stops the key being swallowed when
+    /// there is nothing to copy, and the shortcuts are matched as <see cref="Shortcut"/>s rather
+    /// than compared against <see cref="Modifiers.Control"/> directly, so Ctrl+Shift+C cannot be
+    /// taken by the Ctrl+C path and macOS reaches both through Cmd.
     /// </para>
     /// <para>
     /// <paramref name="isRepeat"/> is the platform's answer to "is this key already down", and it is
@@ -1823,7 +1891,7 @@ public sealed class UiHost
             }
         }
 
-        return CopyTheSelectionIfAsked(key, modifiers);
+        return RunHostBubble(e);
     }, false);
 
     /// <summary>
@@ -1861,23 +1929,39 @@ public sealed class UiHost
     }
 
     /// <summary>
-    /// Runs the selection's copy shortcut, if <paramref name="key"/> is one of them and there is a
-    /// selection to copy. Returns false when the key is not ours, which leaves it declined so the
-    /// platform keeps whatever it would otherwise do with it.
+    /// The host tier's bubble side, last: the commands that consume the selection.
     /// </summary>
-    private bool CopyTheSelectionIfAsked(Key key, Modifiers modifiers)
+    /// <remarks>
+    /// <para>
+    /// Reaching here means the whole path declined the key. The selection spanning controls is scope
+    /// rather than an element - this host's answer to <c>document.getSelection()</c> - and the
+    /// commands that consume it are the host's, but only after the tree has had its turn: a focused
+    /// control may own Copy for its own caret, and a <see cref="TextBox"/> is allowed to copy that.
+    /// That is the ownership rule of D18, and it is why a control claims a consuming command only
+    /// when it performed it.
+    /// </para>
+    /// <para>
+    /// With nothing selected the tier has nothing to say and the key stays declined, which keeps the
+    /// platform free to do whatever it otherwise would with it. The two shortcuts are matched as
+    /// <see cref="Shortcut"/>s rather than compared against <see cref="Modifiers.Control"/> directly,
+    /// so Ctrl+Shift+C cannot be taken by the Ctrl+C path and macOS reaches both through Cmd.
+    /// </para>
+    /// </remarks>
+    /// <param name="e">The key the whole path declined.</param>
+    /// <returns>True when the tier copied, false when the key is not one of its commands.</returns>
+    private bool RunHostBubble(KeyEventArgs e)
     {
         if (_selection.IsEmpty)
         {
             return false;
         }
 
-        if (CopySelectionShortcut.Matches(key, modifiers))
+        if (CopySelectionShortcut.Matches(e.Key, e.Modifiers))
         {
             return CopySelection();
         }
 
-        if (CopySelectionAsPlainTextShortcut.Matches(key, modifiers))
+        if (CopySelectionAsPlainTextShortcut.Matches(e.Key, e.Modifiers))
         {
             return CopySelectionAsPlainText();
         }

@@ -1096,8 +1096,9 @@ public class TextBox : Control
                 break;
 
             case Key.C when control:
-                Copy();
-                e.Handled = true;
+                // A claim on success: with nothing selected the box has not performed the command,
+                // so the key carries on to the bubble and the host's selection gets its turn (D18).
+                e.Handled = Copy();
                 break;
 
             case Key.X when control:

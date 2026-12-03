@@ -129,4 +129,109 @@ public sealed class MenuTests : HeadlessTestBase
         Assert.IsNotNull(captured);
         Assert.AreSame(replacement, captured!.Menu, "the handler's replacement is what the presenter shows");
     }
+
+    [TestMethod]
+    public void AContextMenuAsksTheControlFirstEvenWhenASelectionExists()
+    {
+        Clipboard.Current = null!;
+
+        var label = new Label { Text = "One", Dock = DockStyle.Fill, Selectable = true };
+        using var scene = HeadlessScene.Create(label, 200f, 80f);
+
+        var host = scene.Host;
+        host.Selection.Begin(new SelectionPosition(label, 0f), new SelectionPosition(label, 1f));
+        Assert.IsFalse(host.Selection.IsEmpty, "the selection's Copy menu is a candidate here");
+
+        var order = new List<string>();
+        var presenter = new RecordingPresenter();
+
+        try
+        {
+            using (label.AddContextMenuOpeningHandler(args =>
+            {
+                order.Add("control");
+                args.Menu = new ContextMenu().Add("From the control");
+            }))
+            using (host.AddContextMenuOpeningHandler((_, _) => order.Add("application")))
+            {
+                Assert.IsTrue(host.ProcessContextMenu(scene.CenterOf(label)), "the control's menu is shown");
+            }
+        }
+        finally
+        {
+            presenter.Dispose();
+        }
+
+        CollectionAssert.AreEqual(new[] { "control" }, order, "the control's turn ends the chain");
+        Assert.AreEqual("From the control", presenter.Shown!.Items[0].Text);
+    }
+
+    [TestMethod]
+    public void AContextMenuFallsToTheApplicationWhenTheControlHasNothing()
+    {
+        Clipboard.Current = null!;
+
+        var label = new Label { Text = "One", Dock = DockStyle.Fill, Selectable = true };
+        using var scene = HeadlessScene.Create(label, 200f, 80f);
+
+        var host = scene.Host;
+        host.Selection.Begin(new SelectionPosition(label, 0f), new SelectionPosition(label, 1f));
+
+        ContextMenu? seenByApplication = null;
+        var presenter = new RecordingPresenter();
+
+        try
+        {
+            using (host.AddContextMenuOpeningHandler((_, args) =>
+            {
+                seenByApplication = args.Menu;
+                args.Menu = new ContextMenu().Add("From the application");
+            }))
+            {
+                Assert.IsTrue(host.ProcessContextMenu(scene.CenterOf(label)), "the application's menu is shown");
+            }
+        }
+        finally
+        {
+            presenter.Dispose();
+        }
+
+        Assert.IsNull(seenByApplication, "the application hears the control's turn produce nothing");
+        Assert.AreEqual("From the application", presenter.Shown!.Items[0].Text);
+    }
+
+    [TestMethod]
+    public void AContextMenuFallsToTheSelectionsCopyWhenNothingNearerAnswers()
+    {
+        Clipboard.Current = null!;
+
+        var label = new Label { Text = "One", Dock = DockStyle.Fill, Selectable = true };
+        using var scene = HeadlessScene.Create(label, 200f, 80f);
+
+        var host = scene.Host;
+        host.Selection.Begin(new SelectionPosition(label, 0f), new SelectionPosition(label, 1f));
+
+        using var presenter = new RecordingPresenter();
+
+        Assert.IsTrue(host.ProcessContextMenu(scene.CenterOf(label)), "the selection's menu is shown");
+        Assert.AreEqual(2, presenter.Shown!.Items.Count, "the host offers both copy flavours");
+        Assert.AreEqual(
+            UiHost.CopySelectionShortcut.DisplayText,
+            presenter.Shown!.Items[0].ShortcutDisplayText,
+            "and the first row is the shortcut Ctrl+C presses");
+    }
+
+    /// <summary>Keeps the menu a process-wide presenter was asked to show, and restores the one before it.</summary>
+    private sealed class RecordingPresenter : IContextMenuPresenter, IDisposable
+    {
+        private readonly IContextMenuPresenter? _previous = ContextMenuPresenter.Current;
+
+        public RecordingPresenter() => ContextMenuPresenter.Current = this;
+
+        public ContextMenu? Shown { get; private set; }
+
+        public void Show(ContextMenuRequest request) => Shown = request.Menu;
+
+        public void Dispose() => ContextMenuPresenter.Current = _previous;
+    }
 }

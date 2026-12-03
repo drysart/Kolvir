@@ -647,6 +647,25 @@ the dispatch, and because the bubble pass never runs the target's own handling d
 either. A container that captures must also have a case where it leaves the event alone: Tab and
 Escape are the keys a user has no other way to ask for once a parent has swallowed them.
 
+Outside the path, the host and the window each sit on both of its sides. `Window, capture` is the
+menu bar's Alt+mnemonic, the menu accelerators and focus traversal; `Host, bubble` is the last stop,
+where the commands that **consume** the selection are reached. The selection is the host's and it is
+scope rather than an element - the nearest thing here to `document.getSelection()` - so Ctrl+C over a
+selection spanning several controls copies the aggregate, and Ctrl+C with one text box focused copies
+that box's own caret selection instead. Both are the same rule seen from two sides: a control claims a
+consuming command only when it performed it, so `TextBox`'s Ctrl+C is a claim on `Copy()` succeeding
+and the host's Copy is offered only what the tree declined. A control that claims such a command
+without performing it is the one bug this arrangement is exposed to, and it is why the claim reads as
+`e.Handled = Copy()` rather than `Copy(); e.Handled = true;`.
+
+The input that **manages** the selection is the host's capture side, and it must stay ahead of the
+path: the press that begins, extends or clears a selection is decided before the control under the
+pointer is told about it, so a control cannot swallow the press that was going to clear it. The
+context menu is the same chain with the pointer position selecting the target - the control's own menu
+and its opening handlers, then the application-wide handlers, then the selection's Copy as the host
+tier's action - which is why a right-click with nothing nearer to answer offers the copy the keyboard
+does.
+
 ### Sizes and positions
 
 `Width`, `Height`, `Left` and `Top` take a `ControlLength`: a number of pixels, a percentage of the
