@@ -448,7 +448,7 @@ popup's separate tree hangs on this ladder.
 
 | Tier | Runs | What lives there | Why there |
 | --- | --- | --- | --- |
-| Input sinks | before everything | `IInputSink`: open menus, popups, input blockers | A stack, not a tree. A popup's tree is a different root, and the sink is what carries a key into it; D25 puts the popup's path inside the host tiers and ahead of the window's, so this row is the carrier rather than the whole position |
+| Input sinks | before everything | `IInputSink`: open menus, popups, input blockers | A stack, not a tree. A popup's tree is a different root, and D25 makes this row say *whose* key it is rather than deliver it; the popup's path itself sits inside the host tiers and ahead of the window's |
 | `Host, capture` | outermost tier, before the path | the input that **manages** the selection (**D17**) | The host's entry point is what the platform calls, and it is where a press that begins, extends or clears a selection is decided |
 | `Window, capture` | next, still before the path | Alt+mnemonic; menu accelerators (**D5**) | Native platforms answer these before the focused view, and on macOS they cannot be made to answer later |
 | Path | capture, target, bubble | controls | The subject of the document |
@@ -571,7 +571,7 @@ whole of Q9, both halves.
 the popup's path is threaded between the owner's two host tiers and the window's tiers:
 
 ```
-Input sinks, newest first   a key is carried across the boundary here, into the popup's tree
+Input sinks, newest first   answers whose key this is; delivery happens at the popup's path below
 Host, capture               owner
   Host, capture             the popup's own host, for the popup's selection
     popup capture pass      content root -> the popup's focused control
@@ -584,6 +584,18 @@ Window, bubble
 Host, bubble                owner
 ```
 
+**The sink row names the owner; it does not deliver.** That distinction is a change, not a
+restatement. Today `PopupInputSink.ProcessKeyDown` calls `Target()?.RaiseKeyDown(...)` itself
+(`PopupInputSink.cs:105`) from inside the sink walk at `UiHost.cs:1769`, so a popup key is delivered
+into the popup's tree before any owner tier runs - which is exactly the order D25 moves. Under D25 the
+sink answers *whose* key this is and the host then delivers it down the popup's path drawn below. An
+implementation that keeps the immediate `RaiseKeyDown` silently gets today's order back while the
+document says otherwise, so that is the line to check first. What the sink decides today besides
+ownership - Escape belongs to the popup whether it closes on it or not, Tab cycles the popup's tree,
+and an outer popup declines while a nested one is up (`PopupInputSink.cs:60-118`) - is popup policy
+rather than transport: it may stay at the naming step or move into the popup's own path, but it must
+not become a second delivery route.
+
 Two constraints decide that position, and they have to be satisfied at once. **Ahead of the window
 tiers**, because a key the popup takes must not be seen by the menu bar or an accelerator: a key the
 popup's focused control declines is answered false rather than swallowed "so that the platform still
@@ -592,8 +604,8 @@ turns it into typed text", and only such a key "still reaches the window's menu 
 instead would let Alt+F beat a text field inside a popup - a silent behaviour change in the wrong
 direction. **Inside the host tiers**, because that is the user's answer to the pointer half: the
 owner's capture side sees a press that landed in a popup's tree, so a window-level capture handler
-intercepts a popup it did not open. The sink is still what carries a key across the boundary; it is no
-longer the whole of the popup's position on the ladder.
+intercepts a popup it did not open. The sink is still the row that says whose key this is; it is no
+longer the whole of the popup's position on the ladder, and it is no longer where delivery happens.
 
 **Two hosts, so the tier list has to say which tiers run.** A popup has its own `UiHost` -
 `Win32PopupWindow.cs:53`, `AppKitPopupWindow.cs:46`, `Gtk4PopupWindow.cs:72` each construct one, and
@@ -651,6 +663,13 @@ GTK4's popover hands keys back to the window that owns them (`PopupInputSink.cs:
 `PopupSession.cs:135-143`). The keys keep arriving at the owning window, and `PopupInputSink` is what
 carries them into the popup's tree. An implementer who reads "the popup holds the focus" as a native
 claim will look for a way to focus a popup window and will not find one.
+
+**All of D25 assumes the popup takes input, and a display-only popup does not.** A popup that takes
+neither keys nor presses never takes the focus, so it never becomes a path root at all: its sink is not
+registered, no `FocusContent()` runs, and the owner's routing proceeds as though the popup were not
+there. Recording that as a clause rather than leaving it to be inferred is the point - not every popup
+is a path root, and a tooltip-like popup is the counter-example. See the follow-up at the end of
+section 9; nothing about it is designed here.
 
 Q9 is answered on both sides, and the pointer half needs no new sink member: the crossing is the
 host's job, which is why `IInputSink` keeps its three key-and-text members even though a press in a
@@ -1094,3 +1113,49 @@ D25: it is not on this list. What is on it: whether `InputEventArgs` is a class 
 the path is stored on the host or passed to the passes, and whether step 5 keeps the wheel's
 `MouseEventArgs.Handled` walk as a special case for one release while the rest moves. Those are
 implementation decisions inside the shape, and none of them change what sections 3 and 4 set out.
+
+### A tooltip-like popup - recorded, not designed
+
+The ask: a popup should be designatable as **tooltip-like** for both keyboard and mouse. It sits here
+because it is not decided, and because it touches D25's premise - all of D25 assumes a popup that takes
+input. Nothing below designs it. What follows is the current state, because it is uneven and whoever
+picks this up would otherwise rediscover all of it.
+
+**The pointer half exists, but not on every backend.**
+
+- `Popup.TakesPresses` is a `bool?` (`Popup.cs:158`), and null follows `DismissOnOutsideClick`
+  (`:398`) - so a popup that dismisses on an outside press takes that press.
+- Win32 acts on it: `WS_EX_TRANSPARENT` when it is false, with the reason already in the comment -
+  "A tooltip must not swallow the press that was meant for the control underneath it"
+  (`Win32PopupWindow.cs:276-279`).
+- AppKit acts on it: `IgnoresMouseEvents = !_takesPresses` (`AppKitPopupWindow.cs:121`).
+- **GTK4 does not.** `_takesPresses` is assigned and exposed and never read - `Gtk4PopupWindow.cs:78`,
+  `:90` and `:155` are its only occurrences - so a tooltip on GTK4 would still swallow clicks over its
+  own rectangle. What a popover uses to be pick-through is part of what this follow-up has to answer.
+
+**The keyboard and focus half exists nowhere.** `PopupSession.ListenForKey()` (`:196-205`)
+unconditionally builds a `PopupInputSink`, adds it to the host and calls `FocusContent()`, which puts
+the focus into the popup's tree. There is no option to skip it, and setting the content's
+`Focusable = false` does not help: `Target()` falls through to the first tab stop and then to
+`_content` itself (`PopupInputSink.cs:199-226`).
+
+**The API cannot express the combination its own interface documents.** `IPopupService.cs:80-82`
+states the intent - "A tooltip is dismissed by an outside press but must let that press reach the
+control underneath it, so it takes nothing and dismisses." But `PopupOptions` exposes only
+`DismissOnOutsideClick` (`PopupOptions.cs:139`), and that one flag drives both, so `ShowPopupAsync` can
+produce "takes nothing and does not dismiss" and nothing else. Only the lower-level `Popup` class can
+ask for dismiss-plus-pass-through, by pairing `DismissOnOutsideClick = true` with
+`TakesPresses = false`.
+
+**What it means for the routing, and this is the part that touches the ladder.** A popup that takes
+neither keys nor presses never takes the focus, so it never becomes a path root: no sink is
+registered, `FocusContent()` never runs, and the owner's routing proceeds as though the popup were not
+there. D25's rule - the popup's content root is the root of the key path - applies to popups that take
+input. That is why D25 carries the clause; a reader who assumed every popup becomes a path root would
+build the tooltip case wrong.
+
+**Open questions, for the pull request that does this rather than for this one:** whether one option
+covers both halves or two separate ones (a read-only palette may want to take presses and no keys);
+whether a tooltip-like popup may ever contain focusable content; what GTK4 uses in place of the Win32
+and AppKit mechanisms; and whether `FocusContent()` is skipped outright or replaced by an explicit
+"does not take the keyboard" state on the popup.
