@@ -1,9 +1,9 @@
 # Input routing - design plan
 
 One chain from the root of the tree to the control an event is aimed at, walked twice - a capture pass,
-in which a container may take an event before the control sees it, and a bubble pass, in which each
-container may watch it, stop it, or refuse its default afterwards - with a keyboard press and a
-pointer press both routed through it.
+in which a container may take an event before the control sees it, and a bubble pass, in which the
+control handles it and each container may watch or stop it - with a keyboard press and a pointer press
+both routed through it.
 
 Status of this document: **a plan, not a record.** Nothing described here is in the tree. It is
 written to be argued with: the recommendation and its reasoning come first, decisions are marked
@@ -133,9 +133,8 @@ of them appears on both sides of it. The whole dispatch, outermost first, reads:
 input sinks                 newest first: an open menu, a popup, an input blocker
   Host, capture             the input that manages the selection
     Window, capture         Alt+mnemonic and the menu accelerators
-      capture pass          root -> target; opt-in; may stop propagation
-        target              its own handling, unless the default is prevented
-      bubble pass           target -> root; opt-in; may stop propagation
+      capture pass          root -> the target's parent; opt-in; may stop propagation
+      bubble pass           target -> root; the target's own handling is dispatched here
     Window, bubble          shortcut lookup for what the tree declined; focus traversal
   Host, bubble              the commands that consume the selection
 ```
@@ -153,14 +152,22 @@ could be confused - the pointer's capture overrides the target, not the phase. T
 overlap between its capture phase and `setPointerCapture`, so this is a known collision rather than a
 second mechanism.
 
-- The **capture pass** walks root -> target. A node that calls `StopPropagation()` ends the dispatch:
-  the rest of the path is not asked and the target's own handling does not run. This is where Alt+F
-  beats a text box, and where a modal dialog keeps keys from escaping.
-- The **bubble** pass walks target -> root, after the target has had its turn. The same call stops
-  the rest of the bubble. This is where a panel watches Ctrl+S, and where a split container notices a
-  key its divider child did not want.
-- The target's own handling runs between them, and is skipped when propagation was stopped in the
-  capture pass or when the default is prevented.
+- The **capture pass** walks root -> the target's parent. A node that calls `StopPropagation()` ends
+  the dispatch: the rest of the path is not asked and the target's own handling does not run. This is
+  where Alt+F beats a text box, and where a modal dialog keeps keys from escaping.
+- The **bubble** pass walks target -> root, and the target's own handling happens inside it. At the
+  target the node raises its bubble handlers and then dispatches the legacy virtual - `OnKeyDown` for
+  a press, `OnKeyUp` for a release, and the pointer pair for a pointer press and release - which is
+  what the default body of `OnInputBubble` is for (3.3). The same call stops the rest of the bubble.
+  This is where a panel watches Ctrl+S, and where a split container notices a key its divider child
+  did not want.
+- **Two passes, not three.** The target is a node of the bubble pass rather than a phase between the
+  passes, so a control's own handling is reached from the bubble virtual when `e.Target` is that
+  control, and there is nowhere in the dispatch where a node that is not the target could receive it.
+  It is skipped when propagation was stopped in the capture pass, or when the default was prevented.
+  The consequence for a leaf is worth naming: a control that is the target enters the dispatch once,
+  on the bubble pass. Its bubble virtual is reached and its capture virtual is not, which is what
+  makes the capture pass a container's alone.
 
 **D23. The release follows the DOM: focus for keys, pointer capture for pointers.** The DOM keeps no
 memory of the path a press travelled. `keyup` is dispatched to the element that has the focus *now*,
@@ -270,7 +277,11 @@ namespace Kolvir;
 /// <summary>One routed input event: a key, a pointer press, a pointer move.</summary>
 public class InputEventArgs
 {
-    /// <summary>The control the event was aimed at.</summary>
+    /// <summary>
+    /// The control the event was aimed at. The default bubble body dispatches the legacy virtual
+    /// when this is the node it is running on, so this is what makes the target's own handling
+    /// happen inside the bubble pass rather than in a phase of its own.
+    /// </summary>
     public Control? Target { get; }
 
     /// <summary>True during the capture pass, false during the bubble pass.</summary>
@@ -298,11 +309,31 @@ public class Control
     private Action<object, InputEventArgs>? _inputCapture;
     private Action<object, InputEventArgs>? _inputBubble;
 
-    /// <summary>Capture pass: root to target. Stopping propagation ends the dispatch.</summary>
+    /// <summary>
+    /// Capture pass: root to the target's parent. Stopping propagation ends the dispatch.
+    /// </summary>
     protected virtual void OnInputCapture(InputEventArgs e) => _inputCapture?.Invoke(this, e);
 
-    /// <summary>Bubble pass: target to root, after the target has handled it.</summary>
-    protected virtual void OnInputBubble(InputEventArgs e) => _inputBubble?.Invoke(this, e);
+    /// <summary>
+    /// Bubble pass: target to root. At the target, the legacy virtual is dispatched from here,
+    /// after the bubble handlers, so an override that does not call base suppresses it - the same
+    /// rule every other virtual on this class follows.
+    /// </summary>
+    protected virtual void OnInputBubble(InputEventArgs e)
+    {
+        _inputBubble?.Invoke(this, e);
+
+        if (e.Target != this) return;
+
+        // The legacy shape: a handler that set Handled means "skip the control's own handling",
+        // which at the target is DefaultPrevented (D2).
+        if (e.Handled) e.PreventDefault();
+        if (e.DefaultPrevented) return;
+
+        if (e is KeyEventArgs key) RaiseKeyDown(key);   // Raise*, not On*: the gate lives there.
+                                                       // RaiseKeyUp for a release, the pointer pair
+                                                       // for a press and a release, per event type
+    }
 
     public IDisposable AddInputCaptureHandler(Action<object, InputEventArgs> handler);
     public void RemoveInputCaptureHandler(Action<object, InputEventArgs> handler);
@@ -315,6 +346,41 @@ public class Control
 `Modifiers`, `Location`, `Button`, `ClickCount`, `Delta`. Their existing `Handled` becomes the
 inherited one - the same property, with one meaning instead of two. `KeyEventArgs` also gains
 `IsRepeat` (**D22**).
+
+Five rules are readable from that body, and each of them is why the dispatch belongs there:
+
+**The body dispatches with `Raise*`, not with `On*`, because `Raise*` is the entry point that applies
+the `EffectiveEnabled` gate.** Every member of that family has the same shape - `RaiseKeyDown`
+(`Control.cs:3952`), `RaiseMouseDown` (`:3875`), `RaiseMouseUp` (`:3883`), `RaiseMouseMove` (`:3891`),
+`RaiseMouseWheel` (`:3900`) - and each one runs its `On*` only while the control is effectively
+enabled. A default body that called `OnKeyDown` directly would let a disabled control act on input,
+which is a behavioural difference and not a naming preference. The rule that follows is worth stating
+once, because it is the kind of thing an implementer gets wrong once: **`Raise*` dispatches and `On*`
+is overridden.** The default bubble body is a dispatcher, so it belongs on the `Raise*` side, and a
+control that overrides `OnInputBubble` and wants its own handling reached should reach it the same way.
+
+**The args are the channel, and the return values are not.** The family is not uniform - `RaiseKeyDown`,
+`RaiseKeyUp` and `RaiseMouseWheel` return `bool` (`e.Handled`), while `RaiseMouseDown`, `RaiseMouseUp`,
+`RaiseMouseMove` and `RaiseTextInput` return `void` - and under the two-pass model that asymmetry stops
+being load-bearing: the route reads `Handled` and `DefaultPrevented` off the args, so the bubble pass
+never sums return values, and nothing in the walk depends on which members happen to return one.
+
+**The order inside the node is the order `KeyEventArgs.Handled` already documents.** A control runs its
+handlers first and skips its own handling when the flag is set (`EventArgs.cs:98-100`), so the bubble
+handlers on the target run before its built-in handling and can suppress it - one body, one order, and
+not a new one arrived at by accident.
+
+**Only the target dispatches the legacy virtual, and that is now structural.** The `e.Target != this`
+test is the whole of D13: an ancestor is on the bubble pass, runs its handlers, and returns, so
+`OnKeyDown` cannot fire anywhere but at the node the event was aimed at. No rule has to be remembered
+and none can be broken by a later edit to the walk.
+
+**An override that does not call `base.OnInputBubble(e)` suppresses the control's own handling.** This
+is the house convention rather than an exception - the virtual is the raiser, `OnClick`'s shape
+(`Control.cs:4138`), and an override that skips `base` hides the subscribers - but it is the one sharp
+edge the shape introduces: a control that overrides `OnInputBubble` and forgets the call stops
+receiving `OnKeyDown` whenever it is the target. It belongs in the developer guide beside the existing
+rule about handlers and overrides.
 
 **D22. Repeats travel the chain, and `KeyEventArgs` grows `IsRepeat`.** Windows sends a repeated
 `WM_KEYDOWN` for a held key and the host routes every one identically, so the routing layer already
@@ -385,11 +451,12 @@ and GTK4 - belongs on the matrix in section 8.
 **The virtual is the raiser, and the two participation routes compose rather than compete.** The
 default body of each virtual raises the handlers added with its `Add...Handler` pair - `OnClick`'s
 shape exactly - so `base.OnInputCapture(e)` forwards to subscribers, and an override that never calls
-it suppresses them for that control. That is the rule a subclass author has to know, and it is the
-rule that decides what "hooked up to" means: a handler is added *alongside* the virtual's behaviour,
-not instead of it. A `TabControl` that overrides `OnInputBubble` to mirror its selection and an
-application that subscribes a handler to the same control both run, the override deciding whether the
-subscribers run inside it. Neither can silently displace the other, and neither has to discover the
+it suppresses them for that control. `OnInputBubble`'s default body does one thing more: at the target
+it dispatches the legacy virtual (3.3), so an override that skips `base` suppresses that as well. That
+is the rule a subclass author has to know, and it is the rule that decides what "hooked up to" means:
+a handler is added *alongside* the virtual's behaviour, not instead of it. A `TabControl` that
+overrides `OnInputBubble` to mirror its selection and an application that subscribes a handler to the
+same control both run, the override deciding whether the subscribers run inside it. Neither can silently displace the other, and neither has to discover the
 other's existence to avoid fighting over the event.
 
 **D3. (Superseded by D20.) Participation is an interface, not a virtual on `Control`.** Two reasons,
@@ -451,7 +518,7 @@ the section answers where a popup's separate tree hangs on this ladder.
 | Input sinks | before everything | `IInputSink`: open menus, popups, input blockers | A stack, not a tree. A popup's tree is a different root, and D25 makes this row say *whose* key it is rather than deliver it; the popup's path itself sits inside the host tiers and ahead of the window's |
 | `Host, capture` | outermost tier, before the path | the input that **manages** the selection (**D17**) | The host's entry point is what the platform calls, and it is where a press that begins, extends or clears a selection is decided |
 | `Window, capture` | next, still before the path | Alt+mnemonic; menu accelerators (**D5**) | Native platforms answer these before the focused view, and on macOS they cannot be made to answer later |
-| Path | capture, target, bubble | controls | The subject of the document |
+| Path | capture down, bubble up | controls; the target's own handling runs inside the bubble pass | The subject of the document |
 | `Window, bubble` | after the path | shortcut lookup for anything the tree declined; focus traversal | Window-level defaults, after the tree has had its turn |
 | `Host, bubble` | last | the commands that **consume** the selection (**D17**, **D18**); the application-wide handlers | A focused control may own these for its own caret, so the aggregate waits until it has |
 
@@ -574,9 +641,8 @@ the popup's path is threaded between the owner's two host tiers and the window's
 Input sinks, newest first   answers whose key this is; delivery happens at the popup's path below
 Host, capture               owner
   Host, capture             the popup's own host, for the popup's selection
-    popup capture pass      content root -> the popup's focused control
-      the popup's target    its own handling
-    popup bubble pass       the popup's focused control -> content root
+    popup capture pass      content root -> the popup's focused control's parent
+    popup bubble pass       the popup's focused control -> content root; its own handling inside it
   Host, bubble              the popup's own host
 Window, capture             owner - reached only for a key the popup declined
   the window's path         the window's own tree, only for a key the popup declined
@@ -695,8 +761,8 @@ who can predict a key press can predict a pointer press by changing one line:
 | 2 | `Host, capture` | the keys that destroy a selection (**D17**) | the press that manages a selection (**D17**) |
 | 3 | `Window, capture` | Alt+mnemonic; menu accelerators (**D5**) | empty today (**D19**) |
 | 4 | capture pass | the focused control's ancestors, root first | the hit or captured control's ancestors, root first |
-| 5 | target | the focused control | `CapturedControl ?? HitTest(location)` |
-| 6 | bubble pass | the same ancestors, target first | the same ancestors, target first |
+| 5 | bubble pass, first node | the focused control: its bubble handlers, then its own handling | `CapturedControl ?? HitTest(location)` |
+| 6 | bubble pass, rest | the same ancestors, nearest first | the same ancestors, nearest first |
 | 7 | `Window, bubble` | shortcut lookup; focus traversal | empty today (**D19**) |
 | 8 | `Host, bubble` | the selection's Copy; the application-wide handlers (**D6**, **D18**) | the context menu's host fallback (**D19**) |
 
@@ -946,34 +1012,36 @@ The per-control `OnKeyDown` overrides are numerous - 19 files, 22 overrides - an
 walk them one at a time. It is that none of them has to move.
 
 **D12. The old path keeps working, unchanged, at the target.** The target's `RaiseKeyDown` ->
-`OnKeyDown` is still called, with the same args type, in the same place (between the capture pass and
-the bubble), and `e.Handled` from an application handler still implies `DefaultPrevented` at the
-target. An existing control that overrides `OnKeyDown` and sets `e.Handled` needs no change at all:
-its override is the target stage of the path, and the new passes are the stages around it. No existing
-control needs a change to keep behaving as it does, which is what makes each stage below independently
-shippable.
+`OnKeyDown` is still called, with the same args type, from the bubble pass's default body at the node
+that is the target - through `RaiseKeyDown` rather than `OnKeyDown`, so the `EffectiveEnabled` gate
+still applies - and `e.Handled` from an application handler still implies `DefaultPrevented` there.
+An existing control that overrides `OnKeyDown` and sets `e.Handled` needs no change at all: its
+override is what the default bubble body dispatches, and the bubble handlers around it are the only
+thing that appeared. No existing control needs a change to keep behaving as it does, which is what
+makes each stage below independently shippable.
 
 **D13. Only the target receives the legacy override. Ancestors receive the new virtuals and nothing
-else.** This is the rule that makes the addition safe: extending `RaiseKeyDown` to ancestors would
-make every existing override fire from controls that were never meant to see the event, and
-`TabControl`'s Left/Right cases are the concrete example of what that breaks. A control participates
-in the bubble by overriding `OnInputBubble`, or by having a handler subscribed to it, never by having
-its `OnKeyDown` called from above. An ancestor that does not override the new virtuals sees nothing it
-did not see before, and one that does is opted in by that act alone.
+else.** Extending `RaiseKeyDown` to ancestors would make every existing override fire from controls
+that were never meant to see the event, and `TabControl`'s Left/Right cases are the concrete example
+of what that breaks. This is not a rule the walk has to be careful about - it is structural. The
+default body only dispatches the legacy virtual when `e.Target` is the node it is running on (3.3), so
+an ancestor cannot reach it by construction, and a future edit to the walk cannot reintroduce the
+hazard without deleting that test. A control participates in the bubble by overriding `OnInputBubble`,
+or by having a handler subscribed to it, never by having its `OnKeyDown` called from above.
 
-**A control handles a given key in one place.** `OnKeyDown` is where a control's own handling of a key
-lives - unchanged, which is why nothing migrates - and `OnInputBubble` is where a container acts on
-behalf of its descendants, which D13 already confines to ancestors. The target is also the first node
-of the bubble pass, so both stages are reachable from it, and a control that wrote the same key into
-both would act twice. Controls are not written that way, and that convention - not a guard, because
-there is nothing to guard - is what keeps the two stages from overlapping.
+**A control handles a given key in one place, and that is now a consequence rather than a convention.**
+`OnKeyDown` is where a control's own handling of a key lives because it is the only place it can
+fire - the dispatch reaches it at the target and nowhere else - and `OnInputBubble` overrides are what
+a container uses to act on behalf of its descendants, which D13 confines to ancestors. A control that
+wrote the same key into both would act twice, and controls are not written that way; the mechanism is
+what makes that true rather than a rule someone has to keep in mind.
 
 **The build is five stages, ordered by what depends on what rather than by what has to be rewritten.**
 Each ships on its own, and none of them touches a control that is not part of it.
 
 | # | Stage | Scope | Done when |
 | --- | --- | --- | --- |
-| 1 | The path and the bubble | `InputEventArgs`, `OnInputCapture`/`OnInputBubble` and their handler pairs, a path computed for keys; the bubble pass runs after the target's existing handling; no capture pass yet | A panel that overrides `OnInputBubble`, or has a handler subscribed, sees every key its focused child saw, and nothing else in the tree behaves differently |
+| 1 | The path and the bubble | `InputEventArgs` with its `Target`, `OnInputCapture`/`OnInputBubble` and their handler pairs, a path computed for keys; the bubble pass walks from the target up and its default body dispatches the legacy virtual at the target; no capture pass yet | A panel that overrides `OnInputBubble`, or has a handler subscribed, sees every key its focused child saw; a control's existing `OnKeyDown` still runs, exactly where it did, and nothing else in the tree behaves differently |
 | 2 | The capture pass | the capture half, opt-in; `Tab` and the Alt+mnemonic move from host policy into it; a disabled menu item stops claiming its shortcut and the key falls through to the tree (**D24**) | Alt+F opens the File menu with a text box focused, and the text box never sees the key; with the File menu's Save disabled, Ctrl+S is delivered to the focused control instead of vanishing |
 | 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**); `KeyEventArgs.IsRepeat`, sourced or synthesised per backend (**D22**); the text and composition follow `Handled` on all three backends (**D21**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted; holding a key in a capture handler sees `IsRepeat` true after the first press |
 | 4 | The host's two sides | `Host, capture` takes the press that manages the selection (already true, now stated - **D17**, **D18**); `Host, bubble`'s Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard and a single focused text box still copies its own; the context menu's dismissal matrix is unchanged |
@@ -1078,9 +1146,10 @@ that reason. The path must be a pooled array per host, like the hover chain, and
 allocated per event. Skipping the path when nothing can see the event is harder than it was under D3:
 a virtual on every control cannot be asked "does anything on this path participate", so the flag has
 to move from "is any observer registered" to "has this host allocated its path yet", and the cheap case
-is a virtual call whose default body is a null check. The per-subtype bookkeeping that would restore a
-strict flag - a counter of subscriptions and overrides - is not worth a field on `Control` to avoid a
-null check; measuring whether it is needed belongs with the NativeAOT obligation in section 7.
+is a virtual call whose default body is a null check and a target comparison. The per-subtype
+bookkeeping that would restore a strict flag - a counter of subscriptions and overrides - is not worth
+a field on `Control` to avoid that; measuring whether it is needed belongs with the NativeAOT
+obligation in section 7.
 
 **The synchronous `Guard` boundary.** Every host entry point runs inside `Guard`
 (`UiHost.cs:1756`), so an exception in a routing node reaches
