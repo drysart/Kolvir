@@ -164,10 +164,11 @@ desktop and no message loop:
 `DISPLAY` is **empty in a non-interactive ssh session**; every command that touches the display has to
 start with `export DISPLAY=:10.0`.
 
-**The SDK on `PATH` (10.0.115) cannot build this head.** It fails in the VirtualDom source generator,
-which is pinned to Roslyn 5.9: `CS9057` (the analyzer references a newer compiler than the SDK has)
-and then `CS0246` on `VButton`, because the generator produced nothing. The 10.0.404 SDK installed at
-`~/dotnet-sdk` builds it clean, so put that one first:
+**The SDK that `dotnet` resolves to on `PATH` (10.0.115 as this pass found it) cannot build this
+head.** It fails in the VirtualDom source generator, which is pinned to Roslyn 5.9: `CS9057` (the
+analyzer references a newer compiler than the SDK has) and then `CS0246` on `VButton`, because the
+generator produced nothing. The 10.0.404 SDK installed at `~/dotnet-sdk` builds it clean, so put that
+one first:
 
 ```sh
 export PATH="$HOME/dotnet-sdk:$PATH"
