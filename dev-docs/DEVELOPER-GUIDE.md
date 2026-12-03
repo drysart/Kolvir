@@ -1164,7 +1164,11 @@ is no longer the UI's calls `UiHost.ProcessCaptureLost()`, which ends the captur
 release (the platform owns the gesture from there, and a control told its drag ended would act on an
 ending the user never performed). Win32 calls it twice over: at the drag handoff, before the move
 loop starts, and on `WM_CAPTURECHANGED`, which covers every other way a capture can go. A captured
-control drags as it always did; only the gesture the platform took is ended.
+control drags as it always did; only the gesture the platform took is ended. The other two backends
+call it at their own handoffs and nowhere else: AppKit before `performWindowDragWithEvent:` (AppKit
+says a mouse-up may not get sent, and one that does is dropped rather than routed twice) and GTK4
+after `begin_move`/`begin_resize`, through `gtk_event_controller_reset`, the same reset
+`GtkWindowHandle` performs on its own gestures after a move handoff.
 
 ```csharp
 list.AddMouseWheelHandler((sender, e) =>

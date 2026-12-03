@@ -582,6 +582,11 @@ public sealed class Gtk4WindowBackend : IWindowBackend
         }
 
         surface.BeginMove(device, (int)press.Button, press.X, press.Y, press.Time);
+
+        // The compositor owns the pointer from the handoff, and the release that would end the press
+        // is delivered to the move, not here. Drop the press and the capture now, the way
+        // Gtk.WindowHandle resets its own gestures after begin_move.
+        _view.ReleasePressToPlatform();
         return true;
     }
 
@@ -610,6 +615,9 @@ public sealed class Gtk4WindowBackend : IWindowBackend
         }
 
         surface.BeginResize(surfaceEdge.Value, device, (int)press.Button, press.X, press.Y, press.Time);
+
+        // Same handoff as a move: the compositor keeps the pointer, so no release comes back.
+        _view.ReleasePressToPlatform();
         return true;
     }
 

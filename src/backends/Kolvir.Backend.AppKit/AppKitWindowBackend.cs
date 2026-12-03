@@ -553,8 +553,9 @@ public sealed class AppKitWindowBackend : IWindowBackend
     /// <remarks>
     /// Unlike GTK and Win32, AppKit hands the event back: <c>performWindowDragWithEvent:</c> takes the
     /// press AppKit is currently dispatching, which is the very one the application is inside when it
-    /// calls this, so nothing has to be cached. The call runs the drag loop and returns when the drag
-    /// ends, which is also why it cannot be started outside a press.
+    /// calls this, so nothing has to be cached. AppKit says the call returns right away and that a
+    /// mouse-up may not get sent, so the drag is the platform's for its whole length and the pointer
+    /// capture ends with it rather than with a release that may never come.
     /// </remarks>
     /// <returns>True when a drag was started.</returns>
     public bool TryBeginDrag()
@@ -571,6 +572,11 @@ public sealed class AppKitWindowBackend : IWindowBackend
         {
             return false;
         }
+
+        // The window server owns this gesture from here, and the mouse-up that would end it may
+        // never be delivered. The capture ends now, with the press it belonged to, exactly as the
+        // Win32 backend does before its move loop starts.
+        _view?.NotifyPointerHandedOff();
 
         _window.PerformWindowDrag(current);
         return true;
