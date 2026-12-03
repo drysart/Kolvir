@@ -157,6 +157,103 @@ public sealed class MenuViewTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void AHostedControlIsReachedDownTheMenusPathAndTheMenuStaysAboveIt()
+    {
+        var probe = new HostedProbe();
+        var hosted = new MenuItem("Hosted") { Control = probe };
+        var other = new MenuItem("Other");
+
+        using var view = new MenuView(new[] { hosted, other });
+        using var scene = HeadlessScene.Create(view, 240f, 200f);
+
+        view.Attach(scene.Host);
+        try
+        {
+            // Laying the window out hosts the row's control, which needs the menu's own rows
+            // measured first - the surface a presenter measures before it shows the menu.
+            view.MeasureSurface(240f);
+            scene.Host.PerformLayout();
+            scene.Host.SetFocus(probe);
+
+            Assert.IsTrue(probe.IsFocused, "the control the menu hosts has the keyboard");
+
+            var seenByMenu = new List<Key>();
+            view.AddInputBubbleHandler((_, e) => seenByMenu.Add(((KeyEventArgs)e).Key));
+
+            scene.Key(Key.Down);
+
+            CollectionAssert.AreEqual(new[] { Key.Down }, probe.Keys.ToArray(), "the hosted control is the key's target");
+            CollectionAssert.AreEqual(
+                new[] { Key.Down },
+                seenByMenu.ToArray(),
+                "and the menu, as the root of the path, still sees the key its hosted control saw");
+
+            // The key the hosted control declined is the menu's, which is what the direct forward
+            // used to produce and what the path now produces: the highlight moves past the row the
+            // user cannot pick.
+            Assert.AreSame(other, view.HighlightedItem, "the menu's navigation ran after its hosted control declined");
+        }
+        finally
+        {
+            view.Detach();
+        }
+    }
+
+    [TestMethod]
+    public void AHostedControlThatTakesTheKeyKeepsTheMenuFromActingOnIt()
+    {
+        var probe = new HostedProbe { ClaimKeys = true };
+        var hosted = new MenuItem("Hosted") { Control = probe };
+        var other = new MenuItem("Other");
+
+        using var view = new MenuView(new[] { hosted, other });
+        using var scene = HeadlessScene.Create(view, 240f, 200f);
+
+        view.Attach(scene.Host);
+        try
+        {
+            view.MeasureSurface(240f);
+            scene.Host.PerformLayout();
+            scene.Host.SetFocus(probe);
+
+            scene.Key(Key.Down);
+
+            CollectionAssert.AreEqual(new[] { Key.Down }, probe.Keys.ToArray(), "the hosted control took the key");
+            Assert.IsNull(view.HighlightedItem, "so the menu did not move its highlight as well");
+        }
+        finally
+        {
+            view.Detach();
+        }
+    }
+
+    /// <summary>
+    /// A control a menu row can host, which records the keys it is handed and can decline or claim
+    /// them - the "a control in a row behaves like a popup's" probe.
+    /// </summary>
+    private sealed class HostedProbe : Control
+    {
+        public HostedProbe()
+        {
+            TabStop = true;
+            MinimumSize = new SKSize(40f, 20f);
+        }
+
+        /// <summary>The keys this control was given, in order.</summary>
+        public List<Key> Keys { get; } = [];
+
+        /// <summary>Whether to claim every key it is given.</summary>
+        public bool ClaimKeys { get; set; }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            Keys.Add(e.Key);
+            e.Handled = ClaimKeys;
+        }
+    }
+
+    [TestMethod]
     public void ALongMenuScrollsToKeepTheHighlightInView()
     {
         var items = new MenuItem[60];

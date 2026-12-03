@@ -102,6 +102,17 @@ public class Overlay : Panel, IInputSink
     /// <summary>Every typed character stops at the layer too, so a field underneath cannot fill up.</summary>
     public bool ProcessTextInput(string text) => BlocksInput && text.Length > 0;
 
+    /// <summary>
+    /// A layer that is holding input also holds a press against a popup above it (**D25**).
+    /// </summary>
+    /// <remarks>
+    /// The sink makes the keys its own, but a press in a popup's tree never enters this tree - the
+    /// popup has its own surface and its own host - so the owner's host tier asks this instead when
+    /// a popup's host reports a press. Without it a modal would see a popup's keys and not its
+    /// presses.
+    /// </remarks>
+    internal override bool HoldsPressesAgainstPopups => BlocksInput;
+
     /// <summary>True while the layer is really able to hold the window still.</summary>
     private bool BlocksInput => IsDisplayed && EffectiveEnabled;
 
