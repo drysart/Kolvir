@@ -109,7 +109,7 @@ internal sealed class ExpanderAnimationState
             return;
         }
 
-        var set = new AnimationSet(scheduler);
+        var set = new AnimationSet(scheduler, _expander.Window);
         set.Add(ValueAnimation.Create(
             from,
             to,
