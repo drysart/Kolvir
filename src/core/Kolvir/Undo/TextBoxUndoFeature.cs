@@ -497,7 +497,8 @@ internal sealed class TextBoxUndoFeature : ITextBoxUndoFeature
                     textBox,
                     textBox.Viewport,
                     undoing ? entry.ScrollXBefore : entry.ScrollXAfter,
-                    undoing ? entry.ScrollYBefore : entry.ScrollYAfter);
+                    undoing ? entry.ScrollYBefore : entry.ScrollYAfter,
+                    ScrollCause.Programmatic);
             }
         }
         finally

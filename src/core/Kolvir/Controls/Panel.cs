@@ -424,11 +424,29 @@ public class Panel : Control, IScrollHost
 
     /// <summary>Scrolls to the given offsets, given in the content space the children use.</summary>
     public void ScrollTo(float horizontalOffset, float verticalOffset) =>
-        _scroll.ScrollTo(ToPanelSpace(horizontalOffset), ToPanelSpace(verticalOffset));
+        ScrollTo(horizontalOffset, verticalOffset, ScrollCause.Programmatic);
+
+    /// <summary>Scrolls to the given offsets, given in the content space the children use, and says why.</summary>
+    /// <param name="horizontalOffset">The horizontal offset to scroll to, in content space.</param>
+    /// <param name="verticalOffset">The vertical offset to scroll to, in content space.</param>
+    /// <param name="cause">What prompted the scroll.</param>
+    /// <remarks>
+    /// <see cref="ScrollCause.Wheel"/> is the one to pass from an application's own wheel handling:
+    /// it gets the glide this panel's own wheel gets, without a second API to learn.
+    /// </remarks>
+    public void ScrollTo(float horizontalOffset, float verticalOffset, ScrollCause cause) =>
+        _scroll.ScrollTo(ToPanelSpace(horizontalOffset), ToPanelSpace(verticalOffset), cause);
 
     /// <summary>Scrolls by a relative amount, given in the content space the children use.</summary>
     public void ScrollBy(float horizontalDelta, float verticalDelta) =>
         _scroll.ScrollBy(ToPanelSpace(horizontalDelta), ToPanelSpace(verticalDelta));
+
+    /// <summary>Scrolls by a relative amount, given in the content space the children use, and says why.</summary>
+    /// <param name="horizontalDelta">The horizontal distance to move by, in content space.</param>
+    /// <param name="verticalDelta">The vertical distance to move by, in content space.</param>
+    /// <param name="cause">What prompted the scroll.</param>
+    private void ScrollBy(float horizontalDelta, float verticalDelta, ScrollCause cause) =>
+        _scroll.ScrollBy(ToPanelSpace(horizontalDelta), ToPanelSpace(verticalDelta), cause);
 
     /// <summary>
     /// Moves the position the children are painted and hit tested at, in the content space they are
@@ -439,11 +457,38 @@ public class Panel : Control, IScrollHost
     /// <param name="verticalOffset">The vertical offset to paint at, clamped to the scrollable range.</param>
     /// <remarks>
     /// The scroll helper works in the panel's own space, so the pair is zoomed on the way in exactly
-    /// as <see cref="ScrollTo"/> zooms it: the conversion stays at this boundary rather than inside
-    /// the helper, which also serves containers that never zoom.
+    /// as <see cref="ScrollTo(float, float)"/> zooms it: the conversion stays at this boundary rather
+    /// than inside the helper, which also serves containers that never zoom.
     /// </remarks>
     public void SetDisplayOffset(float horizontalOffset, float verticalOffset) =>
         _scroll.SetDisplayOffset(ToPanelSpace(horizontalOffset), ToPanelSpace(verticalOffset));
+
+    /// <summary>
+    /// The wheel is the only scroll path a panel has, so it is the only cause it claims as its user
+    /// scrolling. Its keyboard-less state is a decision about the control rather than an omission,
+    /// and a panel that gains one later adds <see cref="ScrollCause.Key"/> here.
+    /// </summary>
+    public ScrollCause UserScrollCauses => ScrollCause.Wheel;
+
+    /// <summary>
+    /// Gives the displayed position back to the panel, which snaps the children onto the offset the
+    /// panel was asked for.
+    /// </summary>
+    public void ReleaseDisplay() => _scroll.ReleaseDisplay();
+
+    /// <summary>
+    /// Registers the handler every scroll this panel makes is raised to, which returns true when it
+    /// has taken the displayed position over.
+    /// </summary>
+    /// <param name="handler">The handler. There is one, and the last one installed wins.</param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    public IDisposable AddScrollRequestedHandler(Func<ScrollRequest, bool> handler) =>
+        _scroll.AddScrollRequestedHandler(handler);
+
+    /// <summary>Removes a handler that <see cref="AddScrollRequestedHandler"/> added.</summary>
+    /// <param name="handler">The handler to remove.</param>
+    public void RemoveScrollRequestedHandler(Func<ScrollRequest, bool> handler) =>
+        _scroll.RemoveScrollRequestedHandler(handler);
 
     /// <summary>
     /// The scroll translation applied to a child, in the child's own (content) space. The
@@ -645,7 +690,7 @@ public class Panel : Control, IScrollHost
         if (canScrollVertically && !(shift && canScrollHorizontally))
         {
             var before = VerticalOffset;
-            ScrollBy(0f, ToContentSpace(-e.Delta));
+            ScrollBy(0f, ToContentSpace(-e.Delta), ScrollCause.Wheel);
             e.Handled = MathF.Abs(VerticalOffset - before) > ScrollEpsilon;
             return;
         }
@@ -653,7 +698,7 @@ public class Panel : Control, IScrollHost
         if (canScrollHorizontally)
         {
             var before = HorizontalOffset;
-            ScrollBy(ToContentSpace(-e.Delta), 0f);
+            ScrollBy(ToContentSpace(-e.Delta), 0f, ScrollCause.Wheel);
             e.Handled = MathF.Abs(HorizontalOffset - before) > ScrollEpsilon;
         }
     }

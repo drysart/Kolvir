@@ -8,8 +8,9 @@ namespace Kolvir;
 /// A scrolling container has two positions. The one it was asked for - the target - is what
 /// <see cref="HorizontalOffset"/> and <see cref="VerticalOffset"/> report. The one its content is
 /// painted and hit tested at is what <see cref="DisplayHorizontalOffset"/> and
-/// <see cref="DisplayVerticalOffset"/> report. They hold the same value until something writes the
-/// displayed pair through <see cref="SetDisplayOffset"/>: a container that is never written to
+/// <see cref="DisplayVerticalOffset"/> report. They hold the same value until a handler registered
+/// through <see cref="AddScrollRequestedHandler"/> takes the display over, after which
+/// <see cref="SetDisplayOffset"/> is what moves the paint. A container nobody has subscribed to
 /// behaves exactly as it did before this seam existed, because every scroll sets both.
 /// </para>
 /// <para>
@@ -32,6 +33,20 @@ namespace Kolvir;
 /// </remarks>
 public interface IScrollHost
 {
+    /// <summary>
+    /// The causes this container treats as its user scrolling. <see cref="ScrollCause.None"/> when
+    /// it has none.
+    /// </summary>
+    /// <remarks>
+    /// It is the whole of the policy core carries, and core attaches none to it: it does not know
+    /// what "user scrolling" means for a subscriber, and it never refuses a request on account of
+    /// its cause. A panel answers <see cref="ScrollCause.Wheel"/> because the wheel is the only
+    /// scroll path it has; a list adds <see cref="ScrollCause.Key"/>; a text box answers
+    /// <see cref="ScrollCause.Wheel"/> alone, because every other scroll it makes is the caret's and
+    /// is reported as <see cref="ScrollCause.Caret"/>.
+    /// </remarks>
+    ScrollCause UserScrollCauses { get; }
+
     /// <summary>The horizontal offset the container was asked for, in content space.</summary>
     float HorizontalOffset { get; }
 
@@ -53,6 +68,22 @@ public interface IScrollHost
     float DisplayVerticalOffset { get; }
 
     /// <summary>
+    /// Scrolls to the given offsets and says what prompted it, in content space.
+    /// </summary>
+    /// <param name="horizontalOffset">The horizontal offset to scroll to, clamped to the scrollable range.</param>
+    /// <param name="verticalOffset">The vertical offset to scroll to, clamped to the scrollable range.</param>
+    /// <param name="cause">What prompted the scroll.</param>
+    /// <remarks>
+    /// It is the same call the container's own two-argument <c>ScrollTo</c> makes with
+    /// <see cref="ScrollCause.Programmatic"/>, so an application with its own wheel handling gets
+    /// exactly the treatment the container's own wheel gets by passing
+    /// <see cref="ScrollCause.Wheel"/>. A container may raise a request for any cause, including
+    /// <see cref="ScrollCause.Programmatic"/>: that is how a <c>ScrollTo</c> arriving while the
+    /// display is held is seen and declined.
+    /// </remarks>
+    void ScrollTo(float horizontalOffset, float verticalOffset, ScrollCause cause);
+
+    /// <summary>
     /// Moves the position the content is painted and hit tested at, in content space, leaving the
     /// offsets the container was asked for where they are.
     /// </summary>
@@ -65,4 +96,38 @@ public interface IScrollHost
     /// same place it clamps the assigned one.
     /// </remarks>
     void SetDisplayOffset(float horizontalOffset, float verticalOffset);
+
+    /// <summary>
+    /// Gives the displayed position back to the container, which snaps it onto the assigned one.
+    /// </summary>
+    /// <remarks>
+    /// It is what a holder calls when it stops - at the end of a motion, when it is told to stop, or
+    /// when the host is disposed. After it returns the content is painted at the offset the
+    /// container was asked for, and the next scroll moves the paint as an instant scroll always did.
+    /// A holder that has nothing to give back pays one flag write and one comparison.
+    /// </remarks>
+    void ReleaseDisplay();
+
+    /// <summary>
+    /// Registers the handler a container raises every scroll to, and which says whether it has taken
+    /// the displayed position over.
+    /// </summary>
+    /// <param name="handler">
+    /// The handler, which receives the cause and the assigned target. Returning <c>true</c> takes the
+    /// display: the assigned offset has moved, the paint does not, and no layout notification is
+    /// raised until <see cref="SetDisplayOffset"/> moves it or <see cref="ReleaseDisplay"/> ends the
+    /// hold. Returning <c>false</c> leaves the container behaving as it always did - the paint snaps
+    /// to the target - and a decline while the display is held is a cancel, which snaps it in the
+    /// same call.
+    /// </param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    /// <remarks>
+    /// There is one handler, and the last one installed wins. A multi-subscriber delegate would have
+    /// no single answer to "did anybody take it", and only one thing should ever be in this position.
+    /// </remarks>
+    IDisposable AddScrollRequestedHandler(Func<ScrollRequest, bool> handler);
+
+    /// <summary>Removes a handler that <see cref="AddScrollRequestedHandler"/> added.</summary>
+    /// <param name="handler">The handler to remove. Removing one that is not installed does nothing.</param>
+    void RemoveScrollRequestedHandler(Func<ScrollRequest, bool> handler);
 }
