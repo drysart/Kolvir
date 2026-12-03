@@ -439,30 +439,75 @@ public class SplitContainer : Control
     }
 
     /// <summary>
-    /// Paints the splitter band, and the grip in the middle of it when
-    /// <see cref="ShowSplitterGrip"/> is set. The panels paint themselves.
+    /// Works out the splitter's rectangle and its appearance for this frame, and hands both to
+    /// <see cref="OnPaintSplitter"/>. The panels paint themselves.
     /// </summary>
     protected override void OnPaint(SKCanvas canvas, SKRect rect)
     {
+        // A band with no area has nothing to draw, so there is no state for an override to answer
+        // and the virtual is not reached.
         if (_splitterRect.Width <= 0f || _splitterRect.Height <= 0f)
         {
             return;
         }
 
-        var highlight = EffectiveEnabled && !_isSplitterFixed && (IsMouseOver || _isDragging || IsFocused);
-        var color = !EffectiveEnabled
-            ? Theme.DisabledBackground
-            : _isDragging
-                ? Theme.Accent
-                : highlight
-                    ? Theme.SplitterHover
-                    : EffectiveSplitterColor;
+        OnPaintSplitter(canvas, _splitterRect, GetSplitterState());
+    }
 
-        Painter.Fill(canvas, _splitterRect, color);
-
-        if (ShowSplitterGrip && EffectiveEnabled)
+    /// <summary>
+    /// The splitter's appearance, decided in the order the states are documented in: a disabled
+    /// container wins, then a drag, then hover or keyboard focus.
+    /// </summary>
+    private SplitterState GetSplitterState()
+    {
+        if (!EffectiveEnabled)
         {
-            DrawGrip(canvas, _isDragging || highlight);
+            return SplitterState.Disabled;
+        }
+
+        if (_isDragging)
+        {
+            return SplitterState.Active;
+        }
+
+        return !_isSplitterFixed && (IsMouseOver || IsFocused)
+            ? SplitterState.Hovered
+            : SplitterState.Normal;
+    }
+
+    /// <summary>
+    /// Paints the splitter band, and the grip in the middle of it when
+    /// <see cref="ShowSplitterGrip"/> is set. The default fills the band with the colour
+    /// <paramref name="state"/> implies and draws the grip for the hovered and active states.
+    /// </summary>
+    /// <param name="canvas">The canvas, already translated to the control's origin and clipped.</param>
+    /// <param name="splitterRect">
+    /// The splitter band in the control's own coordinates, with a positive width and height.
+    /// <see cref="SplitterRect"/> reports the same rectangle.
+    /// </param>
+    /// <param name="state">The appearance the container decided for this frame.</param>
+    /// <remarks>
+    /// Override this to replace the splitter's appearance without reimplementing the control. An
+    /// override can call the base for the stock band and add to it, or paint something else
+    /// entirely; <see cref="DrawGrip"/> is available when only the band's fill should change. The
+    /// rectangle is passed rather than re-derived, so an override does not have to rebuild it from
+    /// <see cref="SplitterDistance"/>, <see cref="SplitterWidth"/> and <see cref="Orientation"/>.
+    /// </remarks>
+    protected virtual void OnPaintSplitter(SKCanvas canvas, SKRect splitterRect, SplitterState state)
+    {
+        var color = state switch
+        {
+            SplitterState.Disabled => Theme.DisabledBackground,
+            SplitterState.Active => Theme.Accent,
+            SplitterState.Hovered => Theme.SplitterHover,
+            _ => EffectiveSplitterColor,
+        };
+
+        Painter.Fill(canvas, splitterRect, color);
+
+        if (ShowSplitterGrip && state != SplitterState.Disabled)
+        {
+            DrawGrip(canvas, splitterRect, state);
         }
     }
 
@@ -619,12 +664,27 @@ public class SplitContainer : Control
         }
     }
 
-    private void DrawGrip(SKCanvas canvas, bool highlight)
+    /// <summary>
+    /// Draws the default grip: three dots in the middle of the band, laid along the splitter's axis.
+    /// </summary>
+    /// <param name="canvas">The canvas, already translated to the control's origin and clipped.</param>
+    /// <param name="splitterRect">The splitter band in the control's own coordinates.</param>
+    /// <param name="state">
+    /// The appearance for this frame; the hovered and active states draw the grip in the accent
+    /// foreground.
+    /// </param>
+    /// <remarks>
+    /// It is protected so an override of <see cref="OnPaintSplitter"/> that replaces the band's
+    /// fill can still keep the stock grip; it is not virtual, and a subclass that wants a different
+    /// grip can draw its own.
+    /// </remarks>
+    protected void DrawGrip(SKCanvas canvas, SKRect splitterRect, SplitterState state)
     {
         const float radius = 1.5f;
         const float spacing = 5f;
 
-        var center = Geometry.Center(_splitterRect);
+        var center = Geometry.Center(splitterRect);
+        var highlight = state is SplitterState.Active or SplitterState.Hovered;
         var color = highlight ? Theme.AccentForeground : Theme.MutedForeground.WithAlpha(0x60);
         for (int i = -1; i <= 1; i++)
         {

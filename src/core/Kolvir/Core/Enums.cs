@@ -87,6 +87,35 @@ public enum FixedPanel
     Panel2 = 2,
 }
 
+/// <summary>
+/// The appearance a <see cref="SplitContainer"/> worked out for its splitter on the current frame.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The states are decided in precedence order: <see cref="Disabled"/> wins over everything, then
+/// <see cref="Active"/>, then <see cref="Hovered"/>, and <see cref="Normal"/> is what is left.
+/// </para>
+/// <para>
+/// A splitter whose container is <see cref="SplitContainer.IsSplitterFixed"/> never reports
+/// <see cref="Hovered"/> or <see cref="Active"/>: it does not answer the pointer or the keyboard,
+/// so it keeps the normal look.
+/// </para>
+/// </remarks>
+public enum SplitterState
+{
+    /// <summary>The splitter is enabled and is neither hovered, focused nor being dragged.</summary>
+    Normal = 0,
+
+    /// <summary>The pointer is over the splitter, or its container has keyboard focus.</summary>
+    Hovered = 1,
+
+    /// <summary>The user is dragging the splitter.</summary>
+    Active = 2,
+
+    /// <summary>The container is disabled, so the splitter cannot be used.</summary>
+    Disabled = 3,
+}
+
 /// <summary>The axis an <see cref="StackPanel"/> stacks its children along.</summary>
 public enum StackOrientation
 {
