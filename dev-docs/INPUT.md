@@ -160,7 +160,9 @@ second mechanism.
   a press, `OnKeyUp` for a release, and the pointer pair for a pointer press and release - which is
   what the default body of `OnInputBubble` is for (3.3). The same call stops the rest of the bubble.
   This is where a panel watches Ctrl+S, and where a split container notices a key its divider child
-  did not want.
+  did not want. The wheel is the one event whose own handling is dispatched at every node on the pass
+  rather than at the target, because the containers above the pointer are what act on a turn; D13
+  carries that carve-out and the reason it exists.
 - **Two passes, not three.** The target is a node of both, which is the DOM's own shape: a listener on
   the target runs in the capture phase and again in the bubble phase. What the DOM calls the default
   action is, here, the legacy virtual that `OnInputBubble`'s default body dispatches at the target, so
@@ -427,7 +429,11 @@ not a new one arrived at by accident.
 **Only the target dispatches the legacy virtual, and that is now structural.** The `e.Target != this`
 test is the whole of D13: an ancestor is on the bubble pass, runs its handlers, and returns, so
 `OnKeyDown` cannot fire anywhere but at the node the event was aimed at. No rule has to be remembered
-and none can be broken by a later edit to the walk.
+and none can be broken by a later edit to the walk. The wheel is the single exception, and it is a
+carve-out on that test rather than an opening in it: `e.Kind != InputEventKind.PointerWheel` lets the
+wheel dispatch its own handling on an ancestor's visit too, because a turn is what a container acts
+on for the control it holds. D13 states why that shape is preserved, and the body in `Control.cs`
+names the gate.
 
 **An override that does not call `base.OnInputBubble(e)` suppresses the control's own handling.** This
 is the house convention rather than an exception - the virtual is the raiser, `OnClick`'s shape
@@ -851,6 +857,13 @@ second, competing hit test, which is the thing the path exists to avoid. Both si
 so that the ordering is one rule; neither has an occupant, and both say so here rather than in the next
 reader's question.
 
+The wheel is on this ladder too, and it is the one row of it that keeps a legacy shape: every node on
+the bubble pass is offered its own `OnMouseWheel`, not only the target, because the containers that
+act on a turn are the ones above the control under the pointer. The target rule above is untouched -
+a wheel is aimed at `CapturedControl ?? HitTest(location)` like any other pointer event - and a
+control that claims the turn still stops it where it was claimed. D13's carve-out is the decision;
+this paragraph is only where a reader looking for the wheel in section 4 finds it.
+
 Q7 and Q8 are settled by this.
 
 ### 4.2 Pointer capture is a path override
@@ -1080,13 +1093,32 @@ thing that appeared. No existing control needs a change to keep behaving as it d
 makes each stage below independently shippable.
 
 **D13. Only the target receives the legacy override. Ancestors receive the new virtuals and nothing
-else.** Extending `RaiseKeyDown` to ancestors would make every existing override fire from controls
-that were never meant to see the event, and `TabControl`'s Left/Right cases are the concrete example
-of what that breaks. This is not a rule the walk has to be careful about - it is structural. The
-default body only dispatches the legacy virtual when `e.Target` is the node it is running on (3.3), so
-an ancestor cannot reach it by construction, and a future edit to the walk cannot reintroduce the
-hazard without deleting that test. A control participates in the bubble by overriding `OnInputBubble`,
-or by having a handler subscribed to it, never by having its `OnKeyDown` called from above.
+else - with the wheel as its one carve-out.** Extending `RaiseKeyDown` to ancestors would make every
+existing override fire from controls that were never meant to see the event, and `TabControl`'s
+Left/Right cases are the concrete example of what that breaks. This is not a rule the walk has to be
+careful about - it is structural. The default body only dispatches the legacy virtual when
+`e.Target` is the node it is running on (3.3), so an ancestor cannot reach it by construction, and a
+future edit to the walk cannot reintroduce the hazard without deleting that test. A control
+participates in the bubble by overriding `OnInputBubble`, or by having a handler subscribed to it,
+never by having its `OnKeyDown` called from above.
+
+**The carve-out is the wheel, and it preserves a shape that predates the route.** The rule above is
+about keys and about the pointer events the route introduced, and it holds for all of them. It does
+not hold for the wheel, because the wheel's handling was never a per-target decision: `UiHost`
+walked the hit control's ancestors and offered each one its `OnMouseWheel` before this document
+existed, and `Panel`, `ScrollBar`, `VirtualList`, `TabControl` and the rest act on `OnMouseWheel` as
+*ancestors* of whatever is under the pointer. A wheel over a label inside a scrolling panel has to
+reach the panel, or the turn does nothing at all. So the wheel keeps that shape inside the route: it
+travels the same capture and bubble passes as every other event, and the default body of
+`OnInputBubble` dispatches `RaiseMouseWheel` at every node on the bubble pass instead of only at the
+target. The gate is the `e.Kind != InputEventKind.PointerWheel` test in that body (`Control.cs`), and
+it is the only place an ancestor reaches a legacy virtual. This is not a second mechanism: the
+containers were written for it before the route existed, and moving them onto `OnInputBubble` would
+break every application control that overrides `OnMouseWheel` for the same reason. The alternative - a
+`Target`-only wheel - is not merely a preference: it fails the existing wheel suite, because a panel
+with no vertical range stops scrolling horizontally once the ancestor walk is gone. The behaviour is
+therefore preserved rather than chosen, and a future stage that wants to move the scroll containers
+onto `OnInputBubble` would delete this carve-out rather than add to it.
 
 **A control handles a given key in one place, and that is now a consequence rather than a convention.**
 `OnKeyDown` is where a control's own handling of a key lives because it is the only place it can
@@ -1104,7 +1136,7 @@ Each ships on its own, and none of them touches a control that is not part of it
 | 2 | The capture pass | the capture half, opt-in; `Tab` and the Alt+mnemonic move from host policy into it; a disabled menu item stops claiming its shortcut and the key falls through to the tree (**D24**) | Alt+F opens the File menu with a text box focused, and the text box never sees the key; with the File menu's Save disabled, Ctrl+S is delivered to the focused control instead of vanishing |
 | 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**); `KeyEventArgs.IsRepeat`, sourced or synthesised per backend (**D22**); the text and composition follow `Handled` on all three backends (**D21**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted; holding a key in a capture handler sees `IsRepeat` true after the first press |
 | 4 | The host's two sides | `Host, capture` takes the press that manages the selection (already true, now stated - **D17**, **D18**); `Host, bubble`'s Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard and a single focused text box still copies its own; the context menu's dismissal matrix is unchanged |
-| 5 | Pointer events | route press, release and move through the same ladder in the same order (**D19**), including the pointer capture override (**D7**-**D9**); merge the wheel's private walk; enter/leave onto the shared helper | A panel overriding `OnInputBubble` sees a press on its child, and a right-click still reaches the context menu unchanged |
+| 5 | Pointer events | route press, release and move through the same ladder in the same order (**D19**), including the pointer capture override (**D7**-**D9**); merge the wheel's private walk, keeping its per-container dispatch (**D13**'s carve-out); enter/leave onto the shared helper | A panel overriding `OnInputBubble` sees a press on its child, and a right-click still reaches the context menu unchanged |
 
 **D15. Text input is not routed in this plan.** `ProcessTextInput` keeps its sinks-then-focused-control
 route, and the chain does not carry characters. Character entry is a different stream (composition,
@@ -1251,10 +1283,17 @@ list.
 Recorded so the next reader does not look for them. The vocabulary is settled - `Handled`,
 `DefaultPrevented`, `StopPropagation()`, `PreventDefault()`, `OnInputCapture`, `OnInputBubble`, and
 "capture" and "bubble" for the two passes - and so is where a popup's separate tree hangs, which is
-D25: it is not on this list. What is on it: whether `InputEventArgs` is a class or a struct, whether
-the path is stored on the host or passed to the passes, and whether the pointer stage keeps the wheel's
-`MouseEventArgs.Handled` walk as a special case for one release while the rest moves. Those are
-implementation decisions inside the shape, and none of them change what sections 3 and 4 set out.
+D25: it is not on this list. What is on it: whether `InputEventArgs` is a class or a struct, and
+whether the path is stored on the host or passed to the passes. Those are implementation decisions
+inside the shape, and none of them change what sections 3 and 4 set out.
+
+**The wheel's walk was on this list and is now settled.** Stage 5 asked whether the wheel keeps its
+`MouseEventArgs.Handled` walk as a special case while the rest moves, and the answer is yes - the
+private walk in `UiHost` is gone and the wheel travels the shared route, but every node on its bubble
+pass is still offered its own handling. That is a permanent exception rather than a release: dropping
+it changes what a wheel over a label inside a scrolling panel does, which the existing wheel tests
+catch. D13 carries the carve-out and the reason, and it is the one place an ancestor reaches a legacy
+virtual.
 
 ### A tooltip-like popup - recorded, not designed
 
