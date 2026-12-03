@@ -1153,15 +1153,13 @@ made (`AddScrollHandler`, raised by the arrows, the track, the thumb and the key
 application made (`AddValueChangedHandler`, raised by any change at all). Setting `Value` from code
 moves the thumb and raises only the second.
 
-A scroll is instant unless the application asked for a duration. With
-`Kolvir.Feature.Animations` referenced and
-`AddAnimations(new ScrollAnimationOptions { Duration = TimeSpan.FromMilliseconds(200) })`, a wheel
-turn or a key that scrolls a view glides over that duration while `ScrollTo` stays exact; the values
-in force are the application-wide `ScrollAnimationDefaults` service, and `ScrollDuration`,
-`ScrollEasing` and `AnimatedScrollOffset` override them per control, with `ScrollToAnimated` and
-`ScrollByAnimated` asking for the movement itself. Nothing glides without the opt-in, and
-`AddAnimations()` with no options - which is what every application that opted in for the other
-animations already calls - keeps every scroll exactly as instant as it was.
+A scroll glides once the application opts in. With `Kolvir.Feature.Animations` referenced and
+`AddAnimations()` called, a wheel turn or a key that scrolls a view glides for the application-wide
+200 ms on `EaseOutCubic` while `ScrollTo` stays exact; those values live in the application-wide
+`ScrollAnimationDefaults` service, and `ScrollDuration`, `ScrollEasing` and `AnimatedScrollOffset`
+override them per control, with `ScrollToAnimated` and `ScrollByAnimated` asking for the movement
+itself. Replacing `defaults.Options` with a `with` expression changes the application-wide set, and a
+duration of zero means instant. Nothing glides without the opt-in.
 
 #### Scrollbar appearance
 

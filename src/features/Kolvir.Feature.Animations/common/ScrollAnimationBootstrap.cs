@@ -43,10 +43,9 @@ namespace Kolvir.Feature.Animations;
 /// </para>
 /// <para>
 /// <b>Nothing is installed when the application did not opt in</b>, because this type is registered by
-/// <c>AddAnimations()</c> and by nothing else. With the zero duration that same call registers, the
-/// bootstrap does install its capture handler - one per window - and finds no duration when a turn
-/// arrives, so it attaches nothing and the container snaps. The capture handler is the cost of a feature
-/// the application asked for, not of one it did not.
+/// <c>AddAnimations()</c> and by nothing else. An application that references the package and never
+/// calls that registers no hook, no capture handler and no state, and every scroll takes the snap path.
+/// The capture handler is the cost of a feature the application asked for, not of one it did not.
 /// </para>
 /// <para>
 /// <b>Several applications in one process.</b> <see cref="Application"/> is one per process and the

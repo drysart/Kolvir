@@ -29,7 +29,7 @@ namespace Kolvir.Feature.Animations;
 /// </example>
 public static class AnimationsServiceCollectionExtensions
 {
-    /// <summary>Registers the animation scheduler for the application.</summary>
+    /// <summary>Registers the animation scheduler and the scrolling defaults for the application.</summary>
     /// <param name="services">The collection being built.</param>
     /// <returns>The same collection, so calls can be chained.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="services"/> is null.</exception>
@@ -37,32 +37,15 @@ public static class AnimationsServiceCollectionExtensions
     /// <para>
     /// A <see cref="TimeProvider"/> is registered only when the application has not supplied one, so
     /// an application or a test that registers its own clock before calling this gets it used
-    /// instead of the system clock. Both registrations are <c>TryAdd</c>, which is what makes the
-    /// call idempotent and what keeps a caller's choice.
+    /// instead of the system clock. Every registration is <c>TryAdd</c>, which is what makes the
+    /// call idempotent and what keeps a caller's choice: a second call is a composition accident -
+    /// two libraries each opting in - rather than an error, and nothing throws.
     /// </para>
     /// <para>
-    /// The scrolling defaults this also registers are the type's own: a zero duration, which means
-    /// every scroll is exactly as instant as it was before the feature existed. An application that
-    /// called this before animated scrolling existed therefore keeps today's behaviour, and one that
-    /// wants a glide says so with the overload below.
-    /// </para>
-    /// </remarks>
-    public static IServiceCollection AddAnimations(this IServiceCollection services) =>
-        services.AddAnimations(new ScrollAnimationOptions());
-
-    /// <summary>Registers the animation scheduler and the given scrolling defaults.</summary>
-    /// <param name="services">The collection being built.</param>
-    /// <param name="options">The application-wide scrolling defaults.</param>
-    /// <returns>The same collection, so calls can be chained.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="services"/> or <paramref name="options"/> is null.</exception>
-    /// <remarks>
-    /// <para>
-    /// Every registration is <c>TryAdd</c>, so the <b>first</b> call decides and every later one is a
-    /// no-op: a second call is a composition accident - two libraries each opting in - rather than an
-    /// error, and nothing throws. The trap that follows is worth knowing about: an application that
-    /// calls <c>AddAnimations()</c> and then <c>AddAnimations(options)</c> keeps the first registration,
-    /// so its options are discarded and it goes on scrolling instantly. After registration
-    /// <see cref="ScrollAnimationDefaults.Options"/> is the only way to change the settings.
+    /// The scrolling defaults registered here are <see cref="ScrollAnimationOptions.Default"/>: a
+    /// 200 ms glide on <see cref="Easing.EaseOutCubic"/>. Replacing
+    /// <see cref="ScrollAnimationDefaults.Options"/> is how an application changes them, with a
+    /// <c>with</c> expression that copies the rest of the set.
     /// </para>
     /// <para>
     /// The scrolling bootstrap is registered as an application hook, which is what installs the feature
@@ -70,14 +53,13 @@ public static class AnimationsServiceCollectionExtensions
     /// publishes without any of it.
     /// </para>
     /// </remarks>
-    public static IServiceCollection AddAnimations(this IServiceCollection services, ScrollAnimationOptions options)
+    public static IServiceCollection AddAnimations(this IServiceCollection services)
     {
         ArgumentNullException.ThrowIfNull(services);
-        ArgumentNullException.ThrowIfNull(options);
 
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton(CreateScheduler);
-        services.TryAddSingleton(new ScrollAnimationDefaults(options));
+        services.TryAddSingleton(new ScrollAnimationDefaults(ScrollAnimationOptions.Default));
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IApplicationHook, ScrollAnimationBootstrap>());
 
         return services;

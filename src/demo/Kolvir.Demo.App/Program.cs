@@ -227,10 +227,9 @@ internal static class Program
             ConfigureServices = services => services
                 .AddDragDrop()
 
-                // The sample scrolls with the 200 ms glide the smooth-scrolling pass is judged on, so a
-                // panel or a list wheeled on a real desktop is the thing the hardware pass watches. The
-                // parameterless form - what every other caller of this uses - leaves scrolling instant.
-                .AddAnimations(new ScrollAnimationOptions { Duration = TimeSpan.FromMilliseconds(200) })
+                // The sample animates the one way the package does by default: a wheel turn on a
+                // panel or a list glides for 200 ms, which is what the hardware pass watches.
+                .AddAnimations()
                 .AddSvgImages()
                 .AddAnimatedGifImages()
                 .AddAnimatedWebpImages()

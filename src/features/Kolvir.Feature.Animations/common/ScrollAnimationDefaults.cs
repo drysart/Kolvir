@@ -5,11 +5,10 @@ namespace Kolvir.Feature.Animations;
 /// </summary>
 /// <remarks>
 /// <para>
-/// One object per application, registered by <c>AddAnimations()</c> in either of its forms. The
-/// registration is <c>TryAdd</c>, so the first call decides the service and a second one is a no-op -
-/// including the trap where an application calls <c>AddAnimations()</c> and then
-/// <c>AddAnimations(options)</c>: the options are discarded and it goes on scrolling instantly, silently,
-/// because nothing throws. After registration this service is the only way to change the settings.
+/// One object per application, registered by <c>AddAnimations()</c> with
+/// <see cref="ScrollAnimationOptions.Default"/>. The registration is <c>TryAdd</c>, so the first call
+/// decides the service and a second one is a no-op. After registration this service is the way to
+/// change the settings.
 /// </para>
 /// <para>
 /// <see cref="Options"/> is one settable reference rather than a settable value per setting, so a change

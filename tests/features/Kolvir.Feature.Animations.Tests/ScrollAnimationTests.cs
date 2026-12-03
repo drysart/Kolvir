@@ -238,8 +238,8 @@ public sealed class ScrollAnimationTests : AnimationsTestBase
     [TestMethod]
     public void AZeroDurationSnapsOnTheSameTurnAndStartsNoClock()
     {
-        // AddAnimations() with no options is the compatibility rule: today's behaviour, exactly.
-        using var scene = Scene.Create(Panel(), duration: null);
+        // An application that replaces the defaults with zero means every scroll is instant.
+        using var scene = Scene.Create(Panel(), TimeSpan.Zero);
 
         var panel = scene.Panel;
 
@@ -310,7 +310,7 @@ public sealed class ScrollAnimationTests : AnimationsTestBase
         root.Controls.Add(instant);
         root.Controls.Add(gliding);
 
-        using var scene = Scene.Create(root, duration: null, height: 100f);
+        using var scene = Scene.Create(root, TimeSpan.Zero, height: 100f);
 
         gliding.ScrollDuration = TwoHundred;
 
@@ -484,46 +484,80 @@ public sealed class ScrollAnimationTests : AnimationsTestBase
 
         scene.Wheel(-150f);
 
-        Assert.AreEqual(150f, panel.DisplayVerticalOffset, 0.01f, "no package, no glide - today's code path");
+        Assert.AreEqual(150f, panel.DisplayVerticalOffset, 0.01f, "no package, no glide");
         Assert.IsFalse(panel.IsScrollAnimating);
         Assert.AreEqual(0, scene.Harness.Frames.Starts);
     }
 
     [TestMethod]
-    public void ASecondAddAnimationsKeepsTheFirstRegistration()
+    public void TheRegisteredDefaultsAreTheDocumentedOnes()
     {
-        var first = new ScrollAnimationOptions { Duration = TimeSpan.FromMilliseconds(100) };
-        var second = new ScrollAnimationOptions { Duration = TimeSpan.FromMilliseconds(300) };
-
         var services = new ServiceCollection();
-        services.AddAnimations(first);
-        services.AddAnimations(second);
+        services.AddAnimations();
 
         using var provider = services.BuildServiceProvider();
         var defaults = provider.GetRequiredService<ScrollAnimationDefaults>();
 
-        Assert.AreSame(first, defaults.Options, "the first call decides");
-        Assert.AreEqual(TimeSpan.FromMilliseconds(100), defaults.Options.Duration);
+        Assert.AreSame(ScrollAnimationOptions.Default, defaults.Options, "the registration holds the type's default set");
+        Assert.AreEqual(TimeSpan.FromMilliseconds(200), defaults.Options.Duration);
+        Assert.AreEqual(Easing.EaseOutCubic(0.5d), defaults.Options.Easing(0.5d), 1e-9, "and the recommended curve");
     }
 
     [TestMethod]
-    public void TheAddAnimationsTrapDiscardsTheOptionsOfTheSecondCall()
+    public void ASecondAddAnimationsIsANoOp()
     {
-        // The shape the design warns about: opting in for the clock, then asking for a duration in a
-        // second call. Nothing throws, and the application scrolls instantly until it assigns Options.
         var services = new ServiceCollection();
         services.AddAnimations();
-        services.AddAnimations(new ScrollAnimationOptions { Duration = TwoHundred });
+        services.AddAnimations();
+
+        Assert.AreEqual(
+            1,
+            services.Count(descriptor => descriptor.ServiceType == typeof(ScrollAnimationDefaults)),
+            "one service, however many calls");
 
         using var provider = services.BuildServiceProvider();
         var defaults = provider.GetRequiredService<ScrollAnimationDefaults>();
 
-        Assert.AreEqual(TimeSpan.Zero, defaults.Options.Duration, "the second call is a no-op, silently");
+        Assert.AreSame(ScrollAnimationOptions.Default, defaults.Options, "and the registered set is still the default");
+    }
+
+    [TestMethod]
+    public void TheDefaultsCanBeReplacedWhileTheApplicationRuns()
+    {
+        var services = new ServiceCollection();
+        services.AddAnimations();
+
+        using var provider = services.BuildServiceProvider();
+        var defaults = provider.GetRequiredService<ScrollAnimationDefaults>();
 
         defaults.Options = defaults.Options with { Duration = TimeSpan.FromMilliseconds(120) };
 
-        Assert.AreEqual(TimeSpan.FromMilliseconds(120), defaults.Options.Duration, "assignment is the way to change it");
+        Assert.AreEqual(TimeSpan.FromMilliseconds(120), defaults.Options.Duration);
+        Assert.AreEqual(Easing.EaseOutCubic(0.5d), defaults.Options.Easing(0.5d), 1e-9, "the rest of the set is carried over");
         Assert.ThrowsExactly<ArgumentNullException>(() => defaults.Options = null!);
+    }
+
+    [TestMethod]
+    public void APlainAddAnimationsGlidesOnTheDocumentedDefaults()
+    {
+        // Nothing but the opt-in, no per-control member touched: the registered set is what runs.
+        using var scene = Scene.Create(Panel(), duration: null);
+
+        var panel = scene.Panel;
+
+        scene.Wheel(-150f);
+
+        Assert.IsTrue(panel.IsScrollAnimating, "the wheel glides");
+
+        scene.Harness.Frame(100);
+
+        Assert.IsTrue(
+            panel.DisplayVerticalOffset > 0f && panel.DisplayVerticalOffset < 150f,
+            "half a duration in, the paint is on its way");
+
+        scene.Harness.Frame(100);
+
+        Assert.AreEqual(150f, panel.DisplayVerticalOffset, 0.01f, "and 200 ms is the whole glide");
     }
 
     [TestMethod]
@@ -694,8 +728,8 @@ public sealed class ScrollAnimationTests : AnimationsTestBase
 
         /// <param name="root">The control tree.</param>
         /// <param name="duration">
-        /// The application-wide duration, or null to call <c>AddAnimations()</c> with the type's own
-        /// zero - which is what an application that opted in for the clock alone gets.
+        /// The application-wide duration to put in force after registration, or null to leave the set
+        /// <c>AddAnimations()</c> registered as it is.
         /// </param>
         /// <param name="register">False to build an application that never opted into the feature.</param>
         /// <param name="defaultsOnly">
@@ -729,10 +763,6 @@ public sealed class ScrollAnimationTests : AnimationsTestBase
                     {
                         services.TryAddSingleton(new ScrollAnimationDefaults(new ScrollAnimationOptions { Duration = withoutClock }));
                     }
-                    else if (duration is { } value)
-                    {
-                        services.AddAnimations(new ScrollAnimationOptions { Duration = value });
-                    }
                     else
                     {
                         services.AddAnimations();
@@ -741,6 +771,13 @@ public sealed class ScrollAnimationTests : AnimationsTestBase
             }
 
             var application = new Application(new HeadlessApplicationBackend(), options);
+
+            if (register && defaultsOnly is null && duration is { } durationInForce)
+            {
+                var defaults = application.Services.GetRequiredService<ScrollAnimationDefaults>();
+                defaults.Options = defaults.Options with { Duration = durationInForce };
+            }
+
             var window = new Window("scroll", root) { ClientSize = new SKSize(width, height) };
 
             if (window.Backend is not HeadlessWindowBackend backend)
