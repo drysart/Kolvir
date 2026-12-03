@@ -2992,12 +2992,21 @@ When a selection is copied, every control it touches contributes its own piece i
 | `GetSelectionText(start, length)` | The plain-text piece for a slice; override to control what a copy pastes into a text target |
 | `GetSelectionHtml(start, length)` | The HTML piece for the same slice, or `null` (default) to fall back to the escaped plain text |
 | `host.CopySelection()` | Writes both flavours to `Clipboard`; `host.SelectionTextSeparator` joins the pieces |
-| `host.ProcessContextMenu(point)` | Builds the menu: the control's own handler, then its `ContextMenu`, then the `AddContextMenuOpeningHandler` handlers on the host, then a default **Copy** item |
+| `host.CopySelectionAsPlainText()` | Writes the same characters with no HTML flavour |
+| `host.ProcessContextMenu(point)` | Builds the menu: the control's own handler, then its `ContextMenu`, then the `AddContextMenuOpeningHandler` handlers on the host, then a default **Copy** / **Copy as plain text** pair |
 
 `RichLabel` overrides `GetSelectionHtml` so a copy keeps its formatting: `<b>`, `<i>`,
 `<u>`, `<s>` and a `<span style="...">` for colour and size overrides, wrapped around the
 *selected slice* of each span - a selection that starts mid-span gets markup for just those
 characters. A selection spanning several controls joins their pieces with a line break.
+
+`Ctrl+C` and `Ctrl+Shift+C` copy the selection the same way those two rows do - each key calls the
+same method its row does, so a hint and the key that fires it cannot drift apart. Both are asked
+only after the menu bar's accelerators and the focused control, and only while something is
+selected: a focused `TextBox` keeps its own `Ctrl+C`, and with nothing selected the key is declined
+rather than swallowed. The keys are `host.CopySelectionShortcut` and
+`host.CopySelectionAsPlainTextShortcut`, built from `Modifiers.Control` - which is `Cmd` on macOS -
+rather than a hand-rolled `Control` check, so a row using them shows the right hint on both.
 
 ```csharp
 var html = rich.GetSelectionHtml(12, 4);   // "<b>bold</b>"

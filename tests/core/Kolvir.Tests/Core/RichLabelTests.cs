@@ -829,6 +829,128 @@ public sealed class RichLabelTests : HeadlessTestBase
         }
     }
 
+    [TestMethod]
+    public void TheCopyShortcutsPutTheSameThingOnTheClipboardAsTheirMenuRows()
+    {
+        using (TestFont.Pin())
+        {
+            // Null restores the in-memory clipboard, so an earlier test's contents cannot answer here.
+            Clipboard.Current = null!;
+
+            var label = new RichLabel
+            {
+                Dock = DockStyle.Fill,
+                Font = new Font(TestFont.Family, 13f),
+                Selectable = true,
+            };
+            label.AddText("Read the ");
+            label.AddSpan(new TextSpan("docs") { Bold = true });
+
+            using var scene = HeadlessScene.Create(label, 300f, 100f);
+
+            label.Host!.Selection.Begin(new SelectionPosition(label, 9f), new SelectionPosition(label, 13f));
+
+            var menu = ContextMenu.CreateCopyMenu(label.Host);
+            Assert.AreEqual(2, menu.Items.Count, "the host offers both copy flavours");
+            Assert.AreEqual(
+                UiHost.CopySelectionShortcut.DisplayText,
+                menu.Items[0].ShortcutDisplayText,
+                "the Copy row's hint should be the shortcut the host dispatches");
+            Assert.AreEqual(
+                UiHost.CopySelectionAsPlainTextShortcut.DisplayText,
+                menu.Items[1].ShortcutDisplayText,
+                "and the plain row's hint should be the other one");
+
+            Assert.IsTrue(menu.Items[0].Invoke(), "the Copy row copies");
+            string? rowText = Clipboard.GetText();
+            string? rowHtml = Clipboard.GetHtml();
+
+            Clipboard.Current = null!;
+            Assert.IsTrue(
+                scene.Host.ProcessKeyDown(Key.C, Modifiers.Control),
+                "Ctrl+C should copy what the Copy row copies");
+            Assert.AreEqual(rowText, Clipboard.GetText(), "the key and the row copy the same characters");
+            Assert.AreEqual(rowHtml, Clipboard.GetHtml(), "and the same markup");
+
+            Clipboard.Current = null!;
+            Assert.IsTrue(menu.Items[1].Invoke(), "the plain row copies");
+            rowText = Clipboard.GetText();
+            rowHtml = Clipboard.GetHtml();
+            Assert.IsNull(rowHtml, "the plain flavour carries no markup");
+
+            Clipboard.Current = null!;
+            Assert.IsTrue(
+                scene.Host.ProcessKeyDown(Key.C, Modifiers.Control | Modifiers.Shift),
+                "Ctrl+Shift+C should copy what the plain row copies");
+            Assert.AreEqual(rowText, Clipboard.GetText(), "the plain key and the plain row agree");
+            Assert.AreEqual(rowHtml, Clipboard.GetHtml(), "and the plain key carries no markup either");
+        }
+    }
+
+    [TestMethod]
+    public void TheCopyShortcutsLeaveTheKeyAloneWhenNothingIsSelected()
+    {
+        using (TestFont.Pin())
+        {
+            Clipboard.Current = null!;
+
+            var label = new RichLabel
+            {
+                Dock = DockStyle.Fill,
+                Font = new Font(TestFont.Family, 13f),
+                Selectable = true,
+            };
+            label.AddText("Read the docs");
+
+            using var scene = HeadlessScene.Create(label, 300f, 100f);
+
+            Assert.IsTrue(scene.Host.Selection.IsEmpty, "nothing should be selected yet");
+            Assert.IsFalse(
+                scene.Host.ProcessKeyDown(Key.C, Modifiers.Control),
+                "with no selection the key is declined rather than swallowed");
+            Assert.IsFalse(
+                scene.Host.ProcessKeyDown(Key.C, Modifiers.Control | Modifiers.Shift),
+                "and so is the plain shortcut");
+            Assert.IsNull(Clipboard.GetText(), "nothing should reach the clipboard");
+        }
+    }
+
+    [TestMethod]
+    public void AFocusedTextBoxKeepsItsOwnCtrlCRatherThanCopyingTheHostSelection()
+    {
+        using (TestFont.Pin())
+        {
+            Clipboard.Current = null!;
+
+            var panel = new Panel { Dock = DockStyle.Fill };
+            var box = new TextBox { Text = "box text", Dock = DockStyle.Top };
+            var label = new RichLabel
+            {
+                Dock = DockStyle.Top,
+                Height = 40f,
+                Font = new Font(TestFont.Family, 13f),
+                Selectable = true,
+            };
+            label.AddText("Read the docs");
+
+            panel.Controls.Add(box);
+            panel.Controls.Add(label);
+
+            using var scene = HeadlessScene.Create(panel, 300f, 200f);
+
+            // The box's own selection is made first: starting one clears the host's control-level
+            // selection, so the host selection has to be taken afterwards to exist at the same time.
+            box.Select(0, 3);
+            box.Focus();
+            label.Host!.Selection.Begin(new SelectionPosition(label, 0f), new SelectionPosition(label, 4f));
+            Assert.AreEqual("Read", label.Host.Selection.GetText(), "the host selection should be the label's");
+
+            Assert.IsTrue(scene.Host.ProcessKeyDown(Key.C, Modifiers.Control), "the box consumes its own Ctrl+C");
+            Assert.AreEqual("box", Clipboard.GetText(), "the focused box copies its own selection, not the host's");
+            Assert.IsNull(Clipboard.GetHtml(), "a plain box copy carries no markup");
+        }
+    }
+
     /// <summary>A shift resolved against a font the test measured itself, not the label's.</summary>
     private static void AssertResolved(float expected, float actual, float ifTheLabelFontWasUsed)
     {

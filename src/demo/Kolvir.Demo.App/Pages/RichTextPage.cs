@@ -124,15 +124,18 @@ internal sealed class RichTextPage : DemoPage
 
         var menu = new ContextMenu();
 
-        // No Shortcut hint on either copy item. A context menu's shortcut is only a label - the
-        // window's menu bar is what dispatches one - and a RichLabel has no Ctrl+C of its own, so a
-        // hint here would promise a key that cannot fire.
+        // Both rows carry the shortcut the host dispatches for them, taken from the host rather than
+        // written out here, so the hint beside a row cannot promise a key that does something else.
         menu.Add(new MenuItem("Copy rich text", () => Copy(rich, withFormatting: true))
         {
             IsDefault = true,
+            Shortcut = UiHost.CopySelectionShortcut,
         });
 
-        menu.Add(new MenuItem("Copy as plain text", () => Copy(rich, withFormatting: false)));
+        menu.Add(new MenuItem("Copy as plain text", () => Copy(rich, withFormatting: false))
+        {
+            Shortcut = UiHost.CopySelectionAsPlainTextShortcut,
+        });
 
         menu.AddSeparator();
         menu.Add(formatting);
@@ -141,17 +144,21 @@ internal sealed class RichTextPage : DemoPage
     }
 
     /// <summary>
-    /// Copies the label's slice of the current selection, either with its markup or as plain text,
-    /// and says in the status line what happened.
+    /// Copies the current selection through the host, either with its markup or as plain text, and
+    /// says in the status line what happened. The work is the host's: the same call its Ctrl+C and
+    /// Ctrl+Shift+C make, so a row and its shortcut cannot do different things.
     /// </summary>
     /// <param name="label">The label the selection belongs to.</param>
     /// <param name="withFormatting">Whether to carry the markup as well as the text.</param>
     private void Copy(RichLabel label, bool withFormatting)
     {
-        var range = label.Host?.Selection.RangeOf(label) ?? default;
-        bool copied = withFormatting
-            ? RichTextCopy.Rich(label, range.Start, range.Length)
-            : RichTextCopy.Plain(label, range.Start, range.Length);
+        if (label.Host is not { } host)
+        {
+            return;
+        }
+
+        int characters = host.Selection.GetText(host.SelectionTextSeparator).Length;
+        bool copied = withFormatting ? host.CopySelection() : host.CopySelectionAsPlainText();
 
         if (!copied)
         {
@@ -160,6 +167,6 @@ internal sealed class RichTextPage : DemoPage
         }
 
         string what = withFormatting ? "with its formatting" : "as plain text";
-        SetStatus($"Copied {range.Length} character(s) from the rich label {what}.");
+        SetStatus($"Copied {characters} character(s) from the rich label {what}.");
     }
 }

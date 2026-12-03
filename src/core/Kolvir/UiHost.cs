@@ -1747,11 +1747,22 @@ public sealed class UiHost
     /// key, which tells the adapter to swallow the platform key event (and its text input).
     /// </summary>
     /// <remarks>
+    /// <para>
     /// An input sink sees the key first - an open menu owns the keyboard while it is down - then the
     /// window's menu bar, the way a native menu's accelerators do, so a shortcut is not shadowed by
     /// whichever control happens to have the focus. macOS dispatches Command combinations through
     /// its own menu bar before a view sees them at all, so the same lookup there only ever covers the
     /// modifiers AppKit does not claim.
+    /// </para>
+    /// <para>
+    /// The last stop is the selection: when nothing above took the key, and only while something is
+    /// selected, <see cref="CopySelectionShortcut"/> and <see cref="CopySelectionAsPlainTextShortcut"/>
+    /// do what their menu rows do. Running it after the focused control is what lets a
+    /// <see cref="TextBox"/> keep its own Ctrl+C, and asking only with a selection is what stops the
+    /// key being swallowed when there is nothing to copy. The two shortcuts are matched as
+    /// <see cref="Shortcut"/>s rather than compared against <see cref="Modifiers.Control"/> directly,
+    /// so Ctrl+Shift+C cannot be taken by the Ctrl+C path and macOS reaches both through Cmd.
+    /// </para>
     /// </remarks>
     public bool ProcessKeyDown(Key key, Modifiers modifiers = Modifiers.None) => Guard(() =>
     {
@@ -1781,8 +1792,38 @@ public sealed class UiHost
             return true;
         }
 
-        return _focused?.RaiseKeyDown(new KeyEventArgs(key, modifiers)) ?? false;
+        if (_focused?.RaiseKeyDown(new KeyEventArgs(key, modifiers)) == true)
+        {
+            return true;
+        }
+
+        return CopyTheSelectionIfAsked(key, modifiers);
     }, false);
+
+    /// <summary>
+    /// Runs the selection's copy shortcut, if <paramref name="key"/> is one of them and there is a
+    /// selection to copy. Returns false when the key is not ours, which leaves it declined so the
+    /// platform keeps whatever it would otherwise do with it.
+    /// </summary>
+    private bool CopyTheSelectionIfAsked(Key key, Modifiers modifiers)
+    {
+        if (_selection.IsEmpty)
+        {
+            return false;
+        }
+
+        if (CopySelectionShortcut.Matches(key, modifiers))
+        {
+            return CopySelection();
+        }
+
+        if (CopySelectionAsPlainTextShortcut.Matches(key, modifiers))
+        {
+            return CopySelectionAsPlainText();
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// Routes a key release to the input sinks and then to the focused control.
@@ -2127,12 +2168,29 @@ public sealed class UiHost
     }
 
     /// <summary>
+    /// The shortcut that copies the selection, Ctrl+C - Cmd+C on macOS, since
+    /// <see cref="Modifiers.Control"/> is the platform's accelerator modifier.
+    /// </summary>
+    public static Shortcut CopySelectionShortcut { get; } = new(Key.C, Modifiers.Control);
+
+    /// <summary>
+    /// The shortcut that copies the selection as plain text, Ctrl+Shift+C - Cmd+Shift+C on macOS.
+    /// </summary>
+    public static Shortcut CopySelectionAsPlainTextShortcut { get; } =
+        new(Key.C, Modifiers.Control | Modifiers.Shift);
+
+    /// <summary>
     /// Copies the current selection to the clipboard. Every control the selection touches
     /// contributes its own piece of the text, in visual order, joined with
     /// <see cref="SelectionTextSeparator"/>. Controls that can describe their formatting also
     /// contribute an HTML flavour, so rich targets paste the formatting.
     /// Returns true when text was copied.
     /// </summary>
+    /// <remarks>
+    /// This is what <see cref="CopySelectionShortcut"/> presses and what the Copy row of
+    /// <see cref="ContextMenu.CreateCopyMenu"/> invokes, so the key, the hint beside it and the row
+    /// are one code path rather than three that can drift apart.
+    /// </remarks>
     public bool CopySelection()
     {
         var text = _selection.GetText(SelectionTextSeparator);
@@ -2142,6 +2200,27 @@ public sealed class UiHost
         }
 
         Clipboard.SetHtml(text, _selection.GetHtml(SelectionTextSeparator));
+        return true;
+    }
+
+    /// <summary>
+    /// Copies the current selection to the clipboard as plain text: the same characters
+    /// <see cref="CopySelection"/> writes, without the HTML flavour.
+    /// Returns true when text was copied.
+    /// </summary>
+    /// <remarks>
+    /// The plain flavour is a property of the selection rather than of any one page's menu, so the
+    /// host owns it the same way it owns the formatted one.
+    /// </remarks>
+    public bool CopySelectionAsPlainText()
+    {
+        var text = _selection.GetText(SelectionTextSeparator);
+        if (text.Length == 0)
+        {
+            return false;
+        }
+
+        Clipboard.SetText(text);
         return true;
     }
 
