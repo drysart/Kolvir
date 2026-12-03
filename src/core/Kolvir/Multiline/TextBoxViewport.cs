@@ -49,6 +49,9 @@ internal interface ITextBoxMultiline
     /// <summary>Whether long lines wrap, or stay on one visual line and scroll sideways.</summary>
     bool WordWrap { get; set; }
 
+    /// <summary>The theme the field's scrollbars paint with, or null for the built-in appearance.</summary>
+    ScrollbarTheme? ScrollbarTheme { get; set; }
+
     /// <summary>Normalises line breaks and expands tabs, without touching anything else.</summary>
     string SanitizeText(string text);
 

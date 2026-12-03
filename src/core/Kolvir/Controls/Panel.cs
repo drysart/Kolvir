@@ -140,6 +140,21 @@ public class Panel : Control
         set => _scroll.Thickness = value;
     }
 
+    /// <summary>
+    /// The theme the panel's scrollbars paint with, or null for the built-in appearance. Defaults
+    /// to null.
+    /// </summary>
+    /// <remarks>
+    /// It applies to a bar that already exists and to one the panel creates when its content starts
+    /// to overflow, so the appearance does not depend on whether the content happened to be
+    /// scrollable when the property was assigned.
+    /// </remarks>
+    public ScrollbarTheme? ScrollbarTheme
+    {
+        get => _scroll.ScrollbarTheme;
+        set => _scroll.ScrollbarTheme = value;
+    }
+
     /// <summary>The horizontal scrollbar, or null until the panel first needs one.</summary>
     public ScrollBar? HorizontalScrollBar => _scroll.HorizontalBar;
 

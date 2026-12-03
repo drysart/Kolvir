@@ -123,13 +123,13 @@ has to read `--classic-menus` before it can build a backend.
 | `Control` | `Control` | Bounds, `Margin`/`Padding`, `Dock`, `Visible`/`Enabled` as the raw flags, with `EffectiveVisible`/`EffectiveEnabled`/`IsDisplayed` answering for the whole chain (a disabled container disables its subtree), `Font`/`ForeColor`/`BackColor` inherited down the tree, with `EffectiveFont`/`EffectiveForeColor`/`EffectiveBackColor` giving the resolved value, focus, mouse/keyboard events; any control can host children |
 | `BackColor` | `BackColor` | The background a control assigned: a colour, a palette role, or inherit; a transparent class default paints nothing |
 | `UiHost` | the window/`Form` | Owns the root control, lays out, paints into an `SKCanvas`, routes input, tracks hover/capture/focus |
-| `Panel` | `Panel` | Docking layout, `None`/`Automatic`/`Always` scrolling per axis, and `ScaleFactor` to zoom the subtree. It paints no background and draws no border of its own - assign `BackColor` and `Border` for a card |
+| `Panel` | `Panel` | Docking layout, `None`/`Automatic`/`Always` scrolling per axis, a `ScrollbarTheme` for its bars, and `ScaleFactor` to zoom the subtree. It paints no background and draws no border of its own - assign `BackColor` and `Border` for a card |
 | `TableLayoutPanel` | `TableLayoutPanel` | Absolute / Percent / AutoSize rows and columns, `CellPadding` with a per-cell `TableCellPadding` that overrides it, per-cell positions, track names and spans attached to the child, and a row style that can line its cells up on their text baselines |
 | `SplitContainer` | `SplitContainer` | Two panels with a draggable splitter, min/max sizes, and which of them a resize keeps |
 | `WrapPanel` | `FlowLayoutPanel` (wrapping) | Items flow along one axis and start a new line at the available size, with a gap between items and lines |
 | `GroupBox` | `GroupBox` | Labelled frame: the caption sits in a break in the top edge and the content is laid out below it. It is a `Panel` whose border is `SimpleBorder.Thin.WithCornerRadius(8f).WithControlText()` |
 | `Expander` | - | Collapsible section: a header with a chevron and the content folded away under it; `IsExpanded` folds the section to its header and puts it back |
-| `ScrollBar` | `ScrollBar` | Classic non-overlay bar: arrows, track paging, draggable thumb, keyboard |
+| `ScrollBar` | `ScrollBar` | Classic non-overlay bar: arrows, track paging, draggable thumb, keyboard, and an immutable `ScrollbarTheme` on `BarTheme` for its appearance |
 | `Label` | `Label` | Nine-way alignment, optional word wrap |
 | `LinkLabel` | `LinkLabel` | A rich label styled as a link that hands its URI to the desktop through `ILauncher` |
 | `RichLabel` | `RichTextBox`/`FlowDocument` | Wrapping runs of styled text with interactive spans and inline child controls |
@@ -144,7 +144,7 @@ has to read `--classic-menus` before it can build a backend.
 | `Toast` | - | A transient message bar: an accent bar coloured by severity, a message and a close glyph, dismissed by a countdown or by the user |
 | `TextBox` | `TextBox` | Single-line editor: caret, selection, clipboard, `MaxLength`, `ReadOnly`, password masking, placeholder |
 | `TextBox` + `Kolvir.AutoComplete` | `TextBox.AutoCompleteMode` | `AutoCompleteMode`, `AutoCompleteSource` and `AutoCompleteCustomSource` as an opt-in extension: a filtered suggestion list in a popup under the caret, inline append, and a bounded history of committed values |
-| `TextBox` + `Kolvir.Multiline` | `TextBox.Multiline` | `Multiline` and `WordWrap` as an opt-in extension: soft-wrapped visual lines, vertical scrolling, caret movement by visual line with a preferred column, and selection across lines |
+| `TextBox` + `Kolvir.Multiline` | `TextBox.Multiline` | `Multiline`, `WordWrap` and `ScrollbarTheme` as an opt-in extension: soft-wrapped visual lines, vertical scrolling, caret movement by visual line with a preferred column, and selection across lines |
 | `TextBox` + `Kolvir.Spans` | `TextBox` (spell-check marks) | `Spans` as an opt-in extension: caller-owned annotated runs drawn as a squiggly underline, wrapped and scrolled with the text, and the span a right-click landed in reported on the context-menu event args |
 | `TextBox` + `Kolvir.Undo` | `TextBox.UndoEnabled` | `UndoEnabled`, `CanUndo`/`CanRedo`, `Undo()`, `Redo()` and `ClearUndoStack()` as an opt-in extension: a coalescing history (five-second runs of typing or deleting, one entry per selection replacement) that records the caret, the selection and a multi-line field's scroll offsets with each entry |
 | `NumericUpDown` | `NumericUpDown` | A text box with a spinner: `decimal` value, `Minimum`/`Maximum`/`Increment`/`DecimalPlaces`, arrow-key, wheel and held-button stepping |
@@ -919,6 +919,50 @@ made (`AddScrollHandler`, raised by the arrows, the track, the thumb and the key
 application made (`AddValueChangedHandler`, raised by any change at all). Setting `Value` from code
 moves the thumb and raises only the second.
 
+#### Scrollbar appearance
+
+A bar paints through `ScrollbarTheme`, one immutable value holding every part's colour in every
+state and whether the arrow buttons exist. On a standalone `ScrollBar` it is `BarTheme` - not
+`Theme`, which is the static palette - and on the scrolling containers it is `ScrollbarTheme`,
+where it reaches both the bar that already exists and any bar created later when content starts
+to overflow.
+
+Each colour is a `Union<SKColor, ThemeColor>` and may be left unset; an unset colour is the
+built-in colour for that part in that state. A theme can therefore change the thumb alone and
+still inherit the disabled appearance and a later palette swap:
+
+```csharp
+var bars = new ScrollbarTheme
+{
+    TrackColor = ThemeColor.Surface,
+    ButtonHoverColor = ThemeColor.AccentHover,
+    ThumbColor = SKColors.HotPink,
+    ThumbHoverColor = ThemeColor.Accent,
+    ThumbPressedColor = ThemeColor.AccentPressed,
+};
+
+var themed = new Panel { VerticalScroll = ScrollStyle.Automatic, ScrollbarTheme = bars };
+var bare = new ScrollBar { BarTheme = ScrollbarTheme.Default with { ShowArrows = false } };
+```
+
+| Part | At rest | Under the pointer | Held | Disabled |
+| --- | --- | --- | --- | --- |
+| Track | `TrackColor` | `TrackHoverColor` | `TrackPressedColor` | `TrackDisabledColor` |
+| Button | `ButtonColor` | `ButtonHoverColor` | `ButtonPressedColor` | `ButtonDisabledColor` |
+| Arrow | `ArrowColor` | `ArrowHoverColor` | `ArrowPressedColor` | `ArrowDisabledColor` |
+| Thumb | `ThumbColor` | `ThumbHoverColor` | `ThumbPressedColor` | `ThumbDisabledColor` |
+
+`SeparatorColor` paints the one-pixel rule between each button and the track and does not vary by
+state, matching the built-in bar.
+
+`ShowArrows = false` removes the arrow buttons rather than hiding their paint. Their hit areas go
+with them and the track grows into the space, so there is no dead end on the bar; the arrow keys
+still step the value. The default appearance is unchanged to the pixel: with no theme assigned
+every part resolves to the same colour the control painted before the theme existed.
+
+The resolver is the only place a part and a state become a colour, so a disabled thumb and a
+hovered decrement button follow the same table rather than separate ternaries in each draw method.
+
 The mouse wheel scrolls the control under the pointer. `UiHost.ProcessMouseWheel` starts at the
 captured control, or the control under the pointer, and walks up the parent chain until something
 claims the turn, so a wheel event over a nested list scrolls the list and only reaches the panel
@@ -1179,6 +1223,7 @@ thousand items cost one control.
 | `TopIndex` | The first row at the top of the viewport, clamped to what can actually scroll |
 | `HorizontalScroll`, `VerticalScroll` | The same `ScrollStyle` values a panel takes; vertical defaults to `Automatic`, horizontal to `None` |
 | `ScrollBarThickness` | The gutter width, 16 px by default |
+| `ScrollbarTheme` | The theme both bars paint with. It is inherited by a bar created later when the rows start to overflow, so the assignment order does not matter |
 | `VerticalOffset`, `HorizontalOffset`, `ViewportRect` | Where the rows are scrolled to, and the area they are painted into - the client area less the gutters of the bars that are showing |
 | `EmptyText` | Muted text drawn while the list has no rows |
 | `EnsureVisible(i)`, `ScrollTo`, `ScrollBy` | Bring a row into view, or drive the offset directly |
@@ -1238,9 +1283,10 @@ subclass answers five questions and inherits the rest:
 | `OnDrawItem(canvas, i, bounds, state, textColor)` | Paints one row; `state` carries `Selected`/`Focused`/`Hot`/`Disabled`, and `textColor` is already resolved for them |
 
 Every member the list box documents above - `SelectionMode`, `SelectedIndex`, `GetItemRect`,
-`IndexFromPoint`, `EnsureVisible`, `VerticalOffset`, `BeginUpdate` and the rest - is on the base, so
-it behaves the same way on all three. What the base does not own is what a row *is*: the list box
-keeps an `IList<object?>`, the list view keeps `ListViewItem`s, the tree keeps nodes.
+`IndexFromPoint`, `EnsureVisible`, `VerticalOffset`, `ScrollbarTheme`, `BeginUpdate` and the rest -
+is on the base, so it behaves the same way on all three. What the base does not own is what a row
+*is*: the list box keeps an `IList<object?>`, the list view keeps `ListViewItem`s, the tree keeps
+nodes.
 
 Three protected hooks exist for a subclass that is not a plain row list: `ScrollClient` (the area
 the rows are painted into, which the list view shrinks by its header), `ScrollPadding` and
@@ -2614,6 +2660,7 @@ application that never imports the namespace carries none of its code. It adds:
 | --- | --- |
 | `Multiline` | Off by default. When true `Enter` inserts a line break, the text wraps or scrolls sideways, and a scrollbar appears when the content is taller than the box. Turning it off again drops the line breaks and releases the feature |
 | `WordWrap` | True by default. True wraps at word boundaries and never scrolls sideways; false keeps each logical line on one visual line and adds a horizontal bar |
+| `ScrollbarTheme` | The theme both bars paint with, including a bar the field creates later when the text overflows. Ignored while `Multiline` is false, because the state it applies to does not exist |
 | `VerticalScrollBar`, `HorizontalScrollBar`, `VerticalOffset`, `HorizontalOffset` | The bars and the scroll state, for an application that wants to read them |
 
 ```csharp

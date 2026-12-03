@@ -34,6 +34,7 @@ public class ScrollBar : Control, ISelectionBarrier
     private float _value;
     private float _smallChange = 16f;
     private float _largeChange = 64f;
+    private ScrollbarTheme? _barTheme;
 
     private Part _hoverPart;
     private Part _pressedPart;
@@ -184,8 +185,44 @@ public class ScrollBar : Control, ISelectionBarrier
         }
     }
 
+    /// <summary>
+    /// The colours and arrow-button presence this bar paints with, or null for the built-in
+    /// appearance. Defaults to null.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Named <c>BarTheme</c> rather than <c>Theme</c> because <see cref="Kolvir.Theme"/> is the
+    /// static palette the whole library reads, and an instance member of that name would shadow it
+    /// inside this class. The scrolling containers call their passthrough
+    /// <see cref="Panel.ScrollbarTheme"/> so it reads as the theme of their scrollbars.
+    /// </para>
+    /// <para>
+    /// The theme is immutable: assign a <c>with</c> expression to change one part. A colour left
+    /// unset in the theme keeps the built-in colour for that part and state, so a theme can
+    /// override the thumb alone. Setting <see cref="ScrollbarTheme.ShowArrows"/> to false removes
+    /// the arrow buttons and gives their space to the track.
+    /// </para>
+    /// </remarks>
+    public ScrollbarTheme? BarTheme
+    {
+        get => _barTheme;
+        set
+        {
+            if (_barTheme == value)
+            {
+                return;
+            }
+
+            _barTheme = value;
+            Refresh();
+        }
+    }
+
     /// <summary>True when the whole range fits, so there is nothing to scroll.</summary>
     public bool IsScrollable => EffectiveEnabled && _maximum > _minimum;
+
+    /// <summary>Whether the arrow buttons exist. The theme decides it; the built-in bar has them.</summary>
+    private bool ShowArrows => _barTheme?.ShowArrows ?? true;
 
     /// <summary>The rectangle the thumb is painted into, in control coordinates.</summary>
     public SKRect ThumbRect => _thumbRect;
@@ -211,8 +248,7 @@ public class ScrollBar : Control, ISelectionBarrier
     /// </summary>
     protected override void OnPaint(SKCanvas canvas, SKRect rect)
     {
-        var surface = EffectiveEnabled ? Theme.Secondary : Theme.DisabledBackground;
-        Painter.Fill(canvas, rect, surface);
+        Painter.Fill(canvas, rect, Resolve(ScrollbarPart.Track, StateOf(Part.Track)));
 
         if (_trackRect.Width <= 0f || _trackRect.Height <= 0f)
         {
@@ -499,17 +535,22 @@ public class ScrollBar : Control, ISelectionBarrier
             return;
         }
 
-        var arrow = MathF.Min(MathF.Min(ArrowLength, thickness), length / 2f);
+        // No arrows means no buttons at all: their rectangles stay empty, so they take no input,
+        // and the track starts at the edge and runs the whole length.
+        var arrow = ShowArrows ? MathF.Min(MathF.Min(ArrowLength, thickness), length / 2f) : 0f;
         var trackStart = arrow;
         var trackLength = MathF.Max(0f, length - (arrow * 2f));
 
-        _decrementRect = vertical
-            ? new SKRect(rect.Left, rect.Top, rect.Right, rect.Top + arrow)
-            : new SKRect(rect.Left, rect.Top, rect.Left + arrow, rect.Bottom);
+        if (ShowArrows)
+        {
+            _decrementRect = vertical
+                ? new SKRect(rect.Left, rect.Top, rect.Right, rect.Top + arrow)
+                : new SKRect(rect.Left, rect.Top, rect.Left + arrow, rect.Bottom);
 
-        _incrementRect = vertical
-            ? new SKRect(rect.Left, rect.Bottom - arrow, rect.Right, rect.Bottom)
-            : new SKRect(rect.Right - arrow, rect.Top, rect.Right, rect.Bottom);
+            _incrementRect = vertical
+                ? new SKRect(rect.Left, rect.Bottom - arrow, rect.Right, rect.Bottom)
+                : new SKRect(rect.Right - arrow, rect.Top, rect.Right, rect.Bottom);
+        }
 
         _trackRect = vertical
             ? new SKRect(rect.Left, rect.Top + trackStart, rect.Right, rect.Top + trackStart + trackLength)
@@ -561,6 +602,29 @@ public class ScrollBar : Control, ISelectionBarrier
 
     private float AxisLength(SKRect rect) => _orientation == Orientation.Vertical ? rect.Height : rect.Width;
 
+    /// <summary>
+    /// The interaction state <paramref name="part"/> is painted in. A disabled bar wins over
+    /// everything, then a held part, then the part under the pointer.
+    /// </summary>
+    private ScrollbarState StateOf(Part part)
+    {
+        if (!EffectiveEnabled)
+        {
+            return ScrollbarState.Disabled;
+        }
+
+        if (_pressedPart == part)
+        {
+            return ScrollbarState.Pressed;
+        }
+
+        return _hoverPart == part ? ScrollbarState.Hover : ScrollbarState.Enabled;
+    }
+
+    /// <summary>The one place a part and a state become a colour.</summary>
+    private SKColor Resolve(ScrollbarPart part, ScrollbarState state) =>
+        (_barTheme ?? ScrollbarTheme.Default).Resolve(part, state);
+
     private void DrawButton(SKCanvas canvas, SKRect rect, Part part)
     {
         if (rect.Width <= 0f || rect.Height <= 0f)
@@ -568,30 +632,21 @@ public class ScrollBar : Control, ISelectionBarrier
             return;
         }
 
-        if (EffectiveEnabled)
-        {
-            var color = _pressedPart == part
-                ? Theme.SecondaryPressed
-                : _hoverPart == part
-                    ? Theme.SecondaryHover
-                    : Theme.Secondary;
-
-            Painter.Fill(canvas, rect, color);
-        }
-
-        DrawArrow(canvas, rect, part == Part.Decrement);
+        var state = StateOf(part);
+        Painter.Fill(canvas, rect, Resolve(ScrollbarPart.Button, state));
+        DrawArrow(canvas, rect, part == Part.Decrement, state);
     }
 
     private void DrawSeparators(SKCanvas canvas)
     {
-        if (!EffectiveEnabled || _decrementRect.Height <= 0f)
+        if (!EffectiveEnabled || _decrementRect.Height <= 0f || _decrementRect.Width <= 0f)
         {
             return;
         }
 
         using var paint = new SKPaint
         {
-            Color = Theme.Border,
+            Color = Resolve(ScrollbarPart.Separator, ScrollbarState.Enabled),
             IsAntialias = false,
             Style = SKPaintStyle.Stroke,
             StrokeWidth = 1f,
@@ -609,7 +664,7 @@ public class ScrollBar : Control, ISelectionBarrier
         }
     }
 
-    private void DrawArrow(SKCanvas canvas, SKRect rect, bool decrement)
+    private void DrawArrow(SKCanvas canvas, SKRect rect, bool decrement, ScrollbarState state)
     {
         var center = Geometry.Center(rect);
         var size = MathF.Min(MathF.Min(rect.Width, rect.Height) * 0.3f, 4f);
@@ -641,7 +696,7 @@ public class ScrollBar : Control, ISelectionBarrier
         using var path = builder.Snapshot();
         using var paint = new SKPaint
         {
-            Color = EffectiveEnabled ? Theme.MutedForeground : Theme.DisabledForeground,
+            Color = Resolve(ScrollbarPart.Arrow, state),
             IsAntialias = true,
             Style = SKPaintStyle.Fill,
         };
@@ -657,13 +712,7 @@ public class ScrollBar : Control, ISelectionBarrier
             return;
         }
 
-        var color = !EffectiveEnabled
-            ? Theme.DisabledForeground.WithAlpha(0x30)
-            : _draggingThumb
-                ? Theme.Accent
-                : _hoverPart == Part.Thumb
-                    ? Theme.MutedForeground.WithAlpha(0x99)
-                    : Theme.MutedForeground.WithAlpha(0x66);
+        var color = Resolve(ScrollbarPart.Thumb, StateOf(Part.Thumb));
 
         Painter.Fill(canvas, thumb, color, MathF.Min(4f, MathF.Min(thumb.Width, thumb.Height) / 2f));
     }

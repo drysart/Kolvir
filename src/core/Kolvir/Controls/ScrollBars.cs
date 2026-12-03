@@ -29,6 +29,7 @@ internal sealed class ScrollBars
     private ScrollStyle _horizontal = ScrollStyle.None;
     private ScrollStyle _vertical = ScrollStyle.None;
     private float _thickness = ScrollBar.DefaultThickness;
+    private ScrollbarTheme? _scrollbarTheme;
 
     private ScrollBar? _horizontalBar;
     private ScrollBar? _verticalBar;
@@ -105,6 +106,30 @@ internal sealed class ScrollBars
             _thickness = clamped;
             _owner.PerformLayout();
             _owner.Invalidate();
+        }
+    }
+
+    /// <summary>
+    /// The theme every bar this helper owns paints with, or null for the built-in appearance.
+    /// </summary>
+    /// <remarks>
+    /// A container exposes this, so the theme reaches the bars it creates when content starts to
+    /// overflow as well as the ones that already exist: an assignment applies to both, and a bar
+    /// created later is given the current theme as it is made.
+    /// </remarks>
+    public ScrollbarTheme? ScrollbarTheme
+    {
+        get => _scrollbarTheme;
+        set
+        {
+            if (_scrollbarTheme == value)
+            {
+                return;
+            }
+
+            _scrollbarTheme = value;
+            _verticalBar?.BarTheme = value;
+            _horizontalBar?.BarTheme = value;
         }
     }
 
@@ -473,6 +498,7 @@ internal sealed class ScrollBars
             };
 
             bar.AddScrollHandler(OnBarScrolled);
+            bar.BarTheme = _scrollbarTheme;
             _owner.Own(bar);
         }
 
