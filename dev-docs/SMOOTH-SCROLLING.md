@@ -607,20 +607,23 @@ already every user's scroll, and already on the path of nothing else.
 
 What it costs is D16's whole price, and it is in §9 as well: one subscription per application, one
 anchor per host, one capture handler per root - the delegate is the bootstrap's, so no allocation
-per root beyond the handler list entry the root already keeps - one reference comparison per pass per
-host, and a parent-chain walk per wheel turn or key press that allocates nothing. **Nothing is
-allocated for a container that never receives one of those events and is never asked to animate:**
-no state object, no handler, no entry in the weak table. A state is created when a glide is actually
-possible - a duration that is not zero and a registered clock - so an application that opts in with
-the zero duration attaches nothing at all while it scrolls exactly as it does today.
+per root beyond the handler list entry the root already keeps - one weak-table lookup and two
+reference comparisons per completed pass per host, and a parent-chain walk per wheel turn or key
+press that allocates nothing. **Nothing is allocated for a container that never receives one of
+those events and is never asked to animate:** no state object, no handler, no entry in the weak
+table. A state is created when a glide is actually possible - a duration that is not zero and a
+registered clock - so an application that opts in with the zero duration attaches nothing at all
+while it scrolls exactly as it does today.
 
 **Several applications in one process.** `Application` is one per process, and the tests create
 several in sequence, so the static layout event is where a dead application could observe the next
 one's window. Two rules stop it: the subscription is removed at `ApplicationPhase.Disposed`, and the
 handler compares `Application.Current` with the application it was created for before it does
-anything. The defaults a state reads are its own application's - the bootstrap passes its own service
-to `TryAttach`, not whatever is current - so a second application is never left running the first
-one's values, whether or not the first was disposed.
+anything. The attach gate reads the bootstrap's own defaults service rather than whatever is
+current, and the values a glide inherits are the running application's - the same object, because
+the guard is what makes the only application that can be reached the one the bootstrap belongs to.
+A second application is therefore never left running the first one's values, whether or not the
+first was disposed.
 
 **What it does not reach, stated rather than implied.** The anchor is the host's root, so a control
 tree in an overlay layer - a popup drawn inside a window rather than given a host of its own - is not
@@ -680,9 +683,23 @@ no scrolling container and nothing behind this seam is reachable from it. Its nu
 check that no new work became always-retained, not evidence that the per-container cost is nothing.
 The policy says the same of the scrolling code behind `GetChildOffset` - "the fixture has no panel,
 so what the number actually covers is the retained virtual, not the scrolling code behind it"
-(`:1132-1133`) - and the fixture has not gained a scrolling container since that was written. The
-expected result is **no measurable difference at 512-byte resolution** on that narrow question, and
-no number is quoted here because nothing is built yet.
+(`:1132-1133`) - and the fixture has not gained a scrolling container since that was written.
+
+Measured by the policy's §8 command on `win-x64` (`PublishAot`, `-p:EmbedSkiaSharpNative=false`),
+both build roots the same length and `git clean -xdf` before each, from the commit that added the
+feature:
+
+| Fixture | Executable | Delta |
+| --- | --- | --- |
+| No reference to the package | 3,985,920 | - |
+| Referenced, never opted in | 3,985,920 | 0, below the 512-byte resolution |
+| Referenced and `AddAnimations(duration)` | 4,030,976 | +45,056 (44 KB, +1.13%) |
+
+The middle row is the number that answers "does merely referencing the package cost anything": it
+does not, at this method's resolution, because the trimmer drops every type only the package names.
+The last row is what an application that wants animated scrolling pays, and it is the scheduler, the
+defaults service, the bootstrap and the state - not the per-container path, which the fixture cannot
+construct. `-p:TrimmerSingleWarn=false` reports no IL2xxx/IL3xxx warnings for the new code.
 
 On the feature's side, subscribing allocates one state object and one delegate per host that ever
 animates, and a frame allocates nothing beyond what `Invalidate` and `PlaceBars` already do. That is
