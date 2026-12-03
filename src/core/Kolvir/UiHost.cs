@@ -1515,6 +1515,15 @@ public sealed class UiHost
     /// Q10).
     /// </para>
     /// <para>
+    /// When this host is a popup's, the owner's two host tiers wrap the press (**D25**, Q9's pointer
+    /// half). A popup has its own <see cref="UiHost"/> and its own window procedure, so without the
+    /// crossing a press in a popup's tree would never reach the window that opened it: a
+    /// window-level capture handler would not see it, the input that manages the owner's selection
+    /// would not get its turn, and a modal layer over the window could not hold it. What stays the
+    /// popup's is what belongs to the popup - its own host tiers, for its own selection, and its
+    /// tree's own path.
+    /// </para>
+    /// <para>
     /// A press that cannot take the focus - the scrollbar a panel owns for itself, a plain label -
     /// leaves the selection and the caret of the focused text box alone, rather than clearing
     /// something the user is still typing into.
@@ -1529,6 +1538,23 @@ public sealed class UiHost
         // A press is aimed at whatever is under it, so any arrangement the last frame's drags asked
         // for runs first: one press per gesture can afford it, where the moves that queue it cannot.
         FlushArrangements();
+
+        if (_windowHost is { } ownerHost)
+        {
+            // The owner's Host, capture. A press into a popup is not over any of the owner's
+            // controls, so the selection behind the popup is cleared and no owner drag begins;
+            // that is the owner's selection input getting its turn on a press that starts inside a
+            // popup, rather than the popup's host being the whole story.
+            ownerHost.RunHostCaptureForPopupPress(ToWindowHostLocation(location));
+
+            // A modal layer of the owner's own tree covers this point, so the press is the layer's
+            // and nothing enters the popup. IInputSink carries keys and typed text only, so the
+            // host tier is the one route a press into a popup can be stopped on (**D25**).
+            if (ownerHost.HoldsPressAgainstPopup(ToWindowHostLocation(location)))
+            {
+                return;
+            }
+        }
 
         var hit = HitTest(location);
         _captured = hit;
@@ -1561,6 +1587,13 @@ public sealed class UiHost
             Kind = InputEventKind.PointerPress,
             HostLocation = location,
         });
+
+        if (_windowHost is { } owner)
+        {
+            // The owner's Host, bubble, after the popup's own path. It holds the commands that
+            // consume the owner's selection, and a press is not one of them.
+            owner.RunHostBubbleForPopupPress();
+        }
     });
 
     /// <summary>
@@ -1637,6 +1670,82 @@ public sealed class UiHost
             });
         }
     });
+
+    /// <summary>
+    /// The owner's host tier around a press that landed in a popup's tree - the capture side
+    /// (**D25**).
+    /// </summary>
+    /// <remarks>
+    /// The press is not over any of the owner's controls, because a popup covers them, so the
+    /// selection behind the popup is what a press elsewhere means: it is cleared, and no owner drag
+    /// begins. That is the owner's selection input getting its turn on a press that started inside a
+    /// popup, which is the half Q9 asks about; the popup's own capture side still runs, inside this
+    /// one, for the popup's own selection.
+    /// </remarks>
+    /// <param name="windowLocation">The press, in the owner window's client coordinates.</param>
+    internal void RunHostCaptureForPopupPress(SKPoint windowLocation) =>
+        RunHostCapture(windowLocation, hit: null, takesFocus: true);
+
+    /// <summary>
+    /// The owner's host tier around a press that landed in a popup's tree - the bubble side
+    /// (**D25**), after the popup's own path has had the press.
+    /// </summary>
+    /// <remarks>
+    /// The tier holds the commands that consume the selection, and a press is not one of them: what
+    /// the owner does with a press once the popup has had it is nothing. The position is named here
+    /// rather than left implicit so that a command which later belongs to it has somewhere to land
+    /// that is not the popup.
+    /// </remarks>
+    internal void RunHostBubbleForPopupPress()
+    {
+    }
+
+    /// <summary>
+    /// Whether a modal layer of this host's own tree covers <paramref name="windowLocation"/> and
+    /// therefore holds a press against a popup above it (**D25**).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A key reaches a modal through the sink chain, because a modal can be an
+    /// <see cref="IInputSink"/> - an <see cref="Overlay"/> is one. A press cannot: the sink chain
+    /// carries keys and typed text and nothing else. So a modal that has to cover a popup claims
+    /// presses here, at the owner's host tier, by covering the point in the owner's own tree. A
+    /// modal written as a container capture handler alone sees no popup at all, and one written
+    /// only as a sink sees its keys and not its presses - this is the tier that closes both gaps.
+    /// </para>
+    /// <para>
+    /// The owner's <em>tree</em> is what is tested, not the overlay layer: the dismiss catcher that
+    /// covers a window under an open popup is an overlay rather than part of the tree, and the
+    /// popup's own surface is above both - neither of them is a modal layer.
+    /// </para>
+    /// </remarks>
+    /// <param name="windowLocation">The press, in this host's client coordinates.</param>
+    /// <returns>True when a modal layer holds the press.</returns>
+    internal bool HoldsPressAgainstPopup(SKPoint windowLocation)
+    {
+        if (_layoutPending)
+        {
+            PerformLayout();
+        }
+
+        for (var hit = _root?.HitTest(windowLocation); hit is not null; hit = hit.Parent)
+        {
+            if (hit.HoldsPressesAgainstPopups)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Maps a point from this host's client space into the space of the window that owns it, which
+    /// is what a popup host's platform callbacks arrive in and what the owner's tiers work in.
+    /// </summary>
+    /// <param name="location">A point in this host's client coordinates.</param>
+    private SKPoint ToWindowHostLocation(SKPoint location) =>
+        new(location.X + _originInWindowHost.X, location.Y + _originInWindowHost.Y);
 
     /// <summary>Clears the hover state when the pointer leaves the surface.</summary>
     public void ProcessMouseLeave() => Guard(() =>
@@ -1853,20 +1962,26 @@ public sealed class UiHost
     /// </summary>
     /// <remarks>
     /// <para>
-    /// An input sink sees the key first - an open menu owns the keyboard while it is down. The host
-    /// tier's capture side is next, and for a key it has nothing to claim: its set is closed to the
-    /// input that manages the selection, and of that set only the press exists today - no key
-    /// destroys the selection. The key therefore reaches the window tier untouched, which is also
-    /// what keeps the ordering from shadowing a mnemonic or an accelerator, because Alt+F and Ctrl+S
-    /// are not in the set. The tier's one occupant is
-    /// <see cref="RunHostCapture(SKPoint, Control?, bool)"/> inside <see cref="ProcessMouseDown"/>,
-    /// ahead of the control the press landed on (D17). Then come the window tier's capture side: the
-    /// menu bar's Alt+mnemonic, the menu shortcuts, and focus traversal. They answer before the path,
-    /// the way a native menu and a native focus ring do, so a shortcut is not shadowed by whichever
-    /// control happens to have the focus, and Tab is never offered to the tree. macOS dispatches
-    /// Command combinations through its own menu bar before a view sees them at all, so the same
-    /// lookup there only ever covers the modifiers AppKit does not claim; a disabled menu item
-    /// declines and the key carries on (D24).
+    /// An input sink sees the key first - an open menu owns the keyboard while it is down. A sink
+    /// that names a path - a popup or a menu - is answering <em>whose</em> key it is rather than
+    /// delivering it: the popup's tree is a path of its own, and it hangs inside this host's tiers
+    /// and ahead of the window's, so this method walks it (see
+    /// <see cref="RouteSinkKeyDown(IInputSink, Key, Modifiers, bool)"/>).
+    /// </para>
+    /// <para>
+    /// With no sink naming the key, the host tier's capture side is next, and for a key it has
+    /// nothing to claim: its set is closed to the input that manages the selection, and of that set
+    /// only the press exists today - no key destroys the selection. So it is named here and not
+    /// called: the key reaches the window tier untouched, which is also what keeps the ordering
+    /// from shadowing a mnemonic or an accelerator, because Alt+F and Ctrl+S are not in the set.
+    /// The tier's one occupant is <see cref="RunHostCapture(SKPoint, Control?, bool)"/> inside
+    /// <see cref="ProcessMouseDown"/>, ahead of the control the press landed on (D17). Then come the
+    /// window tier's capture side: the menu bar's Alt+mnemonic, the menu shortcuts, and focus
+    /// traversal. They answer before the path, the way a native menu and a native focus ring do, so
+    /// a shortcut is not shadowed by whichever control happens to have the focus, and Tab is never
+    /// offered to the tree. macOS dispatches Command combinations through its own menu bar before a
+    /// view sees them at all, so the same lookup there only ever covers the modifiers AppKit does
+    /// not claim; a disabled menu item declines and the key carries on (D24).
     /// </para>
     /// <para>
     /// The focused control's turn is a path rather than a single node. The press travels the capture
@@ -1903,14 +2018,98 @@ public sealed class UiHost
     public bool ProcessKeyDown(Key key, Modifiers modifiers = Modifiers.None, bool isRepeat = false) =>
         Guard(() =>
     {
-        if (FindSinkForKeyDown(key, modifiers, isRepeat) is { } taker)
+        if (FindSinkForKeyDown(key, modifiers, isRepeat) is not { } taker)
         {
-            // The press belongs to the sink that took it. Which sink, and whether it is still
-            // listening, is what ProcessKeyUp needs to decide where the release goes.
-            (_keysTakenBySinks ??= [])[key] = taker;
+            return RouteWindowKeyDown(key, modifiers, isRepeat, skipPath: false);
+        }
+
+        // The press belongs to the sink that took it. Which sink, and whether it is still
+        // listening, is what ProcessKeyUp needs to decide where the release goes.
+        (_keysTakenBySinks ??= [])[key] = taker;
+
+        return RouteSinkKeyDown(taker, key, modifiers, isRepeat);
+    }, false);
+
+    /// <summary>
+    /// Delivers a key an input sink named down the path it named: the popup's own host tiers around
+    /// the popup's path, and then the window's tiers for whatever the popup declined (**D25**).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The order is the owner's ladder with the popup's path threaded inside it: the owner's
+    /// <c>Host, capture</c> (which has nothing to claim for a key), the popup's own
+    /// <c>Host, capture</c>, the popup's capture and bubble passes, the popup's own
+    /// <c>Host, bubble</c>, and only then the window's capture tier, its tree, its bubble tier and
+    /// the owner's <c>Host, bubble</c>. That is what puts a key taken inside a popup ahead of the
+    /// menu bar and the accelerators - a key the popup's control declines is answered false rather
+    /// than swallowed, so the platform still turns it into typed text.
+    /// </para>
+    /// <para>
+    /// The window's own control tree is off the popup's path - absent, not below it - so a capture
+    /// handler on a window control does not see a key the popup received. When the popup was drawn
+    /// in this host's overlay layer rather than given a surface, its content shares this host's
+    /// focus and its path already is the path the window would walk, so that walk is not repeated.
+    /// </para>
+    /// <para>
+    /// "The popup" means the top of a stack rather than one popup: the sink walk is newest-first
+    /// and a popup declines while one opened inside it is up, so the sink that names the key is the
+    /// innermost one showing and the path delivered is the innermost popup's. The levels below never
+    /// hear the key, which is what keeps a submenu's arrow keys out of the menu it was opened from.
+    /// </para>
+    /// </remarks>
+    /// <param name="taker">The sink that said the key was its own.</param>
+    /// <param name="key">The key that was pressed.</param>
+    /// <param name="modifiers">The modifier keys held while it was pressed.</param>
+    /// <param name="isRepeat">True when the platform is repeating a held key.</param>
+    /// <returns>True when something on the popup's path or the window's claimed the key.</returns>
+    private bool RouteSinkKeyDown(IInputSink taker, Key key, Modifiers modifiers, bool isRepeat)
+    {
+        // A sink that does not name a path delivered the key itself: it was offered the key, it
+        // answered, and there is nothing further to do with it. So did a sink that named a path but
+        // decided this key on policy instead - Escape belongs to a popup whether it closes on it or
+        // not - because policy is answered where the key was named and must not become a delivery.
+        if (taker is not IInputPathSink sink || !sink.NamesPath)
+        {
             return true;
         }
 
+        // A sink that names a path with nothing to aim at - a popup whose tree has no control that
+        // can take a key - declines: the key carries on to the window exactly as if the sink had
+        // not answered at all.
+        if (sink.PathTarget is not { } target || sink.PathHost is not { } popupHost)
+        {
+            return RouteWindowKeyDown(key, modifiers, isRepeat, skipPath: false);
+        }
+
+        var e = new KeyEventArgs(key, modifiers, isRepeat)
+        {
+            Target = target,
+            Kind = InputEventKind.KeyPress,
+        };
+
+        if (popupHost.RoutePopupKeyDown(e))
+        {
+            return true;
+        }
+
+        return RouteWindowKeyDown(key, modifiers, isRepeat, skipPath: ReferenceEquals(popupHost, this));
+    }
+
+    /// <summary>
+    /// The window's own share of a key: its capture tier, its control tree, and its bubble tier,
+    /// which is the host tier's <see cref="RunHostBubble(KeyEventArgs)"/>.
+    /// </summary>
+    /// <param name="key">The key that was pressed.</param>
+    /// <param name="modifiers">The modifier keys held while it was pressed.</param>
+    /// <param name="isRepeat">True when the platform is repeating a held key.</param>
+    /// <param name="skipPath">
+    /// True when the path has already been walked for this key, which is the case for a popup drawn
+    /// in this host's overlay layer: its content is what this host has focused, so walking the
+    /// window's tree again would deliver the key a second time to the same control.
+    /// </param>
+    /// <returns>True when a tier or the tree claimed the key.</returns>
+    private bool RouteWindowKeyDown(Key key, Modifiers modifiers, bool isRepeat, bool skipPath)
+    {
         var e = new KeyEventArgs(key, modifiers, isRepeat)
         {
             Kind = InputEventKind.KeyPress,
@@ -1921,7 +2120,7 @@ public sealed class UiHost
             return true;
         }
 
-        if (_focused is { } focused)
+        if (!skipPath && _focused is { } focused)
         {
             e.Target = focused;
 
@@ -1934,7 +2133,7 @@ public sealed class UiHost
         }
 
         return RunHostBubble(e);
-    }, false);
+    }
 
     /// <summary>
     /// The window tier's capture side: the menu bar's Alt+mnemonic, the menu accelerators, and
@@ -2020,7 +2219,10 @@ public sealed class UiHost
     /// <para>
     /// The sinks are asked first, in the same order as for the press - newest first - so an open
     /// popup completes a keyboard activation inside itself instead of the window's own focused
-    /// control doing so: a <see cref="Button"/> raises its click on key-up.
+    /// control doing so: a <see cref="Button"/> raises its click on key-up. A sink that names a
+    /// path is delivered down it, exactly as for the press, so the release travels the popup's own
+    /// path between the owner's host tiers and the window's tiers are reached only for what the
+    /// popup declined (**D25**).
     /// </para>
     /// <para>
     /// A sink that declines a release has declined a press the same way, so the release carries on
@@ -2040,31 +2242,125 @@ public sealed class UiHost
     public void ProcessKeyUp(Key key, Modifiers modifiers = Modifiers.None) =>
         Guard(() =>
         {
-            if (ProcessKeyUpInSinks(key, modifiers))
+            if (FindSinkForRelease(key, modifiers) is { } taker)
             {
+                // The release belongs to the sink that took the press, and it is delivered down
+                // the same path the press named.
                 _keysTakenBySinks?.Remove(key);
+                RouteSinkKeyUp(taker, key, modifiers);
                 return;
             }
 
-            if (_keysTakenBySinks is { } taken && taken.TryGetValue(key, out var taker))
+            if (_keysTakenBySinks is { } taken && taken.TryGetValue(key, out var takenBy))
             {
                 taken.Remove(key);
 
-                if (_inputSinks?.Contains(taker) != true)
+                if (_inputSinks?.Contains(takenBy) != true)
                 {
                     return;
                 }
             }
 
-            if (_focused is { } focused)
-            {
-                Route(new KeyEventArgs(key, modifiers)
-                {
-                    Target = focused,
-                    Kind = InputEventKind.KeyRelease,
-                });
-            }
+            RouteWindowKeyUp(key, modifiers);
         });
+
+    /// <summary>
+    /// Delivers a release an input sink named down the path it named, and on to the window for
+    /// whatever the popup declined (**D25**).
+    /// </summary>
+    /// <remarks>
+    /// The popup's host tier runs its capture and bubble positions for the release too, but its
+    /// bubble side claims nothing here: the commands that consume the selection are chosen from a
+    /// press, and offering the release as well would copy the selection twice for one Ctrl+C.
+    /// </remarks>
+    /// <param name="taker">The sink that said the release was its own.</param>
+    /// <param name="key">The key that was released.</param>
+    /// <param name="modifiers">The modifier keys held while it was released.</param>
+    private void RouteSinkKeyUp(IInputSink taker, Key key, Modifiers modifiers)
+    {
+        if (taker is not IInputPathSink sink || !sink.NamesPath)
+        {
+            return;
+        }
+
+        if (sink.PathTarget is not { } target || sink.PathHost is not { } popupHost)
+        {
+            RouteWindowKeyUp(key, modifiers);
+            return;
+        }
+
+        var e = new KeyEventArgs(key, modifiers)
+        {
+            Target = target,
+            Kind = InputEventKind.KeyRelease,
+        };
+
+        if (popupHost.RoutePopupKeyUp(e))
+        {
+            return;
+        }
+
+        RouteWindowKeyUp(key, modifiers, skipPath: ReferenceEquals(popupHost, this));
+    }
+
+    /// <summary>The window's own share of a key release: its focused control's path, and nothing else.</summary>
+    /// <param name="key">The key that was released.</param>
+    /// <param name="modifiers">The modifier keys held while it was released.</param>
+    /// <param name="skipPath">
+    /// True when the path has already been walked for this release, which is the case for a popup
+    /// drawn in this host's overlay layer.
+    /// </param>
+    private void RouteWindowKeyUp(Key key, Modifiers modifiers, bool skipPath = false)
+    {
+        if (skipPath || _focused is not { } focused)
+        {
+            return;
+        }
+
+        Route(new KeyEventArgs(key, modifiers)
+        {
+            Target = focused,
+            Kind = InputEventKind.KeyRelease,
+        });
+    }
+
+    /// <summary>
+    /// Routes a key down this popup's own path, wrapped by this host's own two tiers (**D25**).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The popup's host has both positions on the ladder even though the popup is not a window: its
+    /// capture side manages the popup's selection at the moment the press arrives, and its bubble
+    /// side is where its own consuming commands are reached - the duties a <see cref="TextBox"/>
+    /// inside a popup needs. Application-wide handlers stay with the owner, which is why the owner
+    /// never hears about a control inside a popup twice.
+    /// </para>
+    /// <para>
+    /// The popup's capture side claims no key today for the same reason the window's does not: its
+    /// closed set is the input that manages the selection, and no key destroys one. It is named here
+    /// rather than omitted so the position exists before something wants to stand in it.
+    /// </para>
+    /// </remarks>
+    /// <param name="e">The press, aimed at the control the popup has focused.</param>
+    /// <returns>True when the popup's path or its own host tier claimed the key.</returns>
+    internal bool RoutePopupKeyDown(KeyEventArgs e)
+    {
+        Route(e);
+
+        return e.Handled || RunHostBubble(e);
+    }
+
+    /// <summary>
+    /// Routes a key release down this popup's own path, with the same tiers as the press (**D25**).
+    /// </summary>
+    /// <param name="e">The release, aimed at the control the popup has focused now.</param>
+    /// <returns>True when the popup's path claimed the release.</returns>
+    internal bool RoutePopupKeyUp(KeyEventArgs e)
+    {
+        Route(e);
+
+        return e.Handled;
+    }
 
     /// <summary>
     /// Runs both passes of a routed input event over the target's path: the capture pass from the
@@ -2285,11 +2581,19 @@ public sealed class UiHost
     /// of it.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// "Took it" means the sink answered true, which a sink that names a path does when it is
+    /// claiming the key for its own tree rather than delivering it (**D25**): the answer is the
+    /// same, and what the answer means is
+    /// <see cref="RouteSinkKeyDown(IInputSink, Key, Modifiers, bool)"/>'s to read.
+    /// </para>
+    /// <para>
     /// <paramref name="isRepeat"/> is passed on rather than filtered on. A sink already receives
     /// every repeated press today, because every repeated key message is dispatched the same way, so
     /// leaving the flag out would not keep repeats from the first tier - it would only stop them
     /// being distinguishable there, which is the one thing a receiver that never saw the first press
     /// needs.
+    /// </para>
     /// </remarks>
     private IInputSink? FindSinkForKeyDown(Key key, Modifiers modifiers, bool isRepeat)
     {
@@ -2319,26 +2623,34 @@ public sealed class UiHost
     }
 
     /// <summary>
-    /// Offers a key release to the sinks, newest first, the same way a press is offered. A sink may
-    /// remove itself while it handles the release - Escape closing the popup that had the press -
-    /// so the walk re-reads the live list rather than a copy of it.
+    /// Offers a key release to the sinks, newest first, the same way a press is offered, and answers
+    /// with the one that took it. A sink may remove itself while it handles the release - Escape
+    /// closing the popup that had the press - so the walk re-reads the live list rather than a copy
+    /// of it.
     /// </summary>
-    private bool ProcessKeyUpInSinks(Key key, Modifiers modifiers)
+    private IInputSink? FindSinkForRelease(Key key, Modifiers modifiers)
     {
         if (_inputSinks is not { Count: > 0 } sinks)
         {
-            return false;
+            return null;
         }
 
         for (var i = sinks.Count - 1; i >= 0; i--)
         {
-            if (i < sinks.Count && sinks[i].ProcessKeyUp(key, modifiers))
+            if (i >= sinks.Count)
             {
-                return true;
+                continue;
+            }
+
+            var sink = sinks[i];
+
+            if (sink.ProcessKeyUp(key, modifiers))
+            {
+                return sink;
             }
         }
 
-        return false;
+        return null;
     }
 
     private bool ProcessTextInSinks(string text)

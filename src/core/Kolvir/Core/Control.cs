@@ -3339,6 +3339,19 @@ public class Control : IDisposable
     /// </summary>
     internal virtual bool PassesHoverThrough => false;
 
+    /// <summary>
+    /// True for a modal layer that holds a press against a popup above it as well.
+    /// </summary>
+    /// <remarks>
+    /// A key reaches a modal through the window's input sinks, but a press cannot: the sink chain
+    /// carries keys and typed text and nothing else. So the host asks the owner's own tree at its
+    /// capture tier - is a modal layer covering this point - and a press that a popup would
+    /// otherwise receive stops there instead (**D25**). <see cref="Overlay"/> is the base case;
+    /// the virtual is what lets another modal layer claim the same position without the host having
+    /// to know its type.
+    /// </remarks>
+    internal virtual bool HoldsPressesAgainstPopups => false;
+
     /// <summary>Returns the deepest visible, enabled control containing the point.</summary>
     /// <param name="pointInParent">Point expressed in the parent's coordinate space.</param>
     public virtual Control? HitTest(SKPoint pointInParent)

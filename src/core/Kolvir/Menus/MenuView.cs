@@ -27,7 +27,7 @@ namespace Kolvir;
 /// outermost view is the one pushed onto the owning window as an <see cref="IInputSink"/>.
 /// </para>
 /// </remarks>
-public sealed class MenuView : Control, IInputSink
+public sealed class MenuView : Control, IInputPathSink
 {
     /// <summary>
     /// How far a submenu overlaps the menu that opened it, so the two rounded corners meet without
@@ -51,6 +51,7 @@ public sealed class MenuView : Control, IInputSink
     private bool _laying;
     private float? _maximumSurfaceHeight;
     private float _scroll;
+    private bool _namesPath;
 
     /// <summary>Creates an empty menu view. Fill <see cref="Items"/> with <see cref="SetItems"/>.</summary>
     public MenuView()
@@ -496,8 +497,12 @@ public sealed class MenuView : Control, IInputSink
         // Escape closes the menu from wherever the keyboard focus is, including from a control
         // hosted in a row. It takes one level away per press, starting at the innermost submenu, so
         // a chain three deep unwinds the way the Left arrow does and only the outermost dismisses.
+        // It is the menu's own decision rather than a key named for a path, so it is answered here
+        // and nothing is delivered.
         if (key == Key.Escape)
         {
+            _namesPath = false;
+
             if (deepest._subMenu is not null)
             {
                 deepest.CloseSubMenu();
@@ -514,14 +519,56 @@ public sealed class MenuView : Control, IInputSink
             return true;
         }
 
-        // A control hosted in a row owns the keyboard while it has the focus. The popup window is
-        // deliberately not focusable, so the window that has the keyboard forwards to it through here.
-        if (deepest.ForwardToHostedControl(key, modifiers, isRepeat))
+        // Every other key belongs to the deepest menu's path - a control hosted in a row first,
+        // and the menu above it - and the host delivers it down that path. The menu is the root of
+        // that path rather than something outside the route, so its navigation and mnemonics run
+        // from the bubble pass after the hosted control declined, exactly where a container's share
+        // of a key belongs (**D25**). Delivering from inside this sink instead - which is what the
+        // direct forward used to do - would put the hosted control ahead of the owner's host tiers.
+        _namesPath = true;
+
+        return true;
+    }
+
+    /// <summary>Whether the key just offered was named for delivery down the deepest menu's path.</summary>
+    bool IInputPathSink.NamesPath => _namesPath;
+
+    /// <summary>
+    /// The host the deepest menu's path lives in: the popup surface it was given, or the window's
+    /// host when the popup is drawn in its overlay layer.
+    /// </summary>
+    UiHost? IInputPathSink.PathHost => DeepestMenu.Host;
+
+    /// <summary>
+    /// The control the key is aimed at inside that host: the control the deepest menu hosts in a
+    /// row when one has the focus, else the menu itself.
+    /// </summary>
+    Control? IInputPathSink.PathTarget => DeepestMenu.HostedPathTarget;
+
+    /// <summary>
+    /// The menu's own share of a key that reached it on the path: the arrow keys, Home and End,
+    /// Enter, Space and the mnemonics, offered after the control it hosts has declined the key.
+    /// </summary>
+    /// <remarks>
+    /// This is the same order the direct forward produced - a hosted field keeps the key, and a key
+    /// it declined moves the highlight - but it is produced by the path rather than by a second
+    /// delivery route beside it. A key the menu acts on stops there; a letter with no mnemonic is
+    /// still swallowed, because an open menu owns the keyboard.
+    /// </remarks>
+    protected override void OnInputBubble(InputEventArgs e)
+    {
+        base.OnInputBubble(e);
+
+        if (e.Handled || e.DefaultPrevented || e.IsCapturing ||
+            e.Kind != InputEventKind.KeyPress || e is not KeyEventArgs key)
         {
-            return true;
+            return;
         }
 
-        return deepest.HandleNavigationKey(key, modifiers) || deepest.HandleMnemonic(key);
+        if (HandleNavigationKey(key.Key, key.Modifiers) || HandleMnemonic(key.Key))
+        {
+            e.StopPropagation();
+        }
     }
 
     /// <inheritdoc />
@@ -774,16 +821,34 @@ public sealed class MenuView : Control, IInputSink
         return true;
     }
 
-    private bool ForwardToHostedControl(Key key, Modifiers modifiers, bool isRepeat)
+    /// <summary>
+    /// The control the deepest menu's path is aimed at: the control it hosts in a row when that
+    /// control has the focus, else the menu itself.
+    /// </summary>
+    /// <remarks>
+    /// The hosted control is what makes a menu row usable without the menu taking the keyboard -
+    /// a popup window is deliberately not focusable, so the window that has the keyboard hands it
+    /// to the control through the popup's host. Confining the lookup to this menu's own tree is what
+    /// keeps a window control that happens to be focused from being handed a key aimed at a menu
+    /// drawn in the window's overlay layer.
+    /// </remarks>
+    private Control HostedPathTarget =>
+        Host is { FocusedControl: { } focused } && !ReferenceEquals(focused, this) && Contains(focused)
+            ? focused
+            : this;
+
+    /// <summary>Whether <paramref name="control"/> is this menu or inside it.</summary>
+    private bool Contains(Control control)
     {
-        if (Host is not { FocusedControl: { } focused } || ReferenceEquals(focused, this))
+        for (var current = control; current is not null; current = current.Parent)
         {
-            return false;
+            if (ReferenceEquals(current, this))
+            {
+                return true;
+            }
         }
 
-        var e = new KeyEventArgs(key, modifiers, isRepeat);
-        focused.RaiseKeyDown(e);
-        return e.Handled;
+        return false;
     }
 
     private void HostControl(Control control, SKRect bounds)

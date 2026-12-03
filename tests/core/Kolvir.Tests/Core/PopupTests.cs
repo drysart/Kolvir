@@ -1934,11 +1934,278 @@ public sealed class PopupTests : HeadlessTestBase
         }
     }
 
-    /// <summary>
-    /// A sink with a counter, so a test can see the order the window's walk reached it in. It names
-    /// no release handler: an implementer outside the library compiles unchanged, which is what the
-    /// default interface member is for.
-    /// </summary>
+    // A popup's tree is a path on the window's ladder rather than a tree of its own under the sink
+    // (D25): its content root is the root of the key path, its own host supplies the two tiers just
+    // inside the owner's, and the window's control tree is off the path - absent, not below.
+
+    [TestMethod]
+    public void AKeyInsideAPopupTravelsThePopupsOwnPathBeforeTheWindowHearsIt()
+    {
+        var (root, anchor, _) = CreatePopupTree();
+        using var scene = HeadlessScene.Create(root, 480f, 320f);
+
+        var service = new RecordingPopupService(new SKRect(0f, 0f, 480f, 320f), serveWindows: true);
+        OverridePopupService(scene, service);
+
+        var order = new List<string>();
+
+        var outer = new Panel { Padding = Thickness.Empty };
+        var inner = new Panel { Padding = Thickness.Empty };
+        var spy = new KeySpy(handlesKeys: false);
+
+        // The content root is the path root, so it is the first node of the capture pass and the
+        // last of the bubble pass; the panel above the target is the node between them.
+        outer.AddInputCaptureHandler((_, e) => order.Add($"capture {((KeyEventArgs)e).Key}"));
+        inner.AddInputBubbleHandler((_, e) => order.Add($"bubble {((KeyEventArgs)e).Key}"));
+
+        inner.Controls.Add(spy);
+        outer.Controls.Add(inner);
+
+        anchor.ShowPopupAsync(outer, SizedPopup());
+
+        scene.Key(Key.A);
+
+        CollectionAssert.AreEqual(
+            new[] { "capture A", "bubble A" },
+            order.ToArray(),
+            "the popup's own content root and the container above its focused control both see the key");
+        CollectionAssert.AreEqual(new[] { Key.A }, spy.Keys.ToArray(), "and the control it was aimed at handled it");
+    }
+
+    [TestMethod]
+    public void AKeyThePopupDeclinesReachesTheOwnerHostsBubbleTier()
+    {
+        Clipboard.Current = null!;
+
+        var (root, anchor, _) = CreatePopupTree();
+        using var scene = HeadlessScene.Create(root, 480f, 320f);
+
+        var service = new RecordingPopupService(new SKRect(0f, 0f, 480f, 320f), serveWindows: true);
+        OverridePopupService(scene, service);
+
+        // A selection behind the popup, spanning three controls, is the owner's to copy - and the
+        // owner's Host, bubble is the last tier on the popup's ladder.
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
+        var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true };
+        var owner = new KeySpy(handlesKeys: false) { Bounds = new SKRect(240f, 240f, 340f, 270f) };
+
+        root.Controls.Add(one);
+        root.Controls.Add(two);
+        root.Controls.Add(three);
+        root.Controls.Add(owner);
+
+        owner.Focus();
+        scene.Host.Selection.Begin(
+            new SelectionPosition(one, 0f),
+            new SelectionPosition(three, three.Text.Length));
+
+        var popupSpy = new KeySpy(handlesKeys: false);
+        var content = new Panel { Padding = Thickness.Empty };
+        content.Controls.Add(popupSpy);
+
+        anchor.ShowPopupAsync(content, SizedPopup());
+
+        Assert.IsTrue(popupSpy.IsFocused, "the popup has the keyboard");
+        Assert.AreEqual("One\nTwo\nThree", scene.Host.Selection.GetText(), "and the owner's selection is behind it");
+
+        Assert.IsTrue(
+            scene.Host.ProcessKeyDown(Key.C, Modifiers.Control),
+            "Ctrl+C reaches the owner's host tier once the popup's path and the window's tree decline it");
+
+        Assert.AreEqual(
+            "One\nTwo\nThree",
+            Clipboard.GetText(),
+            "the tier behind the popup is what copies the selection the popup did not want");
+        CollectionAssert.AreEqual(new[] { Key.C }, popupSpy.Keys.ToArray(), "the popup's control saw the key first");
+    }
+
+    [TestMethod]
+    public void AKeyThePopupDeclinesReachesThePopupsOwnHostBubbleTier()
+    {
+        Clipboard.Current = null!;
+
+        var (root, anchor, _) = CreatePopupTree();
+        using var scene = HeadlessScene.Create(root, 480f, 320f);
+
+        var service = new RecordingPopupService(new SKRect(0f, 0f, 480f, 320f), serveWindows: true);
+        OverridePopupService(scene, service);
+
+        // A selection inside the popup, spanning two of its controls, belongs to the popup's own
+        // host - the tier just inside the owner's, which is what makes a multi-control selection in
+        // a popup copyable from the keyboard at all.
+        var one = new Label { Text = "Pop", Dock = DockStyle.Top, Selectable = true };
+        var two = new Label { Text = "Up", Dock = DockStyle.Top, Selectable = true };
+        var popupSpy = new KeySpy(handlesKeys: false);
+
+        var content = new Panel { Padding = Thickness.Empty };
+        content.Controls.Add(one);
+        content.Controls.Add(two);
+        content.Controls.Add(popupSpy);
+
+        anchor.ShowPopupAsync(content, SizedPopup());
+
+        var popupHost = service.Windows[0].Host;
+
+        Assert.IsTrue(popupSpy.IsFocused, "the popup has the keyboard");
+        Assert.IsTrue(scene.Host.Selection.IsEmpty, "and the owner has no selection of its own");
+
+        popupHost.Selection.Begin(new SelectionPosition(one, 0f), new SelectionPosition(two, two.Text.Length));
+        Assert.AreEqual("Pop\nUp", popupHost.Selection.GetText(), "the popup's own selection spans its two controls");
+
+        Assert.IsTrue(
+            scene.Host.ProcessKeyDown(Key.C, Modifiers.Control),
+            "Ctrl+C is the popup's host tier's to copy once the popup's path declined it");
+
+        Assert.AreEqual("Pop\nUp", Clipboard.GetText(), "and it copies the selection that lives inside the popup");
+    }
+
+    [TestMethod]
+    public void TheInnermostPopupOfAWindowStackHoldsTheKeyboard()
+    {
+        var (root, anchor, _) = CreatePopupTree();
+        using var scene = HeadlessScene.Create(root, 480f, 320f);
+
+        var service = new RecordingPopupService(new SKRect(0f, 0f, 480f, 320f), serveWindows: true);
+        OverridePopupService(scene, service);
+
+        var innerAnchor = new Button("Inner") { Bounds = new SKRect(4f, 30f, 124f, 60f) };
+        var outerSpy = new KeySpy();
+        var outerContent = new Panel { Padding = Thickness.Empty };
+
+        outerContent.Controls.Add(outerSpy);
+        outerContent.Controls.Add(innerAnchor);
+
+        var innerSpy = new KeySpy();
+        var innerContent = new Panel { Padding = Thickness.Empty };
+        innerContent.Controls.Add(innerSpy);
+
+        anchor.ShowPopupAsync(outerContent, SizedPopup());
+        Assert.IsTrue(outerSpy.IsFocused, "the outer popup holds the keyboard first");
+
+        innerAnchor.ShowPopupAsync(innerContent, SizedPopup());
+        Assert.IsTrue(innerSpy.IsFocused, "the popup opened inside it takes the keyboard over");
+
+        scene.Key(Key.A);
+
+        CollectionAssert.AreEqual(new[] { Key.A }, innerSpy.Keys.ToArray(), "the key goes to the innermost popup");
+        Assert.AreEqual(0, outerSpy.Keys.Count, "and the level below declines rather than taking it as well");
+
+        scene.KeyUp(Key.A);
+
+        CollectionAssert.AreEqual(new[] { Key.A }, innerSpy.Releases.ToArray(), "the release follows the same rule");
+        Assert.AreEqual(0, outerSpy.Releases.Count, "so the level below does not complete the keystroke either");
+    }
+
+    [TestMethod]
+    public void AModalOverlayStopsAKeyReachingAPopupsTree()
+    {
+        var (root, anchor, _) = CreatePopupTree();
+        using var scene = HeadlessScene.Create(root, 480f, 320f);
+
+        var service = new RecordingPopupService(new SKRect(0f, 0f, 480f, 320f), serveWindows: true);
+        OverridePopupService(scene, service);
+
+        var popupSpy = new KeySpy();
+        var content = new Panel { Padding = Thickness.Empty };
+        content.Controls.Add(popupSpy);
+
+        // A modal layer holds input only while it is really on screen, so the window has to be.
+        scene.RunWhileShown(() =>
+        {
+            anchor.ShowPopupAsync(content, SizedPopup());
+
+            // The layer is added while the popup is up, so its sink is newer than the popup's and is
+            // asked first: a modal is above the popup on the sink stack, which is one of the two
+            // ways a modal covers a popup at all.
+            var overlay = new Overlay();
+            root.Controls.Add(overlay);
+
+            Assert.IsTrue(scene.Host.ProcessKeyDown(Key.A), "the modal takes the key");
+            Assert.AreEqual(0, popupSpy.Keys.Count, "and nothing in the popup's tree sees it");
+
+            root.Controls.Remove(overlay);
+
+            scene.Key(Key.A);
+
+            Assert.AreEqual(1, popupSpy.Keys.Count, "with the layer gone the popup has its keyboard back");
+        });
+    }
+
+    [TestMethod]
+    public void AModalOverlayStopsAPressReachingAPopupsTreeThroughTheHostTier()
+    {
+        var (root, anchor, _) = CreatePopupTree();
+        using var scene = HeadlessScene.Create(root, 480f, 320f);
+
+        var service = new RecordingPopupService(new SKRect(0f, 0f, 480f, 320f), serveWindows: true);
+        OverridePopupService(scene, service);
+
+        var pressSpy = new PressSpy { Bounds = new SKRect(0f, 0f, 120f, 80f) };
+        var content = new Panel { Padding = Thickness.Empty };
+        content.Controls.Add(pressSpy);
+
+        scene.RunWhileShown(() =>
+        {
+            anchor.ShowPopupAsync(content, SizedPopup());
+
+            var popupHost = service.Windows[0].Host;
+
+            popupHost.ProcessMouseDown(new SKPoint(8f, 8f), MouseButtons.Left);
+            Assert.AreEqual(1, pressSpy.Presses, "the press inside the popup reaches the control in it");
+
+            // A key reaches a modal through the sink chain; a press cannot, because IInputSink
+            // carries keys and typed text only. The owner's host tier is the one route.
+            var overlay = new Overlay();
+            root.Controls.Add(overlay);
+
+            popupHost.ProcessMouseDown(new SKPoint(8f, 8f), MouseButtons.Left);
+            Assert.AreEqual(1, pressSpy.Presses, "the modal layer of the owner's tree holds the press against the popup");
+
+            root.Controls.Remove(overlay);
+
+            popupHost.ProcessMouseDown(new SKPoint(8f, 8f), MouseButtons.Left);
+            Assert.AreEqual(2, pressSpy.Presses, "and the popup takes presses again once it is gone");
+        });
+    }
+
+    [TestMethod]
+    public void APressInsideAPopupIsSeenByTheOwnersHostCaptureTier()
+    {
+        var (root, anchor, _) = CreatePopupTree();
+        using var scene = HeadlessScene.Create(root, 480f, 320f);
+
+        var service = new RecordingPopupService(new SKRect(0f, 0f, 480f, 320f), serveWindows: true);
+        OverridePopupService(scene, service);
+
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
+        root.Controls.Add(one);
+        root.Controls.Add(two);
+        scene.Host.PerformLayout();
+
+        scene.Host.Selection.Begin(new SelectionPosition(one, 0f), new SelectionPosition(two, two.Text.Length));
+        Assert.AreEqual(2, scene.Host.Selection.Ranges.Count, "the owner has a selection behind the popup");
+
+        var pressSpy = new PressSpy { Bounds = new SKRect(0f, 0f, 120f, 80f) };
+        var content = new Panel { Padding = Thickness.Empty };
+        content.Controls.Add(pressSpy);
+
+        anchor.ShowPopupAsync(content, SizedPopup());
+
+        service.Windows[0].Host.ProcessMouseDown(new SKPoint(8f, 8f), MouseButtons.Left);
+
+        Assert.IsTrue(
+            scene.Host.Selection.IsEmpty,
+            "the owner's Host, capture ran before the popup's own host: a press in a popup clears the selection behind it");
+        Assert.AreEqual(1, pressSpy.Presses, "and the press still reaches the control in the popup");
+    }
+
+    /// <summary>A sink with a counter, so a test can see the order the window's walk reached it in.</summary>
+    /// <remarks>
+    /// It names no release handler: an implementer outside the library compiles unchanged, which is
+    /// what the default interface member is for.
+    /// </remarks>
     private sealed class SinkProbe : IInputSink
     {
         private readonly Func<bool>? _onKeyDown;
@@ -1960,6 +2227,25 @@ public sealed class PopupTests : HeadlessTestBase
         }
 
         public bool ProcessTextInput(string text) => false;
+    }
+
+    /// <summary>A control that records the presses that reach it.</summary>
+    private sealed class PressSpy : Control
+    {
+        public PressSpy()
+        {
+            TabStop = true;
+            MinimumSize = new SKSize(40f, 24f);
+        }
+
+        /// <summary>How many presses this control was given.</summary>
+        public int Presses { get; private set; }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            Presses++;
+        }
     }
 
     /// <summary>A control that records the keys and the typed text that reach it, and takes both.</summary>

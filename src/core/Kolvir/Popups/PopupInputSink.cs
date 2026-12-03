@@ -1,17 +1,16 @@
 namespace Kolvir;
 
 /// <summary>
-/// The keyboard a shown popup borrows from the window that has it: Escape closes the popup or is
-/// swallowed, Tab stays inside it, and every other key and typed character goes to the control the
-/// popup's own tree has focused.
+/// The keyboard a shown popup borrows from the window that has it: this sink says whose key an
+/// arriving press or release is, and the window's host delivers it down the popup's own path.
 /// </summary>
 /// <remarks>
 /// <para>
 /// It exists because no backend popup takes keyboard focus - Win32 shows the window without
 /// activating it, AppKit's popup window cannot become key or main, and GTK4's popover hands keys
 /// back to the window that owns them. The keys therefore keep arriving at the owner, and this sink
-/// is what carries them into the popup's tree: without it a <see cref="TextBox"/> inside a popup
-/// would be a picture of a text box.
+/// is what ties them to the popup's tree: without it a <see cref="TextBox"/> inside a popup would be
+/// a picture of a text box.
 /// </para>
 /// <para>
 /// It follows <see cref="MenuView"/>, which pushes itself onto the owning window for the same
@@ -19,16 +18,26 @@ namespace Kolvir;
 /// so a window whose popup has gone stops hearing about it.
 /// </para>
 /// <para>
-/// A key the popup's focused control does not take is answered with false rather than swallowed, so
-/// that the platform still turns it into typed text - Win32 skips <c>TranslateMessage</c> for a key
-/// the library keeps, and a swallowed letter is a letter nobody can type. The price is that such a
-/// key still reaches the window's menu bar and shortcuts, which is the same price
+/// <b>It names the owner and does not deliver.</b> The popup's tree is a path on the window's ladder
+/// rather than a tree of its own under the sink: the owner's <c>Host, capture</c> and
+/// <c>Host, bubble</c> wrap it, its own host supplies the two positions just inside those, and the
+/// owner's window tiers are reached only for a key the popup declined (**D25**). Delivering from
+/// inside this sink - which is what the immediate <c>RaiseKeyDown</c> used to do - puts the popup
+/// ahead of every owner tier and is exactly the order D25 moves, so the sink answers
+/// <see cref="IInputPathSink.PathTarget"/> and <see cref="IInputPathSink.PathHost"/> and lets
+/// <see cref="UiHost.ProcessKeyDown"/> walk the path.
+/// </para>
+/// <para>
+/// A key the popup's focused control does not take is answered false rather than swallowed, so that
+/// the platform still turns it into typed text - Win32 skips <c>TranslateMessage</c> for a key the
+/// library keeps, and a swallowed letter is a letter nobody can type. The price is that such a key
+/// still reaches the window's menu bar and shortcuts, which is the same price
 /// <see cref="MenuView"/> pays for a control it hosts in a row. Every key the popup does take, and
 /// all typed text, stops here.
 /// </para>
 /// <para>
-/// Both halves of a keystroke are forwarded, because a control inside the popup may act on either.
-/// A <see cref="Button"/> marks itself pressed on the press and raises its click on the release, so
+/// Both halves of a keystroke are offered, because a control inside the popup may act on either. A
+/// <see cref="Button"/> marks itself pressed on the press and raises its click on the release, so
 /// forwarding only presses leaves it lit and silent - and forwarding only presses would also let the
 /// focused control behind the popup complete a keystroke the popup had taken. Escape and Tab are
 /// answered here in both directions: Escape belongs to the popup showing, whether it closed on it or
@@ -36,13 +45,15 @@ namespace Kolvir;
 /// same way a declined press is, so the window's shortcuts behave the same in both phases.
 /// </para>
 /// </remarks>
-internal sealed class PopupInputSink : IInputSink, IDisposable
+internal sealed class PopupInputSink : IInputPathSink, IDisposable
 {
     private readonly PopupSession _session;
     private readonly Control _content;
     private readonly Control? _anchor;
     private readonly bool _escapeCloses;
     private bool _disposed;
+    private bool _namesPath;
+    private Control? _namedTarget;
 
     /// <summary>Creates the bridge for one shown popup.</summary>
     /// <param name="session">The session whose result Escape completes.</param>
@@ -64,9 +75,32 @@ internal sealed class PopupInputSink : IInputSink, IDisposable
     /// </summary>
     public void FocusContent() => Target();
 
+    /// <summary>The popup's own host, which is where the named path lives.</summary>
+    /// <remarks>
+    /// It is the host the content was attached to: a platform popup window's own host, or the
+    /// window's host when the popup is drawn in its overlay layer. The two hosts are what give the
+    /// ladder two <c>Host, capture</c> and two <c>Host, bubble</c> positions; which one this is
+    /// decides which of them the host walks around the popup's path.
+    /// </remarks>
+    UiHost? IInputPathSink.PathHost => _content.Host;
+
+    /// <summary>Whether the key just offered was named for delivery down the popup's path.</summary>
+    bool IInputPathSink.NamesPath => _namesPath;
+
+    /// <summary>The control inside the popup the key is aimed at.</summary>
+    /// <remarks>
+    /// This is what makes the popup's content root the root of the key path for this key: the
+    /// control named here and its ancestors inside the popup are the path, and the window's own
+    /// control tree is not on it.
+    /// </remarks>
+    Control? IInputPathSink.PathTarget => _namedTarget;
+
     /// <inheritdoc />
     public bool ProcessKeyDown(Key key, Modifiers modifiers, bool isRepeat)
     {
+        _namesPath = false;
+        _namedTarget = null;
+
         if (_disposed)
         {
             return false;
@@ -102,14 +136,22 @@ internal sealed class PopupInputSink : IInputSink, IDisposable
             return true;
         }
 
-        var e = new KeyEventArgs(key, modifiers, isRepeat);
-        Target()?.RaiseKeyDown(e);
-        return e.Handled;
+        // Every other key is the popup's if the popup has anything to aim it at, and it is named
+        // here for the host to deliver down the popup's path. Nothing is raised from this sink: one
+        // owner of the delivery is what keeps the popup inside the owner's host tiers rather than
+        // ahead of them (**D25**).
+        _namedTarget = Target();
+        _namesPath = _namedTarget is not null;
+
+        return _namesPath;
     }
 
     /// <inheritdoc />
     public bool ProcessKeyUp(Key key, Modifiers modifiers)
     {
+        _namesPath = false;
+        _namedTarget = null;
+
         if (_disposed)
         {
             return false;
@@ -137,12 +179,14 @@ internal sealed class PopupInputSink : IInputSink, IDisposable
             return true;
         }
 
-        // A control that acts on the release - a Button raises its click here - gets it, and a
-        // control that declines it declines the way it declines a press: the release carries on
-        // down the window's own chain instead of stopping here.
-        var e = new KeyEventArgs(key, modifiers);
-        Target()?.RaiseKeyUp(e);
-        return e.Handled;
+        // A control that acts on the release - a Button raises its click here - is named the same
+        // way the press was, and the host delivers the release down the popup's path. A control
+        // that declines it declines the way it declines a press: the release carries on down the
+        // window's own chain instead of stopping here.
+        _namedTarget = Target();
+        _namesPath = _namedTarget is not null;
+
+        return _namesPath;
     }
 
     /// <inheritdoc />

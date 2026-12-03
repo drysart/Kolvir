@@ -700,6 +700,27 @@ and its opening handlers, then the application-wide handlers, then the selection
 tier's action - which is why a right-click with nothing nearer to answer offers the copy the keyboard
 does.
 
+A popup's tree is a path on the same ladder rather than a second ladder of its own. A shown popup
+borrows the window's keyboard - no backend popup takes the focus - and its sink answers *whose* key an
+arriving press or release is instead of delivering it: the host then walks the popup's path, the
+popup's content root down to the control it has focused, inside the owner's `Host, capture` and
+`Host, bubble` and ahead of the window's tiers. Two hosts are involved, so the ladder has two
+`Host, capture` and two `Host, bubble` positions, and the rule is that the owner's wrap the popup's
+path while the popup's own sit inside it. The content root is the root of that path, which is what
+makes the window's control tree **off** it - absent, not below - so a capture handler on a window
+control does not see a key a popup received, and the menu bar and the accelerators are reached only
+for a key the popup declined. A menu is the same shape: `MenuView` is the root of its popup's path,
+so a control hosted in a row is the target and the menu's own navigation runs from the bubble pass
+after it, rather than the two being separate deliveries.
+
+The same wrapping applies to a press. A press that lands in a popup's tree runs the owner's host tiers
+around the popup's own, so a window-level capture handler sees a press it did not open and the owner's
+selection is managed on it. A modal that has to cover a popup therefore has two routes, and they are
+not interchangeable: a key is stopped by being an `IInputSink`, which sits above everything, while a
+press can only be stopped at the host tier, because `IInputSink` carries keys and typed text and no
+pointer member. An `Overlay` is both - a sink for the keys, and a layer that covers the point in the
+owner's own tree for the presses.
+
 ### Sizes and positions
 
 `Width`, `Height`, `Left` and `Top` take a `ControlLength`: a number of pixels, a percentage of the
@@ -1766,7 +1787,11 @@ holds still means both are `DockStyle.Fill` and cover the same area - a child do
 its band and is not covered. Keyboard input follows the focus rather than the pointer, so the layer
 also joins the window as an `IInputSink` while it is on screen: every key and every typed
 character stops there, which is the same seam an open menu uses. Hiding or disabling the layer gives
-the keyboard back.
+the keyboard back. A popup floats above the window, so its presses never land in the tree the layer
+covers; the layer holds those too, because a press into a popup's tree runs the owner's host tiers and
+that tier asks the owner's own tree which layer is over the point. That is why the layer covers a
+popup's presses as well as its keys - and why a modal written only as an `IInputSink` would see the
+keys and not the presses.
 
 On its own the layer appears at full strength in one frame. `Kolvir.Feature.Animations` adds a
 `FadeDuration` extension member, which dims the layer in over that duration when it becomes visible -
@@ -2305,8 +2330,10 @@ is on screen and how the screen is arranged:
 | GTK4 | A `Gtk.Popover` anchored to the owner's widget, which is allowed to extend past the window |
 | Headless | None; popups stay on the overlay path |
 
-A popup window is never activated and never takes focus, so the owning control keeps the keyboard
-while its drop-down is open. Wheel, pointer motion and resize are not presses: each dismisses every
+A popup window is never activated and never takes focus, so the keyboard keeps arriving at the owning
+window while its drop-down is open. The popup's own tree is what the keys are for: the sink it
+registers answers whose key an arriving press or release is, and the host walks the popup's path -
+see "Input routing" above. Wheel, pointer motion and resize are not presses: each dismisses every
 popup the window owns, through `Dismissed`, which tells `Popup` to raise its `Closed` event.
 
 The press that closes a popup belongs to the popup: it is consumed, not delivered to whatever it

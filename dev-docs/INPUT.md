@@ -5,10 +5,11 @@ in which a container may take an event before the control sees it, and a bubble 
 control handles it and each container may watch or stop it - with a keyboard press and a pointer press
 both routed through it.
 
-Status of this document: **a plan, not a record.** Stage 1 of the five in section 6 is built;
-nothing else described here is in the tree. It is written to be argued with: the recommendation and
-its reasoning come first, decisions are marked **D***n* and open questions **Q***n*, and a reader who
-disagrees with one of them should be able to see exactly which case it was decided on.
+Status of this document: **a plan, not a record.** All six stages in section 6 are built; the
+follow-ups recorded in section 9 - a tooltip-like popup among them - are not. It is written to be
+argued with: the recommendation and its reasoning come first, decisions are marked **D***n* and open
+questions **Q***n*, and a reader who disagrees with one of them should be able to see exactly which
+case it was decided on.
 
 The document covers keyboard and mouse together because they are the same problem - an event with a
 target, a path to it, and a decision at each node - and because designing them separately is how a
@@ -1127,7 +1128,7 @@ a container uses to act on behalf of its descendants, which D13 confines to ance
 wrote the same key into both would act twice, and controls are not written that way; the mechanism is
 what makes that true rather than a rule someone has to keep in mind.
 
-**The build is five stages, ordered by what depends on what rather than by what has to be rewritten.**
+**The build is six stages, ordered by what depends on what rather than by what has to be rewritten.**
 Each ships on its own, and none of them touches a control that is not part of it.
 
 | # | Stage | Scope | Done when |
@@ -1137,6 +1138,7 @@ Each ships on its own, and none of them touches a control that is not part of it
 | 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**); `KeyEventArgs.IsRepeat`, sourced or synthesised per backend (**D22**); the text and composition follow `Handled` on all three backends (**D21**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted; holding a key in a capture handler sees `IsRepeat` true after the first press |
 | 4 | The host's two sides | `Host, capture` takes the press that manages the selection (already true, now stated - **D17**, **D18**); `Host, bubble`'s Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard and a single focused text box still copies its own; the context menu's dismissal matrix is unchanged |
 | 5 | Pointer events | route press, release and move through the same ladder in the same order (**D19**), including the pointer capture override (**D7**-**D9**); merge the wheel's private walk, keeping its per-container dispatch (**D13**'s carve-out); enter/leave onto the shared helper | A panel overriding `OnInputBubble` sees a press on its child, and a right-click still reaches the context menu unchanged |
+| 6 | Popups and menus | the sink row names whose key it is rather than delivering it: `PopupInputSink` and `MenuView` answer with the path they own, and the host walks it - the popup's content root down to its focused control, inside the owner's `Host, capture`/`Host, bubble` and ahead of the window tiers (**D25**); the popup's own host supplies the two tiers just inside the owner's, and the window's control tree is off the popup's path; a press into a popup's tree runs the owner's host tiers too, with a modal layer holding it at the host tier because `IInputSink` carries no pointer member; a popup that takes no input never becomes a path root | A key inside a popup reaches the popup's ancestors and the owner's host tiers, and the popup's own host bubble side copies a selection that lives inside it; a popup opened inside another takes the keyboard from it; an `Overlay` stops a popup's key and, through the host tier, its press; a press inside a popup is seen by the owner's `Host, capture`; a control hosted in a menu row behaves like one in a popup |
 
 **D15. Text input is not routed in this plan.** `ProcessTextInput` keeps its sinks-then-focused-control
 route, and the chain does not carry characters. Character entry is a different stream (composition,
