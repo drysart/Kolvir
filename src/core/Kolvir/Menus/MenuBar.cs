@@ -49,16 +49,19 @@ public sealed class MenuBar
     public IList<Menu> Menus { get; } = new List<Menu>();
 
     /// <summary>
-    /// Runs the first item whose <see cref="MenuItem.Shortcut"/> is <paramref name="key"/>
+    /// Runs the first enabled item whose <see cref="MenuItem.Shortcut"/> is <paramref name="key"/>
     /// pressed with <paramref name="modifiers"/>, and reports whether an item claimed the key.
     /// </summary>
     /// <remarks>
-    /// A matching but disabled item still claims the key, so a shortcut the user can see greyed out
-    /// does not fall through to the focused control and do something else instead. Menus are
-    /// searched in the order they appear in the bar, and the items of a submenu are searched before
-    /// the next item of the drop-down that holds it. macOS does not come through here - AppKit
-    /// answers the key equivalent of the item itself - so this is what keeps a shortcut inside a
-    /// submenu working on the platforms that draw their own bar.
+    /// A matching but disabled item does not claim the key: the search carries on, and when nothing
+    /// enabled matches the key is reported unclaimed so the caller can offer it to the focused
+    /// control. A greyed-out command must not silently do something else, but it must not swallow
+    /// the key either - an application that wants a key blocked says
+    /// <see cref="InputEventArgs.PreventDefault"/> where it means it. Menus are searched in the
+    /// order they appear in the bar, and the items of a submenu are searched before the next item of
+    /// the drop-down that holds it. macOS does not come through here - AppKit answers the key
+    /// equivalent of the item itself - so this is what keeps a shortcut inside a submenu working on
+    /// the platforms that draw their own bar.
     /// </remarks>
     public bool TryInvokeShortcut(Key key, Modifiers modifiers)
     {
@@ -84,6 +87,13 @@ public sealed class MenuBar
 
             if (item.Shortcut is { } shortcut && shortcut.Matches(key, modifiers))
             {
+                // D24: a disabled item does not own its key. The search carries on, so another
+                // item's shortcut still wins and otherwise the key falls through to the tree.
+                if (!item.Enabled)
+                {
+                    continue;
+                }
+
                 item.Invoke();
                 return true;
             }

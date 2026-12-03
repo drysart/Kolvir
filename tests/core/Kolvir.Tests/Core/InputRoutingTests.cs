@@ -8,11 +8,11 @@ namespace Kolvir.Tests;
 /// control it holds without taking the focus for itself.
 /// </summary>
 /// <remarks>
-/// The route has one path and, in this stage, one pass over it. The capture pass, and the pointer
-/// events that will travel the same path, are not here yet: what these tests pin is that the
-/// existing <see cref="Control.OnKeyDown"/> and <see cref="Control.OnKeyUp"/> handling still runs,
-/// exactly once and only at the control the key was aimed at, and that the bubble handlers around it
-/// run in the documented order.
+/// The route has one path and two passes over it. These tests pin that the capture handlers run
+/// root first and the bubble handlers target first, that the existing <see cref="Control.OnKeyDown"/>
+/// and <see cref="Control.OnKeyUp"/> handling still runs exactly once and only at the control the key
+/// was aimed at, and that stopping propagation in the capture pass skips that handling. The pointer
+/// events that will travel the same path are not here yet.
 /// </remarks>
 [TestClass]
 [TestCategory("Core")]
@@ -221,6 +221,151 @@ public sealed class InputRoutingTests : HeadlessTestBase
         scene.Key(Key.A);
 
         Assert.AreEqual(0, onPanel, "an event the target claimed stops at the target, which is what stopPropagation means");
+    }
+
+    [TestMethod]
+    public void ACaptureHandlerOnAnAncestorSeesTheKeyBeforeItsFocusedChildDoes()
+    {
+        var child = new KeyLog { Dock = DockStyle.Fill };
+        var middle = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        var outer = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        middle.Controls.Add(child);
+        outer.Controls.Add(middle);
+        using var scene = HeadlessScene.Create(outer, 200f, 120f);
+
+        child.Focus();
+
+        var order = new List<string>();
+        outer.AddInputCaptureHandler((_, _) => order.Add("outer capture"));
+        middle.AddInputCaptureHandler((_, _) => order.Add("middle capture"));
+        child.AddInputCaptureHandler((_, _) => order.Add("child capture"));
+        child.AddInputBubbleHandler((_, _) => order.Add("child bubble"));
+
+        scene.Key(Key.A);
+
+        CollectionAssert.AreEqual(
+            new[] { "outer capture", "middle capture", "child capture", "child bubble" },
+            order.ToArray(),
+            "the capture pass runs from the root down to the target before the bubble pass starts");
+        CollectionAssert.AreEqual(
+            new[] { "down A" },
+            child.Events.ToArray(),
+            "and the key still reaches the child's own handling");
+    }
+
+    [TestMethod]
+    public void StopPropagationInTheCapturePassSkipsTheTargetsOwnHandling()
+    {
+        var child = new KeyLog { Dock = DockStyle.Fill, ClaimKeys = true };
+        var panel = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        panel.Controls.Add(child);
+        using var scene = HeadlessScene.Create(panel, 200f, 80f);
+
+        child.Focus();
+
+        var onPanelBubble = 0;
+        panel.AddInputBubbleHandler((_, _) => onPanelBubble++);
+        panel.AddInputCaptureHandler((_, e) => e.StopPropagation());
+
+        var consumed = scene.Host.ProcessKeyDown(Key.A);
+
+        Assert.AreEqual(
+            0,
+            child.Events.Count,
+            "a key stopped in the capture pass never reaches the target's own handling");
+        Assert.AreEqual(0, onPanelBubble, "and the bubble pass does not run at all");
+        Assert.IsTrue(consumed, "the capture pass claimed the key");
+    }
+
+    [TestMethod]
+    public void TheTargetCanStopItsOwnCaptureVisitAndNeverReachItsKeyDown()
+    {
+        var child = new KeyLog { Dock = DockStyle.Fill };
+        using var scene = HeadlessScene.Create(child, 200f, 80f);
+
+        child.Focus();
+
+        child.AddInputCaptureHandler((_, e) => e.StopPropagation());
+
+        var consumed = scene.Host.ProcessKeyDown(Key.A);
+
+        Assert.IsTrue(consumed, "the target claimed the key on its capture visit");
+        Assert.AreEqual(
+            0,
+            child.Events.Count,
+            "a control that stops propagation in its own capture visit never reaches its own key handling");
+    }
+
+    [TestMethod]
+    public void TheTargetIsVisitedByBothPassesAndIsCapturingTellsThemApart()
+    {
+        var child = new KeyLog { Dock = DockStyle.Fill };
+        using var scene = HeadlessScene.Create(child, 200f, 80f);
+
+        child.Focus();
+
+        var visits = new List<string>();
+        child.AddInputCaptureHandler((_, e) => visits.Add($"capture {e.IsCapturing}"));
+        child.AddInputBubbleHandler((_, e) => visits.Add($"bubble {e.IsCapturing}"));
+
+        scene.Key(Key.A);
+
+        CollectionAssert.AreEqual(
+            new[] { "capture True", "bubble False" },
+            visits.ToArray(),
+            "the target sees the event on both passes, and IsCapturing says which visit it is in");
+    }
+
+    [TestMethod]
+    public void ADisabledMenuItemsShortcutFallsThroughToTheFocusedControl()
+    {
+        var saved = 0;
+        var save = new MenuItem("&Save", () => saved++)
+        {
+            Shortcut = new Shortcut(Key.S, Modifiers.Control),
+            Enabled = false,
+        };
+        var bar = new MenuBar(new Menu("&File", save));
+        var box = new TextBox { Dock = DockStyle.Fill };
+        using var scene = HeadlessScene.Create(box, 200f, 80f);
+
+        scene.Window.MenuBar = bar;
+        scene.Host.PerformLayout();
+        box.Focus();
+
+        var seen = new List<Key>();
+        box.AddKeyDownHandler((_, e) => seen.Add(e.Key));
+
+        var consumed = scene.Host.ProcessKeyDown(Key.S, Modifiers.Control);
+
+        Assert.IsFalse(consumed, "a disabled item does not claim its shortcut");
+        Assert.AreEqual(0, saved, "and its command does not run");
+        CollectionAssert.AreEqual(
+            new[] { Key.S },
+            seen.ToArray(),
+            "the key reaches the focused control instead of vanishing");
+    }
+
+    [TestMethod]
+    public void AltFMnemonicOpensTheMenuWithoutTheFocusedTextBoxSeeingTheKey()
+    {
+        var bar = new MenuBar(new Menu("&File", new MenuItem("&Save")));
+        var box = new TextBox { Dock = DockStyle.Fill };
+        using var scene = HeadlessScene.Create(box, 200f, 80f);
+
+        scene.Window.MenuBar = bar;
+        scene.Host.PerformLayout();
+        box.Focus();
+
+        var seen = new List<Key>();
+        box.AddInputCaptureHandler((_, e) => seen.Add(((KeyEventArgs)e).Key));
+        box.AddKeyDownHandler((_, e) => seen.Add(e.Key));
+
+        Assert.IsTrue(scene.Host.ProcessKeyDown(Key.F, Modifiers.Alt), "the mnemonic claims the key");
+
+        Assert.IsNotNull(scene.Host.MenuBar, "the window has an in-window bar");
+        Assert.IsTrue(scene.Host.MenuBar!.IsMenuOpen, "and Alt+F opens the File menu");
+        Assert.AreEqual(0, seen.Count, "the text box sees the key on neither pass");
     }
 
     /// <summary>A control that records the key handling it receives, and can claim every key.</summary>

@@ -603,8 +603,18 @@ without claiming the key, so the containers above still see it.
 
 A subclass takes part the way every other virtual on `Control` does: `OnInputBubble` is the raiser,
 so an override that does not call `base.OnInputBubble(e)` suppresses the handlers and the key
-handling together. `OnInputCapture` and `AddInputCaptureHandler` are the capture half of the same
-path; no event travels that pass yet, so they are there for the routing that will use it.
+handling together.
+
+The capture half of the same path is `OnInputCapture` and `AddInputCaptureHandler`: it runs from the
+root down to the target, inclusive, before the bubble pass, so a container is offered a key before
+the control it was aimed at. The target is a node of both passes, and `InputEventArgs.IsCapturing`
+says which visit it is in. The pass is opt-in and rare by design - the default raises the handlers
+and claims nothing, and the library's own owners are the window tier's Alt+mnemonic, menu
+accelerators and focus traversal - so a container that overrides it or subscribes to it is
+announcing that it means to answer a key on behalf of its descendants. `StopPropagation()` there ends
+the dispatch, and because the bubble pass never runs the target's own handling does not happen
+either. A container that captures must also have a case where it leaves the event alone: Tab and
+Escape are the keys a user has no other way to ask for once a parent has swallowed them.
 
 ### Sizes and positions
 
