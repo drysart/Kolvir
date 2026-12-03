@@ -29,6 +29,9 @@ These are given by the request and are not argued here:
    `_scroll` field (`Menus/MenuView.cs:53`, `ScrollOffset` at `:135`) rather than the shared helper,
    and wiring it is a separate later step.
 
+   One part of this is now narrower, by the user's decision: `Panel` animates the **wheel only**.
+   It has no keyboard scroll path to animate, and giving it one is a later control feature (§12).
+
 ## 1. What is there today
 
 Verified in this tree; these are the facts every decision below rests on.
@@ -474,8 +477,16 @@ D7 with no work beyond one null check.
 The animation is **rung 3** of [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) §4 - it is already a
 separate package, and this adds no new package and no reference from core to it.
 
-The seam is **rung 1**: nothing always-retained names it. `Control` gains nothing at all - not a
-field, not a virtual, not an interface. What is retained is per scrolling container:
+The seam is **rung 1**, and the claim that carries it is narrow: **core adds no member to an
+always-retained type.** `Control`, `UiHost`, `Application` and the backends are untouched - no
+field, no virtual, no interface. The interface is implemented by the three containers, which is the
+second of the three exceptions the policy names in §5.5: *"Use an interface the control implements,
+never a virtual on the base class: a virtual or override on a retained type is kept for every
+application, while an interface is only retained by the controls that implement it"*
+(`FEATURE-COST-POLICY.md:499`). It is the same shape `ScrollBar` and the scrolling half of `Panel`
+already took.
+
+What the containers pay is per instance, and only where there is something to scroll:
 
 | Added | Where | Size |
 | --- | --- | --- |
@@ -484,22 +495,40 @@ field, not a virtual, not an interface. What is retained is per scrolling contai
 | `_scrollRequested` (`Func<ScrollRequest, bool>?`) | `ScrollBars` | 8 bytes |
 | Interface implementation | `Panel`, `VirtualList`, `TextBox` | one interface map entry and slot per member; no fields |
 
-That is about 24 bytes per scrolling container instance - not per control - and nothing on the
-millions of labels and buttons that will never scroll. `ScrollCause`, `ScrollRequest` and
-`IScrollHost` are reached only through a container, so an application that constructs no scrolling
-container contains none of them; `Kolvir.Minimal` has no scrolling container, so the expected delta
-is **no measurable difference at 512-byte resolution**, and none is quoted here because nothing is
-built yet.
+That is about 24 bytes per scrolling container instance, not per control, and it is the exception
+the policy has already taken for scrolling. `FEATURE-COST-POLICY.md:1125` works scrolling as the
+rung-1 example and states both halves of the claim: the fixture "publishes at 3,070,976 bytes with
+them in the tree - the same number as before they existed" (`:1126-1127`), and the one
+always-retained member, `Control.GetChildOffset`, is there "because a scrolling container has to tell
+the framework where it painted its children; that is the exception section 9 asks a feature to
+state" (`:1129-1131`). The 24 bytes are that exception for the same reason: a container cannot offer
+a position that lags the one it was asked for - which is all a glide is - without keeping a second
+pair and a way to be told which one is meant. An application that never constructs a scrolling
+container pays none of it; one that does pays 24 bytes per container and could not have a divisible
+scroll position without them. `ScrollCause`, `ScrollRequest` and `IScrollHost` are reached only
+through a container, so they are trimmed with one.
+
+**What the fixture can and cannot show.** `Kolvir.Minimal` at this head is one window holding one
+`Label` (`src/demo/Kolvir.Minimal/Program.cs:39`) - no panel, no list, no text box - so it constructs
+no scrolling container and nothing behind this seam is reachable from it. Its number is therefore a
+check that no new work became always-retained, not evidence that the per-container cost is nothing.
+The policy says the same of the scrolling code behind `GetChildOffset` - "the fixture has no panel,
+so what the number actually covers is the retained virtual, not the scrolling code behind it"
+(`:1132-1133`) - and the fixture has not gained a scrolling container since that was written. The
+expected result is **no measurable difference at 512-byte resolution** on that narrow question, and
+no number is quoted here because nothing is built yet.
 
 On the feature's side, subscribing allocates one state object and one delegate per host that ever
 animates, and a frame allocates nothing beyond what `Invalidate` and `PlaceBars` already do. That is
 the same shape as `ExpanderAnimationState`, whose delegate is built once when the fold first runs.
 
-The measurement obligations are the policy's (§8) plus one this feature adds:
+The measurement obligations are the policy's own §8 plus one this feature adds:
 
 1. `Kolvir.Minimal`, `PublishTrimmed` and `PublishAot`, on `win-x64` and on `linux-x64` and
-   `osx-arm64` before any delta is quoted, published from build roots of equal length. Expected:
-   below the 512-byte resolution of the method.
+   `osx-arm64` before any delta is quoted, published from build roots of equal length. It answers
+   the always-retained question only, because a fixture with no scrolling container cannot carry the
+   per-container bytes; those are argued above. Expected: below the 512-byte resolution of the
+   method.
 2. A trimmer review with `-p:TrimmerSingleWarn=false`, and a use check on the demo, which does build
    panels and a list box.
 3. **The cost of a frame, which is not a publish measurement.** A glide is one `Invalidate`, one
@@ -596,13 +625,10 @@ why it is not in this design.
   application can make a control instant but cannot say "wheel yes, keys no". It is one flags
   property away if it is ever wanted, and it must not be added speculatively.
 - **Overlay scrollbars**, which remain the later phase `FEATURE-COST-POLICY.md` §8 records.
-
-## 13. Open questions
-
-- **Does `Panel` need keyboard scrolling at all?** This tree has none: `Panel` and `StackPanel` do
-  not override `OnKeyDown`, and no container scrolls a `Panel` from the keyboard. Premise 3 names
-  "wheel and keyboard" for `Panel`, and the wheel half is implemented by this design while the
-  keyboard half has nothing to animate. If keyboard scrolling is wanted it is a control feature of
-  its own - which keys, how far, whether the panel takes focus or scrolls its focused child - and it
-  belongs in its own note rather than being smuggled in as part of an animation. This needs the
-  user because it is a decision about the control's behaviour, not about the animation.
+- **Keyboard scrolling for `Panel`.** Panels stay wheel-only in this work. A panel has no keyboard
+  scroll path at all today - `Panel` and `StackPanel` do not override `OnKeyDown`, and nothing above
+  them scrolls a panel from the keys - so adding one is a decision about the control's behaviour
+  (which keys, how far, whether the panel takes the focus itself or scrolls the focused child), and
+  it belongs in its own control note. The animation inherits it for free once it exists: the panel
+  would price the new cause into `UserScrollCauses` next to `Wheel`, and the glide would arrive with
+  no change to the feature at all.
