@@ -456,10 +456,14 @@ Where the flag comes from is per platform, and none of it is derived in the rout
   physical Windows key press takes to the host.
 - **AppKit**: `NSEvent.IsARepeat` on the event being handled (`AppKitSkiaView.cs:880-943`).
 - **GTK4**: the `GtkEventControllerKey` key-pressed signal carries keyval, keycode and state, and this
-  document found no repeat flag among them (`Gtk4PopupWindow.cs:353-370` is the shape). If there is
-  none to read, the flag is **synthesised** on GTK4 - a second identical keyval/keycode with the same
-  modifiers while the key is held - and the implementing pull request says which it is. That is a
-  platform gap to write down, not one to paper over with a plausible-looking `false`.
+  document found no repeat flag among them (`Gtk4PopupWindow.cs:353-370` is the shape). There is none
+  to read, so the flag is **synthesised**: a press whose keyval, keycode and modifier state match the
+  key currently held - tracked from `key-pressed` and cleared by `key-released` - is the repeat, and
+  every press of that key up to its release after the first answers true. Stage 3 built that as
+  `Gtk4KeyRepeat`, one per view, because the two GTK4 key surfaces (the window's view and a popup's
+  popover) have separate key controllers and never share a stream. That is a platform gap written
+  down, not one papered over with a plausible-looking `false`, and it is why GTK4 is the one backend
+  whose repeat flag is a guess rather than a reading.
 
 The flag travels on the host's `ProcessKeyDown`, so it is not a Win32 concern even though Windows is
 where it is easiest to source. That signature has six call sites in the backends: one in Win32
@@ -480,8 +484,9 @@ what carries the value to the property.
 
 **The sinks have to see it too, or the first tier is the one that cannot.** `UiHost.ProcessKeyDown`
 asks the sinks before anything else (`UiHost.cs:1769`, through `FindSinkForKeyDown` and the
-`IInputSink.ProcessKeyDown(Key, Modifiers)` declaration at `Core/IInputSink.cs:35`), and a sink never
-sees a `KeyEventArgs` - it gets raw key and modifiers. Sinks already receive repeats today, because
+`IInputSink.ProcessKeyDown(Key, Modifiers, bool)` declaration at `Core/IInputSink.cs:35`), and a sink
+never sees a `KeyEventArgs` - it gets raw key and modifiers, and now the repeat flag beside them.
+Sinks already receive repeats today, because
 every repeated `WM_KEYDOWN` is dispatched identically, so leaving the flag out does not keep repeats
 away from them; it only stops them from telling, which would make "repeats travel the chain" false for
 exactly the branch that runs first. The case that makes this concrete is **holding Escape while a menu
@@ -1221,16 +1226,25 @@ half, and the list of checks that must be run on hardware before the feature is 
 - that a key consumed in the capture pass stops the composition, and the text after it, on **macOS and
   GTK4** - Windows is verified (`Win32ApplicationBackend.cs:587-609`,
   `Win32WindowBackend.cs:1440-1451`) and the other two are D21's assumption, with a live IME
-  composition open when the key is claimed;
+  composition open when the key is claimed. Stage 3 built both: AppKit returns from `KeyDown` before
+  `interpretKeyEvents:` and resets its mark, GTK4 returns from `key-pressed` before the IM context
+  filters the key and resets its context. That is the code path, not the measurement - it says the
+  library stops offering a claimed key to the input method, and it does not say what a real input
+  method with a candidate window open does about it, which is the check that still has to happen;
 - that `IsRepeat` is true for a held key on all three platforms, and which platform had to synthesise
-  it - GTK4's key signal carries no flag this document could find (D22);
+  it - GTK4's key signal carries no flag this document could find (D22). Stage 3 sources it from
+  `lParam` bit 30 on Windows and `NSEvent.IsARepeat` on AppKit, and synthesises it on GTK4 by
+  comparing each press against the key whose release has not arrived, so GTK4 is the one to watch:
+  its answer is a pattern match, not the platform's own;
 - that a pointer capture lost to the system does not deliver a release;
 - that Alt+F reaches the bar on GTK4 where the popup's popover may hold the focus;
 - that a disabled menu item's shortcut reaches the focused control, and reaches nothing when no
   control claims it (D24).
 
 Those belong on the real-hardware matrix in [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md), and the pull
-request should name the checks it performed rather than claiming the suite covers it.
+request should name the checks it performed rather than claiming the suite covers it. Stage 3's pull
+request names none of the first two as performed: they were read out of the backends and are on this
+list.
 
 ## 9. What this document does not decide
 

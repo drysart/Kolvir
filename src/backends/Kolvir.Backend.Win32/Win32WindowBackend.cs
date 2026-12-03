@@ -1433,11 +1433,16 @@ public sealed class Win32WindowBackend : IWindowBackend
     }
 
     /// <summary>Forwards a key press to the tree; returns true when the UI consumed it.</summary>
-    internal bool TryHandleKeyDown(IntPtr wParam)
+    /// <param name="wParam">The virtual-key code the message carried.</param>
+    /// <param name="isRepeat">
+    /// True when the message was the platform repeating a held key, read from the message's
+    /// <c>lParam</c> bit 30 by <see cref="Win32ApplicationBackend"/>.
+    /// </param>
+    internal bool TryHandleKeyDown(IntPtr wParam, bool isRepeat)
     {
         var key = MapKey((int)wParam);
         var modifiers = CurrentModifiers();
-        var handled = key != Key.None && _host.ProcessKeyDown(key, modifiers);
+        var handled = key != Key.None && _host.ProcessKeyDown(key, modifiers, isRepeat);
 
         // The library consumed the key, so the input method never saw it and cannot know the composition
         // it was holding is over. Resetting it here is what the GTK view does with its input context.

@@ -81,6 +81,13 @@ internal sealed class Gtk4PopupWindow : IPopupWindow
     private bool _dismissing;
     private bool _disposed;
 
+    /// <summary>
+    /// The key currently held, so a press GTK does not label as a repeat can be recognised as one.
+    /// The popover has a key controller of its own, so it needs a tracker of its own: its presses
+    /// never reach the owner view's.
+    /// </summary>
+    private Gtk4KeyRepeat _keyRepeat;
+
     internal Gtk4PopupWindow(Gtk4SkiaView ownerView, bool dismissOnOutsideClick, bool takesPresses)
     {
         ArgumentNullException.ThrowIfNull(ownerView);
@@ -356,7 +363,12 @@ internal sealed class Gtk4PopupWindow : IPopupWindow
         var modifiers = ModifiersOf(args.Keyval, args.State);
         var key = Gtk4KeyMap.Map(args.Keyval);
 
-        if (key != Key.None && ownerHost.ProcessKeyDown(key, modifiers))
+        // Synthesised, for the same reason the view synthesises it: GTK4's key signal carries no
+        // repeat flag. Tracked before the claim, so a key the owner takes still has its release
+        // clear the state.
+        var isRepeat = _keyRepeat.Track(args.Keyval, args.Keycode, args.State);
+
+        if (key != Key.None && ownerHost.ProcessKeyDown(key, modifiers, isRepeat))
         {
             return true;
         }
@@ -373,6 +385,8 @@ internal sealed class Gtk4PopupWindow : IPopupWindow
 
     private void OnKeyReleased(Gtk.EventControllerKey sender, Gtk.EventControllerKey.KeyReleasedSignalArgs args)
     {
+        _keyRepeat.Release(args.Keyval);
+
         var key = Gtk4KeyMap.Map(args.Keyval);
         if (key != Key.None)
         {

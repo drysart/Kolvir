@@ -489,7 +489,7 @@ public sealed class MenuView : Control, IInputSink
     public void Dismiss() => RootMenu.RaiseDismissed();
 
     /// <inheritdoc />
-    public bool ProcessKeyDown(Key key, Modifiers modifiers)
+    public bool ProcessKeyDown(Key key, Modifiers modifiers, bool isRepeat)
     {
         var deepest = DeepestMenu;
 
@@ -516,7 +516,7 @@ public sealed class MenuView : Control, IInputSink
 
         // A control hosted in a row owns the keyboard while it has the focus. The popup window is
         // deliberately not focusable, so the window that has the keyboard forwards to it through here.
-        if (deepest.ForwardToHostedControl(key, modifiers))
+        if (deepest.ForwardToHostedControl(key, modifiers, isRepeat))
         {
             return true;
         }
@@ -774,14 +774,14 @@ public sealed class MenuView : Control, IInputSink
         return true;
     }
 
-    private bool ForwardToHostedControl(Key key, Modifiers modifiers)
+    private bool ForwardToHostedControl(Key key, Modifiers modifiers, bool isRepeat)
     {
         if (Host is not { FocusedControl: { } focused } || ReferenceEquals(focused, this))
         {
             return false;
         }
 
-        var e = new KeyEventArgs(key, modifiers);
+        var e = new KeyEventArgs(key, modifiers, isRepeat);
         focused.RaiseKeyDown(e);
         return e.Handled;
     }

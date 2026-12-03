@@ -97,7 +97,7 @@ public class Overlay : Panel, IInputSink
     }
 
     /// <summary>Every key stops at the layer while it is on screen and enabled.</summary>
-    public bool ProcessKeyDown(Key key, Modifiers modifiers) => BlocksInput;
+    public bool ProcessKeyDown(Key key, Modifiers modifiers, bool isRepeat) => BlocksInput;
 
     /// <summary>Every typed character stops at the layer too, so a field underneath cannot fill up.</summary>
     public bool ProcessTextInput(string text) => BlocksInput && text.Length > 0;

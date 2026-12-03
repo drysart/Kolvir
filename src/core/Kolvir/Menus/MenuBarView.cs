@@ -86,8 +86,13 @@ public sealed class MenuBarView : Control
     /// </summary>
     /// <param name="key">The key that was pressed.</param>
     /// <param name="modifiers">The modifiers held at the time.</param>
+    /// <param name="isRepeat">
+    /// True when the platform is repeating a held key. The mnemonic is answered from the first press,
+    /// so a repeat that reaches an already-opened bar finds the menu it opened rather than opening a
+    /// second one; the flag is here so a bar that ever needs to act differently can see it.
+    /// </param>
     /// <returns>True when the press opened a menu and must not go any further.</returns>
-    public bool ProcessKeyDown(Key key, Modifiers modifiers)
+    public bool ProcessKeyDown(Key key, Modifiers modifiers, bool isRepeat)
     {
         if ((modifiers & Modifiers.Alt) == 0 || _menuBar is not { } bar)
         {

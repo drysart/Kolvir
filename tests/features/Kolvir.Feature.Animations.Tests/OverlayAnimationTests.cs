@@ -33,7 +33,7 @@ public sealed class OverlayAnimationTests : AnimationsTestBase
 
             Assert.AreEqual(0f, overlay.Opacity, 0.000001f, "the layer starts clear rather than flashing up");
             Assert.IsTrue(
-                overlay.ProcessKeyDown(Key.Tab, Modifiers.None),
+                overlay.ProcessKeyDown(Key.Tab, Modifiers.None, isRepeat: false),
                 "and is already holding the keyboard while it comes in - arriving is not half blocking");
 
             scene.Harness.Frame(100);

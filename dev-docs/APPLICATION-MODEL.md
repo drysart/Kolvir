@@ -331,13 +331,17 @@ records the bar without drawing it yet.
 `Shortcut`'s `Control` modifier means the platform's accelerator modifier, not a literal Ctrl:
 `DisplayText` renders "Ctrl+D" on Windows and Linux and "Cmd+D" on macOS, and AppKit converts the
 same declaration into a real key equivalent. This works because AppKit never reports Command as
-`Modifiers.Control`, so `Matches` stays an exact comparison and no key is claimed twice. A
-matching item claims the key even when it is disabled, so a greyed-out command does not fall through
-to the control that has focus.
+`Modifiers.Control`, so `Matches` stays an exact comparison and no key is claimed twice. A disabled
+item does not claim its shortcut: the key falls through to the focused control, which is what makes a
+greyed-out Save leave Ctrl+S to the editor, and with no control claiming it the key is declined
+rather than swallowed.
 
 **Keyboard forwarding.** `UiHost.AddInputSink(IInputSink)` is the seam through which something that
 is not the focused control can take the keyboard: the sinks are asked before the menu bar and before
-the focused control, for key presses and for typed text. An open menu uses it, and so does a shown
+the focused control, for key presses and for typed text. A sink is given the platform's repeat flag
+beside the key and modifiers, so a receiver that outlived its own press - a menu closed by the Escape
+it took - can tell the rest of a held key's stream from a second deliberate press. An open menu uses
+it, and so does a shown
 popup - no backend popup takes the keyboard, so the window that has it does the forwarding. While a
 popup is open the focus goes to the first tab stop in its content, Escape dismisses it (unless
 `PopupOptions.EscapeCloses` says otherwise) and stays with the popup either way, Tab and Shift+Tab

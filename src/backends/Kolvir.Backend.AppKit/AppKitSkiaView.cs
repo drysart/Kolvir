@@ -897,6 +897,12 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
             var modifiers = ModifiersFrom(theEvent);
             var key = AppKitKeyMap.ToKey(theEvent.KeyCode);
 
+            // AppKit is the one platform that answers the question itself: the event carries
+            // IsARepeat, which is true for the second and later press of a held key and false for
+            // the first. It is read here and nowhere else in this backend; the command forwarding
+            // below reuses the same event.
+            var isRepeat = theEvent.IsARepeat;
+
             if (AppKitImeTrace.Enabled)
             {
                 AppKitImeTrace.Line(
@@ -940,7 +946,7 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
                 return;
             }
 
-            if (key != Key.None && _host.ProcessKeyDown(key, modifiers))
+            if (key != Key.None && _host.ProcessKeyDown(key, modifiers, isRepeat))
             {
                 if (AppKitImeTrace.Enabled)
                 {
@@ -1240,12 +1246,17 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
             ? AppKitKeyMap.ToModifiers(theEvent.ModifierFlags)
             : Modifiers.None;
 
+        // The command was produced from a real key event, so the event still held here says whether
+        // that key is the platform repeating itself. A command with no event behind it is not a
+        // repeat, because nothing synthesises one.
+        var isRepeat = _eventBeingInterpreted?.IsARepeat == true;
+
         _forwardingCommand = true;
 
         try
         {
             var markedBefore = _composition.HasMarkedText;
-            var taken = _host.ProcessKeyDown(key, modifiers);
+            var taken = _host.ProcessKeyDown(key, modifiers, isRepeat);
 
             if (AppKitImeTrace.Enabled)
             {
