@@ -39,6 +39,8 @@
   <ItemGroup>
     <Compile Include="..\..\..\src\demo\Kolvir.Demo.App\RichLabelMarkupParser.cs"
              Link="RichLabelMarkupParser.cs" />
+    <Compile Include="..\..\..\src\demo\Kolvir.Demo.App\RichTextCopy.cs"
+             Link="RichTextCopy.cs" />
     <Compile Include="..\..\..\src\demo\Kolvir.Demo.App\Pages\PresentLadderChart.cs"
              Link="PresentLadderChart.cs" />
     <Compile Include="..\..\..\src\demo\Kolvir.Demo.App\Pages\HdrPresentLabels.cs"

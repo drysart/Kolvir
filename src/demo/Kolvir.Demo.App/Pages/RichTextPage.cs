@@ -90,15 +90,30 @@ internal sealed class RichTextPage : DemoPage
         rich.AddSpan(new TextSpan("2") { VerticalShift = VerticalShift.Ex(0.6f) });
         rich.AddText(" shifted alone.");
 
-        // Shown on right-click while nothing is selected; once a range is selected the host swaps
-        // in the Copy menu instead, so both paths are reachable from this one control.
-        rich.ContextMenu = BuildRichTextMenu();
+        // The two copy flavours are offered only while part of the label is selected, so a
+        // right-click with nothing to copy still reaches the host's page menu - the rule the host's
+        // own handler states. A control-level menu is what shadows that handler, so it is assigned
+        // and cleared with the selection rather than installed for the life of the page.
+        var copyMenu = BuildRichTextMenu(rich);
+        OnHostAvailable(rich, host =>
+        {
+            void SyncMenu() => rich.ContextMenu = host.Selection.Contains(rich) ? copyMenu : null;
+
+            host.Selection.AddChangedHandler(_ => SyncMenu());
+            SyncMenu();
+        });
 
         card.Controls.Add(rich);
         return card;
     }
 
-    private ContextMenu BuildRichTextMenu()
+    /// <summary>
+    /// The menu the rich label offers while something is selected: the two copy flavours, both of
+    /// which put the selection on the clipboard, plus the formatting and undo items the page shows.
+    /// </summary>
+    /// <param name="rich">The label whose selection the copy items act on.</param>
+    /// <returns>The menu.</returns>
+    private ContextMenu BuildRichTextMenu(RichLabel rich)
     {
         var formatting = new MenuItem("Show formatting", () =>
             SetStatus("'Show formatting' picked - a checked item shows a tick."))
@@ -109,20 +124,42 @@ internal sealed class RichTextPage : DemoPage
 
         var menu = new ContextMenu();
 
-        menu.Add(new MenuItem("Copy rich text", () => SetStatus("'Copy rich text' picked."))
+        // No Shortcut hint on either copy item. A context menu's shortcut is only a label - the
+        // window's menu bar is what dispatches one - and a RichLabel has no Ctrl+C of its own, so a
+        // hint here would promise a key that cannot fire.
+        menu.Add(new MenuItem("Copy rich text", () => Copy(rich, withFormatting: true))
         {
             IsDefault = true,
-            Shortcut = new Shortcut(Key.C),
         });
 
-        menu.Add(new MenuItem("Copy as plain text", () => SetStatus("'Copy as plain text' picked."))
-        {
-            Shortcut = new Shortcut(Key.C, Modifiers.Control | Modifiers.Shift),
-        });
+        menu.Add(new MenuItem("Copy as plain text", () => Copy(rich, withFormatting: false)));
 
         menu.AddSeparator();
         menu.Add(formatting);
         menu.Add(new MenuItem("Undo formatting", null) { Enabled = false, Shortcut = new Shortcut(Key.Z) });
         return menu;
+    }
+
+    /// <summary>
+    /// Copies the label's slice of the current selection, either with its markup or as plain text,
+    /// and says in the status line what happened.
+    /// </summary>
+    /// <param name="label">The label the selection belongs to.</param>
+    /// <param name="withFormatting">Whether to carry the markup as well as the text.</param>
+    private void Copy(RichLabel label, bool withFormatting)
+    {
+        var range = label.Host?.Selection.RangeOf(label) ?? default;
+        bool copied = withFormatting
+            ? RichTextCopy.Rich(label, range.Start, range.Length)
+            : RichTextCopy.Plain(label, range.Start, range.Length);
+
+        if (!copied)
+        {
+            SetStatus("Nothing is selected in the rich label, so there was nothing to copy.");
+            return;
+        }
+
+        string what = withFormatting ? "with its formatting" : "as plain text";
+        SetStatus($"Copied {range.Length} character(s) from the rich label {what}.");
     }
 }

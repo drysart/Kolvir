@@ -802,6 +802,33 @@ public sealed class RichLabelTests : HeadlessTestBase
 
     private static bool IsInk(SKColor color) => color.Red < 128 && color.Green < 128 && color.Blue < 128;
 
+    [TestMethod]
+    public void TheHostCopyCarriesASelectedRichLabelsTextAndMarkup()
+    {
+        using (TestFont.Pin())
+        {
+            // Null restores the in-memory clipboard, so an earlier test's contents cannot answer here.
+            Clipboard.Current = null!;
+
+            var label = new RichLabel
+            {
+                Dock = DockStyle.Fill,
+                Font = new Font(TestFont.Family, 13f),
+                Selectable = true,
+            };
+            label.AddText("Read the ");
+            label.AddSpan(new TextSpan("docs") { Bold = true });
+
+            using var scene = HeadlessScene.Create(label, 300f, 100f);
+
+            label.Host!.Selection.Begin(new SelectionPosition(label, 9f), new SelectionPosition(label, 13f));
+
+            Assert.IsTrue(label.Host.CopySelection(), "the host's copy should find the selected slice");
+            Assert.AreEqual("docs", Clipboard.GetText(), "the host copies the characters");
+            Assert.AreEqual("<b>docs</b>", Clipboard.GetHtml(), "and the label supplies their markup");
+        }
+    }
+
     /// <summary>A shift resolved against a font the test measured itself, not the label's.</summary>
     private static void AssertResolved(float expected, float actual, float ifTheLabelFontWasUsed)
     {
