@@ -1153,6 +1153,16 @@ made (`AddScrollHandler`, raised by the arrows, the track, the thumb and the key
 application made (`AddValueChangedHandler`, raised by any change at all). Setting `Value` from code
 moves the thumb and raises only the second.
 
+A scroll is instant unless the application asked for a duration. With
+`Kolvir.Feature.Animations` referenced and
+`AddAnimations(new ScrollAnimationOptions { Duration = TimeSpan.FromMilliseconds(200) })`, a wheel
+turn or a key that scrolls a view glides over that duration while `ScrollTo` stays exact; the values
+in force are the application-wide `ScrollAnimationDefaults` service, and `ScrollDuration`,
+`ScrollEasing` and `AnimatedScrollOffset` override them per control, with `ScrollToAnimated` and
+`ScrollByAnimated` asking for the movement itself. Nothing glides without the opt-in, and
+`AddAnimations()` with no options - which is what every application that opted in for the other
+animations already calls - keeps every scroll exactly as instant as it was.
+
 #### Scrollbar appearance
 
 A bar paints through `ScrollbarTheme`, one immutable value holding every part's colour in every
@@ -4974,6 +4984,7 @@ The same shape covers the controls that had no animation of their own:
 | `Gauge` | `ValueDuration`, `ValueEasing` | `Percent`, so the fill and its colour move together; the readout stays on `Value` |
 | `Toast` | `ShowDuration`, `DismissDuration` | `ShowProgress`, so the message fades and slides in from its docked edge and reverses on the way out |
 | `Overlay` | `FadeDuration` | `Opacity`, so the layer - and the card inside it - dims in as one picture |
+| `Control` | `ScrollDuration`, `ScrollEasing`, `AnimatedScrollOffset` | The displayed scroll position, so a wheel turn or a key glides there; `HorizontalOffset` and `VerticalOffset` keep reporting the target, `IsScrollAnimating` says whether a glide is in flight, and `ScrollToAnimated` / `ScrollByAnimated` ask for the movement itself |
 
 Each of these numbers follows its control on its own, so none of them is state that only an
 animation can reach: `ExpandProgress` follows `IsExpanded`, `Percent` follows `Value`,
