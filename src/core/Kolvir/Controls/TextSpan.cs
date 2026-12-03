@@ -73,6 +73,7 @@ public sealed class TextSpan
     private Union<SKColor, ThemeColor, InheritedValue> _hoverBackColor = PropertyValue.Inherited;
     private float? _fontSize;
     private string? _fontFamily;
+    private VerticalShift? _verticalShift;
     private Font? _font;
     private Control? _control;
     private InlineAlignment _inlineAlignment = InlineAlignment.Bottom;
@@ -396,6 +397,38 @@ public sealed class TextSpan
             }
 
             _fontSize = value;
+            NotifyChanged();
+        }
+    }
+
+    /// <summary>
+    /// Moves the span off the line's natural baseline, in a unit that follows the span's own font.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Positive raises the run and negative lowers it.</b> The distance resolves against the font
+    /// the run is actually painted with, so a run carrying its own <see cref="FontSize"/> is moved by
+    /// that size's x-height or cap height rather than the label's. Resolution happens while the line
+    /// is measured, which is what lets the line box grow to contain the moved run; the label clips, so
+    /// a run that was not measured would be cut off.
+    /// </para>
+    /// <para>
+    /// A shift changes position only. To reproduce a conventional superscript, write the smaller size
+    /// alongside it: <c>VerticalShift = VerticalShift.Ex(0.6f), FontSize = 8f</c>. The default is
+    /// <c>null</c>, which is exactly zero: a span without one measures and paints as it always has.
+    /// </para>
+    /// </remarks>
+    public VerticalShift? VerticalShift
+    {
+        get => _verticalShift;
+        set
+        {
+            if (Nullable.Equals(_verticalShift, value))
+            {
+                return;
+            }
+
+            _verticalShift = value;
             NotifyChanged();
         }
     }

@@ -74,15 +74,12 @@ internal static class Program
         // embedded in this assembly by Kolvir's build assets, which is why it is named here.
         SkiaNativeLoader.EnsureLoaded(typeof(Program).Assembly);
 
-#if WINDOWS
-        // Before anything is dispatched, because this executable is a WinExe and has no console of its
-        // own: a command that prints into a null handle prints nothing, and one that also forgot to save
-        // a file leaves no evidence at all. Binding here rather than inside each command means a command
-        // added later cannot repeat the mistake - which is exactly how --colour-report came to be
-        // unreadable while --present-ladder worked. It is idempotent and leaves a redirected or piped
-        // stdout alone, so a script's `> out.txt` still gets the file rather than the console.
-        ConsoleAttachment.Attach();
-#endif
+        // Deliberately no console binding here. On Windows this is a WinExe with no standard output of
+        // its own, but the ordinary windowed run has nothing to print, so binding at start-up attached
+        // to the launching console - or allocated one - for every launch. Output goes through
+        // DiagnosticOutput, which borrows a console the first time a command actually writes; that
+        // keeps a plain launch quiet and still makes every command's output readable without a list of
+        // commands to maintain.
 
         // Headless render of the sample UI, handy for visual checks and CI. It paints through the
         // headless backend rather than the window one, so it needs no window, no message loop and no
@@ -148,16 +145,25 @@ internal static class Program
             return 0;
         }
 
-        // The resize record is always kept, and always written when the window closes. A report that
-        // needs a switch to exist is a report that is missing exactly when someone needs it: the last
-        // round produced no file at all because the flag was not passed, and the absence read as a
-        // crash. It is written after the first rebuild and the first preference change too, so a run
-        // that ends badly still leaves evidence behind.
-        //
-        // Always-on here and nowhere else: the trace is in Kolvir.Backend.Win32.HdrDiagnostics, this is the one
-        // application that references it, and installing the observer is what makes the backend report
-        // at all.
-        Win32ResizeReport.Begin();
+        // The resize trace is opt-in, and the switch is named the way the other diagnostics are named.
+        // It was always-on for one round, on the argument that a report needing a flag is missing
+        // exactly when someone needs it. That argument was wrong about what it bought: recording every
+        // rebuild, printing a line at start-up and writing a file on every close is a diagnostic
+        // running in an ordinary windowed session, and the cost is paid by every launch rather than by
+        // the run that was asked to report. The report is still easy to get - pass the switch - and a
+        // run that does not ask for it records nothing, prints nothing and writes no file, so a
+        // missing report now means "the switch was not passed" rather than a half-empty file that
+        // looks like a crash. It is here and nowhere else because the trace lives in
+        // Kolvir.Backend.Win32.HdrDiagnostics, which this is the one application to reference; the
+        // observation slot stays null otherwise, so a window with no report is the normal state.
+        bool resizeReport = Array.IndexOf(args, "--resize-report") >= 0;
+        if (resizeReport)
+        {
+            // The trace prints its own start and closing report, so the console has to exist before
+            // the first of those lines is written.
+            DiagnosticOutput.Bind();
+            Win32ResizeReport.Begin();
+        }
 
         // Which present path the window starts on, so the chart can be seen in HDR without pressing the
         // button that is being fixed:
@@ -339,7 +345,7 @@ internal static class Program
             {
                 foreach (var value in acceleration.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
-                    Console.WriteLine(demo.ApplyAcceleration(value));
+                    DiagnosticOutput.WriteLine(demo.ApplyAcceleration(value));
                 }
             });
         }
@@ -385,8 +391,9 @@ internal static class Program
 
                 // The tier's path already names its adapter ("d3d12: Microsoft Basic Render Driver"), so a
                 // renderer that adds nothing new is not printed twice. The footer makes the same
-                // comparison; this line is what a trace shows, and it read as a stutter.
-                Console.WriteLine(
+                // comparison; this line is what a trace shows, and it read as a stutter. It is printed
+                // only where a terminal already exists - a plain launch has nothing to attach for.
+                DiagnosticOutput.WriteLineIfBound(
                     win32.GraphicsRenderer is { } renderer && !win32.GraphicsPath.Contains(renderer, StringComparison.Ordinal)
                         ? $"gfx: {win32.GraphicsPath}; renderer: {renderer}"
                         : $"gfx: {win32.GraphicsPath}");
@@ -401,7 +408,7 @@ internal static class Program
             if (window.Backend is AppKitWindowBackend appKit)
             {
                 demo.SetGraphicsInfo(appKit.GraphicsPath, appKit.GraphicsRenderer);
-                Console.WriteLine(
+                DiagnosticOutput.WriteLineIfBound(
                     appKit.GraphicsRenderer is { } renderer
                         ? $"gfx: {appKit.GraphicsPath}; renderer: {renderer}"
                         : $"gfx: {appKit.GraphicsPath}");
@@ -420,7 +427,7 @@ internal static class Program
                 void Report()
                 {
                     demo.SetGraphicsInfo(gtk4.GraphicsPath, gtk4.GraphicsRenderer);
-                    Console.WriteLine(
+                    DiagnosticOutput.WriteLineIfBound(
                         gtk4.GraphicsRenderer is { } renderer
                             ? $"gfx: {gtk4.GraphicsPath}; renderer: {renderer}"
                             : $"gfx: {gtk4.GraphicsPath}");
@@ -445,10 +452,13 @@ internal static class Program
 
         int exit = application.Run();
 
-        // Written whether or not anything happened: an empty report that says so is evidence, a missing
-        // file is indistinguishable from a crash.
+        // Only a run that asked for the trace writes one. A run that did not has nothing recorded and
+        // nothing to say, so it leaves no file behind rather than an empty one that reads as a failure.
 #if WINDOWS
-        Win32ResizeReport.Flush();
+        if (resizeReport)
+        {
+            Win32ResizeReport.Flush();
+        }
 #endif
 
         return exit;
@@ -646,7 +656,7 @@ internal static class Program
                     : $"  Worst channel difference {worst} code(s), which is quantisation between an 8-bit and a half-float surface.");
 
         string text = report.ToString();
-        Console.Write(text);
+        DiagnosticOutput.Write(text);
 
         // The file is the part that travels, for the same reason the present-ladder report saves one: the
         // question is asked on a machine this one cannot see. It is written even when the console is
@@ -670,13 +680,13 @@ internal static class Program
                 text + $"Written {DateTimeOffset.Now:u} on {Environment.MachineName}." + Environment.NewLine,
                 new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
-            Console.WriteLine();
-            Console.WriteLine($"Saved to {path} - send this file back.");
+            DiagnosticOutput.WriteLine();
+            DiagnosticOutput.WriteLine($"Saved to {path} - send this file back.");
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            Console.WriteLine();
-            Console.WriteLine($"The report could not be saved to {path}: {error.Message}");
+            DiagnosticOutput.WriteLine();
+            DiagnosticOutput.WriteLine($"The report could not be saved to {path}: {error.Message}");
         }
 
         return tinted ? 1 : 0;
@@ -771,7 +781,7 @@ internal static class Program
         int page = PageArgument(args);
         if (PageArgumentWarning(args, page) is { } pageWarning)
         {
-            Console.WriteLine(pageWarning);
+            DiagnosticOutput.WriteLine(pageWarning);
         }
 
         DemoUi.RenderToPng(
@@ -782,16 +792,16 @@ internal static class Program
             CreateMenuBar,
             AfterShownArgument(args),
             StartupPreference(args));
-        Console.WriteLine($"Rendered {width}x{height} sample UI to {path}");
+        DiagnosticOutput.WriteLine($"Rendered {width}x{height} sample UI to {path}");
         // Printing what the render actually used makes it possible to tell a real visual difference
         // from a changed font or appearance when comparing renders from two builds.
-        Console.WriteLine(
+        DiagnosticOutput.WriteLine(
             $"Font: {Theme.FontFamily ?? Theme.DefaultFont.FamilyName}; " +
             $"appearance: {(Theme.IsDarkMode ? "dark" : "light")}");
 
         // The render path never touches a window or a GL context; saying so makes that a claim a
         // script can check rather than one the reader has to infer.
-        Console.WriteLine("gfx: cpu (headless render)");
+        DiagnosticOutput.WriteLine("gfx: cpu (headless render)");
         return 0;
     }
 

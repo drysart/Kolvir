@@ -12,9 +12,10 @@ namespace Kolvir;
 /// <remarks>
 /// <para>
 /// Text wraps at the control's width (see <see cref="WrapText"/>) using a greedy line breaker
-/// that mixes formatted runs and inline controls. All runs on a line share one baseline, so
-/// differently sized text stays aligned; inline controls are aligned to that line's text box
-/// using <see cref="TextSpan.InlineAlignment"/>.
+/// that mixes formatted runs and inline controls. All runs on a line share one natural baseline, so
+/// differently sized text stays aligned, unless a span asks to leave it with
+/// <see cref="TextSpan.VerticalShift"/>; the line box grows to keep such a run inside the label.
+/// Inline controls are aligned to that line's text box using <see cref="TextSpan.InlineAlignment"/>.
 /// </para>
 /// <para>
 /// Spans are not controls: they are lightweight objects owned by the label. A span raises
@@ -253,8 +254,18 @@ public class RichLabel : Control
     /// <param name="baseline">The first line's baseline, measured from the label's top edge.</param>
     /// <returns>True when the label has a line of text to align; false when it has none.</returns>
     /// <remarks>
+    /// <para>
     /// A mixed line reports an ascent taken across every run font on it, which is the ascent the
     /// line is drawn at, so the answer stays right when the first line mixes sizes.
+    /// </para>
+    /// <para>
+    /// This is the line's <em>natural</em> baseline - the one a run with no
+    /// <see cref="TextSpan.VerticalShift"/> sits on - not the shifted baseline of its first run. A
+    /// shifted run is the exception to the line, not the line itself, and a neighbour aligning to this
+    /// label should line up with the text as a whole. A rise may have grown the line's ascent, and when
+    /// it did the natural baseline sits lower by as much as the line grew: the number describes where
+    /// the line's box is, which is what a neighbour has to agree with.
+    /// </para>
     /// </remarks>
     internal override bool TryGetBaseline(SKSize size, out float baseline)
     {
@@ -344,7 +355,7 @@ public class RichLabel : Control
                     continue;
                 }
 
-                float baseline = fragment.Bounds.Top + line.Ascent;
+                float baseline = fragment.Baseline;
                 textPaint.Color = ResolveSpanColor(fragment.Span);
                 fragment.Font.Realize().DrawText(canvas, fragment.Text, fragment.Bounds.Left, baseline, textPaint);
             }
@@ -1027,6 +1038,13 @@ public class RichLabel : Control
                 fragment.Bounds = fragment.Kind == FragmentKind.Control
                     ? new SKRect(x, lineTop + line.Lead + fragment.OffsetY, x + fragment.Width, lineTop + line.Lead + fragment.OffsetY + fragment.Height)
                     : new SKRect(x, lineTop, x + fragment.Width, lineTop + line.Height);
+
+                // Where the run's text is drawn: the line's natural baseline, moved by the run's own
+                // shift. Painting and decorations read this one value, so a moved run takes its
+                // underline and strike-through with it. The bounds above are the line box, which the
+                // shift has already grown, so hit testing and selection cover the moved run too.
+                fragment.Baseline = lineTop + line.Ascent - fragment.BaselineShift;
+
                 x += fragment.Width;
             }
         }
@@ -1082,7 +1100,7 @@ public class RichLabel : Control
 
             i = FindRunEnd(fragments, i, out float left, out float right);
 
-            DrawDecorations(canvas, left, right, first.Bounds.Top + line.Ascent, first.Font, span, ResolveSpanColor(span), paint);
+            DrawDecorations(canvas, left, right, first.Baseline, first.Font, span, ResolveSpanColor(span), paint);
         }
     }
 
@@ -1443,6 +1461,16 @@ public class RichLabel : Control
         }
     }
 
+    /// <summary>
+    /// Measures one line's box: the natural baseline's distance from the top, the extra lead an
+    /// overhanging inline control needs, and the total height.
+    /// </summary>
+    /// <remarks>
+    /// A run's <see cref="TextSpan.VerticalShift"/> is resolved here, against the font that run is
+    /// painted with, so the line that is measured is the line that is drawn. A rise grows the
+    /// ascent and a drop the descent, which is how the box comes to contain the moved run instead of
+    /// clipping it. Resolution is not repeated at paint time, which is what keeps the two in step.
+    /// </remarks>
     private void MeasureLine(Line line)
     {
         float textAscent = 0f;
@@ -1452,8 +1480,9 @@ public class RichLabel : Control
         {
             if (fragment.Kind is FragmentKind.Word or FragmentKind.Space)
             {
-                textAscent = MathF.Max(textAscent, fragment.Font.BaselineOffset);
-                textDescent = MathF.Max(textDescent, fragment.Font.LineHeight - fragment.Font.BaselineOffset);
+                fragment.BaselineShift = ResolveBaselineShift(fragment);
+                textAscent = MathF.Max(textAscent, fragment.Font.BaselineOffset + fragment.BaselineShift);
+                textDescent = MathF.Max(textDescent, fragment.Font.LineHeight - fragment.Font.BaselineOffset - fragment.BaselineShift);
             }
         }
 
@@ -1483,6 +1512,18 @@ public class RichLabel : Control
         line.Lead = -top;
         line.Height = MathF.Max(bottom - top, textHeight);
     }
+
+    /// <summary>
+    /// The distance <paramref name="fragment"/> is painted from its line's natural baseline, positive
+    /// up, in logical pixels.
+    /// </summary>
+    /// <remarks>
+    /// The units resolve against the fragment's own font - the one this run is drawn with, derived from
+    /// the span's size, weight, slant and family - rather than the label's, so a run that overrides its
+    /// <see cref="TextSpan.FontSize"/> is moved by that size's x-height and cap height.
+    /// </remarks>
+    private static float ResolveBaselineShift(Fragment fragment) =>
+        fragment.Span.VerticalShift is { IsZero: false } shift ? shift.Resolve(fragment.Font.Realize()) : 0f;
 
     private static SKSize MeasureInlineControl(Control control, float wrapWidth)
     {
@@ -1574,6 +1615,13 @@ public class RichLabel : Control
         public float Width;
         public float Height;
         public float OffsetY;
+
+        /// <summary>How far the run is painted from its line's natural baseline; positive is up.</summary>
+        public float BaselineShift;
+
+        /// <summary>The absolute baseline the run's text is drawn on, assigned by <see cref="Place"/>.</summary>
+        public float Baseline;
+
         public SKRect Bounds;
 
         /// <summary>Offset of <see cref="Text"/> in the label's <see cref="Text"/>.</summary>

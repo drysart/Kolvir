@@ -85,13 +85,27 @@ public sealed class ContextMenu
     }
 
     /// <summary>
-    /// Builds the menu offered when a selection is right-clicked and nothing else supplies one:
-    /// a single Copy item that puts the selection on the clipboard.
+    /// Builds the menu offered when a selection is right-clicked and nothing else supplies one: the
+    /// selection's two copy flavours, each showing the shortcut the host dispatches for it.
     /// </summary>
     public static ContextMenu CreateCopyMenu(UiHost host)
     {
         ArgumentNullException.ThrowIfNull(host);
-        return new ContextMenu().Add("Copy", () => host.CopySelection());
+
+        var menu = new ContextMenu();
+
+        menu.Add(new MenuItem("Copy", () => host.CopySelection())
+        {
+            IsDefault = true,
+            Shortcut = UiHost.CopySelectionShortcut,
+        });
+
+        menu.Add(new MenuItem("Copy as plain text", () => host.CopySelectionAsPlainText())
+        {
+            Shortcut = UiHost.CopySelectionAsPlainTextShortcut,
+        });
+
+        return menu;
     }
 
     /// <summary>

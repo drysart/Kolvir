@@ -2455,6 +2455,48 @@ interactive: it shows a hand cursor by default (override with `Cursor`) and repo
 `IsMouseOver`/`IsPressed` for custom painting. A hard line break is a `\n` inside a span's
 text.
 
+#### Sub- and superscript
+
+`TextSpan.VerticalShift` moves one run off the line's natural baseline. It takes a
+`VerticalShift`, which pairs a magnitude with a unit, so the distance is stated in the units a
+typographer would use rather than in raw pixels:
+
+| Factory | Unit |
+| --- | --- |
+| `VerticalShift.Ex(n)` | The run's x-height - the unit CSS calls `ex` |
+| `VerticalShift.CapHeight(n)` | The run's cap height |
+| `VerticalShift.Em(n)` | The run's em size, i.e. its font size |
+| `VerticalShift.Pixels(n)` | Logical pixels, independent of the font |
+
+**Positive moves the run up**, negative moves it down - the same sign convention SVG's
+`baseline-shift` uses - so a superscript is a positive shift and a subscript a negative one. The
+default is `null`, which is exactly zero: a span without a shift measures and paints as it always
+has.
+
+The font-relative units resolve against **the run's own font**, at the point the line is measured,
+not against the label's font and not at paint time. A run with its own `FontSize` therefore gets
+its own x-height and cap height, and the numbers the layout uses are the numbers the paint uses.
+The line box grows to contain the moved run - a rise extends the ascent and a drop the descent - so
+a shifted run is never clipped at the top of the label, and `TryGetBaseline` keeps reporting the
+line's natural baseline (the one an unshifted run sits on), moved by any growth the shift caused.
+Underlines and strike-throughs are drawn from the run's shifted baseline, so a decoration travels
+with its text.
+
+A shift changes position only. To reproduce a conventional superscript, write the smaller size
+alongside it:
+
+```csharp
+label.AddText("E = mc");
+label.AddSpan(new TextSpan("2") { FontSize = 8f, VerticalShift = VerticalShift.Ex(0.6f) });
+
+label.AddText(" and H");
+label.AddSpan(new TextSpan("2") { FontSize = 8f, VerticalShift = VerticalShift.Ex(-0.35f) });
+label.AddText("O");
+```
+
+The demo's `rich-label-markup` page shows the same thing with `<sup>` and `<sub>` tags, which its
+parser turns into `VerticalShift.Ex` values.
+
 ```csharp
 var rich = new RichLabel { Dock = DockStyle.Fill, WrapText = true };
 
@@ -2950,12 +2992,21 @@ When a selection is copied, every control it touches contributes its own piece i
 | `GetSelectionText(start, length)` | The plain-text piece for a slice; override to control what a copy pastes into a text target |
 | `GetSelectionHtml(start, length)` | The HTML piece for the same slice, or `null` (default) to fall back to the escaped plain text |
 | `host.CopySelection()` | Writes both flavours to `Clipboard`; `host.SelectionTextSeparator` joins the pieces |
-| `host.ProcessContextMenu(point)` | Builds the menu: the control's own handler, then its `ContextMenu`, then the `AddContextMenuOpeningHandler` handlers on the host, then a default **Copy** item |
+| `host.CopySelectionAsPlainText()` | Writes the same characters with no HTML flavour |
+| `host.ProcessContextMenu(point)` | Builds the menu: the control's own handler, then its `ContextMenu`, then the `AddContextMenuOpeningHandler` handlers on the host, then a default **Copy** / **Copy as plain text** pair |
 
 `RichLabel` overrides `GetSelectionHtml` so a copy keeps its formatting: `<b>`, `<i>`,
 `<u>`, `<s>` and a `<span style="...">` for colour and size overrides, wrapped around the
 *selected slice* of each span - a selection that starts mid-span gets markup for just those
 characters. A selection spanning several controls joins their pieces with a line break.
+
+`Ctrl+C` and `Ctrl+Shift+C` copy the selection the same way those two rows do - each key calls the
+same method its row does, so a hint and the key that fires it cannot drift apart. Both are asked
+only after the menu bar's accelerators and the focused control, and only while something is
+selected: a focused `TextBox` keeps its own `Ctrl+C`, and with nothing selected the key is declined
+rather than swallowed. The keys are `host.CopySelectionShortcut` and
+`host.CopySelectionAsPlainTextShortcut`, built from `Modifiers.Control` - which is `Cmd` on macOS -
+rather than a hand-rolled `Control` check, so a row using them shows the right hint on both.
 
 ```csharp
 var html = rich.GetSelectionHtml(12, 4);   // "<b>bold</b>"

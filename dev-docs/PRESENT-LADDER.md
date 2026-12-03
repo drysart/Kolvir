@@ -1156,15 +1156,21 @@ surface, so the tier records its own numbers instead of being asked to guess the
 
 ```
 dotnet build src\demo\Kolvir.Demo.App\Kolvir.Demo.App.csproj -c Release
-src\demo\Kolvir.Demo.App\bin\Release\net10.0-windows\KolvirDemoApp.exe
+src\demo\Kolvir.Demo.App\bin\Release\net10.0-windows\KolvirDemoApp.exe --resize-report
 ```
 
 Resize the window the way it feels wrong — drag an edge for a second or two, drag it between the two
 panels, maximise and restore — then close the window. The report is printed and written to
-`%LOCALAPPDATA%\Kolvir\resize.txt`; send that file back. **The demo records from the first resize, with no
-switch**, because a report that needs a flag is missing exactly when someone needs it — that was a
-debugging decision and it stays one: the trace lives in `Kolvir.Backend.Win32.HdrDiagnostics` (§14), so the demo closes over
-it at startup and no other application carries it at all.
+`%LOCALAPPDATA%\Kolvir\resize.txt`; send that file back.
+
+**The trace is opt-in, and `--resize-report` is the switch.** It was always-on for one round, on the
+argument that a report needing a flag is missing exactly when someone needs it. That argument was wrong
+about what it bought: recording every rebuild, printing a line at start-up and writing a file on every
+close is a diagnostic running in every ordinary session, paid for by every launch rather than by the run
+that was asked to report. With the switch, the absence of a file means "the switch was not passed"
+instead of a half-empty file that reads as a crash; without it the demo records nothing, prints nothing
+and writes no file. The trace lives in `Kolvir.Backend.Win32.HdrDiagnostics` (§14), so the demo is the
+one application that can turn it on and no other application carries it at all.
 
 One line per chain rebuild, with the steps separated, because they fail on different hardware for
 different reasons:

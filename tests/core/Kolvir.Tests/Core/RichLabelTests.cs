@@ -15,6 +15,11 @@ namespace Kolvir.Tests;
 [TestCategory("Headless")]
 public sealed class RichLabelTests : HeadlessTestBase
 {
+    /// <summary>The size of the label's own font, which no run in these tests is drawn at.</summary>
+    private const float LabelFontSize = 10f;
+
+    /// <summary>The size of the runs a shift is supposed to resolve against.</summary>
+    private const float RunFontSize = 40f;
     [TestMethod]
     public void ATextRunAndALinkBothContributeToTheText()
     {
@@ -514,6 +519,471 @@ public sealed class RichLabelTests : HeadlessTestBase
         Assert.AreSame(first, label.Spans[2]);
         Assert.AreSame(label, first.Control!.Parent, "the moved control is still parented");
         Assert.AreEqual(2, label.Controls.IndexOf(first.Control!), "and moved to the end of Controls");
+    }
+
+    [TestMethod]
+    public void AnExShiftResolvesAgainstTheRunsOwnFont()
+    {
+        using (TestFont.Pin())
+        {
+            var runFont = new Font(TestFont.Family, RunFontSize);
+
+            float plain = MeasureShiftedLine(null, out _).Height;
+            float raised = MeasureShiftedLine(VerticalShift.Ex(1f), out _).Height;
+
+            AssertResolved(runFont.Realize().XHeight, raised - plain, new Font(TestFont.Family, LabelFontSize).Realize().XHeight);
+        }
+    }
+
+    [TestMethod]
+    public void ACapHeightShiftResolvesAgainstTheRunsOwnFont()
+    {
+        using (TestFont.Pin())
+        {
+            var runFont = new Font(TestFont.Family, RunFontSize);
+
+            float plain = MeasureShiftedLine(null, out _).Height;
+            float raised = MeasureShiftedLine(VerticalShift.CapHeight(1f), out _).Height;
+
+            AssertResolved(runFont.Realize().CapHeight, raised - plain, new Font(TestFont.Family, LabelFontSize).Realize().CapHeight);
+        }
+    }
+
+    [TestMethod]
+    public void AnEmShiftResolvesAgainstTheRunsOwnFont()
+    {
+        using (TestFont.Pin())
+        {
+            float plain = MeasureShiftedLine(null, out _).Height;
+            float raised = MeasureShiftedLine(VerticalShift.Em(0.5f), out _).Height;
+
+            AssertResolved(RunFontSize * 0.5f, raised - plain, LabelFontSize * 0.5f);
+        }
+    }
+
+    [TestMethod]
+    public void APixelShiftIsTheSameDistanceWhateverTheFont()
+    {
+        using (TestFont.Pin())
+        {
+            float plain = MeasureShiftedLine(null, out _).Height;
+            float raised = MeasureShiftedLine(VerticalShift.Pixels(7f), out _).Height;
+
+            Assert.AreEqual(7f, raised - plain, 1.01f, "a pixel shift is not scaled by the font");
+        }
+    }
+
+    [TestMethod]
+    public void ARiseGrowsTheLineAboveAndADropGrowsItBelow()
+    {
+        using (TestFont.Pin())
+        {
+            var runFont = new Font(TestFont.Family, RunFontSize);
+            float rise = runFont.Realize().XHeight;
+
+            var plain = MeasureShiftedLine(null, out float plainBaseline);
+            var raised = MeasureShiftedLine(VerticalShift.Ex(1f), out float raisedBaseline);
+
+            // Positive is up: the box grows above the baseline, so the natural baseline itself sits
+            // lower by the rise - and the raised glyph still starts at or below the line's top edge,
+            // which is what keeps it inside the label's clip.
+            Assert.AreEqual(plain.Height + rise, raised.Height, 1.01f, "a rise grows the line by the rise");
+            Assert.AreEqual(plainBaseline + rise, raisedBaseline, 1.01f, "and pushes the natural baseline down with it");
+            Assert.IsTrue(
+                raisedBaseline - rise - runFont.BaselineOffset >= -0.01f,
+                "the raised run does not paint above the top of its line");
+        }
+    }
+
+    [TestMethod]
+    public void ALoweredRunGrowsTheLineBelow()
+    {
+        using (TestFont.Pin())
+        {
+            float drop = new Font(TestFont.Family, RunFontSize).Realize().XHeight;
+
+            var plain = MeasureShiftedLine(null, out float plainBaseline);
+            var lowered = MeasureShiftedLine(VerticalShift.Ex(-1f), out float loweredBaseline);
+
+            // Negative is down: the descent grows by the drop and the natural baseline stays put.
+            Assert.AreEqual(plain.Height + drop, lowered.Height, 1.01f, "a drop grows the line by the drop");
+            Assert.AreEqual(plainBaseline, loweredBaseline, 0.01f, "and leaves the natural baseline where it was");
+        }
+    }
+
+    [TestMethod]
+    public void ChangingASpansShiftLaysTheLabelOutAgain()
+    {
+        using (TestFont.Pin())
+        {
+            var label = new RichLabel { WrapText = false, Font = new Font(TestFont.Family, LabelFontSize) };
+            label.AddSpan(new TextSpan("H") { FontSize = RunFontSize });
+            var moved = label.AddSpan(new TextSpan("H") { FontSize = RunFontSize });
+
+            float before = label.Measure(new SKSize(1000f, float.PositiveInfinity)).Height;
+
+            moved.VerticalShift = VerticalShift.Ex(1f);
+
+            float after = label.Measure(new SKSize(1000f, float.PositiveInfinity)).Height;
+
+            Assert.IsTrue(after > before, $"the moved run needs a taller line, stayed at {after} from {before}");
+        }
+    }
+
+    [TestMethod]
+    public void ALoweredRunIsHitWhereItIsPainted()
+    {
+        using (TestFont.Pin())
+        {
+            var label = new RichLabel { Font = new Font(TestFont.Family, LabelFontSize), WrapText = false };
+            label.AddSpan(new TextSpan("HH") { FontSize = RunFontSize });
+
+            int clicks = 0;
+            var lowered = label.AddSpan(new TextSpan("HH")
+            {
+                FontSize = RunFontSize,
+                VerticalShift = VerticalShift.Ex(-1f),
+            });
+            lowered.AddClickHandler((_, _) => clicks++);
+
+            using var scene = HeadlessScene.Create(InStack(label), 400f, 200f);
+
+            float plainHeight = MeasureShiftedLine(null, out _).Height;
+            float width = new Font(TestFont.Family, RunFontSize).MeasureWidth("HH");
+            var content = label.ContentRect;
+            var point = new SKPoint(content.Left + (width * 1.5f), content.Top + plainHeight + 2f);
+
+            Assert.IsTrue(
+                label.Height > plainHeight + 2f,
+                "the lowered run should have grown the line past where a plain line would end");
+            Assert.AreSame(lowered, label.SpanAt(point), "the grown line box covers the lowered run");
+            scene.ClickAt(point);
+            Assert.AreEqual(1, clicks, "and a click there reaches it");
+        }
+    }
+
+    [TestMethod]
+    public void ASelectionRectForALoweredRunReachesIntoTheGrownLine()
+    {
+        using (TestFont.Pin())
+        {
+            var label = new RichLabel { Font = new Font(TestFont.Family, LabelFontSize), WrapText = false };
+            label.AddSpan(new TextSpan("HH") { FontSize = RunFontSize });
+            label.AddSpan(new TextSpan("HH")
+            {
+                FontSize = RunFontSize,
+                VerticalShift = VerticalShift.Ex(-1f),
+            });
+
+            using var scene = HeadlessScene.Create(InStack(label), 400f, 200f);
+
+            float plainHeight = MeasureShiftedLine(null, out _).Height;
+            var rects = new List<SKRect>();
+            label.GetSelectionRects(label.Text.Length - 2, 2, rects);
+
+            Assert.AreEqual(1, rects.Count, "the two characters form one highlight");
+            Assert.IsTrue(
+                rects[0].Bottom > plainHeight + 1f,
+                $"the highlight should follow the lowered run down; it ended at {rects[0].Bottom} with a plain line at {plainHeight}");
+        }
+    }
+
+    [TestMethod]
+    public void AZeroShiftMeasuresAndPaintsExactlyLikeNoShift()
+    {
+        using (TestFont.Pin())
+        {
+            var plain = MeasureShiftedLine(null, out _);
+            var zero = MeasureShiftedLine(VerticalShift.Ex(0f), out _);
+            Assert.AreEqual(plain.Height, zero.Height, 0f, "a zero shift is exactly zero");
+            Assert.AreEqual(plain.Width, zero.Width, 0f);
+
+            using var without = RenderShiftedLabel(null);
+            using var withZero = RenderShiftedLabel(VerticalShift.Pixels(0f));
+
+            Assert.IsTrue(without.Pixels.AsSpan().SequenceEqual(withZero.Pixels), "and it paints the same pixels");
+        }
+    }
+
+    [TestMethod]
+    public void AShiftedRunsUnderlineIsDrawnAtTheShiftedBaseline()
+    {
+        using (TestFont.Pin())
+        {
+            var (plain, moved) = DecorationRows(span => span.Underline = true);
+
+            Assert.AreEqual(
+                12f,
+                plain - moved,
+                1.5f,
+                $"the moved run's underline should be 12 pixels above the plain one; rows were {plain} and {moved}");
+        }
+    }
+
+    [TestMethod]
+    public void AShiftedRunsStrikethroughIsDrawnAtTheShiftedBaseline()
+    {
+        using (TestFont.Pin())
+        {
+            var (plain, moved) = DecorationRows(span => span.Strikethrough = true);
+
+            Assert.AreEqual(
+                12f,
+                plain - moved,
+                1.5f,
+                $"the moved run's strike-through should be 12 pixels above the plain one; rows were {plain} and {moved}");
+        }
+    }
+
+    /// <summary>
+    /// Renders a plain run and an identical one raised 12 pixels, both carrying the decoration
+    /// <paramref name="decorate"/> sets, and returns the row each run's rule sits on.
+    /// </summary>
+    private static (int Plain, int Moved) DecorationRows(Action<TextSpan> decorate)
+    {
+        var label = new RichLabel
+        {
+            Font = new Font(TestFont.Family, LabelFontSize),
+            WrapText = false,
+            BackColor = SKColors.White,
+            ForeColor = SKColors.Black,
+        };
+
+        var plain = new TextSpan("HH") { FontSize = RunFontSize };
+        decorate(plain);
+        label.AddSpan(plain);
+
+        var moved = new TextSpan("HH") { FontSize = RunFontSize, VerticalShift = VerticalShift.Pixels(12f) };
+        decorate(moved);
+        label.AddSpan(moved);
+
+        using var scene = HeadlessScene.Create(InStack(label), 400f, 200f);
+        using var bitmap = scene.Render();
+
+        var content = label.ContentRect;
+        float width = new Font(TestFont.Family, RunFontSize).MeasureWidth("HH");
+
+        return (
+            InkRow(bitmap, (int)content.Left + 2, (int)(content.Left + width) - 2),
+            InkRow(bitmap, (int)(content.Left + width) + 2, (int)(content.Left + (width * 2f)) - 2));
+    }
+
+    /// <summary>
+    /// The row in the horizontal band [<paramref name="x0"/>, <paramref name="x1"/>) that holds the
+    /// most ink. On a run of text that is the rule a decoration paints, not the glyphs: the rule
+    /// spans the run, while a row of glyphs is mostly gaps.
+    /// </summary>
+    private static int InkRow(SKBitmap bitmap, int x0, int x1)
+    {
+        int bestRow = -1;
+        int bestCount = 0;
+
+        for (int y = 0; y < bitmap.Height; y++)
+        {
+            int count = 0;
+            for (int x = x0; x < x1; x++)
+            {
+                if (IsInk(bitmap.GetPixel(x, y)))
+                {
+                    count++;
+                }
+            }
+
+            if (count > bestCount)
+            {
+                bestCount = count;
+                bestRow = y;
+            }
+        }
+
+        Assert.IsTrue(bestRow >= 0, "the band should contain the rule it is looking for");
+        return bestRow;
+    }
+
+    private static bool IsInk(SKColor color) => color.Red < 128 && color.Green < 128 && color.Blue < 128;
+
+    [TestMethod]
+    public void TheHostCopyCarriesASelectedRichLabelsTextAndMarkup()
+    {
+        using (TestFont.Pin())
+        {
+            // Null restores the in-memory clipboard, so an earlier test's contents cannot answer here.
+            Clipboard.Current = null!;
+
+            var label = new RichLabel
+            {
+                Dock = DockStyle.Fill,
+                Font = new Font(TestFont.Family, 13f),
+                Selectable = true,
+            };
+            label.AddText("Read the ");
+            label.AddSpan(new TextSpan("docs") { Bold = true });
+
+            using var scene = HeadlessScene.Create(label, 300f, 100f);
+
+            label.Host!.Selection.Begin(new SelectionPosition(label, 9f), new SelectionPosition(label, 13f));
+
+            Assert.IsTrue(label.Host.CopySelection(), "the host's copy should find the selected slice");
+            Assert.AreEqual("docs", Clipboard.GetText(), "the host copies the characters");
+            Assert.AreEqual("<b>docs</b>", Clipboard.GetHtml(), "and the label supplies their markup");
+        }
+    }
+
+    [TestMethod]
+    public void TheCopyShortcutsPutTheSameThingOnTheClipboardAsTheirMenuRows()
+    {
+        using (TestFont.Pin())
+        {
+            // Null restores the in-memory clipboard, so an earlier test's contents cannot answer here.
+            Clipboard.Current = null!;
+
+            var label = new RichLabel
+            {
+                Dock = DockStyle.Fill,
+                Font = new Font(TestFont.Family, 13f),
+                Selectable = true,
+            };
+            label.AddText("Read the ");
+            label.AddSpan(new TextSpan("docs") { Bold = true });
+
+            using var scene = HeadlessScene.Create(label, 300f, 100f);
+
+            label.Host!.Selection.Begin(new SelectionPosition(label, 9f), new SelectionPosition(label, 13f));
+
+            var menu = ContextMenu.CreateCopyMenu(label.Host);
+            Assert.AreEqual(2, menu.Items.Count, "the host offers both copy flavours");
+            Assert.AreEqual(
+                UiHost.CopySelectionShortcut.DisplayText,
+                menu.Items[0].ShortcutDisplayText,
+                "the Copy row's hint should be the shortcut the host dispatches");
+            Assert.AreEqual(
+                UiHost.CopySelectionAsPlainTextShortcut.DisplayText,
+                menu.Items[1].ShortcutDisplayText,
+                "and the plain row's hint should be the other one");
+
+            Assert.IsTrue(menu.Items[0].Invoke(), "the Copy row copies");
+            string? rowText = Clipboard.GetText();
+            string? rowHtml = Clipboard.GetHtml();
+
+            Clipboard.Current = null!;
+            Assert.IsTrue(
+                scene.Host.ProcessKeyDown(Key.C, Modifiers.Control),
+                "Ctrl+C should copy what the Copy row copies");
+            Assert.AreEqual(rowText, Clipboard.GetText(), "the key and the row copy the same characters");
+            Assert.AreEqual(rowHtml, Clipboard.GetHtml(), "and the same markup");
+
+            Clipboard.Current = null!;
+            Assert.IsTrue(menu.Items[1].Invoke(), "the plain row copies");
+            rowText = Clipboard.GetText();
+            rowHtml = Clipboard.GetHtml();
+            Assert.IsNull(rowHtml, "the plain flavour carries no markup");
+
+            Clipboard.Current = null!;
+            Assert.IsTrue(
+                scene.Host.ProcessKeyDown(Key.C, Modifiers.Control | Modifiers.Shift),
+                "Ctrl+Shift+C should copy what the plain row copies");
+            Assert.AreEqual(rowText, Clipboard.GetText(), "the plain key and the plain row agree");
+            Assert.AreEqual(rowHtml, Clipboard.GetHtml(), "and the plain key carries no markup either");
+        }
+    }
+
+    [TestMethod]
+    public void TheCopyShortcutsLeaveTheKeyAloneWhenNothingIsSelected()
+    {
+        using (TestFont.Pin())
+        {
+            Clipboard.Current = null!;
+
+            var label = new RichLabel
+            {
+                Dock = DockStyle.Fill,
+                Font = new Font(TestFont.Family, 13f),
+                Selectable = true,
+            };
+            label.AddText("Read the docs");
+
+            using var scene = HeadlessScene.Create(label, 300f, 100f);
+
+            Assert.IsTrue(scene.Host.Selection.IsEmpty, "nothing should be selected yet");
+            Assert.IsFalse(
+                scene.Host.ProcessKeyDown(Key.C, Modifiers.Control),
+                "with no selection the key is declined rather than swallowed");
+            Assert.IsFalse(
+                scene.Host.ProcessKeyDown(Key.C, Modifiers.Control | Modifiers.Shift),
+                "and so is the plain shortcut");
+            Assert.IsNull(Clipboard.GetText(), "nothing should reach the clipboard");
+        }
+    }
+
+    [TestMethod]
+    public void AFocusedTextBoxKeepsItsOwnCtrlCRatherThanCopyingTheHostSelection()
+    {
+        using (TestFont.Pin())
+        {
+            Clipboard.Current = null!;
+
+            var panel = new Panel { Dock = DockStyle.Fill };
+            var box = new TextBox { Text = "box text", Dock = DockStyle.Top };
+            var label = new RichLabel
+            {
+                Dock = DockStyle.Top,
+                Height = 40f,
+                Font = new Font(TestFont.Family, 13f),
+                Selectable = true,
+            };
+            label.AddText("Read the docs");
+
+            panel.Controls.Add(box);
+            panel.Controls.Add(label);
+
+            using var scene = HeadlessScene.Create(panel, 300f, 200f);
+
+            // The box's own selection is made first: starting one clears the host's control-level
+            // selection, so the host selection has to be taken afterwards to exist at the same time.
+            box.Select(0, 3);
+            box.Focus();
+            label.Host!.Selection.Begin(new SelectionPosition(label, 0f), new SelectionPosition(label, 4f));
+            Assert.AreEqual("Read", label.Host.Selection.GetText(), "the host selection should be the label's");
+
+            Assert.IsTrue(scene.Host.ProcessKeyDown(Key.C, Modifiers.Control), "the box consumes its own Ctrl+C");
+            Assert.AreEqual("box", Clipboard.GetText(), "the focused box copies its own selection, not the host's");
+            Assert.IsNull(Clipboard.GetHtml(), "a plain box copy carries no markup");
+        }
+    }
+
+    /// <summary>A shift resolved against a font the test measured itself, not the label's.</summary>
+    private static void AssertResolved(float expected, float actual, float ifTheLabelFontWasUsed)
+    {
+        Assert.AreEqual(expected, actual, 1.01f, "the shift should resolve against the run's font");
+        Assert.IsTrue(
+            MathF.Abs(actual - ifTheLabelFontWasUsed) > 1.5f,
+            $"the run's font resolves this to {expected} and the label's to {ifTheLabelFontWasUsed}, so {actual} cannot be both");
+    }
+
+    /// <summary>
+    /// Measures one line holding two identical runs - a plain one and one moved by
+    /// <paramref name="shift"/> - at a size the label itself does not use.
+    /// </summary>
+    private static SKSize MeasureShiftedLine(VerticalShift? shift, out float baseline)
+    {
+        var label = new RichLabel { WrapText = false, Font = new Font(TestFont.Family, LabelFontSize) };
+        label.AddSpan(new TextSpan("H") { FontSize = RunFontSize });
+        label.AddSpan(new TextSpan("H") { FontSize = RunFontSize, VerticalShift = shift });
+
+        var size = label.Measure(new SKSize(1000f, float.PositiveInfinity));
+        Assert.IsTrue(label.TryGetBaseline(size, out baseline), "the line has text, so it has a baseline");
+        return size;
+    }
+
+    /// <summary>Renders one line of two runs, the second moved by <paramref name="shift"/>.</summary>
+    private static SKBitmap RenderShiftedLabel(VerticalShift? shift)
+    {
+        var label = new RichLabel { Dock = DockStyle.Fill, Font = new Font(TestFont.Family, 13f) };
+        label.AddText("H");
+        label.AddSpan(new TextSpan("H") { VerticalShift = shift });
+
+        using var scene = HeadlessScene.Create(label, 200f, 80f);
+        return scene.Render();
     }
 
     /// <summary>

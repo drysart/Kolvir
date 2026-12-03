@@ -1,3 +1,5 @@
+using Kolvir;
+
 namespace Kolvir.Demo.Tests;
 
 /// <summary>
@@ -215,17 +217,81 @@ public sealed class RichLabelMarkupParserTests
             $"parsing {input.Length} characters allocated {allocated} bytes");
     }
 
+    [TestMethod]
+    public void SupAndSubMoveTheRunInOppositeDirectionsInItsOwnExUnits()
+    {
+        var runs = RichLabelMarkup.Parse("E = mc<sup>2</sup> and H<sub>2</sub>O");
+
+        Assert.AreEqual(5, runs.Count);
+        AssertRun(runs[0], "E = mc");
+        AssertScript(runs[1], "2", above: true);
+        AssertRun(runs[2], " and H");
+        AssertScript(runs[3], "2", above: false);
+        AssertRun(runs[4], "O");
+    }
+
+    [TestMethod]
+    public void AScriptTagCombinesWithTheStylesAroundItAndTheRunAfterItIsOnTheBaseline()
+    {
+        var runs = RichLabelMarkup.Parse("<b>a<sup>b</sup>c</b>");
+
+        Assert.AreEqual(3, runs.Count);
+        AssertRun(runs[0], "a", bold: true);
+        AssertRun(runs[1], "b", bold: true, shift: VerticalShift.Ex(1f));
+        AssertRun(runs[2], "c", bold: true);
+    }
+
+    [TestMethod]
+    public void AStrayClosingScriptTagIsLiteralText()
+    {
+        AssertOneRunOf("x</sup>y", RichLabelMarkup.Parse("x</sup>y"));
+        AssertOneRunOf("x</sub>y", RichLabelMarkup.Parse("x</sub>y"));
+    }
+
+    [TestMethod]
+    [DataRow("<su>hi</su>")]
+    [DataRow("<supx>hi</supx>")]
+    [DataRow("<sup >hi</sup >")]
+    [DataRow("<SUP>hi</SUP>")]
+    public void UnknownAndMalformedScriptTagsAreShownAsTyped(string input) =>
+        AssertOneRunOf(input, RichLabelMarkup.Parse(input));
+
+    private static void AssertScript(MarkupSpan run, string text, bool above)
+    {
+        Assert.AreEqual(text, run.Text, "text");
+        Assert.IsNotNull(run.Shift, $"'{text}' is inside a script tag, so it should be moved");
+        Assert.AreEqual(VerticalShiftUnit.Ex, run.Shift!.Value.Unit, "a script is measured in the run's own ex");
+        Assert.AreEqual(
+            above ? 1 : -1,
+            MathF.Sign(run.Shift.Value.Magnitude),
+            above ? "a superscript rises" : "a subscript drops");
+        Assert.IsFalse(run.Bold, $"bold of '{text}'");
+        Assert.IsFalse(run.Italic, $"italic of '{text}'");
+        Assert.IsFalse(run.Underline, $"underline of '{text}'");
+    }
+
     private static void AssertOneRunOf(string input, IReadOnlyList<MarkupSpan> runs)
     {
         Assert.AreEqual(1, runs.Count, $"'{input}' should be one run");
         AssertRun(runs[0], input);
     }
 
-    private static void AssertRun(MarkupSpan run, string text, bool bold = false, bool italic = false, bool underline = false)
+    private static void AssertRun(MarkupSpan run, string text, bool bold = false, bool italic = false, bool underline = false, VerticalShift? shift = null)
     {
         Assert.AreEqual(text, run.Text, "text");
         Assert.AreEqual(bold, run.Bold, $"bold of '{text}'");
         Assert.AreEqual(italic, run.Italic, $"italic of '{text}'");
         Assert.AreEqual(underline, run.Underline, $"underline of '{text}'");
+
+        if (shift is null)
+        {
+            Assert.IsNull(run.Shift, $"the shift of '{text}'");
+        }
+        else
+        {
+            Assert.IsNotNull(run.Shift, $"the shift of '{text}'");
+            Assert.AreEqual(shift.Value.Unit, run.Shift!.Value.Unit, $"the shift unit of '{text}'");
+            Assert.AreEqual(MathF.Sign(shift.Value.Magnitude), MathF.Sign(run.Shift.Value.Magnitude), $"the shift direction of '{text}'");
+        }
     }
 }
