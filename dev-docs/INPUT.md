@@ -91,7 +91,8 @@ Three consequences worth naming, because the new model has to keep them:
   which sink took a press in `_keysTakenBySinks`, and otherwise calls the *currently* focused control
   (`UiHost.cs:1807-1834`). If the press moved the focus, the release lands somewhere else - which is
   why a `Button` that presses on key-down and clicks on key-up is only correct while the focus stays
-  put.
+  put. That is not on this list as something to fix: **D23** keeps it deliberately, because it is what
+  a browser does, and section 3.1 says so out loud.
 - **Text is a separate stream and stays that way.** `ProcessTextInput` (`UiHost.cs:1836`) carries
   characters, not keys; composition, dead keys and the IME live entirely in it. The key press only
   reaches it by consequence: returning true from `ProcessKeyDown` keeps `TranslateMessage` from making
@@ -157,6 +158,28 @@ second mechanism.
 - The target's own handling runs between them, and is skipped when propagation was stopped in the
   capture pass or when the default is prevented.
 
+**D23. The release follows the DOM: focus for keys, pointer capture for pointers.** The DOM keeps no
+memory of the path a press travelled. `keyup` is dispatched to the element that has the focus *now*,
+whatever was focused when the key went down, and `pointerup` goes to the element holding pointer
+capture. Kolvir follows both:
+
+- a key release is aimed at the currently focused control, which is exactly what `ProcessKeyUp` does
+  today (`UiHost.cs:1807`);
+- a pointer release is aimed at `CapturedControl ?? HitTest(location)` (4.2), and the host already sets
+  capture on every press (`UiHost.cs:1516`), so in practice at the control the press landed on.
+
+The candidate Q4 put first - remembering the path a press travelled, the way `_keysTakenBySinks`
+remembers which sink took which key - is **not** adopted, because it is not what a browser does. It
+also carried a question of its own, what a remembered path means for a node that has since been
+removed, disabled or hidden; not remembering removes the question.
+
+The consequence is worth stating plainly, because it will look like a defect the first time someone
+meets it: **a control that pressed on key-down and then lost the focus does not receive the release,
+and so does not get its click** - a browser behaves the same way. It belongs in the developer guide
+next to the repeat rule in D22. The sink memory stays as it is: a sink sits above the tree rather than
+on the path, and `_keysTakenBySinks` answers "which popup took this key", not "which controls saw
+it".
+
 What each tier claims is section 3.4. The path is the same machinery for keyboard and mouse; only the
 *target* differs, and section 4 is the whole of that difference.
 
@@ -204,6 +227,23 @@ should not have to learn a second set of words for the same two phases:
 | `defaultPrevented` | `DefaultPrevented` | the target's own handling is skipped |
 | `preventDefault()` | `PreventDefault()` | sets `DefaultPrevented` |
 | `cancel` / rollback | *nothing* | nothing is undone; a handler stops what has not happened yet and never undoes what has. The word "cancel" is not used for either flag, because there is nothing to roll back |
+
+**D21. A key claimed in the capture pass stops the text and the composition that would have followed
+it, and `Handled` is the flag that stops them.** Returning true from `ProcessKeyDown` today prevents
+`WM_CHAR` (`Win32ApplicationBackend.cs:587-609`) and cancels a live IME composition
+(`Win32WindowBackend.cs:1440-1451`), so the capture pass inherits a meaning on Windows instead of
+adding one. No third state is needed: a handler that only watches leaves `Handled` clear, and one that
+skips the target's own handling without claiming the key calls `PreventDefault()`. The rule is
+therefore that **the characters and the composition follow `Handled`, not `DefaultPrevented`** - a key
+the tree claimed produces no text, and a key the tree declined to act on but did not claim still
+produces its text.
+
+Windows is the only platform where that is verified. **What AppKit and GTK4 do with a key consumed
+before the input method sees it is not established here, and must be measured rather than assumed**:
+an IME that keeps composing after a claimed key leaves exactly the half-typed state this decision
+exists to prevent. Those two checks are on the real-hardware matrix in section 8, and the feature is
+not done until they answer; if a backend turns out to differ, the backend is what changes, because one
+column of the matrix saying "cancelled" and another saying "still composing" is not a design.
 
 ### 3.3 The two axes, in code
 
@@ -258,7 +298,34 @@ public class Control
 
 `KeyEventArgs` and `MouseEventArgs` derive from `InputEventArgs` and keep their own payload: `Key`,
 `Modifiers`, `Location`, `Button`, `ClickCount`, `Delta`. Their existing `Handled` becomes the
-inherited one - the same property, with one meaning instead of two.
+inherited one - the same property, with one meaning instead of two. `KeyEventArgs` also gains
+`IsRepeat` (**D22**).
+
+**D22. Repeats travel the chain, and `KeyEventArgs` grows `IsRepeat`.** Windows sends a repeated
+`WM_KEYDOWN` for a held key and the host routes every one identically, so the routing layer already
+delivers a held key as a stream and cannot tell a repeat from a fresh press - which leaves every
+capture handler to dedupe by hand. Adding the flag does not change the stream; it moves the *decision*
+to the control, where it belongs: a control that acts on press decides whether a repeat is another
+press, and `Button` - which presses on key-down and clicks on key-up, so a repeat is a press with no
+click - can now say so on purpose instead of relying on that being right by accident.
+
+Where the flag comes from is per platform, and none of it is derived in the routing layer:
+
+- **Windows**: bit 30 of the `WM_KEYDOWN`/`WM_SYSKEYDOWN` `lParam`, the previous-key-state bit. It is
+  not read today - `IsKeyHandledByUi` passes only `message.wParam` on
+  (`Win32ApplicationBackend.cs:587-609`) - so the backend gains that argument and the bit goes onto the
+  args as it is.
+- **AppKit**: `NSEvent.IsARepeat` on the event being handled (`AppKitSkiaView.cs:880-943`).
+- **GTK4**: the `GtkEventControllerKey` key-pressed signal carries keyval, keycode and state, and this
+  document found no repeat flag among them (`Gtk4PopupWindow.cs:353-370` is the shape). If there is
+  none to read, the flag is **synthesised** on GTK4 - a second identical keyval/keycode with the same
+  modifiers while the key is held - and the implementing pull request says which it is. That is a
+  platform gap to write down, not one to paper over with a plausible-looking `false`.
+
+The consequence for the model is small and worth naming: repeats are ordinary routed events in both
+passes, so a capture handler that ignores them and one that acts on them are both single expressions,
+and the three-platform check - hold a key in a text field and in a capture handler, on Windows, macOS
+and GTK4 - belongs on the matrix in section 8.
 
 **The virtual is the raiser, and the two participation routes compose rather than compete.** The
 default body of each virtual raises the handlers added with its `Add...Handler` pair - `OnClick`'s
@@ -349,8 +416,26 @@ AppKit dispatches a menu item's key equivalent before the view ever sees the key
 host with a synthesized `Modifiers.Control` (`AppKitApplicationBackend.cs:588-597`). An accelerator
 that ran last on Windows and Linux would run first on macOS, so the same application would have two
 behaviours. Keeping accelerators in the capture pass matches every native platform and keeps one
-story. What it does not fix, and this document does not fix, is the disabled item claiming the key -
-see Q5.
+story. What it does not decide is whether a *disabled* item still claims the key - that is D24.
+
+**D24. A disabled menu item does not claim its shortcut, and the key carries on down the chain.** This
+reverses the rationale the tree records today - "a greyed-out command must not silently do something
+else" - and the reversal is recorded rather than swapped in quietly, because the old argument was
+sincere. Three reasons replace it. First, the DOM has no accelerator space for a disabled command: a
+disabled element leaves the tab order and its handlers do not run, so nothing in the model being
+followed says a command that cannot act still owns a key. Second, a disabled item that swallows a key
+is the "every observer is a swallower" problem D1 fixes, one layer up and in menu form - the key
+vanishes with no flag set anywhere the tree can see it. Third, the case the old rationale protected, an
+application that wants a key *blocked* rather than *handled*, is what `PreventDefault()` is for, said
+deliberately by a control or handler that means it and readable by whoever debugs it next.
+
+What happens to the key is what Q5 called the second option: `MenuBar.TryInvokeShortcut` answers "not
+mine" (`MenuBar.cs:54-60` is the claim today), and the key continues down the chain from
+`Window, capture` into the tree exactly as if the shortcut did not exist. If nothing in the tree claims
+it, nothing happens - the same outcome the disabled command produced before, without the key
+disappearing on its way there. The change is small and its meaning is not: a shortcut stops being a key
+that only the menu bar may answer, and becomes a window-tier claimant that loses to nothing but its own
+disabled state.
 
 **D6. The selection is the host's, and it is reached last for the commands that consume it.** A
 selection spanning controls is scope, not an element - the nearest thing this toolkit has to
@@ -561,10 +646,10 @@ private `HitTest` walk, so the tree has one definition of "the ancestors above t
 
 ## 5. Questions
 
-Stated as questions. Q1, Q6, Q7, Q8 and Q10 are settled - Q6 by **D20** in section 3.3, Q1, Q7 and
-Q8 by **D17** and **D18** in section 3.4, and by
-**D19** in section 4 - and are kept below as the questions they were, so the reasoning is not lost.
-The rest are open, each with what would have to be true for an answer.
+Stated as questions. Q1, Q2, Q3, Q4, Q5, Q6, Q7, Q8 and Q10 are settled - Q2, Q3 and Q4 by **D21**,
+**D22** and **D23** in section 3, Q5 by **D24** in section 3.4, Q6 by **D20** in section 3.3, Q1, Q7 and
+Q8 by **D17** and **D18** in section 3.4, and Q10 by **D19** in section 4 - and are kept below as the
+questions they were, so the reasoning is not lost. Q9 is still open.
 
 **Q1. Which control's selection does Ctrl+C at `Host, bubble` copy - the focused control's,
 the aggregate's, or the aggregate only when the focused control declined?** Answered by **D18**:
@@ -578,33 +663,44 @@ must claim a consuming command only when it performed it (D18 spells out the `Te
 to change).
 
 **Q2. Does a capture handler that stops propagation stop the text that would have followed the key,
-and can it say no?** Returning true from `ProcessKeyDown` today prevents `WM_CHAR`
+and can it say no?** Answered by **D21**: it does, and `Handled` is the right thing to hang that on.
+Returning true from `ProcessKeyDown` today prevents `WM_CHAR`
 (`Win32ApplicationBackend.cs:587-609`) and cancels a live IME composition
 (`Win32WindowBackend.cs:1440-1451`). A capture handler that calls `StopPropagation()` alone therefore
 silently changes what a text box receives, on one platform, in a way that is not visible in the
-event. Is `Handled` the right thing to hang that on, or does the capture pass need its own answer for
-"you may see this key, but the text that follows is still the target's"?
+event - and the answer is that this is the intended meaning of claiming a key, not a surprise to avoid.
+The "you may see this key, but the text that follows is still the target's" case does not get a third
+flag: a handler that only watches leaves `Handled` clear, and one that skips the target's own handling
+without claiming the key calls `PreventDefault()`, which is defined not to stop the text. What D21 adds
+is the obligation this question exposed - the Windows half is verified and the AppKit and GTK4 halves
+are assumptions until the real-hardware matrix answers them.
 
-**Q3. Does auto-repeat run the chain, and is there a repeat flag?** Windows sends repeated
-`WM_KEYDOWN` for a held key and the host routes each one identically, so a capture handler sees a
-held key as a stream and must dedupe itself. Does `KeyEventArgs` grow an `IsRepeat`, or does the
-routing layer stay a pure function of the key and leave repeat to the handler? Note that a control's
-built-in handling already depends on the absence of a flag: `Button` presses on key-down and clicks on
-key-up, so a repeat is a press with no click, which is correct by accident.
+**Q3. Does auto-repeat run the chain, and is there a repeat flag?** Answered by **D22**: repeats run the
+chain exactly as a fresh press does, and `KeyEventArgs` grows `IsRepeat`, sourced from bit 30 of the
+Windows `WM_KEYDOWN` `lParam`, `NSEvent.IsARepeat` on AppKit, and synthesised on GTK4 if its key signal
+has nothing to read. Windows sends repeated `WM_KEYDOWN` for a held key and the host routes each one
+identically, so a capture handler sees a held key as a stream and must dedupe itself; the flag is what
+lets it stop guessing. A control's built-in handling already depends on the absence of a flag: `Button`
+presses on key-down and clicks on key-up, so a repeat is a press with no click, which is correct by
+accident today and becomes a choice `Button` can make on purpose. The decision stays with the control,
+not the routing layer.
 
-**Q4. Which path does the release travel?** Today, sinks then the *currently* focused control
-(`UiHost.cs:1807`). The candidate is to remember the path a press travelled - the way
-`_keysTakenBySinks` already remembers which sink took which key - and send the release down that path,
-so a `Button` that pressed on key-down still gets its click if the press moved the focus. But a path
-remembered across a focus change can name controls that are no longer reachable, so the rule also has
-to say what happens when a node has been removed, disabled or hidden by the time the key comes up.
+**Q4. Which path does the release travel?** Answered by **D23**, by following the DOM, which remembers
+no path at all: a key release goes to the currently focused control (`UiHost.cs:1807` today), and a
+pointer release goes to the pointer capture's owner, which the host already sets on every press. The
+candidate this question was written around - remembering the path a press travelled, the way
+`_keysTakenBySinks` remembers which sink took which key - is rejected for being incompatible with the
+model being followed, and with it goes the sub-question about a remembered node that has been removed,
+disabled or hidden. The cost is that a control which pressed and then lost the focus never gets its
+release; a browser does the same, and D23 says so out loud because it will look like a bug.
 
-**Q5. Are the menu bar's accelerators a control or a window concern?** D5 puts them in the window
-tier because the platform does. The consequence is that a disabled item still claims its shortcut and
-nothing nearer can shadow it. Is that a property worth keeping ("a greyed-out command must not
-silently do something else" - the current documented rationale), or should a disabled item claim the
-key *and* let the tree see it? The second is a small change to `MenuBar.TryInvokeShortcut` and a
-large change in what a shortcut means.
+**Q5. Are the menu bar's accelerators a control or a window concern?** Answered by **D24**: they stay
+at the window tier, where D5 put them for a platform reason, but a **disabled item stops claiming its
+shortcut**. The reasoning that said a greyed-out command must not silently do something else is
+reversed on the record, because the alternative it was protecting - a key blocked by design - is
+`PreventDefault()`, and because a disabled item swallowing a key is the swallower problem in menu form.
+The key now carries on down the chain to the tree, which is a small change to
+`MenuBar.TryInvokeShortcut` and a large change in what a shortcut means - Q5's own prediction, kept.
 
 **Q6. How does a container opt into the capture pass?** Answered by **D20**, in two parts, because
 there are two kinds of code asking. The question as it was asked: the candidates are an interface the
@@ -682,8 +778,8 @@ called from above.
 | # | Step | Scope | Done when |
 | --- | --- | --- | --- |
 | 1 | The path and the bubble | `InputEventArgs`, `OnInputCapture`/`OnInputBubble` and their handler pairs, a path computed for keys; the bubble pass runs after the target's existing handling; no capture pass yet | A panel that overrides `OnInputBubble`, or has a handler subscribed, sees every key its focused child saw, and nothing else in the tree behaves differently |
-| 2 | The capture pass | the capture half, opt-in; `Tab` and the Alt+mnemonic move from host policy into it | Alt+F opens the File menu with a text box focused, and the text box never sees the key |
-| 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted |
+| 2 | The capture pass | the capture half, opt-in; `Tab` and the Alt+mnemonic move from host policy into it; a disabled menu item stops claiming its shortcut and the key falls through to the tree (**D24**) | Alt+F opens the File menu with a text box focused, and the text box never sees the key; with the File menu's Save disabled, Ctrl+S is delivered to the focused control instead of vanishing |
+| 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**); `KeyEventArgs.IsRepeat`, sourced or synthesised per backend (**D22**); the text and composition follow `Handled` on all three backends (**D21**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted; holding a key in a capture handler sees `IsRepeat` true after the first press |
 | 4 | The host's two sides | `Host, capture` takes the press that manages the selection (already true, now stated - **D17**, **D18**); `Host, bubble`'s Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard and a single focused text box still copies its own; the context menu's dismissal matrix is unchanged |
 | 5 | Pointer events | route press, release and move through the same ladder in the same order (**D19**), including the pointer capture override (**D7**-**D9**); merge the wheel's private walk; enter/leave onto the shared helper | A panel overriding `OnInputBubble` sees a press on its child, and a right-click still reaches the context menu unchanged |
 | 6 | Each control, on its own | move a control's built-in handling to `DefaultPrevented`, delete the dead `Key.Tab` cases, replace the `Host?.ProcessKeyDown(Key.Tab)` workaround with whatever the model provides | The control's behaviour is identical and its override no longer reads `Handled` to decide whether to act |
@@ -698,7 +794,7 @@ route, and the chain does not carry characters. Character entry is a different s
 dead keys, multi-character commits), and routing it "the same way" would mean deciding what a
 container can do with a committed syllable - a question with no good answer today. What the plan does
 require is that a key consumed in the capture pass stops the text that follows, on every backend,
-which is Q2.
+which is **D21** (and the two backends it is unverified on are on the matrix in section 8).
 
 **D16. A container that owns a key on behalf of its children should migrate to the bubble virtual and
 drop its override.** Two controls need this immediately: `TabControl` (whose Tab cases are dead) and
@@ -782,10 +878,11 @@ key back once a handler has stopped its propagation, so the design's only defenc
 opt-in and named. It is worth saying in the developer guide that a container that captures must have a
 case in which it leaves the event alone.
 
-**Ordering changes that look like bugs.** D5 keeps accelerators where they are, which preserves
-today's behaviour but means the model does not fix the disabled-item case. Moving them would be a
-visible behaviour change on three platforms at once. If a later change does move them, it should be
-its own pull request with its own note, not a step in this one.
+**Ordering changes that look like bugs.** D5 keeps accelerators at the window tier, which preserves
+today's ordering; D24 changes what a *disabled* item does there, and that is a visible behaviour change
+on three platforms at once - a key that used to vanish now reaches the tree. It is deliberate, it is
+scoped to step 2, and it needs a line in the release note rather than being discovered. Moving the
+tier itself would be a different change and should be its own pull request with its own note.
 
 **Performance.** A path allocation per key press and per pointer move is the kind of cost this
 repository measures - `ProcessMouseMove` runs at pointer rate, and the hover chain is two reusable
@@ -808,12 +905,22 @@ to matter.
 
 **Testing.** A headless scene can drive `ProcessKeyDown`/`ProcessMouseDown` and assert on what each
 node saw, which is the right place for the routing rules - `ControlModelTests`' Tab-order cases and
-`ColorPickerTests`' focus-out case are the template. What a headless test cannot prove is the
-platform half: that a key consumed in the capture pass stops the composition, that a pointer capture
-lost to the system does not deliver a release, that Alt+F reaches the bar on GTK4 where the popup's
-popover may hold the focus. Those belong on the real-hardware matrix in
-[TESTING-RUNBOOK.md](TESTING-RUNBOOK.md), and the pull request should name the checks it performed
-rather than claiming the suite covers it.
+`ColorPickerTests`' focus-out case are the template. What a headless test cannot prove is the platform
+half, and the list of checks that must be run on hardware before the feature is called done is:
+
+- that a key consumed in the capture pass stops the composition, and the text after it, on **macOS and
+  GTK4** - Windows is verified (`Win32ApplicationBackend.cs:587-609`,
+  `Win32WindowBackend.cs:1440-1451`) and the other two are D21's assumption, with a live IME
+  composition open when the key is claimed;
+- that `IsRepeat` is true for a held key on all three platforms, and which platform had to synthesise
+  it - GTK4's key signal carries no flag this document could find (D22);
+- that a pointer capture lost to the system does not deliver a release;
+- that Alt+F reaches the bar on GTK4 where the popup's popover may hold the focus;
+- that a disabled menu item's shortcut reaches the focused control, and reaches nothing when no
+  control claims it (D24).
+
+Those belong on the real-hardware matrix in [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md), and the pull
+request should name the checks it performed rather than claiming the suite covers it.
 
 ## 9. What this document does not decide
 
