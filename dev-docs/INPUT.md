@@ -166,7 +166,8 @@ capture. Kolvir follows both:
 - a key release is aimed at the currently focused control, which is exactly what `ProcessKeyUp` does
   today (`UiHost.cs:1807`);
 - a pointer release is aimed at `CapturedControl ?? HitTest(location)` (4.2), and the host already sets
-  capture on every press (`UiHost.cs:1516`), so in practice at the control the press landed on.
+  capture on every press (`UiHost.cs:1516`), so in practice at the control the press landed on. The
+  focus plays no part in it: the target is the hit test, or the capture that overrides the hit test.
 
 The candidate Q4 put first - remembering the path a press travelled, the way `_keysTakenBySinks`
 remembers which sink took which key - is **not** adopted, because it is not what a browser does. It
@@ -174,10 +175,20 @@ also carried a question of its own, what a remembered path means for a node that
 removed, disabled or hidden; not remembering removes the question.
 
 The consequence is worth stating plainly, because it will look like a defect the first time someone
-meets it: **a control that pressed on key-down and then lost the focus does not receive the release,
-and so does not get its click** - a browser behaves the same way. It belongs in the developer guide
-next to the repeat rule in D22. The sink memory stays as it is: a sink sits above the tree rather than
-on the path, and `_keysTakenBySinks` answers "which popup took this key", not "which controls saw
+meets it - and because it applies to **keys only**:
+
+- **Keys**: a `Button` activated by Space or Enter that loses the focus between the press and the
+  release never receives the release, so it never gets its click. A browser behaves the same way,
+  because `keyup` follows the focus there too.
+- **Pointers**: there is no such cost, and the focus must not be allowed to create one. A `Button` that
+  received its `mousedown` receives its `mouseup` whatever the focus does, because the target is the
+  hit test or the pointer capture the host set on that press. That is what makes drag-off-then-release
+  behave: the button still sees the release, and cancels the click because the pointer left it.
+
+The asymmetry is the DOM's, and it is correct rather than a rough edge to smooth out - writing the
+pointer rule in terms of focus would break the drag case above. Both rules belong in the developer
+guide next to the repeat rule in D22. The sink memory stays as it is: a sink sits above the tree rather
+than on the path, and `_keysTakenBySinks` answers "which popup took this key", not "which controls saw
 it".
 
 What each tier claims is section 3.4. The path is the same machinery for keyboard and mouse; only the
@@ -687,12 +698,14 @@ not the routing layer.
 
 **Q4. Which path does the release travel?** Answered by **D23**, by following the DOM, which remembers
 no path at all: a key release goes to the currently focused control (`UiHost.cs:1807` today), and a
-pointer release goes to the pointer capture's owner, which the host already sets on every press. The
-candidate this question was written around - remembering the path a press travelled, the way
-`_keysTakenBySinks` remembers which sink took which key - is rejected for being incompatible with the
-model being followed, and with it goes the sub-question about a remembered node that has been removed,
-disabled or hidden. The cost is that a control which pressed and then lost the focus never gets its
-release; a browser does the same, and D23 says so out loud because it will look like a bug.
+pointer release goes to the hit test or the pointer capture's owner, which the host already sets on
+every press - focus plays no part in the pointer half. The candidate this question was written around -
+remembering the path a press travelled, the way `_keysTakenBySinks` remembers which sink took which
+key - is rejected for being incompatible with the model being followed, and with it goes the
+sub-question about a remembered node that has been removed, disabled or hidden. The cost is
+keyboard-only: a `Button` activated by Space or Enter that loses the focus between press and release
+never gets its release; a browser does the same, and D23 says so out loud for keys because it will look
+like a bug. A pointer release is never affected by the focus.
 
 **Q5. Are the menu bar's accelerators a control or a window concern?** Answered by **D24**: they stay
 at the window tier, where D5 put them for a platform reason, but a **disabled item stops claiming its
