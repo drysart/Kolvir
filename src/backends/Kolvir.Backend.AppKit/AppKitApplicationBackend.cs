@@ -303,6 +303,16 @@ public sealed class AppKitApplicationBackend : IApplicationBackend, IAppKitAccel
         services.AddSingleton(SystemTheme);
         services.AddSingleton<IDialogService, AppKitDialogService>();
 
+        // The frame facility is per window and only exists while something is registered, so this
+        // is the weak registration: the instance is created when a window first asks for it, and a
+        // window that never animates never asks. It is registered as the interface a consumer
+        // resolves rather than as its own type, and the type itself is internal to this assembly.
+        services.AddWindowScoped<IFrameRequestManager>(static (window, _) =>
+            window.Backend is AppKitWindowBackend backend
+                ? new AppKitFrameRequestManager(backend)
+                : throw new InvalidOperationException(
+                    "An AppKit frame request manager needs an AppKit window."));
+
         // Over the CPU-only default the core registered: this backend can enumerate real GPUs, and it
         // owns the windows a switch has to rebuild.
         Acceleration = new AppKitGpuAccelerationService(this);

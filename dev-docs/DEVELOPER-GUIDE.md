@@ -8700,6 +8700,21 @@ combination that the menu bar did not claim is swallowed instead of typing its l
 `Control` combinations reach the library as shortcuts. The system UI font (`SF Pro Text`) is handed
 to the library through `Theme.FontFamily`.
 
+The backend also supplies the **frame request service** (see [Frame requests](#frame-requests)):
+`AppKitFrameRequestManager` is registered window-scoped and attaches one display link per window,
+and only while something has a handler registered. The link is
+`-[NSView displayLinkWithTarget:selector:]` (`NSView.GetDisplayLink`), so it belongs to the view and
+follows the display the window is on; it is added to the main run loop in the common modes, which is
+the run loop the window paints on, so a handler runs before the frame is committed. D9 chose it over
+`CVDisplayLink` because it is per view, needs no display-to-window mapping, and does not need the
+callback marshalled; the manager still checks `NSThread.IsMain` and marshals defensively, so the
+UI-thread guarantee does not rest on that. Occlusion is a gate rather than a re-hook:
+`NSWindow.OcclusionState`, `IsVisible` and `IsMiniaturized` flip `CADisplayLink.Paused`, and
+notifications recompute it, so a covered or minimised window stops delivering and restoration
+resumes, while the link stays attached. AppKit builds its view lazily on the first `Show`, so a
+registration made before then is attached the moment the view exists - still before the first frame
+- and the display's rate is never read.
+
 Set `KOLVIR_DEBUG=1` to trace frames and buffer reallocation to stderr. It also prints a `stats:`
 line every five seconds - frame rate, frames drawn, buffers allocated, managed heap, total managed
 allocation and resident memory - which is how a runaway repaint (a high frame rate with idle input)

@@ -25,6 +25,7 @@ namespace Kolvir.Backend.AppKit;
 public sealed class AppKitWindowBackend : IWindowBackend
 {
     private Action<object>? _shown;
+    private Action<AppKitSkiaView>? _viewCreated;
     private Action<object>? _closeRequested;
     private Action<object>? _closed;
     private Action<object>? _activated;
@@ -387,6 +388,42 @@ public sealed class AppKitWindowBackend : IWindowBackend
 
     /// <summary>The native window, or null before it has been shown.</summary>
     internal NSWindow? Window => _window;
+
+    /// <summary>
+    /// Adds a handler that runs once the window's content view exists, or immediately when it
+    /// already does.
+    /// </summary>
+    /// <param name="handler">The handler, called with the view and never more than once.</param>
+    /// <returns>A registration that removes the handler.</returns>
+    /// <remarks>
+    /// AppKit builds the native window on the first <see cref="Show"/> or <see cref="ShowDialog"/>,
+    /// later than the model's <see cref="WindowPhase.Created"/>. This is the seam for the one kind
+    /// of work that cannot be deferred to an invalidation: a service that has to register with the
+    /// view rather than wait for the view to ask it something. The callback still runs before the
+    /// window is ordered front, so it is before the first frame.
+    /// </remarks>
+    internal IDisposable AddViewCreatedHandler(Action<AppKitSkiaView> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+
+        _viewCreated += handler;
+
+        // Answering now is not instead of listening: a caller that attaches after the window was
+        // built still has to hear the answer, and a window has one view for its whole life.
+        if (_view is { } view)
+        {
+            handler(view);
+        }
+
+        return new HandlerToken<Action<AppKitSkiaView>>(RemoveViewCreatedHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddViewCreatedHandler"/> added.</summary>
+    internal void RemoveViewCreatedHandler(Action<AppKitSkiaView> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _viewCreated -= handler;
+    }
 
     /// <inheritdoc />
     public void Show()
@@ -765,6 +802,7 @@ public sealed class AppKitWindowBackend : IWindowBackend
 
         _window = null;
         _view = null;
+        _viewCreated = null;
         _presenter = null;
 
         if (window is not null)
@@ -938,6 +976,11 @@ public sealed class AppKitWindowBackend : IWindowBackend
         // A window that has never been focused is not the active window yet, but it is the one the
         // menu bar should describe as soon as it is.
         _application.NotifyWindowActivated(this);
+
+        // The content view exists from here on, still before Present orders the window front.
+        // Anything that had to wait for a view rather than for the window to be shown attaches at
+        // this point, before the first frame.
+        _viewCreated?.Invoke(view);
 
         return true;
     }

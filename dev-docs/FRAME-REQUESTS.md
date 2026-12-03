@@ -1,8 +1,8 @@
 # Frame requests
 
 Status: **design, partly built.** The contract in section 2, the scheduler change in section 5 and
-GTK4's implementation from section 3 exist in the tree; the AppKit and Win32 implementations do
-not, and each is its own layer.
+GTK4's and AppKit's implementations from section 3 exist in the tree; the Win32 implementation does
+not, and it is the last layer.
 Everything below is still the design those layers are held to. The facts it rests on do exist, and
 each carries the `file:line` that was read to establish it against `develop` at `5788…`.
 
@@ -17,7 +17,7 @@ the fallback timer's default (`AnimationScheduler.cs:104-107`):
 
 The old remark made two claims. The first - that no backend reports the rate - is no longer true:
 all three backends report `Screen.RefreshRate`
-(`Screen.cs:47`, filled from `Gtk4ApplicationBackend.cs:580-586`, `AppKitApplicationBackend.cs:664`
+(`Screen.cs:47`, filled from `Gtk4ApplicationBackend.cs:580-586`, `AppKitApplicationBackend.cs:674`
 and `NativeMethods.cs:1252-1260`), and two controls already read it (`BusyIndicator.cs:270`,
 `ProgressBar.cs:340`). The second - that a timer cannot honour a rate it was not designed for - is
 the real reason a timer cannot do this job, and it is exactly what a platform frame callback fixes:
@@ -302,6 +302,22 @@ manager stops it. Note the caveats honestly: Apple documents the occlusion state
 it is not updated instantly, so a frame or two may arrive after the window is covered - which is
 harmless, because a handler that runs is a handler that produced a value nobody saw.
 
+As built (layer 4), read out of the pinned reference assembly rather than memory: the binding exposes
+`NSView.GetDisplayLink(NSObject, Selector)` returning `CoreAnimation.CADisplayLink`, with
+`AddToRunLoop(NSRunLoop, NSRunLoopMode)`, `Paused`, `Invalidate()` and `PreferredFrameRateRange`;
+`NSWindow.OcclusionState` (`NSWindowOcclusionState.Visible` is 2), `NSWindow.IsVisible` and
+`NSWindow.IsMiniaturized`. The one shape it does not expose is
+`NSWindowDidChangeOcclusionStateNotification` - there is no constant on `NSWindow` for it - so the
+manager registers that notification by AppKit's own name string. The miniaturise and deminiaturise
+constants are exposed and used normally. The gate is occlusion **and** `IsVisible` **and** not
+`IsMiniaturized`: a minimised window is checked explicitly rather than assumed to be occluded, which
+is the conservative reading of D13. `PreferredFrameRateRange` is left unset, so the link runs at the
+display's default and the rate is still never read. The link is added to the main run loop in the
+common modes, and the callback still checks `NSThread.IsMain`: on the main thread the handlers run
+directly before the paint, and off it the frame is marshalled with `BeginInvokeOnMainThread` under a
+single-pending flag, so D6's UI-thread guarantee does not depend on a delivery thread this host
+cannot exercise.
+
 What the hardware pass must confirm: that the selector is delivered on the main thread; that setting
 `Paused` stops delivery promptly rather than after one more callback; that a minimised window
 (`NSWindow.IsMiniaturized`) delivers nothing; and `PreferredFrameRateRange` on a ProMotion panel,
@@ -378,14 +394,17 @@ pins it with a fake.
 
 **D12. Attachment happens on the first registration, not on `Shown`.** An animation can start from a
 `Created` handler or from a control that is not yet shown; gating on `Shown` would silently drop the
-first registration's frame. AppKit has its view by `Created`, and Win32 has its `HWND`. GTK4 is the
-exception, and the exception is about when a widget can exist rather than when it should be used: it
-builds the native window - and with it the drawing area - on the main loop, so the manager there
-attaches at the moment the view appears, which is before the first frame and without waiting for
-`Shown`. What the manager
-does *not* do at attach time is ask whether the window is currently visible - that is a per-frame
-question, asked by the gate, because a window can be covered and uncovered without any registration
-changing.
+first registration's frame. Win32 has its `HWND` by `Created`. AppKit does **not** have its view by
+`Created` in this tree, which corrects the design's premise: `AppKitWindowBackend` builds the
+`NSWindow` and its `AppKitSkiaView` lazily in `EnsureCreated`, on the first `Show`. So AppKit is a
+second exception, for the same reason as GTK4 and with the same answer: the manager attaches at the
+moment the view appears (`AddViewCreatedHandler`), which is inside `Show` and still before the first
+frame and without waiting for `Shown`; a window that is never shown builds no view and attaches
+nothing. What the manager
+does *not* do at attach time is cache a "visible" answer and keep it - visibility is a question the
+gate keeps answering, for AppKit by holding `CADisplayLink.Paused` in step with the window's
+occlusion and miniaturisation notifications, because a window can be covered and uncovered without
+any registration changing.
 
 **D13. Minimised, covered, restored and moved are handled by the platform's own answer plus a gate,
 never by re-hooking, and a move needs nothing at all.** When a window is minimised its frames stop -
@@ -630,11 +649,15 @@ last, that a frame is coalesced while the UI thread is busy, that the visibility
 before every dispatch, and that a missing `DwmFlush` or a disabled composition falls back to the
 timer. What it cannot prove is cadence - see §10.
 
-**In `tests/backends/Kolvir.Backend.AppKit.Tests`, which runs under `dotnet test` but builds AppKit
-objects on the main thread.** That the manager creates a `CADisplayLink`, adds it to the run loop,
-and that `Paused` follows the gate; that a second registration does not create a second link; that
-disposing the last token invalidates it. Delivery needs a real run loop and a real window, which is
-the harness project's job.
+**AppKit has no display-free half to test here.** `tests/backends/Kolvir.Backend.AppKit.Tests`
+targets `net10.0-macos` self-contained with the host's runtime identifier, so off macOS it does not
+build at all (NETSDK1082: there is no `Microsoft.macOS` runtime pack for the host RID), and its own
+rule is to never construct an `NSView`, because MSTest runs on a pool thread and AppKit throws off
+the main thread. `AppKitFrameRequestManager` creates the display link from the view, adds it to the
+run loop and reads the window's occlusion state, so the attach edge, the `Paused` gate and the
+invalidate-on-last-removal are main-thread work for the harness. What can be asserted without a
+display is `FrameRequestHandlers` - the registration state machine, the token edges and the
+per-handler guard - and that remains covered in core.
 
 **Nothing on GTK4.** There is no GTK4 test project - `tests/backends` holds the AppKit pair and the
 Win32 one and nothing else - so the GTK4 implementation is verified on hardware or not at all. That
@@ -708,7 +731,9 @@ and the per-desktop choice is therefore untested against the per-display one; an
 is a vblank at all rather than the remote session's frame timer, because both facilities agree with
 it but nothing in this session can tell those two apart.
 
-**`macvm`** covers AppKit: the display link, the occlusion gate, and the `PreferredFrameRateRange`
+**`macvm`** covers AppKit: the display link firing at the display's rate, that its selector arrives
+on the main thread, that the occlusion and miniaturisation gate stops delivery and restoration
+resumes, that disposing the last token invalidates the link, and the `PreferredFrameRateRange`
 question, on a VM with the same caveats `SMOOTH-SCROLLING.md` §11 already records for it.
 
 **`linux` and `linux2`** cover GTK4, and they are the only verification it gets, because there is no
