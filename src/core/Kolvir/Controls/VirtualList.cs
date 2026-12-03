@@ -25,7 +25,7 @@ namespace Kolvir;
 /// with the host text selection that <see cref="Control.Selectable"/> opts into.
 /// </para>
 /// </remarks>
-public abstract class VirtualList : Control
+public abstract class VirtualList : Control, IScrollHost
 {
     /// <summary>The gap between a row's edge and its text.</summary>
     protected const float TextInset = 8f;
@@ -192,9 +192,13 @@ public abstract class VirtualList : Control
     }
 
     /// <summary>The index of the first row at the top of the viewport. Setting it scrolls there.</summary>
+    /// <remarks>
+    /// The getter reports the row a reader sees at the top, so it reads the displayed offset; the
+    /// setter is a target and computes one from the row the caller named.
+    /// </remarks>
     public int TopIndex
     {
-        get => Math.Clamp((int)(_scroll.VerticalOffset / ItemHeight), 0, Math.Max(0, ItemCount - 1));
+        get => Math.Clamp((int)(_scroll.DisplayVerticalOffset / ItemHeight), 0, Math.Max(0, ItemCount - 1));
         set => _scroll.ScrollTo(
             _scroll.HorizontalOffset,
             Math.Clamp(value, 0, Math.Max(0, ItemCount - 1)) * ItemHeight);
@@ -263,6 +267,18 @@ public abstract class VirtualList : Control
 
     /// <summary>The current horizontal scroll offset, in pixels. Zero when not scrolled.</summary>
     public float HorizontalOffset => _scroll.HorizontalOffset;
+
+    /// <summary>
+    /// The vertical offset the rows are painted and hit tested at, in pixels. It follows
+    /// <see cref="VerticalOffset"/> unless something moved the paint on its own.
+    /// </summary>
+    public float DisplayVerticalOffset => _scroll.DisplayVerticalOffset;
+
+    /// <summary>
+    /// The horizontal offset the rows are painted and hit tested at, in pixels. It follows
+    /// <see cref="HorizontalOffset"/> unless something moved the paint on its own.
+    /// </summary>
+    public float DisplayHorizontalOffset => _scroll.DisplayHorizontalOffset;
 
     /// <summary>
     /// The area the rows are painted into: <see cref="ScrollClient"/> less the gutters of whichever
@@ -393,6 +409,11 @@ public abstract class VirtualList : Control
     }
 
     /// <summary>The whole row for a row index, in this control's coordinates. It may be scrolled out of sight.</summary>
+    /// <remarks>
+    /// It is the rectangle the row is painted and hit tested at, so it comes from the displayed
+    /// offset: during a motion toward a target the rows sit at fractional positions rather than at
+    /// the whole-row steps the target would put them in.
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The index is outside the list.</exception>
     public SKRect GetItemRect(int index)
     {
@@ -400,13 +421,17 @@ public abstract class VirtualList : Control
 
         var area = _scroll.ContentArea;
         float height = ItemHeight;
-        float top = area.Top - _scroll.VerticalOffset + (index * height);
+        float top = area.Top - _scroll.DisplayVerticalOffset + (index * height);
         float width = MathF.Max(area.Width, _scroll.Extent.Width);
 
         return new SKRect(area.Left, top, area.Left + width, top + height);
     }
 
     /// <summary>The row under a point in this control's coordinates, or -1 when there is none.</summary>
+    /// <remarks>
+    /// The row under the pointer is the row the user sees, so the mapping starts from the displayed
+    /// offset rather than from the target.
+    /// </remarks>
     public int IndexFromPoint(SKPoint point)
     {
         if (ItemCount == 0 || !Geometry.Contains(_scroll.EffectiveViewport(ScrollClient), point))
@@ -420,7 +445,7 @@ public abstract class VirtualList : Control
             return -1;
         }
 
-        float y = point.Y - area.Top + _scroll.VerticalOffset;
+        float y = point.Y - area.Top + _scroll.DisplayVerticalOffset;
         if (y < 0f)
         {
             return -1;
@@ -452,6 +477,20 @@ public abstract class VirtualList : Control
     /// <summary>Scrolls by a relative amount, clamped to the scrollable range.</summary>
     public void ScrollBy(float horizontalDelta, float verticalDelta) =>
         _scroll.ScrollBy(horizontalDelta, verticalDelta);
+
+    /// <summary>
+    /// Moves the position the rows are painted and hit tested at, in pixels, leaving
+    /// <see cref="VerticalOffset"/> and <see cref="HorizontalOffset"/> where they are.
+    /// </summary>
+    /// <param name="horizontalOffset">The horizontal offset to paint at, clamped to the scrollable range.</param>
+    /// <param name="verticalOffset">The vertical offset to paint at, clamped to the scrollable range.</param>
+    /// <remarks>
+    /// The geometry the list answers from - <see cref="GetItemRect"/>,
+    /// <see cref="IndexFromPoint"/>, <see cref="TopIndex"/> and the visible band - reads the
+    /// displayed pair, so rows follow a fractional offset rather than stepping whole rows.
+    /// </remarks>
+    public void SetDisplayOffset(float horizontalOffset, float verticalOffset) =>
+        _scroll.SetDisplayOffset(horizontalOffset, verticalOffset);
 
     /// <summary>
     /// Re-measures and repaints the rows. Call it after changing something in place, since the
@@ -1030,7 +1069,9 @@ public abstract class VirtualList : Control
             return (0, -1);
         }
 
-        float offset = _scroll.VerticalOffset;
+        // The band the paint loop walks: the rows the displayed offset puts on screen, which during
+        // a motion starts on a fractional row and covers one row more than the target would.
+        float offset = _scroll.DisplayVerticalOffset;
         int first = Math.Max(0, (int)MathF.Floor(offset / height));
         int last = Math.Min(ItemCount - 1, (int)MathF.Floor((offset + area.Height - 0.01f) / height));
 

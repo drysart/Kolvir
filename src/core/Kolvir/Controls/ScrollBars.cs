@@ -36,6 +36,8 @@ internal sealed class ScrollBars
 
     private float _horizontalOffset;
     private float _verticalOffset;
+    private float _displayHorizontal;
+    private float _displayVertical;
     private SKPoint _childOffset;
     private SKRect _client;
     private SKRect _viewport;
@@ -137,9 +139,17 @@ internal sealed class ScrollBars
 
     public ScrollBar? VerticalBar => _verticalBar;
 
+    /// <summary>The horizontal offset the container was asked for.</summary>
     public float HorizontalOffset => _horizontalOffset;
 
+    /// <summary>The vertical offset the container was asked for.</summary>
     public float VerticalOffset => _verticalOffset;
+
+    /// <summary>The horizontal offset the content is painted at, which can lag the assigned one.</summary>
+    public float DisplayHorizontalOffset => _displayHorizontal;
+
+    /// <summary>The vertical offset the content is painted at, which can lag the assigned one.</summary>
+    public float DisplayVerticalOffset => _displayVertical;
 
     public SKSize Extent => _extent;
 
@@ -215,7 +225,7 @@ internal sealed class ScrollBars
                 _showVertical = _vertical == ScrollStyle.Always;
                 _showHorizontal = _horizontal == ScrollStyle.Always;
                 _hasLayout = true;
-                _childOffset = new SKPoint(-_horizontalOffset, -_verticalOffset);
+                _childOffset = new SKPoint(-_displayHorizontal, -_displayVertical);
                 PlaceBars();
                 return;
             }
@@ -281,7 +291,12 @@ internal sealed class ScrollBars
 
             _horizontalOffset = Math.Clamp(_horizontalOffset, 0f, MaxHorizontalOffset);
             _verticalOffset = Math.Clamp(_verticalOffset, 0f, MaxVerticalOffset);
-            _childOffset = new SKPoint(-_horizontalOffset, -_verticalOffset);
+
+            // The paint is clamped into the same range: a displayed position that the content no
+            // longer reaches would show content outside the extent until something moved it back.
+            _displayHorizontal = Math.Clamp(_displayHorizontal, 0f, MaxHorizontalOffset);
+            _displayVertical = Math.Clamp(_displayVertical, 0f, MaxVerticalOffset);
+            _childOffset = new SKPoint(-_displayHorizontal, -_displayVertical);
 
             PlaceBars();
         }
@@ -313,6 +328,12 @@ internal sealed class ScrollBars
         _horizontalOffset = horizontal;
         _verticalOffset = vertical;
 
+        // Nothing writes the displayed pair on its own, so a scroll moves the paint to the target
+        // exactly as it always did: the two positions only part company when SetDisplayOffset is
+        // what moved them.
+        _displayHorizontal = horizontal;
+        _displayVertical = vertical;
+
         // Scrolling slides the content under a viewport that does not move, so it changes nothing
         // the arrange callback computes: whatever the container scrolls is positioned in content
         // coordinates and painted through the offset. Re-arranging on a scroll would walk every
@@ -327,7 +348,59 @@ internal sealed class ScrollBars
             return;
         }
 
-        _childOffset = new SKPoint(-horizontal, -vertical);
+        MoveDisplay();
+    }
+
+    /// <summary>
+    /// Moves the position the content is painted at without changing the one that was asked for.
+    /// </summary>
+    /// <param name="horizontalOffset">The horizontal offset to paint at.</param>
+    /// <param name="verticalOffset">The vertical offset to paint at.</param>
+    /// <remarks>
+    /// It runs the same tail as <see cref="ScrollTo"/> - the translation, the bars, the frame and
+    /// the layout notification - and clamps to the scrollable range the same way, so a frame of a
+    /// motion is one instant scroll. The assigned pair is left alone, which is what keeps the
+    /// before-and-after comparisons in the wheel handlers and in <see cref="ScrollAnchor"/> talking
+    /// about the target.
+    /// </remarks>
+    public void SetDisplayOffset(float horizontalOffset, float verticalOffset)
+    {
+        var horizontal = MathF.Max(0f, horizontalOffset);
+        var vertical = MathF.Max(0f, verticalOffset);
+
+        if (_hasLayout)
+        {
+            horizontal = MathF.Min(horizontal, MaxHorizontalOffset);
+            vertical = MathF.Min(vertical, MaxVerticalOffset);
+        }
+
+        if (MathF.Abs(horizontal - _displayHorizontal) < 0.01f &&
+            MathF.Abs(vertical - _displayVertical) < 0.01f)
+        {
+            return;
+        }
+
+        _displayHorizontal = horizontal;
+        _displayVertical = vertical;
+
+        if (!_hasLayout)
+        {
+            _owner.PerformLayout();
+            _owner.Invalidate();
+            NotifyScrolled();
+            return;
+        }
+
+        MoveDisplay();
+    }
+
+    /// <summary>
+    /// Applies the displayed pair to the paint: the translation the content is drawn at, the bars
+    /// that follow it, the frame and the layout notification. Every scroll ends here.
+    /// </summary>
+    private void MoveDisplay()
+    {
+        _childOffset = new SKPoint(-_displayHorizontal, -_displayVertical);
         PlaceBars();
         _owner.Invalidate();
         NotifyScrolled();
@@ -444,6 +517,12 @@ internal sealed class ScrollBars
     }
 
     /// <summary>Positions the two bars for the geometry the last layout pass resolved.</summary>
+    /// <remarks>
+    /// They follow the displayed pair rather than the assigned one: a thumb sitting at the target
+    /// while the content is painted somewhere else would be showing a position the content is not
+    /// at, which is the one thing a scrollbar is for. With nothing writing the display the two
+    /// pairs are the same, so this is where they always were.
+    /// </remarks>
     private void PlaceBars()
     {
         PlaceBar(
@@ -453,7 +532,7 @@ internal sealed class ScrollBars
             new SKRect(_viewport.Right, _client.Top, _client.Right, _viewport.Bottom),
             _contentArea.Height,
             _extent.Height,
-            _verticalOffset);
+            _displayVertical);
 
         PlaceBar(
             ref _horizontalBar,
@@ -462,7 +541,7 @@ internal sealed class ScrollBars
             new SKRect(_client.Left, _viewport.Bottom, _viewport.Right, _client.Bottom),
             _contentArea.Width,
             _extent.Width,
-            _horizontalOffset);
+            _displayHorizontal);
     }
 
     private void PlaceBar(

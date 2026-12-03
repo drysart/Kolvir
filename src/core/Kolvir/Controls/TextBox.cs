@@ -17,7 +17,7 @@ namespace Kolvir;
 /// editable control and only runs a timer while this text box has focus and is displayed. Adapters
 /// only need to install a platform clipboard into <see cref="Clipboard.Current"/>.
 /// </remarks>
-public class TextBox : Control
+public class TextBox : Control, IScrollHost
 {
     private const float HorizontalCaretPadding = 2f;
 
@@ -146,6 +146,27 @@ public class TextBox : Control
             return new(Geometry.Deflate(ClientRect, insets), ContentPadding - insets);
         }
     }
+
+    // The scroll positions are answered through the multi-line seam and implemented explicitly,
+    // because a box only scrolls while it edits several lines: a single-line field keeps its caret
+    // in view on its own and has no scrollbar to be at a position. The explicit implementation is
+    // what keeps the four offsets off the text box's own public surface.
+
+    /// <inheritdoc />
+    float IScrollHost.HorizontalOffset => MultilineFeature?.HorizontalOffset ?? 0f;
+
+    /// <inheritdoc />
+    float IScrollHost.VerticalOffset => MultilineFeature?.VerticalOffset ?? 0f;
+
+    /// <inheritdoc />
+    float IScrollHost.DisplayHorizontalOffset => MultilineFeature?.DisplayHorizontalOffset ?? 0f;
+
+    /// <inheritdoc />
+    float IScrollHost.DisplayVerticalOffset => MultilineFeature?.DisplayVerticalOffset ?? 0f;
+
+    /// <inheritdoc />
+    void IScrollHost.SetDisplayOffset(float horizontalOffset, float verticalOffset) =>
+        MultilineFeature?.SetDisplayOffset(horizontalOffset, verticalOffset);
 
     /// <summary>
     /// The text as a value. A multi-line box normalises what it is given: CRLF and a lone CR become

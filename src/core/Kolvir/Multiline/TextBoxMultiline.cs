@@ -161,6 +161,16 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
     public float HorizontalOffset => _scroll.HorizontalOffset;
 
     /// <inheritdoc />
+    public float DisplayVerticalOffset => _scroll.DisplayVerticalOffset;
+
+    /// <inheritdoc />
+    public float DisplayHorizontalOffset => _scroll.DisplayHorizontalOffset;
+
+    /// <inheritdoc />
+    public void SetDisplayOffset(float horizontal, float vertical) =>
+        _scroll.SetDisplayOffset(horizontal, vertical);
+
+    /// <inheritdoc />
     public string SanitizeText(string text)
     {
         var normalized = NormalizeLineBreaks(text);
