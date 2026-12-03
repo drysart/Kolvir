@@ -22,6 +22,8 @@ public class Control : IDisposable
     private Action<object, MouseEventArgs>? _mouseWheel;
     private Action<object>? _mouseEnter;
     private Action<object>? _mouseLeave;
+    private Action<object, InputEventArgs>? _inputCapture;
+    private Action<object, InputEventArgs>? _inputBubble;
     private Action<object, KeyEventArgs>? _keyDown;
     private Action<object, KeyEventArgs>? _keyUp;
     private Action<object, TextInputEventArgs>? _textInput;
@@ -196,7 +198,7 @@ public class Control : IDisposable
 
     /// <summary>Adds a handler that runs when the wheel turns over the control.</summary>
     /// <remarks>
-    /// Set <see cref="MouseEventArgs.Handled"/> to keep the turn from travelling on to the
+    /// Set <see cref="InputEventArgs.Handled"/> to keep the turn from travelling on to the
     /// container above the control, which is what a control that scrolls its own content does.
     /// </remarks>
     public IDisposable AddMouseWheelHandler(Action<object, MouseEventArgs> handler)
@@ -248,11 +250,57 @@ public class Control : IDisposable
     }
 
     /// <summary>
+    /// Adds a handler that runs when a routed input event travels the capture pass over the
+    /// control: from the root of the tree down to the target, before the target's own handling runs.
+    /// No event travels that pass yet, so nothing raises the handler today.
+    /// </summary>
+    /// <param name="handler">The handler, which receives the control and the event data.</param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    public IDisposable AddInputCaptureHandler(Action<object, InputEventArgs> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _inputCapture += handler;
+        return new HandlerToken<Action<object, InputEventArgs>>(RemoveInputCaptureHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddInputCaptureHandler"/> added.</summary>
+    public void RemoveInputCaptureHandler(Action<object, InputEventArgs> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _inputCapture -= handler;
+    }
+
+    /// <summary>
+    /// Adds a handler that runs when a routed input event travels the bubble pass over the control:
+    /// from the target up to the root of the tree. A handler on a container hears every key its
+    /// focused child received, without taking the focus from it.
+    /// </summary>
+    /// <param name="handler">
+    /// The handler, which receives the control and the event data. Setting
+    /// <see cref="InputEventArgs.Handled"/> claims the event; at the target it also skips the
+    /// control's own handling, and further up the path it stops the event travelling on.
+    /// </param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    public IDisposable AddInputBubbleHandler(Action<object, InputEventArgs> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _inputBubble += handler;
+        return new HandlerToken<Action<object, InputEventArgs>>(RemoveInputBubbleHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddInputBubbleHandler"/> added.</summary>
+    public void RemoveInputBubbleHandler(Action<object, InputEventArgs> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _inputBubble -= handler;
+    }
+
+    /// <summary>
     /// Adds a handler that runs when a key goes down while the control has the focus.
     /// </summary>
     /// <param name="handler">
     /// The handler, which receives the control and the event data. Setting
-    /// <see cref="KeyEventArgs.Handled"/> marks the key consumed.
+    /// <see cref="InputEventArgs.Handled"/> marks the key consumed.
     /// </param>
     /// <returns>A subscription that removes the handler when it is disposed.</returns>
     public IDisposable AddKeyDownHandler(Action<object, KeyEventArgs> handler)
@@ -3896,15 +3944,13 @@ public class Control : IDisposable
         }
     }
 
-    /// <summary>Delivers a wheel turn. Returns true when the control consumed it.</summary>
-    internal bool RaiseMouseWheel(MouseEventArgs e)
+    /// <summary>Delivers a wheel turn to the control. The args carry whether it was consumed.</summary>
+    internal void RaiseMouseWheel(MouseEventArgs e)
     {
         if (EffectiveEnabled)
         {
             OnMouseWheel(e);
         }
-
-        return e.Handled;
     }
 
     internal void RaiseMouseEnter()
@@ -3948,26 +3994,59 @@ public class Control : IDisposable
         OnMouseLeave();
     }
 
-    /// <summary>Delivers a key press. Returns true when the control consumed the key.</summary>
-    internal bool RaiseKeyDown(KeyEventArgs e)
+    /// <summary>Delivers a key press to the control. The args carry whether it was consumed.</summary>
+    internal void RaiseKeyDown(KeyEventArgs e)
     {
         if (EffectiveEnabled)
         {
             OnKeyDown(e);
         }
-
-        return e.Handled;
     }
 
-    /// <summary>Delivers a key release. Returns true when the control consumed the key.</summary>
-    internal bool RaiseKeyUp(KeyEventArgs e)
+    /// <summary>Delivers a key release to the control. The args carry whether it was consumed.</summary>
+    internal void RaiseKeyUp(KeyEventArgs e)
     {
         if (EffectiveEnabled)
         {
             OnKeyUp(e);
         }
+    }
 
-        return e.Handled;
+    /// <summary>
+    /// Offers a routed input event to the control on the bubble pass: its bubble handlers, and at
+    /// the target the legacy virtual they sit in front of. The route calls this for the target and
+    /// then for every ancestor, target first.
+    /// </summary>
+    /// <remarks>
+    /// This is the dispatcher, so it is deliberately not gated on the control being enabled: an
+    /// ancestor that is disabled still sees an event aimed at one of its descendants, and the gate
+    /// that stops the control acting is the one inside <see cref="RaiseKeyDown"/> and its siblings.
+    /// </remarks>
+    internal void RaiseInputBubble(InputEventArgs e) => OnInputBubble(e);
+
+    /// <summary>
+    /// The route a routed input event aimed at this control travels: this control and its
+    /// ancestors, root first, with this control last. The capture pass reads it front to back and
+    /// the bubble pass back to front, so a node is reached in either direction without the walk
+    /// asking for a parent.
+    /// </summary>
+    internal Control[] BuildInputPath()
+    {
+        int depth = 0;
+
+        for (Control? current = this; current is not null; current = current.Parent)
+        {
+            depth++;
+        }
+
+        var path = new Control[depth];
+
+        for (Control? current = this; current is not null; current = current.Parent)
+        {
+            path[--depth] = current;
+        }
+
+        return path;
     }
 
     internal void RaiseTextInput(TextInputEventArgs e)
@@ -4110,7 +4189,7 @@ public class Control : IDisposable
     /// <summary>
     /// Called when the wheel turns over the control. The default raises
     /// <see cref="AddMouseWheelHandler"/>. A control that scrolls content of its own overrides
-    /// this, moves, and leaves <see cref="MouseEventArgs.Handled"/> set - and leaves it clear
+    /// this, moves, and leaves <see cref="InputEventArgs.Handled"/> set - and leaves it clear
     /// when it has nothing left to give, so the turn can travel to the container above it.
     /// </summary>
     protected virtual void OnMouseWheel(MouseEventArgs e) => _mouseWheel?.Invoke(this, e);
@@ -4139,10 +4218,76 @@ public class Control : IDisposable
 
     /// <summary>
     /// Called when a key goes down while the control has the focus. The default raises
-    /// <see cref="AddKeyDownHandler"/>; setting <see cref="KeyEventArgs.Handled"/> keeps the key
+    /// <see cref="AddKeyDownHandler"/>; setting <see cref="InputEventArgs.Handled"/> keeps the key
     /// from travelling on.
     /// </summary>
     protected virtual void OnKeyDown(KeyEventArgs e) => _keyDown?.Invoke(this, e);
+
+    /// <summary>
+    /// Called on the capture pass of a routed input event, from the root of the tree down to the
+    /// target: a container is offered the event before the control it was aimed at. The default
+    /// raises <see cref="AddInputCaptureHandler"/>; no event travels that pass yet.
+    /// </summary>
+    protected virtual void OnInputCapture(InputEventArgs e) => _inputCapture?.Invoke(this, e);
+
+    /// <summary>
+    /// Called on the bubble pass of a routed input event, from the target up to the root of the
+    /// tree. The default raises <see cref="AddInputBubbleHandler"/> and, at the target only,
+    /// dispatches the control's own handling - <see cref="OnKeyDown"/> for a press,
+    /// <see cref="OnKeyUp"/> for a release - after those handlers have run.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Handlers run before the control's built-in handling, so a handler that sets
+    /// <see cref="InputEventArgs.Handled"/> suppresses it, which is the order every key override
+    /// already documents. An ancestor reaches the handlers and nothing else: the legacy virtual is
+    /// dispatched only where <see cref="InputEventArgs.Target"/> is this control, so a container is
+    /// never handed an event aimed at one of its descendants.
+    /// </para>
+    /// <para>
+    /// The dispatch goes through the Raise method rather than the virtual, because that is where the
+    /// effective-enabled gate lives: a disabled control raises its handlers and does not act. An
+    /// override that does not call base suppresses the handlers and that dispatch together, the way
+    /// every other override on this class hides what the default does.
+    /// </para>
+    /// </remarks>
+    protected virtual void OnInputBubble(InputEventArgs e)
+    {
+        _inputBubble?.Invoke(this, e);
+
+        if (!ReferenceEquals(e.Target, this))
+        {
+            return;
+        }
+
+        // A handler that set Handled at the target means "skip the control's own handling", which
+        // is DefaultPrevented here: the flag keeps the meaning every override already gives it.
+        if (e.Handled)
+        {
+            e.PreventDefault();
+        }
+
+        if (e.DefaultPrevented)
+        {
+            return;
+        }
+
+        if (e is not KeyEventArgs key)
+        {
+            return;
+        }
+
+        switch (e.Kind)
+        {
+            case InputEventKind.KeyPress:
+                RaiseKeyDown(key);
+                break;
+
+            case InputEventKind.KeyRelease:
+                RaiseKeyUp(key);
+                break;
+        }
+    }
 
     /// <summary>
     /// Called when a key is released while the control has the focus. The default raises

@@ -1683,7 +1683,10 @@ public sealed class UiHost
 
         for (var control = target; control is not null; control = control.Parent)
         {
-            if (control.RaiseMouseWheel(new MouseEventArgs(ToLocal(control, location), modifiers: modifiers, delta: delta)))
+            var e = new MouseEventArgs(ToLocal(control, location), modifiers: modifiers, delta: delta);
+            control.RaiseMouseWheel(e);
+
+            if (e.Handled)
             {
                 return true;
             }
@@ -1755,6 +1758,13 @@ public sealed class UiHost
     /// modifiers AppKit does not claim.
     /// </para>
     /// <para>
+    /// The focused control's turn is a path rather than a single node: the press is offered to that
+    /// control and then to each of its ancestors up to the root, on the bubble pass of
+    /// <see cref="Control.OnInputBubble"/>, so a container can watch a key its focused child
+    /// received. The control's own handling still runs, once, from the target's own visit to that
+    /// pass, and the walk ends as soon as a node claims the key.
+    /// </para>
+    /// <para>
     /// The last stop is the selection: when nothing above took the key, and only while something is
     /// selected, <see cref="CopySelectionShortcut"/> and <see cref="CopySelectionAsPlainTextShortcut"/>
     /// do what their menu rows do. Running it after the focused control is what lets a
@@ -1792,9 +1802,20 @@ public sealed class UiHost
             return true;
         }
 
-        if (_focused?.RaiseKeyDown(new KeyEventArgs(key, modifiers)) == true)
+        if (_focused is { } focused)
         {
-            return true;
+            var e = new KeyEventArgs(key, modifiers)
+            {
+                Target = focused,
+                Kind = InputEventKind.KeyPress,
+            };
+
+            RouteBubble(e);
+
+            if (e.Handled)
+            {
+                return true;
+            }
         }
 
         return CopyTheSelectionIfAsked(key, modifiers);
@@ -1826,7 +1847,7 @@ public sealed class UiHost
     }
 
     /// <summary>
-    /// Routes a key release to the input sinks and then to the focused control.
+    /// Routes a key release to the input sinks and then up the focused control's path.
     /// </summary>
     /// <param name="key">The key that was released.</param>
     /// <param name="modifiers">The modifier keys held while it was released.</param>
@@ -1843,6 +1864,11 @@ public sealed class UiHost
     /// closes the popup its sink was forwarding into, and that popup keeps the release even though
     /// nothing is left to answer for it. A second popup - the level above - and the control behind
     /// must not act on the second half of a keystroke the popup already took.
+    /// </para>
+    /// <para>
+    /// The release is aimed at the control that has the focus now, whatever had it when the key went
+    /// down, and travels the same path the press does: the focused control's own handling runs from
+    /// its visit to the bubble pass, and each ancestor is offered the release after it.
     /// </para>
     /// </remarks>
     public void ProcessKeyUp(Key key, Modifiers modifiers = Modifiers.None) =>
@@ -1866,9 +1892,43 @@ public sealed class UiHost
 
             if (_focused is { } focused)
             {
-                focused.RaiseKeyUp(new KeyEventArgs(key, modifiers));
+                RouteBubble(new KeyEventArgs(key, modifiers)
+                {
+                    Target = focused,
+                    Kind = InputEventKind.KeyRelease,
+                });
             }
         });
+
+    /// <summary>
+    /// Runs the bubble pass for a routed input event: the target first, whose own handling is
+    /// dispatched from inside <see cref="Control.OnInputBubble"/>, then each ancestor up to the root.
+    /// A node that stops propagation ends the walk, so an event the target claimed is not seen by
+    /// the containers above it.
+    /// </summary>
+    /// <param name="e">
+    /// The event, whose <see cref="InputEventArgs.Target"/> decides the route; an event with no
+    /// target is not routed at all.
+    /// </param>
+    private static void RouteBubble(InputEventArgs e)
+    {
+        if (e.Target is not { } target)
+        {
+            return;
+        }
+
+        var path = target.BuildInputPath();
+
+        for (int i = path.Length - 1; i >= 0; i--)
+        {
+            path[i].RaiseInputBubble(e);
+
+            if (e.Handled)
+            {
+                return;
+            }
+        }
+    }
 
     /// <summary>
     /// Routes typed text to the focused control, after the input sinks have been offered it.

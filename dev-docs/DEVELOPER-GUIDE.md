@@ -575,6 +575,37 @@ ones after it and reaches the `AddUnhandledExceptionHandler` handlers.
 a subscription without storing the callback. A caller that already holds the callback can pass it to
 `Remove` and skip the token.
 
+### Input routing
+
+A key press travels a path rather than landing on one control. The path is the focused control and
+its ancestors, root first, and the event is offered to each node on it by `Control.OnInputBubble`,
+the bubble pass, which runs from the target up to the root. The target's own handling still runs
+exactly where it did - once, and only at the control the key was aimed at - from inside that pass, so
+an existing `OnKeyDown` override needs no change.
+
+```csharp
+// A panel that wants to notice every key its focused child receives, without taking the focus.
+IDisposable watch = panel.AddInputBubbleHandler((sender, e) =>
+{
+    if (e is KeyEventArgs key && key.Key == Key.S)
+    {
+        Save();
+        e.Handled = true;      // no node above this one is asked; the focused child has already acted
+    }
+});
+```
+
+A handler on the target runs before that control's built-in handling, and setting
+`InputEventArgs.Handled` suppresses it - the order every key override already documents. Setting the
+same flag further up the path ends the walk, so an event the target claimed is not seen by the
+containers above it. `PreventDefault()` is the quieter option: it skips the target's own handling
+without claiming the key, so the containers above still see it.
+
+A subclass takes part the way every other virtual on `Control` does: `OnInputBubble` is the raiser,
+so an override that does not call `base.OnInputBubble(e)` suppresses the handlers and the key
+handling together. `OnInputCapture` and `AddInputCaptureHandler` are the capture half of the same
+path; no event travels that pass yet, so they are there for the routing that will use it.
+
 ### Sizes and positions
 
 `Width`, `Height`, `Left` and `Top` take a `ControlLength`: a number of pixels, a percentage of the

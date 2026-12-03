@@ -5,10 +5,10 @@ in which a container may take an event before the control sees it, and a bubble 
 control handles it and each container may watch or stop it - with a keyboard press and a pointer press
 both routed through it.
 
-Status of this document: **a plan, not a record.** Nothing described here is in the tree. It is
-written to be argued with: the recommendation and its reasoning come first, decisions are marked
-**D***n* and open questions **Q***n*, and a reader who disagrees with one of them should be able to
-see exactly which case it was decided on.
+Status of this document: **a plan, not a record.** Stage 1 of the five in section 6 is built;
+nothing else described here is in the tree. It is written to be argued with: the recommendation and
+its reasoning come first, decisions are marked **D***n* and open questions **Q***n*, and a reader who
+disagrees with one of them should be able to see exactly which case it was decided on.
 
 The document covers keyboard and mouse together because they are the same problem - an event with a
 target, a path to it, and a decision at each node - and because designing them separately is how a
@@ -285,11 +285,11 @@ public class InputEventArgs
     /// when this is the node it is running on, so this is what makes the target's own handling
     /// happen inside the bubble pass rather than in a phase of its own.
     /// </summary>
-    public Control? Target { get; }
+    public Control? Target { get; internal set; }
 
     /// <summary>True during the capture pass, false during the bubble pass - so a node that is the
     /// target can tell its two visits apart.</summary>
-    public bool IsCapturing { get; }
+    public bool IsCapturing { get; internal set; }
 
     /// <summary>No further node is asked. What <see cref="StopPropagation"/> sets.</summary>
     public bool Handled { get; set; }
@@ -302,6 +302,21 @@ public class InputEventArgs
 
     /// <summary>The target's own handling is skipped; the walk carries on.</summary>
     public void PreventDefault() => DefaultPrevented = true;
+
+    /// <summary>
+    /// Which half of a keystroke this is, so the default bubble body knows which legacy virtual to
+    /// dispatch at the target.
+    /// </summary>
+    internal InputEventKind Kind { get; set; }
+}
+
+/// <summary>Which legacy input virtual an event reaches at the target.</summary>
+internal enum InputEventKind
+{
+    /// <summary>A kind the bubble body does not dispatch; the default value.</summary>
+    None = 0,
+    KeyPress,
+    KeyRelease,
 }
 
 // in Control - the same convention as every other event on Control, whose
@@ -335,9 +350,15 @@ public class Control
         if (e.Handled) e.PreventDefault();
         if (e.DefaultPrevented) return;
 
-        if (e is KeyEventArgs key) RaiseKeyDown(key);   // Raise*, not On*: the gate lives there.
-                                                       // RaiseKeyUp for a release, the pointer pair
-                                                       // for a press and a release, per event type
+        if (e is not KeyEventArgs key) return;
+
+        // Raise*, not On*: the gate lives there. The pointer pair follows for a pointer press and
+        // a release once those are routed (stage 5).
+        switch (e.Kind)
+        {
+            case InputEventKind.KeyPress: RaiseKeyDown(key); break;
+            case InputEventKind.KeyRelease: RaiseKeyUp(key); break;
+        }
     }
 
     public IDisposable AddInputCaptureHandler(Action<object, InputEventArgs> handler);
@@ -346,6 +367,15 @@ public class Control
     public void RemoveInputBubbleHandler(Action<object, InputEventArgs> handler);
 }
 ```
+
+`Target` and `IsCapturing` are `internal set` rather than the `{ get; }` this sketch first carried:
+the code that builds the route is what stamps them, and an internal setter keeps both properties
+read-only outside the assembly, so no public constructor parameter or setter had to appear for the
+router's sake. `Kind` is the same kind of internal detail, and it exists because the args otherwise
+carry nothing that tells a press from a release: both are a `KeyEventArgs`, and the default body has to
+choose between `RaiseKeyDown` and `RaiseKeyUp`. `None` is the zero value so that args nobody stamped
+with a kind dispatch nothing rather than silently reading as a press; stage 5 adds the pointer kinds
+to the same enum.
 
 `KeyEventArgs` and `MouseEventArgs` derive from `InputEventArgs` and keep their own payload: `Key`,
 `Modifiers`, `Location`, `Button`, `ClickCount`, `Delta`. Their existing `Handled` becomes the
@@ -1065,7 +1095,7 @@ Each ships on its own, and none of them touches a control that is not part of it
 
 | # | Stage | Scope | Done when |
 | --- | --- | --- | --- |
-| 1 | The path and the bubble | `InputEventArgs` with its `Target`, `OnInputCapture`/`OnInputBubble` and their handler pairs, a path computed for keys; the bubble pass walks from the target up and its default body dispatches the legacy virtual at the target; the input `Raise*` dispatchers returned as `void`; no capture pass yet | A panel that overrides `OnInputBubble`, or has a handler subscribed, sees every key its focused child saw; a control's existing `OnKeyDown` still runs, exactly where it did, and nothing else in the tree behaves differently |
+| 1 | The path and the bubble | `InputEventArgs` with its `Target`, `OnInputCapture`/`OnInputBubble` and their handler pairs, a path computed for keys; the bubble pass walks from the target up and its default body dispatches the legacy virtual at the target; the input `Raise*` dispatchers returned as `void`; no capture pass yet | A panel that overrides `OnInputBubble`, or has a handler subscribed, sees every key its focused child saw and did not claim - the walk follows the flags, so a key the target claimed stops there, which is D1 and D2 working as designed; a control's existing `OnKeyDown` still runs, exactly where it did, and nothing else in the tree behaves differently |
 | 2 | The capture pass | the capture half, opt-in; `Tab` and the Alt+mnemonic move from host policy into it; a disabled menu item stops claiming its shortcut and the key falls through to the tree (**D24**) | Alt+F opens the File menu with a text box focused, and the text box never sees the key; with the File menu's Save disabled, Ctrl+S is delivered to the focused control instead of vanishing |
 | 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**); `KeyEventArgs.IsRepeat`, sourced or synthesised per backend (**D22**); the text and composition follow `Handled` on all three backends (**D21**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted; holding a key in a capture handler sees `IsRepeat` true after the first press |
 | 4 | The host's two sides | `Host, capture` takes the press that manages the selection (already true, now stated - **D17**, **D18**); `Host, bubble`'s Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard and a single focused text box still copies its own; the context menu's dismissal matrix is unchanged |
