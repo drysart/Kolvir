@@ -1817,32 +1817,28 @@ public sealed class UiHost
     /// focus traversal, in the order they have always been offered. Each one claims the key by
     /// stopping propagation, so the path and the selection never see it.
     /// </summary>
+    /// <remarks>
+    /// The tier sits above the path and is not a node on it, so it does not touch
+    /// <see cref="InputEventArgs.IsCapturing"/>: that property says which of the two path passes a
+    /// node is being asked in, and no pass is running here.
+    /// </remarks>
     /// <returns>True when the window tier claimed the key.</returns>
     private bool RunWindowCapture(KeyEventArgs e)
     {
-        e.IsCapturing = true;
-
-        try
+        if (_menuBar is { } bar && bar.ProcessKeyDown(e.Key, e.Modifiers))
         {
-            if (_menuBar is { } bar && bar.ProcessKeyDown(e.Key, e.Modifiers))
-            {
-                // Alt+mnemonic reaches the bar before anything else, the way a native menu bar is
-                // reached even when a control has the focus.
-                e.StopPropagation();
-            }
-            else if (Window is { } window && window.TryInvokeShortcut(e.Key, e.Modifiers))
-            {
-                e.StopPropagation();
-            }
-            else if (e.Key == Key.Tab)
-            {
-                MoveFocus((e.Modifiers & Modifiers.Shift) != 0 ? -1 : 1);
-                e.StopPropagation();
-            }
+            // Alt+mnemonic reaches the bar before anything else, the way a native menu bar is
+            // reached even when a control has the focus.
+            e.StopPropagation();
         }
-        finally
+        else if (Window is { } window && window.TryInvokeShortcut(e.Key, e.Modifiers))
         {
-            e.IsCapturing = false;
+            e.StopPropagation();
+        }
+        else if (e.Key == Key.Tab)
+        {
+            MoveFocus((e.Modifiers & Modifiers.Shift) != 0 ? -1 : 1);
+            e.StopPropagation();
         }
 
         return e.Handled;
