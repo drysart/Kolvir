@@ -322,16 +322,28 @@ click - can now say so on purpose instead of relying on that being right by acci
 
 Where the flag comes from is per platform, and none of it is derived in the routing layer:
 
-- **Windows**: bit 30 of the `WM_KEYDOWN`/`WM_SYSKEYDOWN` `lParam`, the previous-key-state bit. It is
-  not read today - `IsKeyHandledByUi` passes only `message.wParam` on
-  (`Win32ApplicationBackend.cs:587-609`) - so the backend gains that argument and the bit goes onto the
-  args as it is.
+- **Windows**: bit 30 of the `WM_KEYDOWN`/`WM_SYSKEYDOWN` `lParam`, the previous-key-state bit. The
+  message is already in hand where it is needed - `IsKeyHandledByUi` takes `in NativeMethods.MSG`
+  (`Win32ApplicationBackend.cs:591`), so `message.lParam` is right there - and the only thing missing is
+  that `:608` forwards `message.wParam` alone. So the work is one read at that line and two signatures
+  below it: `TryHandleKeyDown(IntPtr wParam)` (`Win32WindowBackend.cs:1436`, which has no other caller)
+  and the `_host.ProcessKeyDown(key, modifiers)` it makes (`:1440`). That is not plumbing `lParam` into a
+  layer that cannot see it; it is a bit already in reach, because `TryHandleKeyDown` is the only path a
+  physical Windows key press takes to the host.
 - **AppKit**: `NSEvent.IsARepeat` on the event being handled (`AppKitSkiaView.cs:880-943`).
 - **GTK4**: the `GtkEventControllerKey` key-pressed signal carries keyval, keycode and state, and this
   document found no repeat flag among them (`Gtk4PopupWindow.cs:353-370` is the shape). If there is
   none to read, the flag is **synthesised** on GTK4 - a second identical keyval/keycode with the same
   modifiers while the key is held - and the implementing pull request says which it is. That is a
   platform gap to write down, not one to paper over with a plausible-looking `false`.
+
+The flag travels on the host's `ProcessKeyDown`, so it is not a Win32 concern even though Windows is
+where it is easiest to source. That signature has six call sites in the backends: one in Win32
+(`Win32WindowBackend.cs:1440`), three in AppKit (`AppKitApplicationBackend.cs:594` feeding the editing
+accelerators back in, `AppKitSkiaView.cs:943` the physical `KeyDown`, `:1248` the
+`doCommandBySelector` forwarding, which still holds `_eventBeingInterpreted`) and two in GTK4
+(`Gtk4SkiaView.cs:1195`, `Gtk4PopupWindow.cs:359`). Only the accelerator feed is synthesized and
+cannot be a repeat; the other five are physical presses and can.
 
 The consequence for the model is small and worth naming: repeats are ordinary routed events in both
 passes, so a capture handler that ignores them and one that acts on them are both single expressions,
