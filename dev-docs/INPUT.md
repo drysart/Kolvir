@@ -125,26 +125,40 @@ ordering this document proposes for every event, and it already works.
 ### 3.1 One path, two passes
 
 Every routed event is aimed at one **target**, and the **path** is that target and its ancestors, root
-first:
+first. Outside the path sit the tiers that are not controls - the host's and the window's - and each
+of them appears on both sides of it. The whole dispatch, outermost first, reads:
 
 ```
-root --- ... --- container --- parent --- target
-     capture ------------------->      (root first; opt-in; may stop propagation)
-            <-------------------- bubble   (target first; opt-in; may stop propagation)
-              the target's own handling   (skipped when the default is prevented)
+input sinks                 newest first: an open menu, a popup, an input blocker
+  Host, capture             the input that manages the selection
+    Window, capture         Alt+mnemonic and the menu accelerators
+      capture pass          root -> target; opt-in; may stop propagation
+        target              its own handling, unless the default is prevented
+      bubble pass           target -> root; opt-in; may stop propagation
+    Window, bubble          shortcut lookup for what the tree declined; focus traversal
+  Host, bubble              the commands that consume the selection
 ```
 
-- The **capture** pass walks root -> target. A node that calls `StopPropagation()` ends the dispatch:
+Both tiers carry the two pass names, because a tier sits on both sides of the path and the pass is
+what reaches it: `Host, capture` and `Window, capture` are seen on the way in, `Window, bubble` and
+`Host, bubble` on the way out. One vocabulary, used for a position as well as a direction.
+
+"Capture" is also `CaptureMouse`, and this document spells that one **pointer** capture everywhere it
+could be confused - the pointer's capture overrides the target, not the phase. The DOM has the same
+overlap between its capture phase and `setPointerCapture`, so this is a known collision rather than a
+second mechanism.
+
+- The **capture pass** walks root -> target. A node that calls `StopPropagation()` ends the dispatch:
   the rest of the path is not asked and the target's own handling does not run. This is where Alt+F
   beats a text box, and where a modal dialog keeps keys from escaping.
 - The **bubble** pass walks target -> root, after the target has had its turn. The same call stops
-  the rest of the bubble. This is where a panel watches Ctrl+S, where a split container notices a key its
-  divider child did not want, and where the selection is reached last.
+  the rest of the bubble. This is where a panel watches Ctrl+S, and where a split container notices a
+  key its divider child did not want.
 - The target's own handling runs between them, and is skipped when propagation was stopped in the
   capture pass or when the default is prevented.
 
-The path is the same machinery for keyboard and mouse; only the *target* differs, and section 4 is
-the whole of that difference.
+What each tier claims is section 3.4. The path is the same machinery for keyboard and mouse; only the
+*target* differs, and section 4 is the whole of that difference.
 
 ### 3.2 Two axes, four combinations
 
@@ -267,15 +281,21 @@ default.
 Above the root, and distinct from it. The window's menu bar is a control that the host holds directly
 (`UiHost.cs:648-652`) and hit-tests separately from `Root` (`UiHost.cs:2200`); a window shortcut is
 not a control at all; the selection is a host object, not a node. So the path is root -> target, and
-the window and host are two tiers above it:
+the host and the window are two tiers above it. Each of them sits on both sides of the path, so the
+tier list has six rows and each tier appears twice. The DOM's `document` has exactly that shape:
+capture listeners on it run before any element, bubble listeners run after all of them.
+
+Two decisions (D17, D18) are taken here rather than in section 6, because they are about where a tier
+sits and what it may claim, not about migrating to it.
 
 | Tier | Runs | What lives there | Why there |
 | --- | --- | --- | --- |
-| Sink stack | before everything | `IInputSink`: open menus, popups, input blockers | A stack, not a tree. A popup's tree is a different root, so the popup's sink is the only thing that knows the keyboard belongs to it |
-| Window, capture side | after the sinks, before the path | Alt+mnemonic; menu accelerators (**D5**) | Native platforms answer these before the focused view, and on macOS they cannot be made to answer later |
+| Input sinks | before everything | `IInputSink`: open menus, popups, input blockers | A stack, not a tree. A popup's tree is a different root, so the popup's sink is the only thing that knows the keyboard belongs to it |
+| `Host, capture` | outermost tier, before the path | the input that **manages** the selection (**D17**) | The host's entry point is what the platform calls, and it is where a press that begins, extends or clears a selection is decided |
+| `Window, capture` | next, still before the path | Alt+mnemonic; menu accelerators (**D5**) | Native platforms answer these before the focused view, and on macOS they cannot be made to answer later |
 | Path | capture, target, bubble | controls | The subject of the document |
-| Window, bubble side | after the root's bubble | window-level default actions: shortcut lookup for anything the tree declined, focus traversal | What is left when nobody wanted the key |
-| Host | last | the selection's Copy (**D6**); the application-wide handlers | Not a node on anyone's path, so it cannot be reached from inside the tree |
+| `Window, bubble` | after the path | shortcut lookup for anything the tree declined; focus traversal | Window-level defaults, after the tree has had its turn |
+| `Host, bubble` | last | the commands that **consume** the selection (**D17**, **D18**); the application-wide handlers | A focused control may own these for its own caret, so the aggregate waits until it has |
 
 **D4. The capture pass is opt-in, rare, and has three named owners.** Alt+mnemonic, modal scope, and
 focus traversal. If the capture pass were a default virtual that every control implements, everything
@@ -296,43 +316,128 @@ behaviours. Keeping accelerators in the capture pass matches every native platfo
 story. What it does not fix, and this document does not fix, is the disabled item claiming the key -
 see Q5.
 
-**D6. The selection is the host's, and it is last.** A selection spanning controls is scope, not an
-element - the nearest thing this toolkit has to `document.getSelection()`. It belongs where the
-context menu already puts it: after the control, after the application's handlers, in the outermost
-tier. Pressing Ctrl+C over a three-control selection reaches the host through the bubble having been
-declined by everything nearer, which is exactly the ordering the fallback in
-`TextBox.CopySelection` (`TextBox.cs:506-512`) hand-codes today.
+**D6. The selection is the host's, and it is reached last for the commands that consume it.** A
+selection spanning controls is scope, not an element - the nearest thing this toolkit has to
+`document.getSelection()`. Consuming it - Copy, Select All - belongs where the context menu already
+puts it: after the control, after the application's handlers, at `Host, bubble`, because a focused
+control may have a caret of its own and a text box is allowed to copy that. Pressing Ctrl+C over a
+three-control selection reaches the host through the bubble having been declined by everything nearer,
+which is exactly the ordering the fallback in `TextBox.CopySelection` (`TextBox.cs:506-512`) hand-codes
+today. Reaching it *last for commands* is not the same as *last for everything*: the input that
+manages the selection is claimed first, at `Host, capture`, and that is D17.
+
+**D17. The host is a tier with two sides - `Host, capture` and `Host, bubble` - and its capture side is
+narrowed to the input that manages the selection.** With no selection, the host has nothing to say and
+both sides pass straight through. With one, the two halves of the job land on opposite ends of the
+path:
+
+- **`Host, capture`: managing the selection.** The pointer presses, moves and releases that begin,
+  extend, clear or drag it, and the keys that destroy it. This is the user's instinct and it is right:
+  while a selection exists, the selection is what a press *means*, so a control must not be able to
+  swallow the press that was going to extend or clear it. It is also what the code already does for one
+  event - `ProcessMouseDown` decides whether a press starts a selection and starts the drag *before*
+  the control under the pointer is told about the press (`UiHost.cs:1519-1555`) - which is
+  `Host, capture` doing its job; this document states it as a rule rather than leaving it as an
+  artefact of where the call happens to sit (Q10).
+- **`Host, bubble`: consuming it.** Copy, Select All, and the rest of the commands. A focused control
+  may legitimately own these for its own caret, so the aggregate is offered them only after the tree
+  has declined. Ordering them first instead would take Ctrl+C away from every text box on the screen
+  the moment anything else is selected. Which of the two owners a command lands on is D18.
+
+`Host, capture` is outermost, which puts it in front of `Window, capture` and therefore in front of the
+menu bar's accelerators - and that needs a rule rather than an apology, because otherwise a selection
+could shadow Alt+F. The rule is that the set it may claim is **closed**: the pointer input that
+manages the selection, and the keys that destroy it, and nothing else. Not an accelerator, not a
+mnemonic, not a bare letter. A key outside that set passes through to `Window, capture` untouched,
+which is why the ordering cannot produce the conflict: Alt+F is not in the set. The window tier's own
+set is closed too - Alt+mnemonic and the menu accelerators - and the two barely intersect in practice.
+
+That the host is outermost is faithful to the code rather than a claim of seniority: the host's entry
+point is the method the platform calls, and the window's menu bar is a control the host consults
+(`UiHost.cs:1756-1775`, which gives the same reason for the window tier's position - "a shortcut is
+not shadowed by whichever control happens to have the focus"). What keeps the nesting from *mattering*
+is the closed set: on macOS AppKit already answers a menu key equivalent before the process sees it, so
+a selection there can never shadow Cmd+F, and the closed set is what makes the same true on Windows
+and Linux. The order alone would be a behavioural difference between backends; the order plus the set
+is one rule everywhere.
+
+The consequence for a selection that is active when a menu shortcut fires is the case that looks like
+a conflict and is not: the key is outside the host's set, so it reaches the menu and the selection is
+neither managed nor disturbed by it. A selection stays painted and intact while a menu is open, and a
+menu item that consumes it consumes it the way the keyboard would - on macOS the Edit menu's Copy is
+literally Ctrl+C handed back to the host (`AppKitApplicationBackend.cs:588-597`), so it arrives at
+`Host, bubble` through the same chain, under the same ownership rule, and no application hears a
+different answer than it would from the key.
+
+**D18. Ownership decides which side of the host a command lands on: a selection confined to one control
+belongs to that control, and one spanning controls belongs to the host.** This rule is what
+`Host, bubble` applies, and it is what makes D17's split safe in the two cases a user hits on the
+first day. With the caret inside one text box, the box owns Copy and `Host, bubble` is never reached -
+the identity the user expects, and what `TextBox.CopySelection` relies on. With a selection spanning a
+label and two text boxes, no single control owns the whole, so the host does.
+
+The rule has a consequence the implementation must honour, and the code does not honour it today: **a
+control may claim a consuming command only when it actually performed it.** `TextBox.OnKeyDown` sets
+`e.Handled = true` for Ctrl+C whether or not `Copy()` found anything (`TextBox.cs:1098-1101`), so a
+text box inside a multi-control selection stops the bubble and the aggregate never hears the key.
+Under this rule the line becomes a claim on success - `e.Handled = Copy()` - and the aggregate becomes
+reachable from the keyboard, which is the point of the whole arrangement. Stated as a proposed rule to
+settle in the implementation, not as a measured fact: "the aggregate wins" and "the focused control
+wins" are both wrong in a case the user will hit on the first day, and only ownership tells them
+apart.
 
 ## 4. Mouse
 
 "The same general way" needs to be made specific, because three of the shapes genuinely differ:
-targeting, pointer capture, and hover. The context menu and drag and drop map onto the model directly,
-and are here as the proof of it.
+targeting, pointer capture, and hover. Targeting changes one line; capture overrides the path but not
+the ladder; hover is not routed at all. The context menu and drag and drop are the two existing proofs
+- each with its own caveat, stated where it belongs.
 
-### 4.1 Targeting
+### 4.1 Targeting, and the same ladder
 
 A key event's target is the focused control, which the model reads from the host. A pointer event's
-target is the result of `HitTest`, or the captured control when there is one. That is the only change
-to the shape: the path, the two passes, the two axes and the tiers are the same machinery, and the
-same `InputEventArgs`-derived args travel it.
+target is the result of `HitTest`, or the captured control when there is one. **That is the whole of
+the difference.** Everything outside the target travels the same ladder in the same order, so a reader
+who can predict a key press can predict a pointer press by changing one line:
 
-| | Keyboard | Mouse |
-| --- | --- | --- |
-| Target | `FocusedControl` | `CapturedControl ?? HitTest(location)` |
-| Path | focused control and its ancestors | hit control and its ancestors |
-| Sink stack first | yes - an open menu owns the keyboard | no - a popup's outside-press is handled by the platform and the popup layer, not by a sink |
-| Window, capture side | Alt+mnemonic, accelerators | none (**Q7**) |
-| Host tier, last | selection Copy, application handlers | the host's selection press handling (**Q10**), the context menu's host fallback |
+| # | Tier | Keyboard | Mouse |
+| --- | --- | --- | --- |
+| 1 | Input sinks | an open menu owns the keyboard | none - a popup's outside-press is handled by the platform and the popup layer, not by a sink |
+| 2 | `Host, capture` | the keys that destroy a selection (**D17**) | the press that manages a selection (**D17**) |
+| 3 | `Window, capture` | Alt+mnemonic; menu accelerators (**D5**) | empty today (**D19**) |
+| 4 | capture pass | the focused control's ancestors, root first | the hit or captured control's ancestors, root first |
+| 5 | target | the focused control | `CapturedControl ?? HitTest(location)` |
+| 6 | bubble pass | the same ancestors, target first | the same ancestors, target first |
+| 7 | `Window, bubble` | shortcut lookup; focus traversal | empty today (**D19**) |
+| 8 | `Host, bubble` | the selection's Copy; the application-wide handlers (**D6**, **D18**) | the context menu's host fallback (**D19**) |
 
-A pointer event has no equivalent of the window's keyboard tiers, and it should not grow one: a
-window-level pointer handler that could take a press before the tree is a second, competing hit-test,
-which is the thing the path exists to avoid.
+**D19. Pointer events use the same ladder as keys, and the capture pass is, for pointer events, a place
+nothing occupies yet.** The ordering is uniform because a ladder with two exceptions in it is not a
+model, it is three mechanisms with a diagram; the cost of uniformity is one empty loop over the
+ancestors when no control implements the pass, which is the cost the same pass has for keys.
+
+The honest note is that nothing in the tree implements the pointer side of it today. A splitter's
+divider and a split container's drag both resolve to "the hit control", which the target line already
+delivers; a modal overlay blocks presses with an `IInputSink` above the ladder rather than by
+intercepting them in it. The pass is there because it is the first place a container's "I want to see
+this press before my child" would go - and because leaving it out would mean a control that wanted it
+had to invent a mechanism of its own, which is how a toolkit ends up with three.
+
+The window's pointer sides are empty for a different reason, and that reason is worth writing down
+rather than leaving a gap in the table. `Window, capture` would hold a window-level gesture - a
+chromeless window dragged by its drag region is the standing example - and today the platform takes
+that before the host sees the press at all, which is why `ProcessCaptureLost` exists as a path in the
+first place (`UiHost.cs:1594-1619`). `Window, bubble` has no candidate: a window-level default for an
+unclaimed press would be a second, competing hit test, which is the thing the path exists to avoid.
+Both sides stay in the ladder so that the ordering is one rule; neither has an occupant, and both say
+so here rather than in the next reader's question.
+
+Q7 and Q8 are settled by this.
 
 ### 4.2 Pointer capture is a path override
 
-"Capture" here means `CaptureMouse`, which is a different thing from the capture pass in 3.1: the DOM
-has the same collision (`setPointerCapture` next to the capture phase) and lives with it, so the
-document spells this one "pointer capture" wherever the two could be confused. It is real and in use
+"Pointer capture" is `CaptureMouse`, not the capture pass - 3.1 names the two separately and says why.
+It is real and in use
 (`Button.cs:164`, `ColorPicker.cs:846`, `ColorPicker.cs:1164`), and
 the host sets it on *every* press as well (`UiHost.cs:1516`), so the pressed control keeps receiving
 moves and the release even when the pointer leaves it. In this model that is not an exception to
@@ -342,6 +447,11 @@ routing; it is an input to it:
 target = CapturedControl ?? HitTest(location)
 path   = target and its ancestors
 ```
+
+Pointer capture changes the second line and nothing else. It is not a tier skip: `Host, capture` and
+`Window, capture` have already run by the time the target is chosen, and `Window, bubble` and
+`Host, bubble` still run when the tree is done with the event. A capture that took the host's tiers
+with it would be a fourth input mechanism hiding inside the second one.
 
 Three decisions fall out, and they are the interesting part:
 
@@ -360,18 +470,19 @@ platform owns the gesture, and a control told its drag ended would act on an end
 performed. The routing layer must not "helpfully" deliver a release to close the gesture - the
 existing comment is a bug fix, not an oversight (`Win32WindowBackend.cs:2078` for the trigger).
 
-### 4.3 Hover and enter/leave
+### 4.3 Hover and enter/leave - the first exception
 
-Hover is already a chain, and it is the one pointer path that is derived rather than routed:
-`SetHovered` builds the ancestor chain from `HoverIncludesChildren` and raises leave deepest-first and
+Hover is the one pointer path that is derived rather than routed, and it is the first of the two
+places where the ladder above does not apply. `SetHovered` builds the ancestor chain from
+`HoverIncludesChildren` and raises leave deepest-first and
 enter shallowest-first (`UiHost.cs:1625-1655`). That is the right shape and it stays.
 
-**D10. Enter and leave are state, not routed events.** They get no capture pass, no `Handled`, and no
-`DefaultPrevented`. A container cannot stop propagation for "the pointer entered my descendant": the
-answer is a property of where the pointer is, not of who acted on it, and an enter/leave pair that
-could be refused is how a toolkit ends up with a control that keeps its hover highlight after the
-pointer has left. What changes is only that the chain is computed by the same helper the paths are:
-one walk, three users.
+**D10. Enter and leave are state, not routed events - they are not on the ladder at all.** They get no
+capture pass, no `Handled`, and no `DefaultPrevented`, and no tier sees them. A container cannot stop
+propagation for "the pointer entered my descendant": the answer is a property of where the pointer is,
+not of who acted on it, and an enter/leave pair that could be refused is how a toolkit ends up with a
+control that keeps its hover highlight after the pointer has left. What changes is only that the chain
+is computed by the same helper the paths are: one walk, three users.
 
 **D11. Hover keeps tracking while a pointer capture is held, and that is a known inconsistency to
 keep.** A held button that is dragged out of receives move events from the pointer capture while the hover
@@ -380,38 +491,49 @@ freezing hover for the duration of a pointer capture - would take the highlight 
 control for as long as the user holds the button down. Named here so that it is not later "fixed" as
 a bug in the routing layer.
 
-### 4.4 The context menu
+### 4.4 The context menu - the second exception, and the proof
 
 `UiHost.ProcessContextMenu` is the proof of concept: control, then host handlers, then the selection's
-Copy, with `RaiseContextMenuOpening` walking to the nearest ancestor that has a handler. Nothing about
-it changes except that it should be expressed as a call into the same chain, with the pointer position
-as the target selector and the selection's Copy as the host tier's default action. If the chain cannot
-express the context menu, the chain is wrong; it should be migrated first, while it is one method, as
-the first test of the shape.
+Copy, with `RaiseContextMenuOpening` walking to the nearest ancestor that has a handler. It is also the
+second exception to the ladder, and the honest way to say it is that the context menu already has the
+two tiers and does not have the path: it looks up the nearest ancestor with a handler rather than
+walking every ancestor, and it is entered from the platform's own message rather than from a routed
+press. Nothing about it changes except that it should be expressed as a call into the same chain, with
+the pointer position as the target selector and the selection's Copy as `Host, bubble`'s action. If the
+chain cannot express the context menu, the chain is wrong; it should be migrated first, while it is one
+method, as the first test of the shape.
 
 ### 4.5 Drag and drop
 
 `DragDropRouter` already walks upward from the hit control until a container accepts the payload,
 treating `DragDropEffects.None` as "declined, ask my parent" (`DragDropRouter.cs:186-232`). That is a
 bubble pass with an accept predicate, written before any of this was proposed, and it is the second
-proof of concept. It does not need the capture pass: a drop target has nothing above it that must act
+proof of concept. It is not on the ladder at all: drag and drop arrives through the feature's own
+router rather than through the host's pointer entry points, so it borrows the shape without needing
+the tiers - and it does not need the capture pass, because a drop target has nothing above it that
+must act
 first. It also shows that the shape works without any member on `Control` - the whole feature is a
 package with per-control state in a `ConditionalWeakTable` ([FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) section 5.6).
 
 Left alone in this plan, with one expectation: the shared path helper replaces `DragDropRouter`'s
 private `HitTest` walk, so the tree has one definition of "the ancestors above this control".
 
-## 5. Open questions
+## 5. Questions
 
-Stated as questions, with what would have to be true for each answer.
+Stated as questions. Q1, Q7, Q8 and Q10 are settled - by **D17** and **D18** in section 3.4, and by
+**D19** in section 4 - and are kept below as the questions they were, so the reasoning is not lost.
+The rest are open, each with what would have to be true for an answer.
 
-**Q1. Which control's selection does Ctrl+C at the host tier copy - the focused control's, the
-aggregate's, or the aggregate only when the focused control declined?** Today the answer is a
-two-step fallback written inside `TextBox` (`TextBox.cs:506-512`), which works only for text boxes.
-The candidate rule is "the aggregate, if it is non-empty; otherwise the target's own copy", which
-makes a multi-control selection reachable from the keyboard and leaves a single focused text box
-copying what it always copied. What is not answered is what an aggregate *masked* by a focused
-control's own selection should do - the user can see two highlights and only one of them copies.
+**Q1. Which control's selection does Ctrl+C at `Host, bubble` copy - the focused control's,
+the aggregate's, or the aggregate only when the focused control declined?** Answered by **D18**:
+ownership decides, not precedence. A selection confined to one control belongs to that control, and
+one spanning controls belongs to the host - so the question "which wins" does not arise, because
+exactly one of them owns the gesture. The case that made this hard, an aggregate masked by a focused
+control's own caret selection, is the case where the two are not actually competing: if the user
+selected inside one field, that field owns it and there is no aggregate to mask; if the selection
+spans controls, no single field owns the whole. The implementation half is real, though - a control
+must claim a consuming command only when it performed it (D18 spells out the `TextBox` line that has
+to change).
 
 **Q2. Does a capture handler that stops propagation stop the text that would have followed the key,
 and can it say no?** Returning true from `ProcessKeyDown` today prevents `WM_CHAR`
@@ -449,17 +571,19 @@ run time, so "capture while this dialog is modal" needs either a second containe
 the handler. What does a control that wants to capture for one window only, or for the lifetime of one
 gesture only, write?
 
-**Q7. Does a pointer event have a window tier at all?** `ProcessContextMenu` is called by the adapter
-from the platform's own context menu message, which is a window-level entry point that bypasses the
-path entirely. Is that the only one, or is a window-level pointer tier wanted for things like
-"the window is dragging"? The recommendation is no, and the question is worth answering in writing
-before someone adds one.
+**Q7. Does a pointer event have a window tier at all?** Settled by **D19**: it has both positions in
+the ladder, and neither has an occupant. `Window, capture` would hold a window-level gesture - the
+chromeless window's drag region is the standing example - and the platform takes that before the host
+sees the press, which is why `ProcessCaptureLost` exists at all. `Window, bubble` has no candidate,
+because a window-level default for an unclaimed press is a second hit test. The positions stay so that
+the ordering is one rule; the occupants are named in 4.1 rather than discovered later.
 
-**Q8. Does the capture pass exist for pointer events in practice?** Nothing in the tree needs it today.
-A splitter's divider and a split container's drag both resolve to "the hit control", which the path
-already delivers, and a modal overlay blocks presses with an `IInputSink` rather than by intercepting
-them in the tree. The pass is proposed for symmetry with keys; if nothing implements it after the
-first migrations, the honest answer is that mouse has one pass and the document should say so.
+**Q8. Does the capture pass exist for pointer events in practice?** Settled by **D19**: it exists
+because the ladder is uniform, and it is unexercised because nothing in the tree implements it - a
+splitter's divider and a split container's drag both resolve to "the hit control", which the target
+line already delivers, and a modal overlay blocks presses with an `IInputSink` above the ladder. That
+is stated as a known gap in 4.1 rather than left to be inferred, and the first container that wants to
+see a press before its child is what would close it.
 
 **Q9. Where does this sit for a popup's separate tree?** A popup's host has its own `Root`, and the
 window's sink forwards into it (`PopupInputSink`). Inside the popup, the path is the popup's path and
@@ -468,12 +592,13 @@ the sink is above it; that is coherent. What is not answered is whether a window
 thing that crosses that boundary today, and it carries keys, not pointer events.
 
 **Q10. Can the host's selection press handling move after the tree, or does it have to stay before
-it?** Today `ProcessMouseDown` decides whether a press starts, extends or clears the host selection,
-and starts the drag, *before* the control under the pointer is told about the press (`UiHost.cs:1519-1555`).
-Putting it in the outermost bubble would make it the last thing to happen, which matches the rest of
-the host tier - but it would also let a control consume a press that the host would have used to
-begin a selection, and it is not obvious which of those the user wants when the press lands on a
-selectable label inside a scrolling panel.
+it?** Answered by **D17**: it stays before the path, and it is the input `Host, capture` exists for.
+Today `ProcessMouseDown` decides whether a press starts, extends or clears the host selection, and
+starts the drag, *before* the control under the pointer is told about the press
+(`UiHost.cs:1519-1555`). Moving it to `Host, bubble` would let a control consume a press the
+host would have used to begin or extend a selection - which is precisely the case the user's question
+was pointing at - and it is the one thing a control must not be able to take away, because while a
+selection is active the selection is what the press means.
 
 ## 6. Migration path
 
@@ -497,8 +622,8 @@ implementing `IInputObserver`, never by having its `OnKeyDown` called from above
 | 1 | The path and the bubble | `InputEventArgs`, `IInputObserver`, a path computed for keys; the bubble pass runs after the target's existing handling; no capture pass yet | A panel that implements `IInputObserver` sees every key its focused child saw, and nothing else in the tree behaves differently |
 | 2 | The capture pass | the capture half, opt-in; `Tab` and the Alt+mnemonic move from host policy into it | Alt+F opens the File menu with a text box focused, and the text box never sees the key |
 | 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted |
-| 4 | The host tier | the selection's Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard, and the context menu's dismissal matrix is unchanged |
-| 5 | Pointer events | route press, release and move through the same path with the pointer-capture override (**D7**-**D9**); merge the wheel's private walk; enter/leave onto the shared helper | A panel implementing `IInputObserver` sees a press on its child; the wheel, the split container and the scrollbar are unchanged |
+| 4 | The host's two sides | `Host, capture` takes the press that manages the selection (already true, now stated - **D17**, **D18**); `Host, bubble`'s Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard and a single focused text box still copies its own; the context menu's dismissal matrix is unchanged |
+| 5 | Pointer events | route press, release and move through the same ladder in the same order (**D19**), including the pointer capture override (**D7**-**D9**); merge the wheel's private walk; enter/leave onto the shared helper | A panel implementing `IInputObserver` sees a press on its child, and a right-click still reaches the context menu unchanged |
 | 6 | Each control, on its own | move a control's built-in handling to `DefaultPrevented`, delete the dead `Key.Tab` cases, replace the `Host?.ProcessKeyDown(Key.Tab)` workaround with whatever the model provides | The control's behaviour is identical and its override no longer reads `Handled` to decide whether to act |
 
 **D14. A control migrating is a one-line change, and the difference is reviewable.** The mechanical
