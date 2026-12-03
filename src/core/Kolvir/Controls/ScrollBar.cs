@@ -34,7 +34,7 @@ public class ScrollBar : Control, ISelectionBarrier
     private float _value;
     private float _smallChange = 16f;
     private float _largeChange = 64f;
-    private ScrollbarTheme? _barTheme;
+    private ScrollbarTheme? _scrollbarTheme;
 
     private Part _hoverPart;
     private Part _pressedPart;
@@ -191,29 +191,35 @@ public class ScrollBar : Control, ISelectionBarrier
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Named <c>BarTheme</c> rather than <c>Theme</c> because <see cref="Kolvir.Theme"/> is the
-    /// static palette the whole library reads, and an instance member of that name would shadow it
-    /// inside this class. The scrolling containers call their passthrough
-    /// <see cref="Panel.ScrollbarTheme"/> so it reads as the theme of their scrollbars.
+    /// The name matches <see cref="Panel.ScrollbarTheme"/>, <see cref="VirtualList.ScrollbarTheme"/>
+    /// and the multiline text box's extension property, so one concept has one name on every
+    /// control that owns a scrollbar.
+    /// </para>
+    /// <para>
+    /// The type is also called <c>ScrollbarTheme</c>, which is C#'s "Color Color" case: a simple
+    /// name in an expression inside this class means this property rather than the type. The
+    /// places that need a static member of the type therefore qualify it as
+    /// <c>Kolvir.ScrollbarTheme</c>. The rename did not move the type, and it is worth leaving a
+    /// mark here for the next reader who adds one.
     /// </para>
     /// <para>
     /// The theme is immutable: assign a <c>with</c> expression to change one part. A colour left
     /// unset in the theme keeps the built-in colour for that part and state, so a theme can
-    /// override the thumb alone. Setting <see cref="ScrollbarTheme.ShowArrows"/> to false removes
-    /// the arrow buttons and gives their space to the track.
+    /// override the thumb alone. Setting <see cref="Kolvir.ScrollbarTheme.ShowArrows"/> to false
+    /// removes the arrow buttons and gives their space to the track.
     /// </para>
     /// </remarks>
-    public ScrollbarTheme? BarTheme
+    public ScrollbarTheme? ScrollbarTheme
     {
-        get => _barTheme;
+        get => _scrollbarTheme;
         set
         {
-            if (_barTheme == value)
+            if (_scrollbarTheme == value)
             {
                 return;
             }
 
-            _barTheme = value;
+            _scrollbarTheme = value;
             Refresh();
         }
     }
@@ -222,7 +228,7 @@ public class ScrollBar : Control, ISelectionBarrier
     public bool IsScrollable => EffectiveEnabled && _maximum > _minimum;
 
     /// <summary>Whether the arrow buttons exist. The theme decides it; the built-in bar has them.</summary>
-    private bool ShowArrows => _barTheme?.ShowArrows ?? true;
+    private bool ShowArrows => _scrollbarTheme?.ShowArrows ?? true;
 
     /// <summary>The rectangle the thumb is painted into, in control coordinates.</summary>
     public SKRect ThumbRect => _thumbRect;
@@ -623,7 +629,7 @@ public class ScrollBar : Control, ISelectionBarrier
 
     /// <summary>The one place a part and a state become a colour.</summary>
     private SKColor Resolve(ScrollbarPart part, ScrollbarState state) =>
-        (_barTheme ?? ScrollbarTheme.Default).Resolve(part, state);
+        (_scrollbarTheme ?? Kolvir.ScrollbarTheme.Default).Resolve(part, state);
 
     private void DrawButton(SKCanvas canvas, SKRect rect, Part part)
     {

@@ -129,7 +129,7 @@ has to read `--classic-menus` before it can build a backend.
 | `WrapPanel` | `FlowLayoutPanel` (wrapping) | Items flow along one axis and start a new line at the available size, with a gap between items and lines |
 | `GroupBox` | `GroupBox` | Labelled frame: the caption sits in a break in the top edge and the content is laid out below it. It is a `Panel` whose border is `SimpleBorder.Thin.WithCornerRadius(8f).WithControlText()` |
 | `Expander` | - | Collapsible section: a header with a chevron and the content folded away under it; `IsExpanded` folds the section to its header and puts it back |
-| `ScrollBar` | `ScrollBar` | Classic non-overlay bar: arrows, track paging, draggable thumb, keyboard, and an immutable `ScrollbarTheme` on `BarTheme` for its appearance |
+| `ScrollBar` | `ScrollBar` | Classic non-overlay bar: arrows, track paging, draggable thumb, keyboard, and an immutable `ScrollbarTheme` for its appearance |
 | `Label` | `Label` | Nine-way alignment, optional word wrap |
 | `LinkLabel` | `LinkLabel` | A rich label styled as a link that hands its URI to the desktop through `ILauncher` |
 | `RichLabel` | `RichTextBox`/`FlowDocument` | Wrapping runs of styled text with interactive spans and inline child controls |
@@ -922,10 +922,9 @@ moves the thumb and raises only the second.
 #### Scrollbar appearance
 
 A bar paints through `ScrollbarTheme`, one immutable value holding every part's colour in every
-state and whether the arrow buttons exist. On a standalone `ScrollBar` it is `BarTheme` - not
-`Theme`, which is the static palette - and on the scrolling containers it is `ScrollbarTheme`,
-where it reaches both the bar that already exists and any bar created later when content starts
-to overflow.
+state and whether the arrow buttons exist. A standalone `ScrollBar` and the scrolling containers
+all expose it as `ScrollbarTheme`, where it reaches both the bar that already exists and any bar
+created later when content starts to overflow.
 
 Each colour is a `Union<SKColor, ThemeColor>` and may be left unset; an unset colour is the
 built-in colour for that part in that state. A theme can therefore change the thumb alone and
@@ -942,7 +941,7 @@ var bars = new ScrollbarTheme
 };
 
 var themed = new Panel { VerticalScroll = ScrollStyle.Automatic, ScrollbarTheme = bars };
-var bare = new ScrollBar { BarTheme = ScrollbarTheme.Default with { ShowArrows = false } };
+var bare = new ScrollBar { ScrollbarTheme = ScrollbarTheme.Default with { ShowArrows = false } };
 ```
 
 | Part | At rest | Under the pointer | Held | Disabled |

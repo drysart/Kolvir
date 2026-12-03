@@ -128,8 +128,8 @@ internal sealed class ScrollBars
             }
 
             _scrollbarTheme = value;
-            _verticalBar?.BarTheme = value;
-            _horizontalBar?.BarTheme = value;
+            _verticalBar?.ScrollbarTheme = value;
+            _horizontalBar?.ScrollbarTheme = value;
         }
     }
 
@@ -498,7 +498,7 @@ internal sealed class ScrollBars
             };
 
             bar.AddScrollHandler(OnBarScrolled);
-            bar.BarTheme = _scrollbarTheme;
+            bar.ScrollbarTheme = _scrollbarTheme;
             _owner.Own(bar);
         }
 

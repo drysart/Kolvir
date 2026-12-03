@@ -44,7 +44,7 @@ internal sealed class ScrollingPage : DemoPage
         card.Controls.Add(BuildThemeComparison());
         card.Controls.Add(ScrollCaption("HorizontalScroll = Always"));
         card.Controls.Add(BuildAlwaysScrollStrip());
-        card.Controls.Add(ScrollCaption("Standalone ScrollBar: default (top) and BarTheme applied (bottom)"));
+        card.Controls.Add(ScrollCaption("Standalone ScrollBar: default (top) and ScrollbarTheme applied (bottom)"));
         card.Controls.Add(BuildStandaloneBars());
 
         return card;
@@ -73,7 +73,7 @@ internal sealed class ScrollingPage : DemoPage
                 SmallChange = 5f,
                 LargeChange = 20f,
                 Margin = new Thickness(0f, i == 0 ? 0f : 6f, 0f, 0f),
-                BarTheme = i == 0 ? null : ThemedScrollbar,
+                ScrollbarTheme = i == 0 ? null : ThemedScrollbar,
             });
         }
 

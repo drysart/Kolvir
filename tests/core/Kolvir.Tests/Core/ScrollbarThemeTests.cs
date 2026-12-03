@@ -175,7 +175,7 @@ public sealed class ScrollbarThemeTests : HeadlessTestBase
 
         Assert.AreEqual(16f, bar.TrackRect.Left, 0.01f, "the built-in bar reserves an arrow at each end");
 
-        bar.BarTheme = new ScrollbarTheme { ShowArrows = false };
+        bar.ScrollbarTheme = new ScrollbarTheme { ShowArrows = false };
 
         Assert.AreEqual(0f, bar.TrackRect.Left, 0.01f, "the track starts at the edge");
         Assert.AreEqual(bar.Width, bar.TrackRect.Width, 0.01f, "and runs the whole length");
@@ -192,7 +192,7 @@ public sealed class ScrollbarThemeTests : HeadlessTestBase
         using var plain = RenderOf(HorizontalBar(value: 50f));
 
         var explicitlyDefault = HorizontalBar(value: 50f);
-        explicitlyDefault.BarTheme = ScrollbarTheme.Default;
+        explicitlyDefault.ScrollbarTheme = ScrollbarTheme.Default;
         using var withDefaultTheme = RenderOf(explicitlyDefault);
 
         AssertSamePixels(plain, withDefaultTheme);
@@ -225,7 +225,7 @@ public sealed class ScrollbarThemeTests : HeadlessTestBase
         using var plainBitmap = RenderOf(plain);
 
         var themed = HorizontalBar(value: 50f);
-        themed.BarTheme = new ScrollbarTheme
+        themed.ScrollbarTheme = new ScrollbarTheme
         {
             ShowArrows = false,
             TrackColor = SKColors.HotPink,
@@ -276,11 +276,11 @@ public sealed class ScrollbarThemeTests : HeadlessTestBase
 
         Assert.IsNotNull(panel.VerticalScrollBar, "the rows overflow, so the bar appears");
         var bar = panel.VerticalScrollBar!;
-        Assert.AreSame(first, bar.BarTheme, "a later bar is born with the panel's theme");
+        Assert.AreSame(first, bar.ScrollbarTheme, "a later bar is born with the panel's theme");
 
         panel.ScrollbarTheme = second;
 
-        Assert.AreSame(second, bar.BarTheme, "and an existing bar follows a reassignment");
+        Assert.AreSame(second, bar.ScrollbarTheme, "and an existing bar follows a reassignment");
     }
 
     [TestMethod]
@@ -307,12 +307,12 @@ public sealed class ScrollbarThemeTests : HeadlessTestBase
 
         Assert.IsNotNull(list.VerticalScrollBar, "a long list raises its bar");
         var bar = list.VerticalScrollBar!;
-        Assert.AreSame(first, bar.BarTheme);
+        Assert.AreSame(first, bar.ScrollbarTheme);
 
         var second = first with { TrackColor = SKColors.Lime };
         list.ScrollbarTheme = second;
 
-        Assert.AreSame(second, bar.BarTheme);
+        Assert.AreSame(second, bar.ScrollbarTheme);
     }
 
     [TestMethod]
@@ -334,12 +334,12 @@ public sealed class ScrollbarThemeTests : HeadlessTestBase
 
         Assert.IsNotNull(box.VerticalScrollBar, "a tall value raises the bar");
         var bar = box.VerticalScrollBar!;
-        Assert.AreSame(first, bar.BarTheme);
+        Assert.AreSame(first, bar.ScrollbarTheme);
 
         var second = first with { TrackColor = SKColors.Lime };
         box.ScrollbarTheme = second;
 
-        Assert.AreSame(second, bar.BarTheme);
+        Assert.AreSame(second, bar.ScrollbarTheme);
     }
 
     private static ScrollBar HorizontalBar(float value) => new()
