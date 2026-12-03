@@ -758,6 +758,36 @@ split, `Up`/`Down` for a horizontal one) when the container has keyboard focus. 
 `AddSplitterMovingHandler` runs continuously during a drag; `AddSplitterDistanceChangedHandler` runs
 whenever the distance changes for any reason.
 
+#### Painting the splitter
+
+The stock band is drawn by `OnPaintSplitter`. `OnPaint` works out the splitter's rectangle and its
+appearance for the frame, then calls the virtual with both, so an override decides what to paint
+without re-deriving either:
+
+```csharp
+protected virtual void OnPaintSplitter(SKCanvas canvas, SKRect splitterRect, SplitterState state)
+```
+
+`SplitterState` is a public enum in the `Kolvir` namespace. The states are decided in this
+precedence order, and a fixed splitter never reports `Hovered` or `Active` because it does not
+answer the pointer or the keyboard:
+
+| `SplitterState` | When | The stock fill |
+| --- | --- | --- |
+| `Disabled` | the container is disabled | `Theme.DisabledBackground` |
+| `Active` | the user is dragging the splitter | `Theme.Accent` |
+| `Hovered` | the pointer is over the band, or the container has focus | `Theme.SplitterHover` |
+| `Normal` | none of the above | `EffectiveSplitterColor` |
+
+`Disabled` wins over everything, then `Active`, then `Hovered`, and `Normal` is what is left. A
+band with no area is skipped in `OnPaint` before the virtual is reached, because there is nothing to
+draw and no state to report.
+
+An override replaces the appearance entirely. Calling `base.OnPaintSplitter` keeps the stock band
+and lets the override add to it, and `DrawGrip(canvas, splitterRect, state)` is protected for an
+override that replaces the fill but still wants the stock grip. The band's fill follows
+`SplitterColor`; `ShowSplitterGrip` decides whether the default grip is drawn.
+
 ### Stack panel
 
 `StackPanel` lays its children out one after another along a single axis and sizes each one

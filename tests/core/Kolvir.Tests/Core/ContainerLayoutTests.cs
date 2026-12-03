@@ -346,6 +346,102 @@ public sealed class ContainerLayoutTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void TheSplitterPaintHookReceivesTheRectAndTheNormalState()
+    {
+        var split = new PaintedSplitContainer { Dock = DockStyle.Fill, SplitterDistance = 120f };
+        using var scene = HeadlessScene.Create(split, 400f, 200f);
+
+        scene.Paint();
+
+        Assert.AreEqual(1, split.Paints.Count, "the splitter is painted once for a frame");
+        var (rect, state) = split.Paints[0];
+        Assert.AreEqual(split.SplitterRect, rect, "the hook is handed the splitter's own rectangle");
+        Assert.AreEqual(new SKRect(120f, 0f, 126f, 200f), rect, "which is usable without re-deriving it");
+        Assert.AreEqual(SplitterState.Normal, state, "and an idle splitter reports the normal state");
+    }
+
+    [TestMethod]
+    public void AnOverrideReplacesTheDefaultSplitterFill()
+    {
+        var magenta = new SKColor(0xFF, 0x00, 0xFF);
+        var split = new PaintedSplitContainer
+        {
+            Dock = DockStyle.Fill,
+            SplitterDistance = 120f,
+            ShowSplitterGrip = false,
+            Fill = magenta,
+        };
+        using var scene = HeadlessScene.Create(split, 400f, 200f);
+
+        int x = (int)(split.SplitterRect.Left + (split.SplitterRect.Width / 2f));
+        int y = (int)(split.SplitterRect.Height / 2f);
+
+        Assert.AreEqual(
+            magenta,
+            scene.PixelAt(x, y),
+            "an override owns the band's fill rather than painting over the default one");
+
+        split.Fill = Theme.Accent;
+
+        Assert.AreEqual(Theme.Accent, scene.PixelAt(x, y), "and the next frame follows the override");
+    }
+
+    [TestMethod]
+    public void TheSplitterPaintHookSeesEachState()
+    {
+        var split = new PaintedSplitContainer { Dock = DockStyle.Fill, SplitterDistance = 120f };
+        using var scene = HeadlessScene.Create(split, 400f, 200f);
+
+        var origin = split.GetPositionInHost();
+        var over = new SKPoint(origin.X + split.SplitterRect.MidX, origin.Y + split.SplitterRect.MidY);
+        var away = new SKPoint(origin.X + 10f, origin.Y + 10f);
+
+        scene.Paint();
+        Assert.AreEqual(SplitterState.Normal, LastState(split), "an idle splitter is normal");
+
+        scene.MoveTo(over);
+        scene.Paint();
+        Assert.AreEqual(SplitterState.Hovered, LastState(split), "the pointer over the band hovers it");
+
+        scene.MoveTo(away);
+        split.Focus();
+        scene.Paint();
+        Assert.AreEqual(SplitterState.Hovered, LastState(split), "keyboard focus hovers it without the pointer");
+
+        scene.Host.ProcessMouseDown(over, MouseButtons.Left, Modifiers.None);
+        Assert.IsTrue(split.IsDragging, "the press started a drag");
+        scene.Paint();
+        Assert.AreEqual(SplitterState.Active, LastState(split), "a drag outranks hover and focus");
+        scene.Host.ProcessMouseUp(over, MouseButtons.Left, Modifiers.None);
+
+        split.IsSplitterFixed = true;
+        scene.MoveTo(over);
+        scene.Paint();
+        Assert.AreEqual(SplitterState.Normal, LastState(split), "a fixed splitter does not report hover");
+
+        split.IsSplitterFixed = false;
+        split.Enabled = false;
+        scene.Paint();
+        Assert.AreEqual(SplitterState.Disabled, LastState(split), "a disabled container outranks everything");
+    }
+
+    [TestMethod]
+    public void AZeroSizedSplitterNeverReachesThePaintHook()
+    {
+        var split = new PaintedSplitContainer
+        {
+            Dock = DockStyle.Fill,
+            SplitterDistance = 120f,
+            SplitterWidth = 0f,
+        };
+        using var scene = HeadlessScene.Create(split, 400f, 200f);
+
+        scene.Paint();
+
+        Assert.AreEqual(0, split.Paints.Count, "a band with no area draws nothing and asks nothing");
+    }
+
+    [TestMethod]
     public void DraggingTheSplitterMovesItAndRaisesItsEvents()
     {
         var split = new SplitContainer { Dock = DockStyle.Fill, SplitterDistance = 120f };
@@ -1247,5 +1343,30 @@ public sealed class ContainerLayoutTests : HeadlessTestBase
         Assert.IsTrue(
             body.Bounds.Left >= 55f - 0.5f,
             $"the column leaves 48 and the margin, so the second one starts at 55 rather than {body.Bounds.Left}");
+    }
+
+    private static SplitterState LastState(PaintedSplitContainer split) => split.Paints[^1].State;
+
+    /// <summary>
+    /// A split container whose splitter is painted by the test rather than by the control, so the
+    /// rectangle and the state the paint hook is handed can be asserted.
+    /// </summary>
+    private sealed class PaintedSplitContainer : SplitContainer
+    {
+        /// <summary>One entry per call: the rectangle and the state it was given.</summary>
+        public List<(SKRect Rect, SplitterState State)> Paints { get; } = [];
+
+        /// <summary>The colour the override fills the band with.</summary>
+        public SKColor Fill { get; set; } = new(0xFF, 0x00, 0xFF);
+
+        /// <inheritdoc />
+        protected override void OnPaintSplitter(SKCanvas canvas, SKRect splitterRect, SplitterState state)
+        {
+            Paints.Add((splitterRect, state));
+
+            // Deliberately not calling the base: the test proves an override replaces the default
+            // band rather than painting over it.
+            Painter.Fill(canvas, splitterRect, Fill);
+        }
     }
 }

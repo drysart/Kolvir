@@ -1,3 +1,4 @@
+using SkiaSharp;
 using XDock = Kolvir.DockStyle;
 
 namespace Kolvir.Demo;
@@ -25,10 +26,10 @@ internal sealed class SplitContainerPage : DemoPage
         {
             Dock = XDock.Fill,
             Orientation = Orientation.Vertical,
-            SplitterDistance = 260f,
+            SplitterDistance = 160f,
             Panel1MinSize = 140f,
             Panel1MaxSize = 420f,
-            Panel2MinSize = 180f,
+            Panel2MinSize = 120f,
         };
         // What the split measures right now, so a window resize can be watched doing what the
         // radios above advertise.
@@ -73,9 +74,62 @@ internal sealed class SplitContainerPage : DemoPage
 
         split.Panel2.Controls.Add(nested);
 
+        // A second split beside the stock one, whose band is drawn by an override of
+        // OnPaintSplitter: the same control, a different appearance.
+        var custom = new AccentSplitterContainer
+        {
+            Dock = XDock.Right,
+            Orientation = Orientation.Vertical,
+            SplitterDistance = 150f,
+            SplitterWidth = 10f,
+            Panel1MinSize = 120f,
+            Panel2MinSize = 120f,
+        };
+
+        custom.Panel1.Controls.Add(Heading("Custom splitter"));
+        custom.Panel1.Controls.Add(new Label(
+            "This band is painted by an override of OnPaintSplitter. It is wider, filled with the " +
+            "accent and carries three bars instead of the stock dots, and it drags the same way.")
+        {
+            Dock = XDock.Fill,
+            AutoSize = false,
+            WrapText = true,
+            Font = Theme.CaptionFont,
+            ForeColor = ThemeColor.MutedForeground,
+            TextAlign = ContentAlignment.TopLeft,
+        });
+        custom.Panel2.Controls.Add(Heading("Panel 2"));
+        custom.Panel2.Controls.Add(new Label(
+            "The stock splitter - the thin grey band with the dots - is in the column beside this " +
+            "one, and keeps its own hover, focus and drag appearance.")
+        {
+            Dock = XDock.Fill,
+            AutoSize = false,
+            WrapText = true,
+            Font = Theme.CaptionFont,
+            ForeColor = ThemeColor.MutedForeground,
+            TextAlign = ContentAlignment.TopLeft,
+        });
+
+        custom.Panel1.Padding = new Thickness(8f);
+        custom.Panel2.Padding = new Thickness(8f);
+
+        // The custom split holds a right-docked column and the stock split fills what is left, so
+        // the two are side by side and the stock split gets its final width in a single pass.
+        custom.Width = 340f;
+        custom.Margin = new Thickness(12f, 0f, 0f, 0f);
+
+        var stage = new Panel
+        {
+            Dock = XDock.Fill,
+            Padding = new Thickness(0f),
+        };
+        stage.Controls.Add(custom);
+        stage.Controls.Add(split);
+
         section.Controls.Add(FixedPanelRow(split, Report));
         section.Controls.Add(readout);
-        section.Controls.Add(split);
+        section.Controls.Add(stage);
 
         return section;
 
@@ -151,5 +205,54 @@ internal sealed class SplitContainerPage : DemoPage
         }
 
         return row;
+    }
+
+    /// <summary>
+    /// A split container whose splitter is drawn entirely by an override of
+    /// <see cref="SplitContainer.OnPaintSplitter"/>, so the page can show the hook working beside
+    /// the stock appearance.
+    /// </summary>
+    private sealed class AccentSplitterContainer : SplitContainer
+    {
+        /// <inheritdoc />
+        protected override void OnPaintSplitter(SKCanvas canvas, SKRect splitterRect, SplitterState state)
+        {
+            var fill = state switch
+            {
+                SplitterState.Disabled => Theme.DisabledBackground,
+                SplitterState.Active => Theme.AccentPressed,
+                SplitterState.Hovered => Theme.AccentHover,
+                _ => Theme.Accent,
+            };
+
+            Painter.Fill(canvas, splitterRect, fill);
+
+            if (state == SplitterState.Disabled)
+            {
+                return;
+            }
+
+            // Three bars along the band, in place of the stock dots. The override owns the whole
+            // appearance, so it draws its own grip rather than calling DrawGrip.
+            const float thickness = 2f;
+            const float length = 14f;
+            const float gap = 5f;
+            var center = Geometry.Center(splitterRect);
+            bool vertical = Orientation == Kolvir.Orientation.Vertical;
+
+            for (int i = -1; i <= 1; i++)
+            {
+                float offset = i * (thickness + gap);
+                var bar = vertical
+                    ? new SKRect(
+                        center.X - (length / 2f), center.Y + offset - (thickness / 2f),
+                        center.X + (length / 2f), center.Y + offset + (thickness / 2f))
+                    : new SKRect(
+                        center.X + offset - (thickness / 2f), center.Y - (length / 2f),
+                        center.X + offset + (thickness / 2f), center.Y + (length / 2f));
+
+                Painter.Fill(canvas, bar, Theme.AccentForeground, thickness / 2f);
+            }
+        }
     }
 }
