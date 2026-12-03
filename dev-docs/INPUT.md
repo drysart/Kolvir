@@ -198,8 +198,8 @@ should not have to learn a second set of words for the same two phases:
 
 | DOM | Kolvir | Means here |
 | --- | --- | --- |
-| `addEventListener(type, fn, true)` | `IInputObserver.OnInputCapture` | the capture pass, root first |
-| `addEventListener(type, fn)` | `IInputObserver.OnInputBubble` | the bubble pass, target first |
+| `addEventListener(type, fn, true)` | `OnInputCapture` / `AddInputCaptureHandler` | the capture pass, root first |
+| `addEventListener(type, fn)` | `OnInputBubble` / `AddInputBubbleHandler` | the bubble pass, target first |
 | `stopPropagation()` | `StopPropagation()` | no further node is asked |
 | `defaultPrevented` | `DefaultPrevented` | the target's own handling is skipped |
 | `preventDefault()` | `PreventDefault()` | sets `DefaultPrevented` |
@@ -234,17 +234,25 @@ public class InputEventArgs
     public void PreventDefault() => DefaultPrevented = true;
 }
 
-/// <summary>
-/// A control that wants an event to pass through it on the way to, or on the way back from,
-/// something below it. Implemented by the few containers that need it.
-/// </summary>
-public interface IInputObserver
+// in Control - the same convention as every other event on Control, whose
+// OnClick is `protected virtual void OnClick() => _click?.Invoke(this);` (Control.cs:4138)
+public class Control
 {
+    // ... the rest of Control ...
+
+    private Action<object, InputEventArgs>? _inputCapture;
+    private Action<object, InputEventArgs>? _inputBubble;
+
     /// <summary>Capture pass: root to target. Stopping propagation ends the dispatch.</summary>
-    void OnInputCapture(InputEventArgs e) { }
+    protected virtual void OnInputCapture(InputEventArgs e) => _inputCapture?.Invoke(this, e);
 
     /// <summary>Bubble pass: target to root, after the target has handled it.</summary>
-    void OnInputBubble(InputEventArgs e) { }
+    protected virtual void OnInputBubble(InputEventArgs e) => _inputBubble?.Invoke(this, e);
+
+    public IDisposable AddInputCaptureHandler(Action<object, InputEventArgs> handler);
+    public void RemoveInputCaptureHandler(Action<object, InputEventArgs> handler);
+    public IDisposable AddInputBubbleHandler(Action<object, InputEventArgs> handler);
+    public void RemoveInputBubbleHandler(Action<object, InputEventArgs> handler);
 }
 ```
 
@@ -252,15 +260,19 @@ public interface IInputObserver
 `Modifiers`, `Location`, `Button`, `ClickCount`, `Delta`. Their existing `Handled` becomes the
 inherited one - the same property, with one meaning instead of two.
 
-Both interface members have default bodies, so a container that only needs the capture pass (a modal
-dialog, a menu bar) implements one and a container that only watches (a toolbar mirroring the
-selection, a page that counts keystrokes) implements the other. This is the trick
-`IInputSink.ProcessKeyUp` already uses so that adding the release half did not break existing sinks
-(`IInputSink.cs:40-53`).
+**The virtual is the raiser, and the two participation routes compose rather than compete.** The
+default body of each virtual raises the handlers added with its `Add...Handler` pair - `OnClick`'s
+shape exactly - so `base.OnInputCapture(e)` forwards to subscribers, and an override that never calls
+it suppresses them for that control. That is the rule a subclass author has to know, and it is the
+rule that decides what "hooked up to" means: a handler is added *alongside* the virtual's behaviour,
+not instead of it. A `TabControl` that overrides `OnInputBubble` to mirror its selection and an
+application that subscribes a handler to the same control both run, the override deciding whether the
+subscribers run inside it. Neither can silently displace the other, and neither has to discover the
+other's existence to avoid fighting over the event.
 
-**D3. Participation is an interface, not a virtual on `Control`.** Two reasons, and the second is the
-one that matters here. The first is that the capture pass is rare by design (D4), so the code is
-retained only by the types that implement it, which is what
+**D3. (Superseded by D20.) Participation is an interface, not a virtual on `Control`.** Two reasons,
+and the second is the one that matters here. The first is that the capture pass is rare by design
+(D4), so the code is retained only by the types that implement it, which is what
 [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) section 5.5 asks for ("use an interface the control
 implements, never a virtual on the base class").
 The second is migration: a new virtual on `Control` that every ancestor would now receive is a
@@ -269,12 +281,35 @@ would start running when a *child* has the focus, moving a selection the user di
 interface that nothing implements changes nothing until a control opts in, which is the whole point
 of the migration path in section 6.
 
-The counter-argument is on the record: [SELECTION-PLAN.md](SELECTION-PLAN.md) chose virtuals on
+D3 is kept above as written, because the argument is part of the record. Its second reason is wrong
+and is corrected here; its first - the cost - is right, and D20 pays it knowingly.
+
+**The `TabControl` hazard belongs to a mechanism this design does not use.** Routing `OnKeyDown` up
+the tree would indeed make `TabControl`'s Left/Right cases fire from a control that was never meant
+to see the event. Routing `OnInputCapture` and `OnInputBubble` up the tree does not: the focused
+control still receives `OnKeyDown`, and only the focused control does. Ancestors see the event solely
+through the new virtuals, which no existing control overrides and whose default bodies raise a null
+delegate - so the first release changes the behaviour of no control that exists today. The correction
+is stated rather than the argument deleted, because a reader who found D3 gone would reasonably
+assume the hazard it described had also gone.
+
+**D20. Participation is a virtual on `Control` and a handler pair, the convention every other event on
+`Control` already uses.** The shape is in 3.3. A subclass that wants the event overrides the virtual;
+application code that wants to watch a control subscribes with `AddInputCaptureHandler` or
+`AddInputBubbleHandler` and disposes the token. That split is what makes Q6 answerable in both the
+subclass case and the application case, and the disposable token is what makes "capture for the
+lifetime of one gesture" a `using`
+scope rather than a second container - the case D3's interface could not answer at all, because a
+type either implements it or does not.
+
+The precedent D3 weighed is on the record: [SELECTION-PLAN.md](SELECTION-PLAN.md) chose virtuals on
 `Control` "to avoid casts and interface dispatch, and be AOT friendly", and that was right there
-because every selectable control implements the contract. Here very few do. If the interface turns out
-to be awkward in the two container cases that must implement it, a single virtual is a legitimate
-fallback - but it is a decision to take deliberately, with a measured NativeAOT delta, not by
-default.
+because every selectable control implements the contract. D3 read the difference - very few controls
+participate in routing - as an argument for an interface. It is an argument for keeping the default
+bodies empty, which D4 already requires, not for a second mechanism. D3 closed by calling a single
+virtual "a legitimate fallback - but a decision to take deliberately, with a measured NativeAOT delta,
+not by default". That decision has now been taken deliberately, and the measurement is still owed.
+Section 7 reports the cost and why the feature-cost policy does not govern this member.
 
 ### 3.4 Where the window and the host sit
 
@@ -298,12 +333,13 @@ sits and what it may claim, not about migrating to it.
 | `Host, bubble` | last | the commands that **consume** the selection (**D17**, **D18**); the application-wide handlers | A focused control may own these for its own caret, so the aggregate waits until it has |
 
 **D4. The capture pass is opt-in, rare, and has three named owners.** Alt+mnemonic, modal scope, and
-focus traversal. If the capture pass were a default virtual that every control implements, everything
-would eventually grab a key in it - the panel that wants the arrow keys "so scrolling works" because
-handling them on the child was more work, the form that wants Enter, the container that wants Escape.
+focus traversal. A default body that claimed anything, or an interface with a useful default
+implementation, would let everything eventually grab a key in the pass: the panel that wants the
+arrow keys "so scrolling works" because handling them on the child was more work, the form that
+wants Enter, the container that wants Escape.
 The evidence is in the tree already: `Tab` is answered by the host for focus traversal, so
-`TabControl`'s answer to Tab is dead code. Implementing the capture pass must stay a declaration a
-container makes on purpose.
+`TabControl`'s answer to Tab is dead code. Overriding a capture virtual, or subscribing a handler to
+one, must stay a declaration a container or an application makes on purpose.
 
 **D5. Accelerators are window-tier capture, not a late default action.** The DOM's ordering would put
 them last: a text box that handles Ctrl+S wins, and the accelerator is the browser's default when
@@ -414,9 +450,9 @@ who can predict a key press can predict a pointer press by changing one line:
 **D19. Pointer events use the same ladder as keys, and the capture pass is, for pointer events, a place
 nothing occupies yet.** The ordering is uniform because a ladder with two exceptions in it is not a
 model, it is three mechanisms with a diagram; the cost of uniformity is one empty loop over the
-ancestors when no control implements the pass, which is the cost the same pass has for keys.
+ancestors when no control on the path overrides the pass, which is the cost the same pass has for keys.
 
-The honest note is that nothing in the tree implements the pointer side of it today. A splitter's
+The honest note is that no control in the tree overrides the pointer side of it today. A splitter's
 divider and a split container's drag both resolve to "the hit control", which the target line already
 delivers; a modal overlay blocks presses with an `IInputSink` above the ladder rather than by
 intercepting them in it. The pass is there because it is the first place a container's "I want to see
@@ -525,7 +561,8 @@ private `HitTest` walk, so the tree has one definition of "the ancestors above t
 
 ## 5. Questions
 
-Stated as questions. Q1, Q7, Q8 and Q10 are settled - by **D17** and **D18** in section 3.4, and by
+Stated as questions. Q1, Q6, Q7, Q8 and Q10 are settled - Q6 by **D20** in section 3.3, Q1, Q7 and
+Q8 by **D17** and **D18** in section 3.4, and by
 **D19** in section 4 - and are kept below as the questions they were, so the reasoning is not lost.
 The rest are open, each with what would have to be true for an answer.
 
@@ -569,12 +606,30 @@ silently do something else" - the current documented rationale), or should a dis
 key *and* let the tree see it? The second is a small change to `MenuBar.TryInvokeShortcut` and a
 large change in what a shortcut means.
 
-**Q6. How does a container opt into the capture pass?** The candidates are an interface the container
-implements (D3), a per-control registration on the host, or a property analogous to
-`HoverIncludesChildren`. The first is the recommendation and has a cost: a container cannot decide at
-run time, so "capture while this dialog is modal" needs either a second container or a boolean inside
-the handler. What does a control that wants to capture for one window only, or for the lifetime of one
-gesture only, write?
+**Q6. How does a container opt into the capture pass?** Answered by **D20**, in two parts, because
+there are two kinds of code asking. The question as it was asked: the candidates are an interface the
+container implements (D3), a per-control registration on the host, or a property analogous to
+`HoverIncludesChildren` - and the interface, the recommendation when this was written, has a cost: a
+container cannot decide at run time, so "capture while this dialog is modal" needs either a second
+container or a boolean inside the handler. What does a control that wants to capture for one window
+only, or for the lifetime of one gesture only, write?
+
+The answer splits by who is writing the code. A **subclass** overrides `OnInputCapture` or
+`OnInputBubble`: the container is the thing that owns the behaviour, it is compiled once, and the
+override is where the container decides whether to call `base` and let the application's handlers see
+the event. **Application code** subscribes `AddInputCaptureHandler` or `AddInputBubbleHandler` on the
+control it already has: it owns no type, and it needs to attach and detach at run time. Neither of the
+other two candidates is needed, and the run-time case the interface could not answer is now a `using`
+scope rather than a second container:
+
+```csharp
+using var capture = dialog.AddInputCaptureHandler((sender, e) => { ... });
+```
+
+What remains open is narrower and worth stating: a container that both overrides the virtual and is
+subscribed to by its own application has two places to reason about, and the override's `base` call is
+what decides whether the second runs. That is a rule to document in the developer guide, not a
+mechanism to add.
 
 **Q7. Does a pointer event have a window tier at all?** Settled by **D19**: it has both positions in
 the ladder, and neither has an occupant. `Window, capture` is not the home of the platform's
@@ -617,19 +672,20 @@ the bubble), and `e.Handled` from an application handler still implies `DefaultP
 target. Nothing that exists today needs to change to keep behaving as it does, which is what makes the
 steps below independently shippable.
 
-**D13. Only the target receives the legacy override. Ancestors receive the new interface and nothing
+**D13. Only the target receives the legacy override. Ancestors receive the new virtuals and nothing
 else.** This is the rule that keeps step 1 safe: extending `RaiseKeyDown` to ancestors would make every
 existing override fire from controls that were never meant to see the event, and `TabControl`'s
 Left/Right cases are the concrete example of what that breaks. A control participates in the bubble by
-implementing `IInputObserver`, never by having its `OnKeyDown` called from above.
+overriding `OnInputBubble`, or by having a handler subscribed to it, never by having its `OnKeyDown`
+called from above.
 
 | # | Step | Scope | Done when |
 | --- | --- | --- | --- |
-| 1 | The path and the bubble | `InputEventArgs`, `IInputObserver`, a path computed for keys; the bubble pass runs after the target's existing handling; no capture pass yet | A panel that implements `IInputObserver` sees every key its focused child saw, and nothing else in the tree behaves differently |
+| 1 | The path and the bubble | `InputEventArgs`, `OnInputCapture`/`OnInputBubble` and their handler pairs, a path computed for keys; the bubble pass runs after the target's existing handling; no capture pass yet | A panel that overrides `OnInputBubble`, or has a handler subscribed, sees every key its focused child saw, and nothing else in the tree behaves differently |
 | 2 | The capture pass | the capture half, opt-in; `Tab` and the Alt+mnemonic move from host policy into it | Alt+F opens the File menu with a text box focused, and the text box never sees the key |
 | 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted |
 | 4 | The host's two sides | `Host, capture` takes the press that manages the selection (already true, now stated - **D17**, **D18**); `Host, bubble`'s Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard and a single focused text box still copies its own; the context menu's dismissal matrix is unchanged |
-| 5 | Pointer events | route press, release and move through the same ladder in the same order (**D19**), including the pointer capture override (**D7**-**D9**); merge the wheel's private walk; enter/leave onto the shared helper | A panel implementing `IInputObserver` sees a press on its child, and a right-click still reaches the context menu unchanged |
+| 5 | Pointer events | route press, release and move through the same ladder in the same order (**D19**), including the pointer capture override (**D7**-**D9**); merge the wheel's private walk; enter/leave onto the shared helper | A panel overriding `OnInputBubble` sees a press on its child, and a right-click still reaches the context menu unchanged |
 | 6 | Each control, on its own | move a control's built-in handling to `DefaultPrevented`, delete the dead `Key.Tab` cases, replace the `Host?.ProcessKeyDown(Key.Tab)` workaround with whatever the model provides | The control's behaviour is identical and its override no longer reads `Handled` to decide whether to act |
 
 **D14. A control migrating is a one-line change, and the difference is reviewable.** The mechanical
@@ -644,8 +700,8 @@ container can do with a committed syllable - a question with no good answer toda
 require is that a key consumed in the capture pass stops the text that follows, on every backend,
 which is Q2.
 
-**D16. A container that owns a key on behalf of its children should migrate to the interface and drop
-its override.** Two controls need this immediately: `TabControl` (whose Tab cases are dead) and
+**D16. A container that owns a key on behalf of its children should migrate to the bubble virtual and
+drop its override.** Two controls need this immediately: `TabControl` (whose Tab cases are dead) and
 `ColorPicker`'s popup fields (whose `Host?.ProcessKeyDown(Key.Tab)` is a re-entry into the host from
 inside a key handler). Both are evidence of the missing model, and both
 should be the first migrations after the layer exists, so the layer is proved by removing workarounds
@@ -655,18 +711,41 @@ rather than by adding features.
 
 [Rung 1](FEATURE-COST-POLICY.md) - zero cost by construction - for the routing itself: the path, the
 passes and the flags live in `UiHost` and in the event args, both of which every application already
-retains, and they add no new reachability - the code runs on input the host already receives. The one
-retained addition is the event-args base type and the interface, which the host names in its own
-signature, so they are kept whether or not an application uses them - the same cost `KeyEventArgs`
-already carries, and the cost [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) section 3 describes for
-a member on a retained type. Everything behind `IInputObserver` is retained only by the types that
-implement it, which is the reason D3 chooses an interface over a virtual on `Control`.
+retains, and they add no new reachability - the code runs on input the host already receives. The
+retained additions are the event-args base type, which the host names in its own signature, and the
+two virtuals and their handler pairs on `Control` - the same cost `KeyEventArgs` already carries, and
+the cost [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) section 3 describes for a member on a
+retained type.
 
-The obligations the policy puts on the implementing pull request:
+**The cost policy does not govern this member, and that is the policy's own scope, not an exception
+taken from it.** [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) is about features: section 1 states
+the question it answers - how Kolvir adds features "without taxing the applications that do not use
+them" - and every test in it asks whether the trimmer can prove a feature unreachable for an
+application that did not opt in. **There is no application that does not route input.** Every
+application that runs a window uses this, so there is no un-opted-in application to protect and no
+reachability question to answer. Section 5.5's first exception says the same thing in the policy's own
+words: "The control cannot work without it. Core behaviour is not optional and does not belong behind
+an opt-in. A text box that cannot accept typing is not a feature." Routing a key or a press to a
+control is that kind of thing, which is why D20 puts the virtuals on `Control` rather than reaching
+for the interface section 5.5 would otherwise prescribe. Read that way, the interface was the
+mechanism that needed justifying, not the virtual.
+
+**The cost is still real and is reported rather than argued away.** A virtual costs a slot on **every**
+`Control` subtype, whether or not it participates, where an interface costs per *implementer* - that
+is the price D3 identified correctly, and D20 pays it for one mechanism instead of two and for the
+participation rules in 3.3, which an interface could not express. What bounds it: the two delegate
+fields are null until subscribed and the default bodies are a null check and an invoke, so a control
+with nothing subscribed allocates nothing beyond the fields themselves, and the slots are inherited
+from `Control` rather than added per subtype.
+
+The obligations on the implementing pull request:
 
 - report the measured NativeAOT delta on the `Kolvir.Minimal` fixture, per section 8 - the expected
-  delta is a handful of bytes for the interface token, not a feature;
+  delta is two virtual slots and their delegate fields on `Control`, where an interface would have
+  cost per implementer, and it needs a number rather than an expectation;
 - state which rung each step sits on if any step diverges;
+- say in the pull request that the policy's first exception applies, rather than that section 5.5's
+  interface rule was departed from - the distinction is what stops a later reader reopening it;
 - do not put the routing in a feature package. Unlike drag and drop, this is not optional telemetry
   or a rare capability: if the host does not route, nothing can opt in, and putting the seam in a
   package would mean every application has to name it to get a key press.
@@ -700,8 +779,8 @@ control's own test either way.
 **A parent that swallows a key is a keyboard trap.** The capture pass makes it easy to
 write a container that takes Tab, or Escape, and never gives it back. Nothing in the platform takes a
 key back once a handler has stopped its propagation, so the design's only defence is that the pass is
-opt-in and named. It is worth saying in the developer guide that a container implementing the capture
-pass must have a case in which it leaves the event alone.
+opt-in and named. It is worth saying in the developer guide that a container that captures must have a
+case in which it leaves the event alone.
 
 **Ordering changes that look like bugs.** D5 keeps accelerators where they are, which preserves
 today's behaviour but means the model does not fix the disabled-item case. Moving them would be a
@@ -712,8 +791,12 @@ its own pull request with its own note, not a step in this one.
 repository measures - `ProcessMouseMove` runs at pointer rate, and the hover chain is two reusable
 lists allocated once per host (`_hoverChain`, `_previousHoverChain`, `UiHost.cs:52-53`) for exactly
 that reason. The path must be a pooled array per host, like the hover chain, and not a `List<Control>`
-allocated per event. Whether an event needs a path at all when no control implements
-`IInputObserver` should be a single flag check, not a walk.
+allocated per event. Skipping the path when nothing can see the event is harder than it was under D3:
+a virtual on every control cannot be asked "does anything on this path participate", so the flag has
+to move from "is any observer registered" to "has this host allocated its path yet", and the cheap case
+is a virtual call whose default body is a null check. The per-subtype bookkeeping that would restore a
+strict flag - a counter of subscriptions and overrides - is not worth a field on `Control` to avoid a
+null check; measuring whether it is needed belongs with the NativeAOT obligation in section 7.
 
 **The synchronous `Guard` boundary.** Every host entry point runs inside `Guard`
 (`UiHost.cs:1756`), so an exception in a routing node reaches
@@ -737,7 +820,6 @@ rather than claiming the suite covers it.
 Recorded so the next reader does not look for them. The vocabulary is settled - `Handled`,
 `DefaultPrevented`, `StopPropagation()`, `PreventDefault()`, `OnInputCapture`, `OnInputBubble`, and
 "capture" and "bubble" for the two passes - and these are not: whether `InputEventArgs` is a class or
-a struct, whether the path is stored on the host or passed to the passes, whether `IInputObserver` is
-one interface or two, and whether step 5 keeps the wheel's `MouseEventArgs.Handled` walk as a special
-case for one release while the rest moves. Those are implementation decisions inside the shape, and
-none of them change what sections 3 and 4 set out.
+a struct, whether the path is stored on the host or passed to the passes, and whether step 5 keeps the
+wheel's `MouseEventArgs.Handled` walk as a special case for one release while the rest moves. Those are
+implementation decisions inside the shape, and none of them change what sections 3 and 4 set out.
