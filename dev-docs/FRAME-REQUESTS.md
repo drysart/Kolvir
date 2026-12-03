@@ -143,12 +143,20 @@ provide one, while a headless backend has no frames and a no-op implementation w
 costs an object per window. Absence is the signal, so the consumer uses `GetService` and falls back
 (§6).
 
+**The token is constructed only by the manager that owns the registration.** `FrameRequest`'s
+constructor and the registration bookkeeping are `internal`, because a token an application could
+build would be a token naming nothing, and the public surface then stays the interface and the
+token's two members. The backends reach the constructor as friends, the way this repository already
+lets a backend see an internal: `src/core/Kolvir/Kolvir.csproj` grants `InternalsVisibleTo` for the
+Win32 backend (the HDR switch), and the same group now names the GTK4 and AppKit backends.
+
 **D3. The pairing is `Add…Handler` / `Remove…Handler`, but `Remove` takes the token rather than the
 handler - a deliberate departure from `FEATURE-COST-POLICY.md` §5.4.** The policy's reason for
 handler-taking pairs is that an event has no other identity. This is not an event: two registrations
 of the same delegate are legal (a `static` method, a shared lambda), and no handler-taking `Remove`
-can tell them apart. The token can, and it is a 16-byte struct, so `using var request = …` allocates
-nothing. `AddLocationChangedHandler` (`IWindowBackend.cs:412`) and `Window.AddShownHandler`
+can tell them apart. The token can, and it is an 8-byte struct - one reference to the registration it
+names, which carries the registration's id and the manager that owns it - so `using var request = ...`
+allocates nothing. `AddLocationChangedHandler` (`IWindowBackend.cs:412`) and `Window.AddShownHandler`
 (`Application/Window.cs:598`) already return `IDisposable` for the same convenience; the token is
 that object without the object.
 
