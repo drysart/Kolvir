@@ -1470,7 +1470,17 @@ public sealed class UiHost
         }
 
         var target = _captured ?? hit;
-        target?.RaiseMouseMove(new MouseEventArgs(ToLocal(target, location)));
+
+        if (target is not null)
+        {
+            Route(new MouseEventArgs(ToLocal(target, location))
+            {
+                Target = target,
+                Kind = InputEventKind.PointerMove,
+                HostLocation = location,
+            });
+        }
+
         SetCursor(hit is null ? Cursor.Default : hit.GetCursorAt(ToLocal(hit, location)));
 
         if (_selecting && _selectionOwner is null)
@@ -1540,7 +1550,17 @@ public sealed class UiHost
             SetFocus(hit);
         }
 
-        hit.RaiseMouseDown(new MouseEventArgs(ToLocal(hit, location), button, modifiers, clickCount));
+        // The press is aimed at the control under the pointer - the capture was just set to it -
+        // and travels the path from there. The host tiers above have already run: the capture
+        // override changes the target, not the ladder (**D7**-**D9**, **D19**).
+        var target = _captured ?? hit;
+
+        Route(new MouseEventArgs(ToLocal(target, location), button, modifiers, clickCount)
+        {
+            Target = target,
+            Kind = InputEventKind.PointerPress,
+            HostLocation = location,
+        });
     });
 
     /// <summary>
@@ -1602,9 +1622,20 @@ public sealed class UiHost
             _draggingSelection = false;
         }
 
+        // The release follows the pointer capture, not the focus and not the hit test: a control
+        // that received the press receives the release wherever the pointer has gone (**D23**).
         var target = _captured ?? HitTest(location);
         _captured = null;
-        target?.RaiseMouseUp(new MouseEventArgs(ToLocal(target, location), button, modifiers));
+
+        if (target is not null)
+        {
+            Route(new MouseEventArgs(ToLocal(target, location), button, modifiers)
+            {
+                Target = target,
+                Kind = InputEventKind.PointerRelease,
+                HostLocation = location,
+            });
+        }
     });
 
     /// <summary>Clears the hover state when the pointer leaves the surface.</summary>
@@ -1659,15 +1690,21 @@ public sealed class UiHost
         _previousHoverChain.AddRange(_hoverChain);
 
         _hoverChain.Clear();
-        for (var control = hit; control is not null; control = control.Parent)
+
+        if (hit is not null)
         {
-            if (ReferenceEquals(control, hit) || control.HoverIncludesChildren)
+            // The same walk the routed events use, so the tree has one definition of the chain
+            // above a control. Enter and leave are state rather than routed events (**D10**), which
+            // is why the chain is read here rather than offered the two passes.
+            foreach (var control in hit.BuildInputPath())
             {
-                _hoverChain.Add(control);
+                if (ReferenceEquals(control, hit) || control.HoverIncludesChildren)
+                {
+                    _hoverChain.Add(control);
+                }
             }
         }
 
-        _hoverChain.Reverse();
         _hovered = hit;
 
         for (int i = _previousHoverChain.Count - 1; i >= 0; i--)
@@ -1698,10 +1735,12 @@ public sealed class UiHost
     /// </param>
     /// <param name="modifiers">The modifier keys held while the wheel turned.</param>
     /// <remarks>
-    /// The turn starts at the control under the pointer and travels up the parent chain until one
-    /// consumes it, so a wheel over a label inside a scrolling panel scrolls the panel. A control
-    /// that cannot move any further in the direction asked for leaves the event alone, which hands
-    /// the rest of the turn to the container around it.
+    /// The turn is a routed pointer event like a press: it starts at the captured control or the
+    /// control under the pointer and travels the path in the same order, so a wheel over a label
+    /// inside a scrolling panel scrolls the panel. A node that claims the turn stops it where it is,
+    /// which hands nothing further up the chain; a control that cannot move any further in the
+    /// direction asked for leaves the event alone, which hands the rest of the turn to the container
+    /// around it.
     /// </remarks>
     public bool ProcessMouseWheel(SKPoint location, float delta, Modifiers modifiers = Modifiers.None) => Guard(() =>
     {
@@ -1712,18 +1751,21 @@ public sealed class UiHost
 
         var target = _captured ?? HitTest(location);
 
-        for (var control = target; control is not null; control = control.Parent)
+        if (target is null)
         {
-            var e = new MouseEventArgs(ToLocal(control, location), modifiers: modifiers, delta: delta);
-            control.RaiseMouseWheel(e);
-
-            if (e.Handled)
-            {
-                return true;
-            }
+            return false;
         }
 
-        return false;
+        var e = new MouseEventArgs(ToLocal(target, location), modifiers: modifiers, delta: delta)
+        {
+            Target = target,
+            Kind = InputEventKind.PointerWheel,
+            HostLocation = location,
+        };
+
+        Route(e);
+
+        return e.Handled;
     }, false);
 
     /// <summary>
@@ -2033,9 +2075,17 @@ public sealed class UiHost
     /// target is not routed at all.
     /// </param>
     /// <remarks>
+    /// <para>
     /// The path is built once and read by both passes, in opposite directions, so an event costs one
     /// allocation rather than one per pass. <see cref="InputEventArgs.IsCapturing"/> is set by the
     /// capture pass and cleared before the bubble pass starts.
+    /// </para>
+    /// <para>
+    /// Each node is offered its own view of the event,
+    /// <see cref="InputEventArgs.ForControl"/>, which for a pointer event carries the position in
+    /// that node's coordinates. The flags are copied back after every visit, so the two axes travel
+    /// with the event rather than with the copy a node happened to be handed.
+    /// </para>
     /// </remarks>
     private static void Route(InputEventArgs e)
     {
@@ -2069,7 +2119,9 @@ public sealed class UiHost
         {
             for (int i = 0; i < path.Length; i++)
             {
-                path[i].RaiseInputCapture(e);
+                var node = e.ForControl(path[i]);
+                path[i].RaiseInputCapture(node);
+                e.CopyFlagsFrom(node);
 
                 if (e.Handled)
                 {
@@ -2095,7 +2147,9 @@ public sealed class UiHost
 
         for (int i = path.Length - 1; i >= 0; i--)
         {
-            path[i].RaiseInputBubble(e);
+            var node = e.ForControl(path[i]);
+            path[i].RaiseInputBubble(node);
+            e.CopyFlagsFrom(node);
 
             if (e.Handled)
             {

@@ -4252,17 +4252,24 @@ public class Control : IDisposable
 
     /// <summary>
     /// Called on the bubble pass of a routed input event, from the target up to the root of the
-    /// tree. The default raises <see cref="AddInputBubbleHandler"/> and, at the target only,
-    /// dispatches the control's own handling - <see cref="OnKeyDown"/> for a press,
-    /// <see cref="OnKeyUp"/> for a release - after those handlers have run.
+    /// tree. The default raises <see cref="AddInputBubbleHandler"/> and, at the target,
+    /// dispatches the control's own handling after those handlers have run: <see cref="OnKeyDown"/>
+    /// for a key press and <see cref="OnKeyUp"/> for a key release, and the matching pointer pair -
+    /// <see cref="OnMouseDown"/>, <see cref="OnMouseUp"/>, <see cref="OnMouseMove"/> or
+    /// <see cref="OnMouseWheel"/> - for a pointer event. A wheel turn is the one exception: its own
+    /// handling is dispatched at every node on the pass, because the turn is what a container acts
+    /// on for the control it holds.
     /// </summary>
     /// <remarks>
     /// <para>
     /// Handlers run before the control's built-in handling, so a handler that sets
     /// <see cref="InputEventArgs.Handled"/> suppresses it, which is the order every key override
-    /// already documents. An ancestor reaches the handlers and nothing else: the legacy virtual is
-    /// dispatched only where <see cref="InputEventArgs.Target"/> is this control, so a container is
-    /// never handed an event aimed at one of its descendants.
+    /// already documents. An ancestor reaches the handlers and, except for a wheel turn, nothing
+    /// else: the legacy virtual is dispatched only where <see cref="InputEventArgs.Target"/> is this
+    /// control, so a container is never handed an event aimed at one of its descendants. The wheel
+    /// is the exception because a turn is a request that travels up the container chain until one
+    /// container can act on it - the shape that keeps a wheel over a label inside a scrolling panel
+    /// scrolling the panel (**D19**, and §9 of the plan).
     /// </para>
     /// <para>
     /// The dispatch goes through the Raise method rather than the virtual, because that is where the
@@ -4275,7 +4282,12 @@ public class Control : IDisposable
     {
         _inputBubble?.Invoke(this, e);
 
-        if (!ReferenceEquals(e.Target, this))
+        // The wheel is the one kind whose own handling is dispatched at every node on the bubble
+        // pass, not only at the target: a turn is a request that travels up the container chain
+        // until one container can act on it, which is how a wheel over a label inside a scrolling
+        // panel scrolls the panel. That shape predates the route and is the wheel's documented one;
+        // for every other kind an ancestor reaches the handlers and nothing else (**D13**).
+        if (!ReferenceEquals(e.Target, this) && e.Kind != InputEventKind.PointerWheel)
         {
             return;
         }
@@ -4292,19 +4304,30 @@ public class Control : IDisposable
             return;
         }
 
-        if (e is not KeyEventArgs key)
-        {
-            return;
-        }
-
         switch (e.Kind)
         {
-            case InputEventKind.KeyPress:
+            case InputEventKind.KeyPress when e is KeyEventArgs key:
                 RaiseKeyDown(key);
                 break;
 
-            case InputEventKind.KeyRelease:
+            case InputEventKind.KeyRelease when e is KeyEventArgs key:
                 RaiseKeyUp(key);
+                break;
+
+            case InputEventKind.PointerPress when e is MouseEventArgs pointer:
+                RaiseMouseDown(pointer);
+                break;
+
+            case InputEventKind.PointerRelease when e is MouseEventArgs pointer:
+                RaiseMouseUp(pointer);
+                break;
+
+            case InputEventKind.PointerMove when e is MouseEventArgs pointer:
+                RaiseMouseMove(pointer);
+                break;
+
+            case InputEventKind.PointerWheel when e is MouseEventArgs pointer:
+                RaiseMouseWheel(pointer);
                 break;
         }
     }

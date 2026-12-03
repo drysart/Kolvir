@@ -10,12 +10,13 @@ namespace Kolvir;
 /// <remarks>
 /// <para>
 /// An event aimed at a control travels a path: the control and its ancestors, root first. A key
-/// press or release is offered to each node on it twice: first by
-/// <see cref="Control.OnInputCapture"/>, the capture pass, which runs from the root down to the
-/// target, then by <see cref="Control.OnInputBubble"/>, the bubble pass, which runs from the target
-/// up to the root and dispatches the target's own handling. The target is a node of both passes, and
-/// <see cref="IsCapturing"/> tells its two visits apart. Taken together they are what lets a
-/// container see an event a descendant received without taking the focus for itself.
+/// press or release, and a pointer press, release, move or wheel turn, is offered to each node on
+/// it twice: first by <see cref="Control.OnInputCapture"/>, the capture pass, which runs from the
+/// root down to the target, then by <see cref="Control.OnInputBubble"/>, the bubble pass, which
+/// runs from the target up to the root and dispatches the target's own handling. The target is a
+/// node of both passes, and <see cref="IsCapturing"/> tells its two visits apart. Taken together
+/// they are what lets a container see an event a descendant received without taking the focus for
+/// itself.
 /// </para>
 /// <para>
 /// The two flags are independent of each other. <see cref="Handled"/> says no further node is
@@ -66,10 +67,37 @@ public class InputEventArgs
     public void PreventDefault() => DefaultPrevented = true;
 
     /// <summary>
-    /// Which half of a keystroke this is, so the default bubble body knows which legacy virtual to
+    /// Which input event this is, so the default bubble body knows which legacy virtual to
     /// dispatch at the target.
     /// </summary>
     internal InputEventKind Kind { get; set; }
+
+    /// <summary>
+    /// The event as it should be offered to <paramref name="control"/>: this instance when the
+    /// payload is not positional, or a copy of a pointer event whose location is expressed in that
+    /// control's own coordinates.
+    /// </summary>
+    /// <remarks>
+    /// The route asks every node for its own view of the event, because a pointer position is
+    /// relative to the control it is delivered to. The route copies the flags back afterwards, so
+    /// the two axes still travel with the event rather than with whoever was handed a copy.
+    /// </remarks>
+    internal virtual InputEventArgs ForControl(Control control) => this;
+
+    /// <summary>
+    /// Carries the flags a node set on its localized copy back to the event being routed, so the
+    /// next node and the router see them. A no-op for an event that was not copied.
+    /// </summary>
+    internal void CopyFlagsFrom(InputEventArgs e)
+    {
+        if (ReferenceEquals(e, this))
+        {
+            return;
+        }
+
+        Handled = e.Handled;
+        DefaultPrevented = e.DefaultPrevented;
+    }
 }
 
 /// <summary>Which legacy input virtual an event reaches at the target.</summary>
@@ -83,6 +111,26 @@ internal enum InputEventKind
 
     /// <summary>A key coming up, which reaches <see cref="Control.OnKeyUp"/> at the target.</summary>
     KeyRelease,
+
+    /// <summary>
+    /// A pointer button going down, which reaches <see cref="Control.OnMouseDown"/> at the target.
+    /// </summary>
+    PointerPress,
+
+    /// <summary>
+    /// A pointer button coming up, which reaches <see cref="Control.OnMouseUp"/> at the target.
+    /// </summary>
+    PointerRelease,
+
+    /// <summary>
+    /// A pointer moving, which reaches <see cref="Control.OnMouseMove"/> at the target.
+    /// </summary>
+    PointerMove,
+
+    /// <summary>
+    /// A wheel turn, which reaches <see cref="Control.OnMouseWheel"/> at the target.
+    /// </summary>
+    PointerWheel,
 }
 
 /// <summary>
@@ -91,10 +139,10 @@ internal enum InputEventKind
 /// test it against that control's bounds.
 /// </summary>
 /// <remarks>
-/// <see cref="InputEventArgs.Handled"/> is a control's claim on the event. A wheel turn is offered
-/// to the control under the pointer and then to the containers above it until one claims it, so
-/// setting the flag on a turn stops it travelling further; for the other pointer events the flag is
-/// a convention between a handler and its control, which is free to ignore it.
+/// Every pointer event travels the same two passes as a key, so <see cref="InputEventArgs.Handled"/>
+/// stops the event at the node that set it: a wheel turn is offered to the control under the
+/// pointer and then to the containers above it until one claims it, and a press or a move that a
+/// container claims is not seen by the nodes above it either.
 /// </remarks>
 public class MouseEventArgs : InputEventArgs
 {
@@ -152,6 +200,44 @@ public class MouseEventArgs : InputEventArgs
     /// fractional rather than a count of anything.
     /// </remarks>
     public float Delta { get; }
+
+    /// <summary>
+    /// The pointer position in the host's coordinates, which is what a copy for another node on the
+    /// path is computed from. Only an event the host is routing carries one.
+    /// </summary>
+    internal SKPoint HostLocation { get; init; }
+
+    /// <inheritdoc/>
+    internal override InputEventArgs ForControl(Control control)
+    {
+        if (ReferenceEquals(control, Target))
+        {
+            return this;
+        }
+
+        var local = control.HostToClient(HostLocation);
+
+        // A node whose own space is the one the event already carries - the root of a tree whose
+        // containers sit at the origin, which is the common case - needs no copy at all.
+        if (local == Location)
+        {
+            return this;
+        }
+
+        return new MouseEventArgs(
+            local,
+            Button,
+            Modifiers,
+            ClickCount,
+            Delta)
+        {
+            Target = Target,
+            Kind = Kind,
+            IsCapturing = IsCapturing,
+            Handled = Handled,
+            DefaultPrevented = DefaultPrevented,
+        };
+    }
 }
 
 /// <summary>

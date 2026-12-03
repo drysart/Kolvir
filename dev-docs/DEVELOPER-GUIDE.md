@@ -647,6 +647,36 @@ the dispatch, and because the bubble pass never runs the target's own handling d
 either. A container that captures must also have a case where it leaves the event alone: Tab and
 Escape are the keys a user has no other way to ask for once a parent has swallowed them.
 
+Pointer presses, releases, moves and wheel turns travel the same path and the same two passes. The
+target is the control under the pointer, or the control the host captured - a press captures the
+control it lands on, and a control can capture deliberately for a drag - and setting `Handled` in
+either pass stops the event exactly as it does for a key. Each node is offered the event in its own
+coordinates: `MouseEventArgs.Location` is relative to the control that is being asked, so a handler
+can test the position against `Bounds` without converting anything.
+
+Pointer capture overrides the **target** and nothing else. The captured control's ancestors stay on
+the path, so a drag that leaves a panel is still seen by that panel and by any modal scope above it,
+and the host's own tiers - the hover tracking, the selection a press begins, the context menu - run
+whether or not a capture is held. A capture that took those with it would be a fourth input mechanism
+hiding inside the second one. The focus plays no part in a pointer event: a `Button` that received
+the `mousedown` receives the `mouseup` whatever the focus does, which is what makes drag-off-then-
+release cancel the click instead of stranding the button pressed. Keys are the other way round, and
+deliberately so: a release is aimed at the control that has the focus *now*, so a button that loses
+the focus between the press and the release never sees the release.
+
+Three paths are not on the ladder, and each for a reason. Enter and leave are state rather than
+routed events: they follow the pointer, they get no passes and no flags, and the chain is built with
+the same walk the routed events use - enter shallowest first, leave deepest first. Hover keeps
+tracking while a pointer capture is held, so a held button dragged out of loses its hover even though
+it keeps receiving moves. Drag and drop arrives through its own router, which walks upward until a
+container accepts the payload - a bubble pass written before this one. The context menu keeps its
+nearest-ancestor lookup and its three turns - the control, the application's handlers, the
+selection's Copy - because it is entered from the platform's own message rather than from a routed
+press. The wheel is the one routed event that keeps a legacy shape: it rides the same path and
+passes, and its `OnMouseWheel` is offered to every container on the bubble pass rather than only at
+the target, because that is what makes a wheel over a label inside a scrolling panel scroll the
+panel. Setting `Handled` there stops it where it was claimed.
+
 Outside the path, the host and the window each sit on both of its sides. `Window, capture` is the
 menu bar's Alt+mnemonic, the menu accelerators and focus traversal; `Host, bubble` is the last stop,
 where the commands that **consume** the selection are reached. The selection is the host's and it is
@@ -1087,10 +1117,11 @@ every part resolves to the same colour the control painted before the theme exis
 The resolver is the only place a part and a state become a colour, so a disabled thumb and a
 hovered decrement button follow the same table rather than separate ternaries in each draw method.
 
-The mouse wheel scrolls the control under the pointer. `UiHost.ProcessMouseWheel` starts at the
-captured control, or the control under the pointer, and walks up the parent chain until something
-claims the turn, so a wheel event over a nested list scrolls the list and only reaches the panel
-around it once the list is at its end. `MouseEventArgs.Delta` is the distance in logical
+The mouse wheel scrolls the control under the pointer. `UiHost.ProcessMouseWheel` routes the turn
+like every other pointer event - the captured control or the control under the pointer, then the
+capture and bubble passes over its path - and each container is offered its own `OnMouseWheel` on
+the way up until something claims the turn, so a wheel event over a nested list scrolls the list and
+only reaches the panel around it once the list is at its end. `MouseEventArgs.Delta` is the distance in logical
 pixels, positive toward the start of the content (up or left); a backend that reports a wheel in
 detents multiplies by `UiHost.WheelPixelsPerDetent`, one that reports lines multiplies by its
 own platform's line height - macOS reports a wheel in ten-point lines and scales a line up by half
