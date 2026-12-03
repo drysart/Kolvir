@@ -18,27 +18,32 @@ namespace Kolvir.Feature.Animations;
 /// makes replacement possible and is the thing an application types to read what is in force.
 /// </para>
 /// <code>
-/// services.AddAnimations(new ScrollAnimationOptions { Duration = TimeSpan.FromMilliseconds(200) });
+/// services.AddAnimations();
+/// var defaults = Application.Current?.Services.GetRequiredService&lt;ScrollAnimationDefaults&gt;();
+/// defaults.Options = defaults.Options with { Duration = TimeSpan.FromMilliseconds(120) };
 /// </code>
 /// </remarks>
 public sealed record ScrollAnimationOptions
 {
     /// <summary>
-    /// How long a glide takes. Zero, the default, means every scroll is instant, and the type ships no
-    /// opinion about 200 ms: an application that did not ask for animated scrolling gets today's
-    /// behaviour.
+    /// The set a plain <c>AddAnimations()</c> registers: 200 ms on
+    /// <see cref="Kolvir.Feature.Animations.Easing.EaseOutCubic"/>, the feel the package recommends.
+    /// It is the one place those values are written down.
     /// </summary>
-    public TimeSpan Duration { get; init; }
+    public static ScrollAnimationOptions Default { get; } = new();
+
+    /// <summary>
+    /// How long a glide takes: 200 ms unless the application replaces the set. Zero means every
+    /// scroll is instant.
+    /// </summary>
+    public TimeSpan Duration { get; init; } = TimeSpan.FromMilliseconds(200);
 
     /// <summary>
     /// The curve a glide follows. Never null: a linear glide is written as
     /// <see cref="Kolvir.Feature.Animations.Easing.Linear"/>.
     /// </summary>
     /// <remarks>
-    /// Ease-out by default, deliberately asymmetrically with <see cref="Duration"/>: a scroll is always
-    /// an arrival and overshoot is not wanted, and a zero duration makes the curve irrelevant, so the
-    /// only application that reads this is one that has chosen a duration - and it deserves the curve
-    /// the package recommends.
+    /// Ease-out by default: a scroll is always an arrival and overshoot is not wanted.
     /// </remarks>
     public Func<double, double> Easing { get; init; } =
         Kolvir.Feature.Animations.Easing.EaseOutCubic;   // qualified: the property shadows the type

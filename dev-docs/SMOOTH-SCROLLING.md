@@ -406,8 +406,11 @@ namespace Kolvir.Feature.Animations;
 /// <summary>How scrolling is animated: one complete set of values, replaced rather than edited.</summary>
 public sealed record ScrollAnimationOptions
 {
-    /// <summary>Zero, which means every scroll is instant. The type ships no opinion about 200 ms.</summary>
-    public TimeSpan Duration { get; init; }
+    /// <summary>The set AddAnimations() registers: 200 ms on EaseOutCubic.</summary>
+    public static ScrollAnimationOptions Default { get; } = new();
+
+    /// <summary>How long a glide takes: 200 ms unless the application replaces the set. Zero means instant.</summary>
+    public TimeSpan Duration { get; init; } = TimeSpan.FromMilliseconds(200);
 
     /// <summary>Never null: a linear glide is written as Easing.Linear.</summary>
     public Func<double, double> Easing { get; init; } =
@@ -440,10 +443,10 @@ service copies from, so "change one field" would still need a whole object to st
 property is one atomic reference write, and the smallest surface that answers both questions - what
 is in force, and how to replace it.
 
-`Duration` starts at zero and `Easing` starts at `EaseOutCubic`, deliberately asymmetrically. A zero
-duration makes the curve irrelevant, so the only application that reads `Easing` is one that has
-chosen a duration, and it deserves the curve the package recommends. The app-wide zero is a
-compatibility rule (below), not an opinion about feel.
+`Duration` starts at 200 ms and `Easing` starts at `EaseOutCubic`, the feel the package recommends.
+Both are written once, on the type's own default set, and `AddAnimations()` registers that set rather
+than a copy with the literals repeated. Zero is still a value an application can choose - it means
+instant - but it is a choice, not the starting point.
 
 **Why this departs from the house options object.** The pattern these packages use is a mutable
 options instance registered as a singleton and read live -
@@ -455,15 +458,11 @@ values together and then applies them for a third of a second, so an edit in pla
 halfway through the thing it describes. Immutability plus a service that swaps the whole set is the
 same idea as that object, with the read made atomic.
 
-`AddAnimations()` keeps its signature and its meaning
-(`common/AnimationsServiceCollectionExtensions.cs:50`): it registers the clock, a
-`ScrollAnimationDefaults` holding the type's own values and the bootstrap of D16, so an application
-that called it before this feature existed goes on scrolling instantly. The overload registers the
-application's set instead:
-
-```csharp
-services.AddAnimations(new ScrollAnimationOptions { Duration = TimeSpan.FromMilliseconds(200) });
-```
+`AddAnimations()` is the whole opt-in (`common/AnimationsServiceCollectionExtensions.cs:50`): it
+registers the clock, a `ScrollAnimationDefaults` holding `ScrollAnimationOptions.Default`, and the
+bootstrap of D16. The set it registers is the 200 ms / `EaseOutCubic` above, so an application that
+opts in for expanding sections, toasts and overlays gets a glide on a wheel turn or a key that
+scrolls a view as well. `ScrollTo` and a thumb drag stay exact.
 
 ```csharp
 // Later, on the UI thread. `with` copies, so the running glide is never edited underneath.
@@ -478,18 +477,11 @@ Both registrations are `TryAddSingleton`, so **a second `AddAnimations` call is 
 call decides the service and every later one leaves it in place. Nothing throws either - a second
 call is a composition accident, two libraries each opting in, rather than an error, and turning it
 into a startup failure would make the outcome depend on what order two unrelated packages ran in.
-The claim this section leaned on before the service existed - "a repeated call is harmless because
-everything is `TryAdd`" - is therefore repaired rather than withdrawn: the registration is still
-idempotent, and "the first call decides" now carries all the way through to the service it registers.
 
-That rule has a trap, and it is worth naming because it is the shape the service exists to prevent:
-an application that calls `AddAnimations()` and then `AddAnimations(options)` keeps the first
-registration, so its options are discarded and it goes on scrolling instantly - silently, because
-nothing throws. After registration the service is the **only** way to change the settings: an
-application that wants a duration it did not register assigns `Options` rather than calling in a
-second time. The two rules explain each other - the registration decides once, and every later change
-goes through the same object the registration produced. An application that wants the handle without
-resolving it registers the service itself before calling in, which `TryAdd` leaves alone.
+The service is the way to change the settings once registration has run, and a `with` expression is
+the change: the registration decides once, and every later change goes through the object it
+produced. An application that wants the handle without resolving it registers the service itself
+before calling in, which `TryAdd` leaves alone.
 
 `Options` is UI-thread only, like the rest of the feature, and rejects null. **It is read once, when
 a glide starts, and never per frame.** That is the rule rather than a description of the code: a
@@ -502,18 +494,17 @@ inherits resolves its half at the same moment and in the same way, so writing `d
 a settings page changes what happens from the next request onward, on every control that has not
 overridden it.
 
-The alternative - make `AddAnimations()` turn smooth scrolling on with a non-zero default - lost
-because `AddAnimations()` is already the opt-in for expanding sections, toasts and overlays, and an
-application that called it for a fold would have its scrolling change under it on a package update.
-"An application that did not ask for a feature gets today's behaviour" is the rule the package
-already states for itself (`ExpanderAnimationExtensions` remarks), and a default of zero is how that
-rule survives a feature that wants to be on by default.
+The non-zero default is the design's own choice, and it follows from what `AddAnimations()` is for: it
+is the opt-in for the whole package, and an application that opts in gets the feel the package
+recommends without writing a value down. A glide is the feature's whole purpose; an application that
+wants a scroll to stay instant replaces the set with a zero duration through the service, which is
+one expression and reads as a deliberate choice rather than an omission.
 
 The 200 ms and `EaseOutCubic` (`common/Easing.cs:54`) are a feel decision, not a measured one.
 Ease-out is right because a scroll is always an arrival, and overshoot is not wanted; 200 ms is long
 enough for one detent to read as motion and short enough that a held wheel does not trail the input
-by more than a fifth of a second. Both are one constant each in the call an application makes, and
-§11 says where they are judged.
+by more than a fifth of a second. Both are written once, on the type's default set, and §11 says
+where they are judged.
 
 **D14. Per-control members are extension members on `Control`, with null meaning inherit and zero
 meaning instant.**
@@ -565,8 +556,8 @@ The package's own precedent is `ControlEffectiveInViewExtensions`, whose whole s
 "false" for a control with no host rather than failing.
 
 **Where it is documented.** The two places, both owed and both paid by the same change that added
-the members: a paragraph in `### Scrolling` (`DEVELOPER-GUIDE.md:1102`) saying that a scroll is
-instant unless the application asked for a duration, naming `ScrollDuration`, `ScrollEasing` and
+the members: a paragraph in `### Scrolling` (`DEVELOPER-GUIDE.md:1102`) saying that a scroll glides
+once the application calls `AddAnimations()`, naming `ScrollDuration`, `ScrollEasing` and
 `AnimatedScrollOffset` and the `ScrollAnimationDefaults` service; and a row in the table of extension
 members (`:4981`, `| Control | Extension member | What it drives |`) recording that the per-control
 members move the displayed position while `HorizontalOffset` and `VerticalOffset` keep reporting the
@@ -576,7 +567,7 @@ copied from this note.
 **D15. With no scheduler, or without the package, everything snaps.** The state asks
 `AnimationScheduler.FindRegistered()` before it starts anything (`common/AnimationScheduler.cs:145`),
 exactly as `ExpanderAnimationState` does (`ExpanderAnimationState.cs:104-108`). `AddAnimations()`
-registers the defaults service in both of its forms, so no clock implies no defaults and the snap
+registers the defaults service, so no clock implies no defaults and the snap
 path never looks for one: the handler declines, the container snaps, and the application behaves as
 it does today - never a control left frozen between two positions waiting for a clock that will not
 arrive. An application that does not reference the package has no handler at all, so core takes the
@@ -625,8 +616,8 @@ reference comparisons per completed pass per host, and a parent-chain walk per w
 press that allocates nothing. **Nothing is allocated for a container that never receives one of
 those events and is never asked to animate:** no state object, no handler, no entry in the weak
 table. A state is created when a glide is actually possible - a duration that is not zero and a
-registered clock - so an application that opts in with the zero duration attaches nothing at all
-while it scrolls exactly as it does today.
+registered clock - so all of this is reached only by an application that opted in and left a
+non-zero duration in force.
 
 **Several applications in one process.** `Application` is one per process, and the tests create
 several in sequence, so the static layout event is where a dead application could observe the next
@@ -706,7 +697,7 @@ feature:
 | --- | --- | --- |
 | No reference to the package | 3,985,920 | - |
 | Referenced, never opted in | 3,985,920 | 0, below the 512-byte resolution |
-| Referenced and `AddAnimations(duration)` | 4,030,976 | +45,056 (44 KB, +1.13%) |
+| Referenced and `AddAnimations()` | 4,030,976 | +45,056 (44 KB, +1.13%) |
 
 The middle row is the number that answers "does merely referencing the package cost anything": it
 does not, at this method's resolution, because the trimmer drops every type only the package names.
@@ -790,10 +781,9 @@ In `tests/features/Kolvir.Feature.Animations.Tests`, driven through the existing
 - The defaults replaced while a glide is running: that glide keeps the duration it started with, the
   next request uses the new value, and a retarget after the change uses the new duration even though
   the motion looks continuous - asserted per frame rather than only at the end.
-- A second `AddAnimations` leaving the resolved service alone, including the trap shape
-  (`AddAnimations()` then `AddAnimations(options)`): the options are discarded and the duration stays
-  zero, and the service's `Options` setter is what changes the values afterwards. Assigning null
-  throws.
+- A second `AddAnimations()` leaving the resolved service alone, the registered set being the
+  documented 200 ms / `EaseOutCubic`, and the service's `Options` setter changing the values
+  afterwards. Assigning null throws.
 - No registered scheduler: a duration set, a wheel turned, and the view at the target on the same
   frame, with nothing running.
 - `AnimatedScrollOffset` and the two methods animating exactly like the wheel path, and doing
