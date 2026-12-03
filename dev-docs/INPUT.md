@@ -345,6 +345,34 @@ accelerators back in, `AppKitSkiaView.cs:943` the physical `KeyDown`, `:1248` th
 (`Gtk4SkiaView.cs:1195`, `Gtk4PopupWindow.cs:359`). Only the accelerator feed is synthesized and
 cannot be a repeat; the other five are physical presses and can.
 
+**Where the property lives.** On `KeyEventArgs` (`Core/EventArgs.cs:80`), the plain class that already
+carries `Key`, `Modifiers` and `Handled`. It is constructed in five places - three for a press
+(`MenuView.cs:784`, `PopupInputSink.cs:105`, `UiHost.cs:1795`) and two for a release
+(`PopupInputSink.cs:141`, `UiHost.cs:1869`) - so it takes an optional third constructor parameter
+defaulting to `false`. The three press sites pass the flag through and both release sites keep their
+current one-line construction, because a key-up has no repeat. The reader should not have to choose
+between a property on the args and a parameter on the host: it is both, and the host's parameter is
+what carries the value to the property.
+
+**The sinks have to see it too, or the first tier is the one that cannot.** `UiHost.ProcessKeyDown`
+asks the sinks before anything else (`UiHost.cs:1769`, through `FindSinkForKeyDown` and the
+`IInputSink.ProcessKeyDown(Key, Modifiers)` declaration at `Core/IInputSink.cs:35`), and a sink never
+sees a `KeyEventArgs` - it gets raw key and modifiers. Sinks already receive repeats today, because
+every repeated `WM_KEYDOWN` is dispatched identically, so leaving the flag out does not keep repeats
+away from them; it only stops them from telling, which would make "repeats travel the chain" false for
+exactly the branch that runs first. The case that makes this concrete is **holding Escape while a menu
+is open**: the sink takes the press and closes the menu, the sink is gone by the time the key repeats,
+and the repeats land on whatever is behind it. A receiver that can see `IsRepeat` on a key whose press
+it never saw can ignore the stream; without the flag it walks Escape or Backspace through a control
+nobody pressed it in. So the parameter goes on the interface and its three implementations
+(`Overlay.cs:100`, `MenuView.cs:492`, `PopupInputSink.cs:68`), and on `MenuBarView.cs:90` as well - not
+a sink, but the other receiver on the pre-tree path.
+
+Two smaller consequences follow. The synthesized presses pass `false`: `ColorPicker.cs:1384` and
+`:1508` re-enter the host with `Host?.ProcessKeyDown(Key.Tab, Modifiers.None)`, and nothing synthesizes
+a repeat. And `MenuView.cs:784` is the opposite case - it raises the event on the focused menu item from
+a press the sink was handed - so it forwards the flag rather than dropping it.
+
 The consequence for the model is small and worth naming: repeats are ordinary routed events in both
 passes, so a capture handler that ignores them and one that acts on them are both single expressions,
 and the three-platform check - hold a key in a text field and in a capture handler, on Windows, macOS
