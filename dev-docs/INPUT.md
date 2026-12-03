@@ -628,13 +628,22 @@ belongs to the popup - its own host tiers, for its own selection, and its tree's
 - **The popup's tree gets no window tier of its own.** No `Window, capture` and no `Window, bubble`
   belonging to the popup: a popup is not a window here, and section 4.1's window pointer positions are
   empty for the same reason.
-- **What "the owner sees it" excludes, exactly.** What wraps the popup's path is the owner's **host**
-  tiers; the owner's `Window, capture` runs after it, which is what keeps accelerators losing to the
-  popup, and the window's control tree is only entered when the popup declines a key. So a modal scope
-  that has to cover a popup claims at the host tier - or is an `IInputSink`, which is above everything -
-  rather than only inside its own container's capture pass. That is a rule the implementation has to
-  honour; a modal written as a container capture handler alone will not see a popup, and the far side
-  of that is worth a test.
+- **What "the owner sees it" excludes, exactly, and where a modal has to stand.** What wraps the
+  popup's path is the owner's **host** tiers; the owner's `Window, capture` runs after it, which is what
+  keeps accelerators losing to the popup, and the window's control tree is only entered when the popup
+  declines a key. So a modal scope that has to cover a popup cannot live only inside its own
+  container's capture pass, and the two halves are not the same rule:
+  - **Keys** can be claimed at the host tier *or* by being an `IInputSink`, which is above everything.
+    An `Overlay` is a modal that is a sink (`Overlay.cs:100`), and it stops a key reaching a popup's
+    tree.
+  - **Presses** can only be claimed at the host tier. The sink chain carries keys and typed text and
+    nothing else - `IInputSink` has `ProcessKeyDown`, `ProcessKeyUp` and `ProcessTextInput`
+    (`Core/IInputSink.cs:35`, `:49`, `:55`) and no pointer member - so an `Overlay` blocks a popup's
+    keys and not its presses. For the half D25 exists to answer, the host tier is the only route.
+
+  That is a rule the implementation has to honour, not a preference: a modal written as a container
+  capture handler alone will not see a popup at all, and a modal that is only a sink will see its keys
+  and not its presses. Both sides are worth a test.
 
 **"Holds the focus" is the logical truth, not the physical one.** No backend popup takes the keyboard:
 Win32 shows the window without activating it, AppKit's popup window cannot become key or main, and
