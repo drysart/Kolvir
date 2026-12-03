@@ -456,7 +456,18 @@ public abstract class VirtualList : Control, IScrollHost
     }
 
     /// <summary>Scrolls so that the row is inside the viewport.</summary>
-    public void EnsureVisible(int index)
+    public void EnsureVisible(int index) => EnsureVisible(index, ScrollCause.Programmatic);
+
+    /// <summary>
+    /// Scrolls so that the row is inside the viewport, and says why.
+    /// </summary>
+    /// <param name="index">The row to bring into view.</param>
+    /// <param name="cause">
+    /// What prompted the scroll. A key that moves the lead row passes
+    /// <see cref="ScrollCause.Key"/>; everything else - a selection change from the pointer, a
+    /// caller asking directly - is <see cref="ScrollCause.Programmatic"/>.
+    /// </param>
+    private void EnsureVisible(int index, ScrollCause cause)
     {
         if (index < 0 || index >= ItemCount || _scroll.ContentArea.Height <= 0f)
         {
@@ -467,16 +478,34 @@ public abstract class VirtualList : Control, IScrollHost
         // row has to be rebuilt in content coordinates here; the scrolling helper expects those.
         float height = ItemHeight;
         float top = index * height;
-        _scroll.ScrollVerticalIntoView(top, top + height);
+        _scroll.ScrollVerticalIntoView(top, top + height, cause);
     }
 
     /// <summary>Scrolls to the given offsets, clamped to the scrollable range.</summary>
     public void ScrollTo(float horizontalOffset, float verticalOffset) =>
-        _scroll.ScrollTo(horizontalOffset, verticalOffset);
+        ScrollTo(horizontalOffset, verticalOffset, ScrollCause.Programmatic);
+
+    /// <summary>Scrolls to the given offsets, clamped to the scrollable range, and says why.</summary>
+    /// <param name="horizontalOffset">The horizontal offset to scroll to, in pixels.</param>
+    /// <param name="verticalOffset">The vertical offset to scroll to, in pixels.</param>
+    /// <param name="cause">What prompted the scroll.</param>
+    /// <remarks>
+    /// <see cref="ScrollCause.Wheel"/> is the one to pass from an application's own wheel handling:
+    /// it gets the glide this list's own wheel gets, without a second API to learn.
+    /// </remarks>
+    public void ScrollTo(float horizontalOffset, float verticalOffset, ScrollCause cause) =>
+        _scroll.ScrollTo(horizontalOffset, verticalOffset, cause);
 
     /// <summary>Scrolls by a relative amount, clamped to the scrollable range.</summary>
     public void ScrollBy(float horizontalDelta, float verticalDelta) =>
-        _scroll.ScrollBy(horizontalDelta, verticalDelta);
+        ScrollBy(horizontalDelta, verticalDelta, ScrollCause.Programmatic);
+
+    /// <summary>Scrolls by a relative amount, clamped to the scrollable range, and says why.</summary>
+    /// <param name="horizontalDelta">The horizontal distance to move by, in pixels.</param>
+    /// <param name="verticalDelta">The vertical distance to move by, in pixels.</param>
+    /// <param name="cause">What prompted the scroll.</param>
+    private void ScrollBy(float horizontalDelta, float verticalDelta, ScrollCause cause) =>
+        _scroll.ScrollBy(horizontalDelta, verticalDelta, cause);
 
     /// <summary>
     /// Moves the position the rows are painted and hit tested at, in pixels, leaving
@@ -491,6 +520,32 @@ public abstract class VirtualList : Control, IScrollHost
     /// </remarks>
     public void SetDisplayOffset(float horizontalOffset, float verticalOffset) =>
         _scroll.SetDisplayOffset(horizontalOffset, verticalOffset);
+
+    /// <summary>
+    /// The wheel and the keys that move the lead row: those are the paths that scroll the view as a
+    /// view, and the ones this list treats as its user scrolling.
+    /// </summary>
+    public ScrollCause UserScrollCauses => ScrollCause.Wheel | ScrollCause.Key;
+
+    /// <summary>
+    /// Gives the displayed position back to the list, which snaps the rows onto the offset the list
+    /// was asked for.
+    /// </summary>
+    public void ReleaseDisplay() => _scroll.ReleaseDisplay();
+
+    /// <summary>
+    /// Registers the handler every scroll this list makes is raised to, which returns true when it
+    /// has taken the displayed position over.
+    /// </summary>
+    /// <param name="handler">The handler. There is one, and the last one installed wins.</param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    public IDisposable AddScrollRequestedHandler(Func<ScrollRequest, bool> handler) =>
+        _scroll.AddScrollRequestedHandler(handler);
+
+    /// <summary>Removes a handler that <see cref="AddScrollRequestedHandler"/> added.</summary>
+    /// <param name="handler">The handler to remove.</param>
+    public void RemoveScrollRequestedHandler(Func<ScrollRequest, bool> handler) =>
+        _scroll.RemoveScrollRequestedHandler(handler);
 
     /// <summary>
     /// Re-measures and repaints the rows. Call it after changing something in place, since the
@@ -828,7 +883,7 @@ public abstract class VirtualList : Control, IScrollHost
         if (canScrollVertically && !(shift && canScrollHorizontally))
         {
             var before = _scroll.VerticalOffset;
-            ScrollBy(0f, -e.Delta);
+            ScrollBy(0f, -e.Delta, ScrollCause.Wheel);
             e.Handled = MathF.Abs(_scroll.VerticalOffset - before) > ScrollEpsilon;
             return;
         }
@@ -836,7 +891,7 @@ public abstract class VirtualList : Control, IScrollHost
         if (canScrollHorizontally)
         {
             var before = _scroll.HorizontalOffset;
-            ScrollBy(-e.Delta, 0f);
+            ScrollBy(-e.Delta, 0f, ScrollCause.Wheel);
             e.Handled = MathF.Abs(_scroll.HorizontalOffset - before) > ScrollEpsilon;
         }
     }
@@ -1138,7 +1193,13 @@ public abstract class VirtualList : Control, IScrollHost
     }
 
     /// <summary>Replaces the selection with a single row and repaints only what changed.</summary>
-    private void SelectSingle(int index)
+    /// <param name="index">The row to select.</param>
+    /// <param name="cause">
+    /// What prompted the scroll this may make to keep the row in view. The pointer's selections are
+    /// <see cref="ScrollCause.Programmatic"/>; the keys that move the lead row pass
+    /// <see cref="ScrollCause.Key"/> so the view moves because the user asked it to.
+    /// </param>
+    private void SelectSingle(int index, ScrollCause cause = ScrollCause.Programmatic)
     {
         if (index < -1 || index >= ItemCount)
         {
@@ -1160,7 +1221,7 @@ public abstract class VirtualList : Control, IScrollHost
         {
             _anchor = index;
             SetLead(index);
-            EnsureVisible(index);
+            EnsureVisible(index, cause);
             return;
         }
 
@@ -1172,7 +1233,7 @@ public abstract class VirtualList : Control, IScrollHost
 
         InvalidateSelectionChange(previous);
         RaiseSelectedIndexChanged();
-        EnsureVisible(index);
+        EnsureVisible(index, cause);
     }
 
     private void CollapseToSingle()
@@ -1362,23 +1423,25 @@ public abstract class VirtualList : Control, IScrollHost
 
         index = Math.Clamp(index, 0, ItemCount - 1);
 
+        // A key moved the lead row, so the scroll that follows it is the user's: it is threaded
+        // through rather than kept in a field, because only these two entry points are keys.
         if (cursorOnly)
         {
             SetLead(index);
-            EnsureVisible(index);
+            EnsureVisible(index, ScrollCause.Key);
             return;
         }
 
         switch (_selectionMode)
         {
             case SelectionMode.One:
-                SelectSingle(index);
+                SelectSingle(index, ScrollCause.Key);
                 break;
 
             case SelectionMode.MultiSimple:
                 // The keyboard still selects the row it lands on; Space is what adds or removes one
                 // without disturbing the rest.
-                SelectSingle(index);
+                SelectSingle(index, ScrollCause.Key);
                 break;
 
             default:
@@ -1386,16 +1449,18 @@ public abstract class VirtualList : Control, IScrollHost
                 {
                     SelectRange(_anchor, index);
                     SetLead(index);
+
+                    // The one branch that does not select through SelectSingle, and so the only one
+                    // that has to bring the row into view for itself.
+                    EnsureVisible(index, ScrollCause.Key);
                 }
                 else
                 {
-                    SelectSingle(index);
+                    SelectSingle(index, ScrollCause.Key);
                 }
 
                 break;
         }
-
-        EnsureVisible(index);
     }
 
     private void ToggleLead()

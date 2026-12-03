@@ -53,6 +53,12 @@ internal sealed class ScrollBars
     private bool _hasLayout;
     private bool _layingOut;
 
+    // The hand-over: whether a handler has taken the displayed pair, and the one handler that can.
+    // One field each, tested for null at the top of every scroll, so a container nobody subscribed
+    // to takes the same path through ScrollTo it always did - one comparison longer.
+    private bool _displayOwned;
+    private Func<ScrollRequest, bool>? _scrollRequested;
+
     public ScrollBars(Control owner)
     {
         ArgumentNullException.ThrowIfNull(owner);
@@ -306,8 +312,18 @@ internal sealed class ScrollBars
         }
     }
 
+    /// <summary>True while a handler is holding the displayed pair.</summary>
+    public bool DisplayOwned => _displayOwned;
+
     /// <summary>Scrolls to the given offsets, clamped to the scrollable range.</summary>
-    public void ScrollTo(float horizontalOffset, float verticalOffset)
+    public void ScrollTo(float horizontalOffset, float verticalOffset) =>
+        ScrollTo(horizontalOffset, verticalOffset, ScrollCause.Programmatic);
+
+    /// <summary>Scrolls to the given offsets, clamped to the scrollable range, and says why.</summary>
+    /// <param name="horizontalOffset">The horizontal offset to scroll to.</param>
+    /// <param name="verticalOffset">The vertical offset to scroll to.</param>
+    /// <param name="cause">What prompted the scroll, reported to the handler if one is subscribed.</param>
+    public void ScrollTo(float horizontalOffset, float verticalOffset, ScrollCause cause)
     {
         var horizontal = MathF.Max(0f, horizontalOffset);
         var vertical = MathF.Max(0f, verticalOffset);
@@ -320,7 +336,12 @@ internal sealed class ScrollBars
             vertical = MathF.Min(vertical, MaxVerticalOffset);
         }
 
-        if (MathF.Abs(horizontal - _horizontalOffset) < 0.01f && MathF.Abs(vertical - _verticalOffset) < 0.01f)
+        // A scroll that changes nothing does nothing - except while the display is held, where the
+        // request is the whole point: ScrollTo is exact, so asking for the offset that is already
+        // assigned is how a caller cancels a motion that is on its way to it.
+        if (MathF.Abs(horizontal - _horizontalOffset) < 0.01f &&
+            MathF.Abs(vertical - _verticalOffset) < 0.01f &&
+            !_displayOwned)
         {
             return;
         }
@@ -328,11 +349,35 @@ internal sealed class ScrollBars
         _horizontalOffset = horizontal;
         _verticalOffset = vertical;
 
-        // Nothing writes the displayed pair on its own, so a scroll moves the paint to the target
-        // exactly as it always did: the two positions only part company when SetDisplayOffset is
-        // what moved them.
-        _displayHorizontal = horizontal;
-        _displayVertical = vertical;
+        // In a layout pass there is no hand-over: an anchor restoring the offset inside one lands on
+        // the target and the paint follows it, because a pass cannot wait for a motion.
+        if (!_layingOut && _scrollRequested is not null && _scrollRequested(new ScrollRequest(cause, horizontal, vertical)))
+        {
+            _displayOwned = true;
+            return;
+        }
+
+        // No handler, a decline, or a pass: the paint goes to the target exactly as it always did.
+        // A decline while the display was held is a cancel, and this is where it snaps.
+        SnapDisplay();
+    }
+
+    /// <summary>
+    /// Puts the displayed pair on the assigned one and applies it, which is what a scroll does when
+    /// nobody is holding the display and what a decline or a release does when somebody was.
+    /// </summary>
+    private void SnapDisplay()
+    {
+        _displayOwned = false;
+
+        if (MathF.Abs(_horizontalOffset - _displayHorizontal) < 0.01f &&
+            MathF.Abs(_verticalOffset - _displayVertical) < 0.01f)
+        {
+            return;
+        }
+
+        _displayHorizontal = _horizontalOffset;
+        _displayVertical = _verticalOffset;
 
         // Scrolling slides the content under a viewport that does not move, so it changes nothing
         // the arrange callback computes: whatever the container scrolls is positioned in content
@@ -352,13 +397,47 @@ internal sealed class ScrollBars
     }
 
     /// <summary>
+    /// Gives the displayed pair back, snapping it onto the assigned one.
+    /// </summary>
+    public void ReleaseDisplay()
+    {
+        _displayOwned = false;
+        SnapDisplay();
+    }
+
+    /// <summary>Registers the one handler every scroll is raised to; the last one installed wins.</summary>
+    /// <param name="handler">The handler, which returns true when it has taken the display.</param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    public IDisposable AddScrollRequestedHandler(Func<ScrollRequest, bool> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+
+        _scrollRequested = handler;
+        return new HandlerToken<Func<ScrollRequest, bool>>(RemoveScrollRequestedHandler, handler);
+    }
+
+    /// <summary>Removes the handler <see cref="AddScrollRequestedHandler"/> installed.</summary>
+    /// <param name="handler">The handler to remove; removing one that is not installed does nothing.</param>
+    public void RemoveScrollRequestedHandler(Func<ScrollRequest, bool> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+
+        // Only the installed one: a handler removed after another replaced it must not take the
+        // other one's place away.
+        if (_scrollRequested == handler)
+        {
+            _scrollRequested = null;
+        }
+    }
+
+    /// <summary>
     /// Moves the position the content is painted at without changing the one that was asked for.
     /// </summary>
     /// <param name="horizontalOffset">The horizontal offset to paint at.</param>
     /// <param name="verticalOffset">The vertical offset to paint at.</param>
     /// <remarks>
-    /// It runs the same tail as <see cref="ScrollTo"/> - the translation, the bars, the frame and
-    /// the layout notification - and clamps to the scrollable range the same way, so a frame of a
+    /// It runs the same tail as <see cref="ScrollTo(float, float)"/> - the translation, the bars, the
+    /// frame and the layout notification - and clamps to the scrollable range the same way, so a frame of a
     /// motion is one instant scroll. The assigned pair is left alone, which is what keeps the
     /// before-and-after comparisons in the wheel handlers and in <see cref="ScrollAnchor"/> talking
     /// about the target.
@@ -421,12 +500,25 @@ internal sealed class ScrollBars
 
     /// <summary>Scrolls by a relative amount, clamped to the scrollable range.</summary>
     public void ScrollBy(float horizontalDelta, float verticalDelta) =>
-        ScrollTo(_horizontalOffset + horizontalDelta, _verticalOffset + verticalDelta);
+        ScrollBy(horizontalDelta, verticalDelta, ScrollCause.Programmatic);
+
+    /// <summary>Scrolls by a relative amount, clamped to the scrollable range, and says why.</summary>
+    /// <param name="horizontalDelta">The horizontal distance to move by.</param>
+    /// <param name="verticalDelta">The vertical distance to move by.</param>
+    /// <param name="cause">What prompted the scroll.</param>
+    public void ScrollBy(float horizontalDelta, float verticalDelta, ScrollCause cause) =>
+        ScrollTo(_horizontalOffset + horizontalDelta, _verticalOffset + verticalDelta, cause);
 
     /// <summary>
     /// Scrolls so that a rectangle, expressed in content coordinates, is inside the viewport.
     /// </summary>
-    public void ScrollRectIntoView(SKRect bounds)
+    public void ScrollRectIntoView(SKRect bounds) =>
+        ScrollRectIntoView(bounds, ScrollCause.Programmatic);
+
+    /// <summary>Scrolls a rectangle into the viewport, and says why.</summary>
+    /// <param name="bounds">The rectangle to bring into view, in content coordinates.</param>
+    /// <param name="cause">What prompted the scroll.</param>
+    public void ScrollRectIntoView(SKRect bounds, ScrollCause cause)
     {
         var area = _contentArea;
         float horizontal = _horizontalOffset;
@@ -454,7 +546,7 @@ internal sealed class ScrollBars
             vertical = bottom - area.Height;
         }
 
-        ScrollTo(horizontal, vertical);
+        ScrollTo(horizontal, vertical, cause);
     }
 
     /// <summary>
@@ -462,7 +554,14 @@ internal sealed class ScrollBars
     /// coordinates, is inside the viewport. The horizontal offset is left where it is, which is
     /// what a caller moving a selection one row at a time wants.
     /// </summary>
-    public void ScrollVerticalIntoView(float top, float bottom)
+    public void ScrollVerticalIntoView(float top, float bottom) =>
+        ScrollVerticalIntoView(top, bottom, ScrollCause.Programmatic);
+
+    /// <summary>Scrolls a band of the content into the viewport, and says why.</summary>
+    /// <param name="top">The top of the band, in content coordinates.</param>
+    /// <param name="bottom">The bottom of the band, in content coordinates.</param>
+    /// <param name="cause">What prompted the scroll.</param>
+    public void ScrollVerticalIntoView(float top, float bottom, ScrollCause cause)
     {
         float vertical = _verticalOffset;
 
@@ -475,7 +574,7 @@ internal sealed class ScrollBars
             vertical = bottom - _contentArea.Height;
         }
 
-        ScrollTo(_horizontalOffset, vertical);
+        ScrollTo(_horizontalOffset, vertical, cause);
     }
 
     /// <summary>Clips an invalidation coming from scrolled content to the viewport.</summary>
@@ -505,6 +604,11 @@ internal sealed class ScrollBars
     {
         _horizontalBar = null;
         _verticalBar = null;
+
+        // A host that goes away mid-motion holds nothing afterwards: there is no frame left to
+        // arrive, and the closure that would have sent one must not keep the control alive.
+        _scrollRequested = null;
+        _displayOwned = false;
     }
 
     private SKRect ViewportOf(SKRect client, bool showHorizontal, bool showVertical)
@@ -600,13 +704,15 @@ internal sealed class ScrollBars
             return;
         }
 
+        // A drag is always the user's, and always instant: a thumb fighting a motion that is trying
+        // to move the same axis is the one thing a scrollbar must never do.
         if (ReferenceEquals(sender, _verticalBar))
         {
-            ScrollTo(_horizontalOffset, _verticalBar!.Value);
+            ScrollTo(_horizontalOffset, _verticalBar!.Value, ScrollCause.Thumb);
         }
         else if (ReferenceEquals(sender, _horizontalBar))
         {
-            ScrollTo(_horizontalBar!.Value, _verticalOffset);
+            ScrollTo(_horizontalBar!.Value, _verticalOffset, ScrollCause.Thumb);
         }
     }
 }

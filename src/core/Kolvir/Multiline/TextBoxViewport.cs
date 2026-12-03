@@ -97,11 +97,43 @@ internal interface ITextBoxMultiline
     void ClampScroll(TextBox textBox, TextBoxViewport viewport);
 
     /// <summary>
-    /// Moves the view to the given offsets, clamped to what the content allows. The undo history
-    /// uses it to put the view back where an edit was made; a single-line box scrolls itself from
-    /// the caret instead and has no equivalent.
+    /// Moves the view to the given offsets, clamped to what the content allows, and says why. The
+    /// undo history uses it to put the view back where an edit was made, which is
+    /// <see cref="ScrollCause.Programmatic"/>; a single-line box scrolls itself from the caret
+    /// instead and has no equivalent.
     /// </summary>
-    void ScrollTo(TextBox textBox, TextBoxViewport viewport, float horizontal, float vertical);
+    /// <param name="textBox">The control the view belongs to.</param>
+    /// <param name="viewport">Its client area and padding.</param>
+    /// <param name="horizontal">The horizontal offset to move to, in pixels.</param>
+    /// <param name="vertical">The vertical offset to move to, in pixels.</param>
+    /// <param name="cause">What prompted the scroll.</param>
+    void ScrollTo(
+        TextBox textBox,
+        TextBoxViewport viewport,
+        float horizontal,
+        float vertical,
+        ScrollCause cause);
+
+    /// <summary>The causes this feature treats as its user scrolling: the wheel, and nothing else.</summary>
+    /// <remarks>
+    /// Every other scroll it makes is the caret's or the text's, and it says so with
+    /// <see cref="ScrollCause.Caret"/> or <see cref="ScrollCause.Programmatic"/>. Its keyboard
+    /// scrolling therefore stays instant, which is true of the view and honest about the input: a
+    /// key moved the caret, and the view followed it.
+    /// </remarks>
+    ScrollCause UserScrollCauses { get; }
+
+    /// <summary>Gives the displayed position back to the container, which snaps it onto the assigned one.</summary>
+    void ReleaseDisplay();
+
+    /// <summary>Registers the one handler every scroll is raised to; the last one installed wins.</summary>
+    /// <param name="handler">The handler, which returns true when it has taken the display.</param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    IDisposable AddScrollRequestedHandler(Func<ScrollRequest, bool> handler);
+
+    /// <summary>Removes a handler that <see cref="AddScrollRequestedHandler"/> added.</summary>
+    /// <param name="handler">The handler to remove.</param>
+    void RemoveScrollRequestedHandler(Func<ScrollRequest, bool> handler);
 
     /// <summary>The vertical scrollbar, or null until the content first needs one.</summary>
     ScrollBar? VerticalScrollBar { get; }

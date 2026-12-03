@@ -168,6 +168,28 @@ public class TextBox : Control, IScrollHost
     void IScrollHost.SetDisplayOffset(float horizontalOffset, float verticalOffset) =>
         MultilineFeature?.SetDisplayOffset(horizontalOffset, verticalOffset);
 
+    // A single-line box has no scroll position at all - it keeps its caret in view on its own and
+    // has no bar to be at one - so it answers None and refuses to hold a display. That is what keeps
+    // it out of any policy without the policy knowing which kind of box this is.
+
+    /// <inheritdoc />
+    ScrollCause IScrollHost.UserScrollCauses => MultilineFeature?.UserScrollCauses ?? ScrollCause.None;
+
+    /// <inheritdoc />
+    void IScrollHost.ScrollTo(float horizontalOffset, float verticalOffset, ScrollCause cause) =>
+        MultilineFeature?.ScrollTo(this, Viewport, horizontalOffset, verticalOffset, cause);
+
+    /// <inheritdoc />
+    void IScrollHost.ReleaseDisplay() => MultilineFeature?.ReleaseDisplay();
+
+    /// <inheritdoc />
+    IDisposable IScrollHost.AddScrollRequestedHandler(Func<ScrollRequest, bool> handler) =>
+        MultilineFeature?.AddScrollRequestedHandler(handler) ?? NoSubscription.Instance;
+
+    /// <inheritdoc />
+    void IScrollHost.RemoveScrollRequestedHandler(Func<ScrollRequest, bool> handler) =>
+        MultilineFeature?.RemoveScrollRequestedHandler(handler);
+
     /// <summary>
     /// The text as a value. A multi-line box normalises what it is given: CRLF and a lone CR become
     /// the single line feed its line model uses, and a tab becomes spaces, because Tab moves the
@@ -1370,6 +1392,19 @@ public class TextBox : Control, IScrollHost
         }
 
         base.Dispose(disposing);
+    }
+
+    /// <summary>
+    /// The subscription a single-line box hands out: it has no scroll helper to register with, and
+    /// a caller asking to be told about scrolls must not have to know that.
+    /// </summary>
+    private sealed class NoSubscription : IDisposable
+    {
+        public static readonly NoSubscription Instance = new();
+
+        public void Dispose()
+        {
+        }
     }
 
     private string DisplayText =>

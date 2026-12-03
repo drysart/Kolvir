@@ -134,7 +134,7 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
             _scroll.Horizontal = value ? ScrollStyle.None : ScrollStyle.Automatic;
             if (value)
             {
-                _scroll.ScrollTo(0f, _scroll.VerticalOffset);
+                _scroll.ScrollTo(0f, _scroll.VerticalOffset, ScrollCause.Programmatic);
             }
 
             _textBox.Invalidate();
@@ -169,6 +169,20 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
     /// <inheritdoc />
     public void SetDisplayOffset(float horizontal, float vertical) =>
         _scroll.SetDisplayOffset(horizontal, vertical);
+
+    /// <inheritdoc />
+    public ScrollCause UserScrollCauses => ScrollCause.Wheel;
+
+    /// <inheritdoc />
+    public void ReleaseDisplay() => _scroll.ReleaseDisplay();
+
+    /// <inheritdoc />
+    public IDisposable AddScrollRequestedHandler(Func<ScrollRequest, bool> handler) =>
+        _scroll.AddScrollRequestedHandler(handler);
+
+    /// <inheritdoc />
+    public void RemoveScrollRequestedHandler(Func<ScrollRequest, bool> handler) =>
+        _scroll.RemoveScrollRequestedHandler(handler);
 
     /// <inheritdoc />
     public string SanitizeText(string text)
@@ -553,14 +567,14 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
         if (vertical && !(shift && horizontal))
         {
             float before = _scroll.VerticalOffset;
-            _scroll.ScrollBy(0f, -e.Delta);
+            _scroll.ScrollBy(0f, -e.Delta, ScrollCause.Wheel);
             return MathF.Abs(_scroll.VerticalOffset - before) > ScrollBars.ScrollEpsilon;
         }
 
         if (horizontal)
         {
             float before = _scroll.HorizontalOffset;
-            _scroll.ScrollBy(-e.Delta, 0f);
+            _scroll.ScrollBy(-e.Delta, 0f, ScrollCause.Wheel);
             return MathF.Abs(_scroll.HorizontalOffset - before) > ScrollBars.ScrollEpsilon;
         }
 
@@ -577,7 +591,7 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
         _preferredIndex = -1;
 
         // The box may have shrunk or grown; a scroll offset that is now past the end has to go.
-        _scroll.ScrollTo(_scroll.HorizontalOffset, _scroll.VerticalOffset);
+        _scroll.ScrollTo(_scroll.HorizontalOffset, _scroll.VerticalOffset, ScrollCause.Programmatic);
     }
 
     /// <inheritdoc />
@@ -605,7 +619,9 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
             return;
         }
 
-        _scroll.ScrollRectIntoView(Geometry.Inflate(caret, CaretMargin));
+        // The caret is why this scroll exists, and saying so is what keeps the text box's keyboard
+        // scrolling out of its own UserScrollCauses without any policy having to special-case it.
+        _scroll.ScrollRectIntoView(Geometry.Inflate(caret, CaretMargin), ScrollCause.Caret);
     }
 
     /// <inheritdoc />
@@ -617,11 +633,16 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
 
     /// <inheritdoc />
     public void ClampScroll(TextBox textBox, TextBoxViewport viewport) =>
-        _scroll.ScrollTo(_scroll.HorizontalOffset, _scroll.VerticalOffset);
+        _scroll.ScrollTo(_scroll.HorizontalOffset, _scroll.VerticalOffset, ScrollCause.Programmatic);
 
     /// <inheritdoc />
-    public void ScrollTo(TextBox textBox, TextBoxViewport viewport, float horizontal, float vertical) =>
-        _scroll.ScrollTo(horizontal, vertical);
+    public void ScrollTo(
+        TextBox textBox,
+        TextBoxViewport viewport,
+        float horizontal,
+        float vertical,
+        ScrollCause cause) =>
+        _scroll.ScrollTo(horizontal, vertical, cause);
 
     /// <inheritdoc />
     public void Dispose()
@@ -984,7 +1005,10 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
 
         int page = Math.Max(1, (int)(content.Height / lineHeight) - 1);
         MoveByLines(textBox, viewport, direction * page, extend);
-        _scroll.ScrollBy(0f, direction * page * lineHeight);
+
+        // The key moved the caret a page; this scroll exists only to keep the caret's row, so it is
+        // the caret's and not the view's.
+        _scroll.ScrollBy(0f, direction * page * lineHeight, ScrollCause.Caret);
     }
 
     /// <summary>Moves the caret, extending the selection from its anchor when Shift is held.</summary>
