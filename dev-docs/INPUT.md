@@ -423,14 +423,19 @@ intercepting them in it. The pass is there because it is the first place a conta
 this press before my child" would go - and because leaving it out would mean a control that wanted it
 had to invent a mechanism of its own, which is how a toolkit ends up with three.
 
-The window's pointer sides are empty for a different reason, and that reason is worth writing down
-rather than leaving a gap in the table. `Window, capture` would hold a window-level gesture - a
-chromeless window dragged by its drag region is the standing example - and today the platform takes
-that before the host sees the press at all, which is why `ProcessCaptureLost` exists as a path in the
-first place (`UiHost.cs:1594-1619`). `Window, bubble` has no candidate: a window-level default for an
-unclaimed press would be a second, competing hit test, which is the thing the path exists to avoid.
-Both sides stay in the ladder so that the ordering is one rule; neither has an occupant, and both say
-so here rather than in the next reader's question.
+The window's pointer sides are empty, and the reason is worth writing down rather than leaving a gap
+in the table. The one candidate - the platform's own non-client handling - is not on the ladder at
+all. A borderless window's resize band is answered in `WM_NCHITTEST` and never reaches a control
+(`Win32WindowBackend.cs:2729`); the caption drag is a control's press that hands the gesture to the
+system move loop (`Window.TryBeginDrag`, `Win32WindowBackend.cs:1299`), which is exactly why
+`ProcessCaptureLost` is a recovery path rather than a tier. So `Window, capture` is not where that
+work would go, and treating it as that would send a reader to implement something the platform already
+owns. What would legitimately occupy it is a window-level gesture the UI itself owned - a resize grip
+or an in-client move handle driven by the toolkit rather than by the platform - and today none does.
+`Window, bubble` has no candidate at all: a window-level default for an unclaimed press would be a
+second, competing hit test, which is the thing the path exists to avoid. Both sides stay in the ladder
+so that the ordering is one rule; neither has an occupant, and both say so here rather than in the next
+reader's question.
 
 Q7 and Q8 are settled by this.
 
@@ -572,11 +577,12 @@ the handler. What does a control that wants to capture for one window only, or f
 gesture only, write?
 
 **Q7. Does a pointer event have a window tier at all?** Settled by **D19**: it has both positions in
-the ladder, and neither has an occupant. `Window, capture` would hold a window-level gesture - the
-chromeless window's drag region is the standing example - and the platform takes that before the host
-sees the press, which is why `ProcessCaptureLost` exists at all. `Window, bubble` has no candidate,
-because a window-level default for an unclaimed press is a second hit test. The positions stay so that
-the ordering is one rule; the occupants are named in 4.1 rather than discovered later.
+the ladder, and neither has an occupant. `Window, capture` is not the home of the platform's
+non-client handling - that is above the ladder, between `WM_NCHITTEST` and the system move loop - and
+what would legitimately go there is a window-level gesture the UI itself owned, such as a resize grip
+or an in-client move handle, which nothing implements today. `Window, bubble` has no candidate,
+because a window-level default for an unclaimed press is a second hit test. The positions stay so
+that the ordering is one rule; the occupants are named in 4.1 rather than discovered later.
 
 **Q8. Does the capture pass exist for pointer events in practice?** Settled by **D19**: it exists
 because the ladder is uniform, and it is unexercised because nothing in the tree implements it - a
