@@ -104,7 +104,7 @@ Three consequences worth naming, because the new model has to keep them:
 
 | Event | Target | Path | What can see it |
 | --- | --- | --- | --- |
-| Move | `_captured ?? hit` (`UiHost.cs:1472`) | none | the target only |
+| Move | `_captured ?? hit` (`UiHost.cs:1498`) | none | the target only |
 | Press | `hit`; also stored as `_captured` (`UiHost.cs:1516`) | none | the target only |
 | Release | `_captured ?? hit`, then cleared (`UiHost.cs:1574`) | none | the target only |
 | Wheel | `_captured ?? hit` | **walked to the root** (`UiHost.cs:1684-1694`) | the target and every ancestor until one sets `Handled` |
@@ -1219,7 +1219,7 @@ The obligations on the implementing pull request:
 **A routing layer is easy to design and hard to prove.** This is the risk that matters, and the
 codebase says so in its own comments: the capture-lost path exists because a pointer capture
 outliving its press meant "the window dragged by its own drag region stops scrolling until something
-else presses and releases inside the UI" (`UiHost.cs:1594-1619`), which is a bug found on hardware, in
+else presses and releases inside the UI" (`UiHost.cs:1810-1835`), which is a bug found on hardware, in
 a combination nobody wrote a test for. The equivalent failure mode here is a node that stops
 propagation in the capture pass in a situation the author did not picture - a menu that stays open, a
 popup that closes during the walk, a control removed by a handler - and the symptom is a key that
@@ -1278,7 +1278,7 @@ a field on `Control` to avoid that; measuring whether it is needed belongs with 
 obligation in section 7.
 
 **The synchronous `Guard` boundary.** Every host entry point runs inside `Guard`
-(`UiHost.cs:1756`), so an exception in a routing node reaches
+(`UiHost.cs:3031`), so an exception in a routing node reaches
 `Application.AddUnhandledExceptionHandler` rather than unwinding into the platform's message
 procedure. A new pass is a new opportunity for a user handler to throw in a place that used to be
 outside the tree; the pass must stay inside `Guard`, and a throwing observer must not abort the walk
@@ -1291,8 +1291,8 @@ node saw, which is the right place for the routing rules - `ControlModelTests`' 
 half, and the list of checks that must be run on hardware before the feature is called done is:
 
 - that a key consumed in the capture pass stops the composition, and the text after it, on **macOS and
-  GTK4** - Windows is verified (`Win32ApplicationBackend.cs:587-609`,
-  `Win32WindowBackend.cs:1440-1451`) and the other two are D21's assumption, with a live IME
+  GTK4** - Windows is verified (`Win32ApplicationBackend.cs:587-614`,
+  `Win32WindowBackend.cs:1435-1455`) and the other two are D21's assumption, with a live IME
   composition open when the key is claimed. Stage 3 built both: AppKit returns from `KeyDown` before
   `interpretKeyEvents:` and resets its mark, GTK4 returns from `key-pressed` before the IM context
   filters the key and resets its context. That is the code path, not the measurement - it says the
