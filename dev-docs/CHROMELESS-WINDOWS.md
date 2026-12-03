@@ -218,9 +218,8 @@ the button-up is about to be eaten, so the fix does not depend on the platform t
 window procedure handles `WM_CAPTURECHANGED` with the same call, which covers a capture another
 window takes - a popup's own `SetCapture`, an OLE drag, anything not enumerated here.
 
-The other two backends had the same shape and were left alone by that change. Both need the call
-site, for the reason they share with Win32: the platform takes the press and the release that would
-end it never reaches the UI.
+AppKit and GTK4 had the same shape and now carry the same call site, for the reason they share with
+Win32: the platform takes the press, and the release that would end it never reaches the UI.
 
 AppKit's `TryBeginDrag` hands the press to the window server with `performWindowDragWithEvent:`, and
 AppKit's own documentation for it says the call returns right away and that **a mouse-up may not get
