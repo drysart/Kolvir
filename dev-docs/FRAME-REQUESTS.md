@@ -150,6 +150,18 @@ nothing. `AddLocationChangedHandler` (`IWindowBackend.cs:412`) and `Window.AddSh
 (`Application/Window.cs:598`) already return `IDisposable` for the same convenience; the token is
 that object without the object.
 
+Because the token is a value, its edges have to be defined rather than left to whoever implements it
+first. **Removal is idempotent**: disposing a token twice, or disposing one that has already been
+passed to `RemoveFrameRequestedHandler`, does nothing the second time. `IsPending` reads `false` after
+removal, `false` once the window's manager has been disposed, and `false` on `default(FrameRequest)` -
+which is itself a legal token to remove and does nothing. **A token whose manager is gone is a no-op
+and never a throw:** a handler that disposes late is an ordinary race between a frame and a window
+closing, not a mistake by the caller, and throwing from inside a frame callback would turn that race
+into a faulted application. Copies of the struct are safe for the same reason - a copy carries the
+registration's identity, not a second registration, so two copies both name one entry and whichever
+removes first is the one that removes it. That is precisely why the token carries an id and not just
+the delegate, and it is what makes `using` around a value type correct rather than a trap.
+
 **D4. A registration is continuous until its token is disposed. There is no one-shot form.** The
 alternative is rAF's default - the handler is dropped before it runs, and endures only if it
 re-registers - and it is the wrong default here twice over. rAF's rule exists to bound the cost of a
@@ -374,9 +386,47 @@ attached to that window would otherwise sit attached to a clock that will never 
 question is how one application-scoped list of `AnimationSet`s is driven by several windows' clocks.
 
 **D15. The scheduler keeps one frame source per window and advances only that window's sets.** An
-`AnimationSet` learns its window when it starts - from `Control.Window` (`Core/Control.cs:955`) for
-the control-driven paths - and the scheduler keeps it beside the set. A source's tick advances the
-sets attached to *its* window and nothing else.
+`AnimationSet` learns its window when it is constructed - from `Control.Window`
+(`Core/Control.cs:955`) at the call site that builds it - and the scheduler keeps it beside the set.
+A source's tick advances the sets attached to *its* window and nothing else.
+
+**Which member carries it, exactly.** `AnimationSet` gains a constructor overload and a readonly
+property, and nothing else:
+
+```csharp
+public AnimationSet()                                              // unchanged: no window
+public AnimationSet(AnimationScheduler scheduler)                  // unchanged: no window
+public AnimationSet(AnimationScheduler scheduler, Window? window)   // new
+public AnimationSet(Window window)                                 // new: the application's scheduler
+
+/// <summary>The window whose display drives this set, or null for the application's timer.</summary>
+public Window? Window { get; }
+```
+
+`AnimationScheduler.Attach(AnimationSet set)` keeps its signature and reads `set.Window`;
+`Resume` and `Restart` therefore cannot disagree with `Start` about which clock a set is on, because
+there is only one place the window comes from. The five call sites that build a set are the five
+`…AnimationState` classes, each of which holds the control at that moment and passes
+`control.Window`: `ScrollAnimationState.cs:267`, `ExpanderAnimationState.cs:112`,
+`GaugeAnimationState.cs:127`, `OverlayAnimationState.cs:111` and `ToastAnimationState.cs:151`.
+
+The two alternatives lose on the shape of the public surface. **`Start(Window)`** moves the choice to
+the moment of starting, which sounds truer to "the display it will be painted on" - and then `Resume`
+(`common/AnimationSet.cs:204`) and `Restart` (`:224`) each have to carry it too, because both
+re-attach through `Attach` (`:216`, `:347`); the third call site that forgets is a silent regression
+to the timer, and nothing in the set can answer "which clock is this on" for a test to assert. **An
+internal `Attach(set, window)`** with `AnimationSet` untouched is the smallest change on paper, and it
+is not: `Attach` is already called from two places inside the set and nowhere outside it, so the
+window would still have to travel from the state into the set - as a private field, which is the same
+eight bytes as the property while being invisible in the API and impossible to assert. A public
+property costs those eight bytes openly and makes "no window" a value a test can read rather than a
+branch it has to infer.
+
+**Nothing about it is required.** `new AnimationSet()` and `new AnimationSet(scheduler)` keep working,
+and a set built either way runs on the application's timer for its whole life - which is what the
+headless tests and any application animating by hand already do, and what §6 relies on. The overload
+is how a caller that *has* a window says so; a caller that has none says nothing and gets the clock
+that always works.
 
 The binding is made once and never reconsidered: a set started with no window stays on the fallback
 source for its whole life, and a set whose control moves to another window finishes on the clock it
