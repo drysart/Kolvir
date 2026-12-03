@@ -150,7 +150,9 @@ public sealed class MenuViewTests : HeadlessTestBase
         int dismissed = 0;
         view.AddDismissedHandler(_ => dismissed++);
 
-        Assert.IsTrue(view.ProcessKeyDown(Key.Escape, Modifiers.None), "Escape belongs to the menu");
+        Assert.IsTrue(
+            view.ProcessKeyDown(Key.Escape, Modifiers.None, isRepeat: false),
+            "Escape belongs to the menu");
         Assert.AreEqual(1, dismissed);
     }
 

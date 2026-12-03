@@ -97,6 +97,13 @@ public sealed class Gtk4SkiaView : IDisposable
     private bool _composing;
 
     /// <summary>
+    /// The key currently held, so a press GTK does not label as a repeat can be recognised as one.
+    /// GTK4's key signal carries no repeat flag at all, so the browser-level auto-repeat is
+    /// indistinguishable from a fresh press; see <see cref="Gtk4KeyRepeat"/>.
+    /// </summary>
+    private Gtk4KeyRepeat _keyRepeat;
+
+    /// <summary>
     /// The emoji chooser, created on first use and parented to the drawing area. A custom-drawn
     /// widget gets none of the emoji affordances GTK gives its own editable widgets.
     /// </summary>
@@ -1083,6 +1090,11 @@ public sealed class Gtk4SkiaView : IDisposable
     private void OnFocusLeave(Gtk.EventControllerFocus sender, EventArgs args)
     {
         _composing = false;
+
+        // The release of a key pressed while this view had the focus goes somewhere else, so nothing
+        // is held any more: the next press here is the first one whatever key it is.
+        _keyRepeat.Reset();
+
         Host.CancelComposition();
         _im.FocusOut();
         _im.Reset();
@@ -1192,7 +1204,12 @@ public sealed class Gtk4SkiaView : IDisposable
         var modifiers = ModifiersOf(args.Keyval, args.State);
         var key = Gtk4KeyMap.Map(args.Keyval);
 
-        if (key != Key.None && Host.ProcessKeyDown(key, modifiers))
+        // Synthesised, not read: GTK reports no repeat flag, so a press identical to the held key is
+        // the repeat. It is tracked for every key, including the ones the input method ends up
+        // owning, because the release has to clear it either way.
+        var isRepeat = _keyRepeat.Track(args.Keyval, args.Keycode, args.State);
+
+        if (key != Key.None && Host.ProcessKeyDown(key, modifiers, isRepeat))
         {
             // The key ended whatever the input method was composing, because it never saw it. Reset
             // the context so its own state does not carry the composition into the next key.
@@ -1425,6 +1442,8 @@ public sealed class Gtk4SkiaView : IDisposable
 
     private void OnKeyReleased(Gtk.EventControllerKey sender, Gtk.EventControllerKey.KeyReleasedSignalArgs args)
     {
+        _keyRepeat.Release(args.Keyval);
+
         var key = Gtk4KeyMap.Map(args.Keyval);
         if (key != Key.None)
         {

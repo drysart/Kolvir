@@ -1953,7 +1953,7 @@ public sealed class PopupTests : HeadlessTestBase
         /// <summary>How many presses this sink was offered.</summary>
         public int KeyDownCalls { get; private set; }
 
-        public bool ProcessKeyDown(Key key, Modifiers modifiers)
+        public bool ProcessKeyDown(Key key, Modifiers modifiers, bool isRepeat)
         {
             KeyDownCalls++;
             return _onKeyDown?.Invoke() ?? false;

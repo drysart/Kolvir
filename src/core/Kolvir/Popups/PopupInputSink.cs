@@ -65,7 +65,7 @@ internal sealed class PopupInputSink : IInputSink, IDisposable
     public void FocusContent() => Target();
 
     /// <inheritdoc />
-    public bool ProcessKeyDown(Key key, Modifiers modifiers)
+    public bool ProcessKeyDown(Key key, Modifiers modifiers, bool isRepeat)
     {
         if (_disposed)
         {
@@ -102,7 +102,7 @@ internal sealed class PopupInputSink : IInputSink, IDisposable
             return true;
         }
 
-        var e = new KeyEventArgs(key, modifiers);
+        var e = new KeyEventArgs(key, modifiers, isRepeat);
         Target()?.RaiseKeyDown(e);
         return e.Handled;
     }

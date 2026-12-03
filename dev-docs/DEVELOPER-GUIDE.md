@@ -599,7 +599,38 @@ A handler on the target runs before that control's built-in handling, and settin
 `InputEventArgs.Handled` suppresses it - the order every key override already documents. Setting the
 same flag further up the path ends the walk, so an event the target claimed is not seen by the
 containers above it. `PreventDefault()` is the quieter option: it skips the target's own handling
-without claiming the key, so the containers above still see it.
+without claiming the key, so the containers above still see it. The two are independent, and each of
+the four combinations is a useful thing for a node to say:
+
+| `Handled` | `DefaultPrevented` | The node is saying |
+| --- | --- | --- |
+| clear | clear | "not mine, carry on" |
+| clear | set | "not mine, but nothing should act on it" - a modal layer, a read-only field |
+| set | clear | "I have it; stop asking" |
+| set | set | "I have it, and that is the end of it" |
+
+A field that is read-only for a key is the second row, not the third: `PreventDefault()` says the
+control will not act, and leaves the key to the containers above, which is what they need to see.
+`Handled` would tell them nothing happened and stop them being asked.
+
+`KeyEventArgs.IsRepeat` is the platform's answer to "is this key already down". Repeats travel the
+chain exactly like a fresh press, in both passes, so a handler decides for itself whether a repeat is
+another action:
+
+```csharp
+box.AddInputCaptureHandler((_, e) =>
+{
+    if (e is KeyEventArgs { IsRepeat: false, Key: Key.Down } key)
+    {
+        OpenNextItem();            // holding Down does not race through the list
+    }
+});
+```
+
+The characters a key produces follow `Handled`, not `DefaultPrevented`: a key the tree claimed
+produces no text and cancels a live composition, and a key a node declined to act on without claiming
+still types. A capture or bubble handler that only wants a key for itself is therefore claiming it,
+and one that only suppresses a control's own action is not.
 
 A subclass takes part the way every other virtual on `Control` does: `OnInputBubble` is the raiser,
 so an override that does not call `base.OnInputBubble(e)` suppresses the handlers and the key

@@ -215,8 +215,14 @@ internal sealed class HeadlessScene : IDisposable
     }
 
     /// <summary>Presses and holds <paramref name="key"/>.</summary>
-    public void Key(Key key, Modifiers modifiers = Modifiers.None) =>
-        Host.ProcessKeyDown(key, modifiers);
+    /// <param name="key">The key to press.</param>
+    /// <param name="modifiers">The modifier keys held while it is pressed.</param>
+    /// <param name="isRepeat">
+    /// True when this press is the platform repeating a key that is already held, as a backend
+    /// reports it. False for the first press of a keystroke.
+    /// </param>
+    public void Key(Key key, Modifiers modifiers = Modifiers.None, bool isRepeat = false) =>
+        Host.ProcessKeyDown(key, modifiers, isRepeat);
 
     /// <summary>Releases <paramref name="key"/>.</summary>
     public void KeyUp(Key key, Modifiers modifiers = Modifiers.None) =>

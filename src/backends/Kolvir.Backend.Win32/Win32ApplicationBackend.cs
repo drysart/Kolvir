@@ -588,6 +588,12 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
     /// Swallowing the key here (instead of in a window procedure) keeps <c>TranslateMessage</c>
     /// from also turning it into a <c>WM_CHAR</c>, which would double up text input.
     /// </summary>
+    /// <remarks>
+    /// The repeat bit is part of the key message itself: bit 30 of <c>lParam</c>, the previous-key-state
+    /// bit, which Win32 sets on every <c>WM_KEYDOWN</c> it generates for a key that is already held.
+    /// The hosting window procedure has no other job with the message, so this is the one place the
+    /// bit can be read on the way to the host.
+    /// </remarks>
     private bool IsKeyHandledByUi(in NativeMethods.MSG message)
     {
         var isSystemKey = message.message == NativeMethods.WmSysKeyDown;
@@ -605,8 +611,15 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
             return false;
         }
 
-        return FindWindow(message.hwnd)?.TryHandleKeyDown(message.wParam) == true;
+        return FindWindow(message.hwnd)?.TryHandleKeyDown(message.wParam, IsRepeatKeyDown(message.lParam)) == true;
     }
+
+    /// <summary>
+    /// True when a key message is the platform repeating a key that is already held: bit 30 of
+    /// <c>lParam</c>, documented as the previous key state. Bit 31 - the transition state - is set as
+    /// well on a key-up, which never reaches here because only the down messages are offered.
+    /// </summary>
+    private static bool IsRepeatKeyDown(IntPtr lParam) => (lParam.ToInt64() & 0x40000000L) != 0;
 
     /// <summary>True for the Alt combinations the shell owns rather than the application.</summary>
     private static bool IsReservedSystemKey(IntPtr wParam) => (int)wParam switch

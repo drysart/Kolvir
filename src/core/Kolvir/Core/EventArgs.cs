@@ -164,16 +164,27 @@ public class MouseEventArgs : InputEventArgs
 /// and the host then reports the key to the platform as consumed rather than letting the platform
 /// act on it too. A key release runs its handlers as well; the flag still ends the bubble pass there,
 /// but a release is not reported to the platform.
+/// <para>
+/// A held key arrives as a stream of presses, and <see cref="IsRepeat"/> says which of them are the
+/// platform repeating itself rather than the user pressing again. Repeats travel the chain exactly
+/// like a fresh press, so a handler that ignores them and one that acts on them are both one
+/// expression; deciding what a repeat means is the control's, not the router's.
+/// </para>
 /// </remarks>
 public class KeyEventArgs : InputEventArgs
 {
     /// <summary>Creates the event data for one key event.</summary>
     /// <param name="key">The key that was pressed or released.</param>
     /// <param name="modifiers">Modifier keys held when the event happened.</param>
-    public KeyEventArgs(Key key, Modifiers modifiers = Modifiers.None)
+    /// <param name="isRepeat">
+    /// True when this is the platform repeating a key that is already held, rather than the user
+    /// pressing it again. A release is never a repeat.
+    /// </param>
+    public KeyEventArgs(Key key, Modifiers modifiers = Modifiers.None, bool isRepeat = false)
     {
         Key = key;
         Modifiers = modifiers;
+        IsRepeat = isRepeat;
     }
 
     /// <summary>The key that was pressed or released.</summary>
@@ -181,6 +192,18 @@ public class KeyEventArgs : InputEventArgs
 
     /// <summary>Modifier keys held when the event happened.</summary>
     public Modifiers Modifiers { get; }
+
+    /// <summary>
+    /// True when the platform repeated a key that was already down: the second and later presses of a
+    /// held key. False for the first press and for every release.
+    /// </summary>
+    /// <remarks>
+    /// The routing layer does not derive this - it is read from the platform, or synthesised where the
+    /// platform keeps no such flag - and it does not filter on it: a repeat is an ordinary event on
+    /// both passes. A control that acts on press, such as a <see cref="Button"/> that presses on
+    /// key-down and clicks on key-up, is what decides whether a repeat is another press.
+    /// </remarks>
+    public bool IsRepeat { get; }
 }
 
 /// <summary>

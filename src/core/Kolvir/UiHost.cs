@@ -1776,10 +1776,24 @@ public sealed class UiHost
     /// <see cref="Shortcut"/>s rather than compared against <see cref="Modifiers.Control"/> directly,
     /// so Ctrl+Shift+C cannot be taken by the Ctrl+C path and macOS reaches both through Cmd.
     /// </para>
+    /// <para>
+    /// <paramref name="isRepeat"/> is the platform's answer to "is this key already down", and it is
+    /// carried to both the sinks and the args rather than being acted on here: a repeat travels the
+    /// ladder exactly like a fresh press, so the sinks and the controls are what decide whether a
+    /// second press means a second action.
+    /// </para>
     /// </remarks>
-    public bool ProcessKeyDown(Key key, Modifiers modifiers = Modifiers.None) => Guard(() =>
+    /// <param name="key">The key that was pressed.</param>
+    /// <param name="modifiers">The modifier keys held while it was pressed.</param>
+    /// <param name="isRepeat">
+    /// True when the platform is repeating a key that is already held. The backends read this from
+    /// the platform, or synthesise it where the platform keeps no such flag; the editing
+    /// accelerators AppKit feeds back in pass false, because nothing synthesises a repeat.
+    /// </param>
+    public bool ProcessKeyDown(Key key, Modifiers modifiers = Modifiers.None, bool isRepeat = false) =>
+        Guard(() =>
     {
-        if (FindSinkForKeyDown(key, modifiers) is { } taker)
+        if (FindSinkForKeyDown(key, modifiers, isRepeat) is { } taker)
         {
             // The press belongs to the sink that took it. Which sink, and whether it is still
             // listening, is what ProcessKeyUp needs to decide where the release goes.
@@ -1787,7 +1801,7 @@ public sealed class UiHost
             return true;
         }
 
-        var e = new KeyEventArgs(key, modifiers)
+        var e = new KeyEventArgs(key, modifiers, isRepeat)
         {
             Kind = InputEventKind.KeyPress,
         };
@@ -1825,10 +1839,12 @@ public sealed class UiHost
     /// <returns>True when the window tier claimed the key.</returns>
     private bool RunWindowCapture(KeyEventArgs e)
     {
-        if (_menuBar is { } bar && bar.ProcessKeyDown(e.Key, e.Modifiers))
+        if (_menuBar is { } bar && bar.ProcessKeyDown(e.Key, e.Modifiers, e.IsRepeat))
         {
             // Alt+mnemonic reaches the bar before anything else, the way a native menu bar is
-            // reached even when a control has the focus.
+            // reached even when a control has the focus. The mnemonic is offered the repeat flag
+            // like every other receiver on the ladder, so the one tier that could see a held
+            // Alt+letter can tell it from a fresh press.
             e.StopPropagation();
         }
         else if (Window is { } window && window.TryInvokeShortcut(e.Key, e.Modifiers))
@@ -2130,7 +2146,14 @@ public sealed class UiHost
     /// remove itself while it handles the key, so the walk re-reads the live list rather than a copy
     /// of it.
     /// </summary>
-    private IInputSink? FindSinkForKeyDown(Key key, Modifiers modifiers)
+    /// <remarks>
+    /// <paramref name="isRepeat"/> is passed on rather than filtered on. A sink already receives
+    /// every repeated press today, because every repeated key message is dispatched the same way, so
+    /// leaving the flag out would not keep repeats from the first tier - it would only stop them
+    /// being distinguishable there, which is the one thing a receiver that never saw the first press
+    /// needs.
+    /// </remarks>
+    private IInputSink? FindSinkForKeyDown(Key key, Modifiers modifiers, bool isRepeat)
     {
         if (_inputSinks is not { Count: > 0 } sinks)
         {
@@ -2148,7 +2171,7 @@ public sealed class UiHost
             // takes its sink off this list, so the index it was found at need not be valid any more.
             var sink = sinks[i];
 
-            if (sink.ProcessKeyDown(key, modifiers))
+            if (sink.ProcessKeyDown(key, modifiers, isRepeat))
             {
                 return sink;
             }

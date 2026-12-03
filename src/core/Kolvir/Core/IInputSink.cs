@@ -32,7 +32,15 @@ public interface IInputSink
     /// Handles a key press. Returns true when the sink consumed it, which stops the key reaching the
     /// menu bar's shortcuts or the focused control.
     /// </summary>
-    bool ProcessKeyDown(Key key, Modifiers modifiers);
+    /// <param name="key">The key that was pressed.</param>
+    /// <param name="modifiers">The modifier keys held while it was pressed.</param>
+    /// <param name="isRepeat">
+    /// True when the platform is repeating a key that is already held. A sink is asked about every
+    /// repeated press just as it is asked about the first one, so this is what lets a sink that
+    /// outlived its own press - a menu that closed on Escape - tell the stream apart from a second
+    /// deliberate press.
+    /// </param>
+    bool ProcessKeyDown(Key key, Modifiers modifiers, bool isRepeat);
 
     /// <summary>
     /// Handles a key release. Returns true when the sink consumed it, which stops the key reaching

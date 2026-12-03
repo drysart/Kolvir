@@ -368,10 +368,155 @@ public sealed class InputRoutingTests : HeadlessTestBase
         Assert.AreEqual(0, seen.Count, "the text box sees the key on neither pass");
     }
 
+    [TestMethod]
+    public void TheSecondPressOfAHeldKeyIsMarkedAsARepeat()
+    {
+        var child = new KeyLog { Dock = DockStyle.Fill, ClaimKeys = true };
+        using var scene = HeadlessScene.Create(child, 200f, 80f);
+
+        child.Focus();
+
+        scene.Key(Key.A);
+        scene.Key(Key.A, isRepeat: true);
+        scene.Key(Key.A, isRepeat: true);
+        scene.KeyUp(Key.A);
+
+        CollectionAssert.AreEqual(
+            new[] { false, true, true },
+            child.PressRepeats,
+            "the first press is not a repeat and every press of the held key after it is");
+        CollectionAssert.AreEqual(
+            new[] { "down A", "down A", "down A", "up A" },
+            child.Events,
+            "repeats travel the chain as ordinary presses rather than being filtered out of it");
+    }
+
+    [TestMethod]
+    public void BothPassesSeeTheRepeatFlag()
+    {
+        var child = new KeyLog { Dock = DockStyle.Fill };
+        using var scene = HeadlessScene.Create(child, 200f, 80f);
+
+        child.Focus();
+
+        var seen = new List<string>();
+        child.AddInputCaptureHandler((_, e) => seen.Add($"capture {((KeyEventArgs)e).IsRepeat}"));
+        child.AddInputBubbleHandler((_, e) => seen.Add($"bubble {((KeyEventArgs)e).IsRepeat}"));
+
+        scene.Key(Key.Backspace);
+        scene.Key(Key.Backspace, isRepeat: true);
+
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                "capture False",
+                "bubble False",
+                "capture True",
+                "bubble True",
+            },
+            seen,
+            "a capture handler that ignores repeats and one that acts on them both read the same flag");
+    }
+
+    [TestMethod]
+    public void ASinkIsToldWhichPressesAreRepeats()
+    {
+        var child = new KeyLog { Dock = DockStyle.Fill };
+        using var scene = HeadlessScene.Create(child, 200f, 80f);
+
+        child.Focus();
+
+        var sink = new RepeatRecordingSink();
+        using var registration = scene.Host.AddInputSink(sink);
+
+        scene.Key(Key.Escape);
+        scene.Key(Key.Escape, isRepeat: true);
+
+        CollectionAssert.AreEqual(
+            new[] { false, true },
+            sink.Repeats,
+            "the first tier receives every press and can tell the user's from the platform's");
+        Assert.AreEqual(0, child.Events.Count, "the sink took both presses");
+    }
+
+    [TestMethod]
+    public void PreventDefaultExpressesAReadOnlyFieldWithoutClaimingTheKey()
+    {
+        var box = new TextBox { Dock = DockStyle.Fill };
+        var panel = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        panel.Controls.Add(box);
+        using var scene = HeadlessScene.Create(panel, 200f, 80f);
+
+        box.Focus();
+        scene.Type("ab");
+        Assert.AreEqual("ab", box.Text, "the field has something to delete");
+
+        var onPanel = 0;
+        panel.AddInputBubbleHandler((_, _) => onPanel++);
+
+        // The read-only state, expressed where it belongs: nothing at the target acts, and nothing is
+        // claimed either, so the containers above still see the key.
+        box.AddInputBubbleHandler((_, e) => e.PreventDefault());
+
+        var consumed = scene.Host.ProcessKeyDown(Key.Backspace);
+
+        Assert.AreEqual("ab", box.Text, "the field did not act on the key");
+        Assert.AreEqual(1, onPanel, "and the containers above still see it");
+        Assert.IsFalse(
+            consumed,
+            "a key nobody claimed is not reported as consumed, which is what a Handled that lied about acting would do");
+    }
+
+    [TestMethod]
+    public void AControlCanExpressItsReadOnlyStateFromItsOwnCaptureVisit()
+    {
+        var child = new ReadOnlyFromCapture { Dock = DockStyle.Fill };
+        var panel = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        panel.Controls.Add(child);
+        using var scene = HeadlessScene.Create(panel, 200f, 80f);
+
+        child.Focus();
+
+        var onPanel = 0;
+        panel.AddInputBubbleHandler((_, _) => onPanel++);
+
+        var consumed = scene.Host.ProcessKeyDown(Key.Backspace);
+
+        Assert.AreEqual(
+            0,
+            child.Downs,
+            "the control skips its own handling without claiming the key, so nothing above it is told a lie");
+        Assert.AreEqual(1, onPanel, "and the container above still sees the key");
+        Assert.IsFalse(consumed, "the key is declined rather than claimed");
+    }
+
+    [TestMethod]
+    public void TheTextFollowsHandledRatherThanDefaultPrevented()
+    {
+        var child = new KeyLog { Dock = DockStyle.Fill };
+        using var scene = HeadlessScene.Create(child, 200f, 80f);
+
+        child.Focus();
+        child.AddInputBubbleHandler((_, e) => e.PreventDefault());
+
+        Assert.IsFalse(
+            scene.Host.ProcessKeyDown(Key.A),
+            "a key the tree declined to act on but did not claim is left to the platform, so its character still arrives");
+
+        child.AddInputBubbleHandler((_, e) => e.StopPropagation());
+
+        Assert.IsTrue(
+            scene.Host.ProcessKeyDown(Key.A),
+            "a key the tree claimed is reported as consumed, which is what stops the text and the composition that would follow");
+    }
+
     /// <summary>A control that records the key handling it receives, and can claim every key.</summary>
     private sealed class KeyLog : Control
     {
         public List<string> Events { get; } = [];
+
+        /// <summary>The repeat flag of each press this control handled, in order.</summary>
+        public List<bool> PressRepeats { get; } = [];
 
         public bool ClaimKeys { get; set; }
 
@@ -379,6 +524,7 @@ public sealed class InputRoutingTests : HeadlessTestBase
         {
             base.OnKeyDown(e);
             Events.Add($"down {e.Key}");
+            PressRepeats.Add(e.IsRepeat);
 
             if (ClaimKeys)
             {
@@ -391,6 +537,42 @@ public sealed class InputRoutingTests : HeadlessTestBase
             base.OnKeyUp(e);
             Events.Add($"up {e.Key}");
         }
+    }
+
+    /// <summary>A sink that takes every press and records whether it was a repeat.</summary>
+    private sealed class RepeatRecordingSink : IInputSink
+    {
+        /// <summary>The repeat flag of each press this sink was offered, in order.</summary>
+        public List<bool> Repeats { get; } = [];
+
+        public bool ProcessKeyDown(Key key, Modifiers modifiers, bool isRepeat)
+        {
+            Repeats.Add(isRepeat);
+            return true;
+        }
+
+        public bool ProcessTextInput(string text) => true;
+    }
+
+    /// <summary>
+    /// A control whose read-only state is expressed the way D2 says it should be: it declines to act
+    /// on the key from its own capture visit and claims nothing.
+    /// </summary>
+    private sealed class ReadOnlyFromCapture : Control
+    {
+        public int Downs { get; private set; }
+
+        protected override void OnInputCapture(InputEventArgs e)
+        {
+            base.OnInputCapture(e);
+
+            if (ReferenceEquals(e.Target, this))
+            {
+                e.PreventDefault();
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e) => Downs++;
     }
 
     /// <summary>A control that takes the bubble pass for itself without calling base.</summary>

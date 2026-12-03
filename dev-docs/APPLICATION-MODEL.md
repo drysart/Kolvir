@@ -337,7 +337,10 @@ to the control that has focus.
 
 **Keyboard forwarding.** `UiHost.AddInputSink(IInputSink)` is the seam through which something that
 is not the focused control can take the keyboard: the sinks are asked before the menu bar and before
-the focused control, for key presses and for typed text. An open menu uses it, and so does a shown
+the focused control, for key presses and for typed text. A sink is given the platform's repeat flag
+beside the key and modifiers, so a receiver that outlived its own press - a menu closed by the Escape
+it took - can tell the rest of a held key's stream from a second deliberate press. An open menu uses
+it, and so does a shown
 popup - no backend popup takes the keyboard, so the window that has it does the forwarding. While a
 popup is open the focus goes to the first tab stop in its content, Escape dismisses it (unless
 `PopupOptions.EscapeCloses` says otherwise) and stays with the popup either way, Tab and Shift+Tab
