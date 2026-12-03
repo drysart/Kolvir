@@ -359,11 +359,30 @@ once, because it is the kind of thing an implementer gets wrong once: **`Raise*`
 is overridden.** The default bubble body is a dispatcher, so it belongs on the `Raise*` side, and a
 control that overrides `OnInputBubble` and wants its own handling reached should reach it the same way.
 
-**The args are the channel, and the return values are not.** The family is not uniform - `RaiseKeyDown`,
-`RaiseKeyUp` and `RaiseMouseWheel` return `bool` (`e.Handled`), while `RaiseMouseDown`, `RaiseMouseUp`,
-`RaiseMouseMove` and `RaiseTextInput` return `void` - and under the two-pass model that asymmetry stops
-being load-bearing: the route reads `Handled` and `DefaultPrevented` off the args, so the bubble pass
-never sums return values, and nothing in the walk depends on which members happen to return one.
+**The args are the channel, and the family returns `void`.** The members are not uniform today:
+`RaiseKeyDown` (`Control.cs:3952`), `RaiseKeyUp` (`:3963`) and `RaiseMouseWheel` (`:3900`) return
+`bool` (`e.Handled`), while `RaiseMouseDown` (`:3875`), `RaiseMouseUp` (`:3883`), `RaiseMouseMove`
+(`:3891`) and `RaiseTextInput` (`:3973`) return `void`. The inconsistency is removed rather than lived
+with, and the direction is `void`: the args carry the outcome, the default bubble body already reads
+`Handled` and `DefaultPrevented` off them, and a `bool` beside them is a second channel that can only
+disagree with the first. Four of those seven already work that way, so this is the shape that needs no
+justification and the three `bool`s are the ones to change.
+
+**That change is free, which is why it is a decision rather than a preference.** Every member of the
+family is `internal` and non-virtual, so a return type is not public surface and no override anywhere
+names it - the edit is the declaration and its call sites and nothing else. The call sites that read
+the value are five, all internal, and all become flag reads on the args:
+
+- `UiHost.cs:1686` - the wheel's private ancestor walk, which stops at the first control whose call
+  returned true. It reads `e.Handled` after the call instead.
+- `UiHost.cs:1795` - the focused control's press, `== true` today.
+- `MenuView.cs:784` - `ForwardToHostedControl`, which returns the claim out of a menu's
+  `ProcessKeyDown`; it reads `e.Handled` and returns that.
+- `PopupInputSink.cs:105` and `:141` - the popup's press and release, `== true` today.
+
+There is a sixth call into the family and it already discards the result: `UiHost.cs:1869` calls
+`RaiseKeyUp` for its effect and ignores the `bool`. That is the argument in miniature - the release
+side never needed the value, and the press side only needs it until it reads `Handled` instead.
 
 **The order inside the node is the order `KeyEventArgs.Handled` already documents.** A control runs its
 handlers first and skips its own handling when the flag is set (`EventArgs.cs:98-100`), so the bubble
@@ -1041,7 +1060,7 @@ Each ships on its own, and none of them touches a control that is not part of it
 
 | # | Stage | Scope | Done when |
 | --- | --- | --- | --- |
-| 1 | The path and the bubble | `InputEventArgs` with its `Target`, `OnInputCapture`/`OnInputBubble` and their handler pairs, a path computed for keys; the bubble pass walks from the target up and its default body dispatches the legacy virtual at the target; no capture pass yet | A panel that overrides `OnInputBubble`, or has a handler subscribed, sees every key its focused child saw; a control's existing `OnKeyDown` still runs, exactly where it did, and nothing else in the tree behaves differently |
+| 1 | The path and the bubble | `InputEventArgs` with its `Target`, `OnInputCapture`/`OnInputBubble` and their handler pairs, a path computed for keys; the bubble pass walks from the target up and its default body dispatches the legacy virtual at the target; the input `Raise*` dispatchers returned as `void`; no capture pass yet | A panel that overrides `OnInputBubble`, or has a handler subscribed, sees every key its focused child saw; a control's existing `OnKeyDown` still runs, exactly where it did, and nothing else in the tree behaves differently |
 | 2 | The capture pass | the capture half, opt-in; `Tab` and the Alt+mnemonic move from host policy into it; a disabled menu item stops claiming its shortcut and the key falls through to the tree (**D24**) | Alt+F opens the File menu with a text box focused, and the text box never sees the key; with the File menu's Save disabled, Ctrl+S is delivered to the focused control instead of vanishing |
 | 3 | The two axes | `StopPropagation()` / `PreventDefault()` / `DefaultPrevented` on the args, with the legacy implication at the target (**D2**); `KeyEventArgs.IsRepeat`, sourced or synthesised per backend (**D22**); the text and composition follow `Handled` on all three backends (**D21**) | A text box's read-only state is expressed as `PreventDefault()` alone instead of a `Handled` that lies about having acted; holding a key in a capture handler sees `IsRepeat` true after the first press |
 | 4 | The host's two sides | `Host, capture` takes the press that manages the selection (already true, now stated - **D17**, **D18**); `Host, bubble`'s Copy reaches Ctrl+C after the tree declined; the context menu is re-expressed through the chain | Ctrl+C copies a three-control selection from the keyboard and a single focused text box still copies its own; the context menu's dismissal matrix is unchanged |
