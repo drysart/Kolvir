@@ -1,18 +1,20 @@
+using SkiaSharp;
 using Kolvir;
 
 namespace Kolvir.Tests;
 
 /// <summary>
-/// The bubble pass of the input route: a key press or release aimed at the focused control is
-/// offered to that control and then to each of its ancestors, so a container sees the keys of the
-/// control it holds without taking the focus for itself.
+/// The two passes of the input route: a key press or release aimed at the focused control, and a
+/// pointer press, release, move or wheel turn aimed at the hit or captured control, are offered to
+/// that control and then to each of its ancestors, so a container sees the input of the control it
+/// holds without taking the focus for itself.
 /// </summary>
 /// <remarks>
 /// The route has one path and two passes over it. These tests pin that the capture handlers run
 /// root first and the bubble handlers target first, that the existing <see cref="Control.OnKeyDown"/>
 /// and <see cref="Control.OnKeyUp"/> handling still runs exactly once and only at the control the key
 /// was aimed at, and that stopping propagation in the capture pass skips that handling. The pointer
-/// events that will travel the same path are not here yet.
+/// events travel the same path, with the pointer capture overriding the target and nothing else.
 /// </remarks>
 [TestClass]
 [TestCategory("Core")]
@@ -508,6 +510,345 @@ public sealed class InputRoutingTests : HeadlessTestBase
         Assert.IsTrue(
             scene.Host.ProcessKeyDown(Key.A),
             "a key the tree claimed is reported as consumed, which is what stops the text and the composition that would follow");
+    }
+
+    [TestMethod]
+    public void ABubbleHandlerOnAPanelSeesThePressAndTheReleaseOnItsChild()
+    {
+        var child = new PointerLog { Dock = DockStyle.Fill };
+        var panel = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        panel.Controls.Add(child);
+        using var scene = HeadlessScene.Create(panel, 200f, 80f);
+
+        var seen = new List<string>();
+        panel.AddInputBubbleHandler((_, e) => seen.Add(
+            $"{e.Kind} on {(ReferenceEquals(e.Target, child) ? "the child" : "somewhere else")}"));
+
+        scene.Press(child);
+        scene.Release(child);
+
+        CollectionAssert.AreEqual(
+            new[] { "PointerPress on the child", "PointerRelease on the child" },
+            seen,
+            "the container hears both halves of a click on the control it holds");
+        CollectionAssert.AreEqual(
+            new[] { "down Left", "up Left" },
+            child.Events,
+            "and the child still runs its own press and release handling");
+    }
+
+    [TestMethod]
+    public void ACaptureHandlerOnAPanelSeesThePressBeforeItsChild()
+    {
+        var child = new PointerLog { Dock = DockStyle.Fill };
+        var panel = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        panel.Controls.Add(child);
+        using var scene = HeadlessScene.Create(panel, 200f, 80f);
+
+        var order = new List<string>();
+        panel.AddInputCaptureHandler((_, _) => order.Add("panel capture"));
+        child.AddInputCaptureHandler((_, _) => order.Add("child capture"));
+        child.AddInputBubbleHandler((_, _) => order.Add("child bubble"));
+        child.AddMouseDownHandler((_, _) => order.Add("child handling"));
+        panel.AddInputBubbleHandler((_, _) => order.Add("panel bubble"));
+
+        scene.Press(child);
+
+        CollectionAssert.AreEqual(
+            new[] { "panel capture", "child capture", "child bubble", "child handling", "panel bubble" },
+            order,
+            "a press travels the capture pass root first and the bubble pass target first");
+    }
+
+    [TestMethod]
+    public void APointerCaptureOverridesTheTargetAndKeepsThePath()
+    {
+        var first = new PointerLog { Bounds = new SKRect(0f, 0f, 200f, 40f) };
+        var second = new PointerLog { Bounds = new SKRect(0f, 40f, 200f, 120f) };
+        var root = new Panel { Padding = Thickness.Empty };
+        root.Controls.Add(first);
+        root.Controls.Add(second);
+        using var scene = HeadlessScene.Create(root, 200f, 120f);
+
+        var releases = new List<string>();
+        root.AddInputBubbleHandler((_, e) =>
+        {
+            if (e.Kind == InputEventKind.PointerRelease)
+            {
+                releases.Add(ReferenceEquals(e.Target, first) ? "the first" : "the second");
+            }
+        });
+
+        scene.Press(first);
+
+        // The pointer moves off the pressed control and onto its sibling, and the release follows
+        // the capture rather than the hit test (**D23**) ...
+        scene.MoveTo(second);
+        scene.Release(second);
+
+        Assert.AreEqual(
+            "up Left",
+            first.Events.Last(),
+            "the control that received the press received the move and the release");
+        Assert.IsFalse(second.Events.Count > 0, "the sibling under the pointer received nothing");
+        Assert.AreEqual(
+            "the first",
+            releases.Single(),
+            "and the capture changed the target, not the path: the containers above still saw it (**D7**)");
+        Assert.IsNull(scene.Host.CapturedControl, "the release ended the capture");
+    }
+
+    [TestMethod]
+    public void APointerCaptureDoesNotSkipTheHostsPointerTracking()
+    {
+        var under = new PointerLog { Bounds = new SKRect(0f, 0f, 200f, 40f), TabStop = true };
+        var captured = new PointerLog { Bounds = new SKRect(0f, 40f, 200f, 120f) };
+        var root = new Panel { Padding = Thickness.Empty };
+        root.Controls.Add(under);
+        root.Controls.Add(captured);
+        using var scene = HeadlessScene.Create(root, 200f, 120f);
+
+        scene.Host.CaptureMouse(captured);
+        scene.MoveTo(under);
+
+        Assert.AreSame(under, scene.Host.HoveredControl, "the host still tracks the control under the pointer");
+        Assert.AreEqual(
+            "move",
+            captured.Events.Single(),
+            "while the captured control is where the move is routed (**D19**)");
+
+        scene.Press(under);
+
+        Assert.AreSame(under, scene.Host.FocusedControl, "a press still moves the focus");
+        Assert.AreSame(under, scene.Host.CapturedControl, "and captures the control it landed on");
+    }
+
+    [TestMethod]
+    public void APointerReleaseFollowsTheCaptureNotTheFocus()
+    {
+        var first = new PointerLog { Bounds = new SKRect(0f, 0f, 200f, 40f) };
+        var second = new PointerLog { Bounds = new SKRect(0f, 40f, 200f, 120f) };
+        var root = new Panel { Padding = Thickness.Empty };
+        root.Controls.Add(first);
+        root.Controls.Add(second);
+        using var scene = HeadlessScene.Create(root, 200f, 120f);
+
+        scene.Press(first);
+        second.Focus();
+
+        Assert.AreSame(second, scene.Host.FocusedControl, "the focus moved between the press and the release");
+
+        scene.Release(first);
+
+        Assert.AreEqual(
+            "up Left",
+            first.Events.Last(),
+            "the button that received the press receives the release, whatever the focus does (**D23**)");
+    }
+
+    [TestMethod]
+    public void AWheelTurnStopsAtTheFirstControlThatClaimsIt()
+    {
+        var child = new PointerLog { Bounds = new SKRect(0f, 0f, 200f, 80f), ClaimWheel = true };
+        var outer = new Panel { Padding = Thickness.Empty };
+        outer.Controls.Add(child);
+        using var scene = HeadlessScene.Create(outer, 200f, 120f);
+
+        var outerWheels = 0;
+        outer.AddMouseWheelHandler((_, _) => outerWheels++);
+
+        Assert.IsTrue(
+            scene.WindowBackend.SimulateMouseWheel(new SKPoint(50f, 40f), -48f),
+            "the child claimed the turn");
+        CollectionAssert.AreEqual(new[] { "wheel" }, child.Events, "the child was offered the turn");
+        Assert.AreEqual(0, outerWheels, "and the container was not, because the turn stopped where it was claimed");
+
+        child.ClaimWheel = false;
+
+        Assert.IsFalse(
+            scene.WindowBackend.SimulateMouseWheel(new SKPoint(50f, 40f), -48f),
+            "a turn nobody claims is left to the platform");
+        Assert.AreEqual(1, outerWheels, "and the container above the child is still offered one it can take");
+    }
+
+    [TestMethod]
+    public void TheWheelTravelsTheSamePathAsThePress()
+    {
+        var child = new PointerLog { Bounds = new SKRect(0f, 0f, 200f, 80f) };
+        var outer = new Panel { Padding = Thickness.Empty };
+        outer.Controls.Add(child);
+        using var scene = HeadlessScene.Create(outer, 200f, 120f);
+
+        var order = new List<string>();
+        outer.AddInputCaptureHandler((_, _) => order.Add("outer capture"));
+        outer.AddInputBubbleHandler((_, _) => order.Add("outer bubble"));
+        child.AddInputBubbleHandler((_, _) => order.Add("child bubble"));
+        child.AddMouseWheelHandler((_, _) => order.Add("child handling"));
+
+        Assert.IsFalse(
+            scene.WindowBackend.SimulateMouseWheel(new SKPoint(50f, 40f), -48f),
+            "nobody claimed the turn");
+
+        CollectionAssert.AreEqual(
+            new[] { "outer capture", "child bubble", "child handling", "outer bubble" },
+            order,
+            "the wheel travels the same capture and bubble passes as a press");
+    }
+
+    [TestMethod]
+    public void EveryNodeOnThePathGetsThePointerInItsOwnCoordinates()
+    {
+        var child = new Panel { Bounds = new SKRect(40f, 30f, 140f, 90f), Padding = Thickness.Empty };
+        var root = new Panel { Padding = Thickness.Empty };
+        root.Controls.Add(child);
+        using var scene = HeadlessScene.Create(root, 200f, 120f);
+
+        var atChild = SKPoint.Empty;
+        var atRoot = SKPoint.Empty;
+        child.AddInputBubbleHandler((_, e) =>
+        {
+            if (e.Kind == InputEventKind.PointerMove)
+            {
+                atChild = ((MouseEventArgs)e).Location;
+            }
+        });
+        root.AddInputBubbleHandler((_, e) =>
+        {
+            if (e.Kind == InputEventKind.PointerMove)
+            {
+                atRoot = ((MouseEventArgs)e).Location;
+            }
+        });
+
+        scene.MoveTo(new SKPoint(60f, 50f));
+
+        Assert.AreEqual(20f, atChild.X, 0.01f, "the child hears the pointer in its own space");
+        Assert.AreEqual(20f, atChild.Y, 0.01f);
+        Assert.AreEqual(60f, atRoot.X, 0.01f, "and the container hears the same pointer in the host's");
+        Assert.AreEqual(50f, atRoot.Y, 0.01f);
+    }
+
+    [TestMethod]
+    public void HoverEnterAndLeaveStayOnThePointerAndKeepTheirOrder()
+    {
+        var child = new Panel { Bounds = new SKRect(20f, 20f, 120f, 80f), Padding = Thickness.Empty };
+        var outer = new Panel { Padding = Thickness.Empty, HoverIncludesChildren = true };
+        outer.Controls.Add(child);
+        using var scene = HeadlessScene.Create(outer, 200f, 120f);
+
+        var order = new List<string>();
+        outer.AddMouseEnterHandler(_ => order.Add("outer enter"));
+        outer.AddMouseLeaveHandler(_ => order.Add("outer leave"));
+        child.AddMouseEnterHandler(_ => order.Add("child enter"));
+        child.AddMouseLeaveHandler(_ => order.Add("child leave"));
+
+        scene.MoveTo(new SKPoint(50f, 50f));
+
+        CollectionAssert.AreEqual(
+            new[] { "outer enter", "child enter" },
+            order,
+            "enter goes shallowest first");
+
+        order.Clear();
+        scene.MoveTo(new SKPoint(5f, 5f));
+
+        CollectionAssert.AreEqual(
+            new[] { "child leave" },
+            order,
+            "moving within the container leaves only the child, deepest first");
+
+        order.Clear();
+        scene.Host.ProcessMouseLeave();
+
+        CollectionAssert.AreEqual(
+            new[] { "outer leave" },
+            order,
+            "and leaving the surface ends the container's hover too");
+    }
+
+    [TestMethod]
+    public void ARightClickStillReachesTheControlsContextMenu()
+    {
+        var button = new Button("Go") { Bounds = new SKRect(0f, 0f, 200f, 40f) };
+        button.ContextMenu = new ContextMenu().Add("Own row");
+        var other = new Panel { Bounds = new SKRect(0f, 40f, 200f, 120f), Padding = Thickness.Empty };
+        var root = new Panel { Padding = Thickness.Empty };
+        root.Controls.Add(button);
+        root.Controls.Add(other);
+        using var scene = HeadlessScene.Create(root, 200f, 120f);
+
+        using var presenter = new RecordingPresenter();
+
+        var presses = 0;
+        button.AddInputBubbleHandler((_, e) =>
+        {
+            if (e.Kind == InputEventKind.PointerPress)
+            {
+                presses++;
+            }
+        });
+
+        var point = scene.CenterOf(button);
+        scene.Host.ProcessMouseDown(point, MouseButtons.Right);
+
+        // A pointer capture held elsewhere must not move the menu: the context menu selects its
+        // target by hit test, so the capture is only the routed pointer's target (**D19**).
+        scene.Host.CaptureMouse(other);
+
+        Assert.IsTrue(scene.Host.ProcessContextMenu(point), "the right-click still shows a menu");
+        Assert.AreEqual(1, presses, "the right press travelled the path first");
+        Assert.AreEqual("Own row", presenter.Shown!.Items[0].Text, "and the menu is the control's own, unchanged");
+    }
+
+    /// <summary>A control that records the pointer handling it receives, and can claim wheel turns.</summary>
+    private sealed class PointerLog : Control
+    {
+        public List<string> Events { get; } = [];
+
+        public bool ClaimWheel { get; set; }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            Events.Add($"down {e.Button}");
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            Events.Add($"up {e.Button}");
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            Events.Add("move");
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            Events.Add("wheel");
+
+            if (ClaimWheel)
+            {
+                e.Handled = true;
+            }
+        }
+    }
+
+    /// <summary>Keeps the menu a process-wide presenter was asked to show, and restores the one before it.</summary>
+    private sealed class RecordingPresenter : IContextMenuPresenter, IDisposable
+    {
+        private readonly IContextMenuPresenter? _previous = ContextMenuPresenter.Current;
+
+        public RecordingPresenter() => ContextMenuPresenter.Current = this;
+
+        public ContextMenu? Shown { get; private set; }
+
+        public void Show(ContextMenuRequest request) => Shown = request.Menu;
+
+        public void Dispose() => ContextMenuPresenter.Current = _previous;
     }
 
     /// <summary>A control that records the key handling it receives, and can claim every key.</summary>
