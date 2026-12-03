@@ -104,6 +104,12 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
     private AppKitDragPayload? _dragPayload;
     private IAppKitDragSink? _dragSink;
 
+    /// <summary>
+    /// True while the press in flight was handed to the window server's drag, whose release may
+    /// never come back to this view.
+    /// </summary>
+    private bool _pressHandedOff;
+
     private long _frames;
     private long _buffersAllocated;
     private long _reportedAt;
@@ -776,6 +782,9 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
 
     public override void MouseDown(NSEvent theEvent)
     {
+        // A new press owns its release, whatever the last one handed to the platform.
+        _pressHandedOff = false;
+
         Window?.MakeFirstResponder(this);
         _host.ProcessMouseDown(PointFrom(theEvent), MouseButtons.Left, ModifiersFrom(theEvent), ClickCountFrom(theEvent));
         InvalidateCaretCoordinates();
@@ -783,6 +792,15 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
 
     public override void MouseUp(NSEvent theEvent)
     {
+        // A press that became a platform window drag ended with the platform. AppKit says a
+        // mouse-up may not get sent after performWindowDragWithEvent:, and one that does arrive
+        // belongs to a gesture the UI no longer owns, so it is not routed.
+        if (_pressHandedOff)
+        {
+            _pressHandedOff = false;
+            return;
+        }
+
         _host.ProcessMouseUp(PointFrom(theEvent), MouseButtons.Left, ModifiersFrom(theEvent));
         InvalidateCaretCoordinates();
     }
@@ -794,6 +812,30 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
     public override void MouseEntered(NSEvent theEvent) => MoveTo(theEvent);
 
     public override void MouseExited(NSEvent theEvent) => _host.ProcessMouseLeave();
+
+    /// <summary>
+    /// Ends the press because it was handed to AppKit's own window drag, without waiting for a
+    /// release that may never arrive.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <c>performWindowDragWithEvent:</c> takes the press into the window server, and AppKit's own
+    /// documentation says a mouse-up may not get sent: the gesture is the platform's from there. A
+    /// capture left standing would route every later wheel turn and release to the control the drag
+    /// began on, wherever the pointer really is - the defect the Win32 backend answers with the same
+    /// call at its own move-loop handoff.
+    /// </para>
+    /// <para>
+    /// A release that does arrive is dropped rather than routed: it ends a press the platform
+    /// finished, and the control under the pointer never saw the press that would make it meaningful.
+    /// The flag is cleared by the next press, so a handoff that sends no release costs nothing.
+    /// </para>
+    /// </remarks>
+    internal void NotifyPointerHandedOff()
+    {
+        _pressHandedOff = true;
+        _host.ProcessCaptureLost();
+    }
 
     public override void RightMouseDown(NSEvent theEvent) =>
         _host.ProcessMouseDown(PointFrom(theEvent), MouseButtons.Right, ModifiersFrom(theEvent), ClickCountFrom(theEvent));

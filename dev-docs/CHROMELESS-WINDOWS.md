@@ -218,12 +218,32 @@ the button-up is about to be eaten, so the fix does not depend on the platform t
 window procedure handles `WM_CAPTURECHANGED` with the same call, which covers a capture another
 window takes - a popup's own `SetCapture`, an OLE drag, anything not enumerated here.
 
-The other two backends have the same shape and were left alone, which is a report rather than a
-claim. AppKit's `TryBeginDrag` runs `performWindowDragWithEvent:` to completion inside the
-application's mouse-down, and GTK4's `BeginMove` hands the press to the compositor; in both cases the
-release that would clear `UiHost`'s capture may not be delivered, which would leave the wheel routed
-to the drag region there too. Neither has been measured - it needs the same real-input probe on
-`linux`/`linux2` and `macvm` - so no capture was cleared blind on either platform.
+The other two backends had the same shape and were left alone by that change. Both need the call
+site, for the reason they share with Win32: the platform takes the press and the release that would
+end it never reaches the UI.
+
+AppKit's `TryBeginDrag` hands the press to the window server with `performWindowDragWithEvent:`, and
+AppKit's own documentation for it says the call returns right away and that **a mouse-up may not get
+sent**. `AppKitSkiaView.NotifyPointerHandedOff` therefore ends the press and the capture before the
+handoff, and a release that does arrive is dropped rather than routed a second time - once the
+platform has finished the gesture, the control under the pointer never saw the press that would make
+a release meaningful.
+
+GTK4's `BeginMove` and `BeginResize` hand the press to the compositor, and the case is one GTK has
+already solved for itself: `GtkWindowHandle` calls `gtk_event_controller_reset` on its own gestures
+immediately after `gdk_toplevel_begin_move`. The backend does the same through the view's click
+gesture, and the `GtkGesture::cancel` that the reset emits ends the capture. A release that some
+other GTK still delivered would be reported as `GtkGestureClick::unpaired-release` rather than
+`released`, so it cannot end a second press either.
+
+What neither platform can tell the application about is a capture taken away without a handoff the
+application started: AppKit's implicit grab survives app deactivation (measured under Cmd+Tab and
+Cmd+Shift+4, which both delivered the release), and GTK4's `GdkSeat` exposes no grab notification for
+an implicit grab at all - `GDK_GRAB_BROKEN` is raised for GTK's own seat grabs, on unmap or on another
+client's grab, neither of which a compositor move is. Nothing was added for those cases. What is still
+unmeasured is whether any compositor or macOS version withholds the release at all: these call sites
+are correct whether it does or not, and a real-input probe on `linux`/`linux2` and `macvm` is what
+would show the wheel staying with the panel after a drag.
 
 What no test can prove: the move loop itself, which does not return until the user releases the
 button. The Win32 test sends the press and the `WM_CAPTURECHANGED` the loop leaves behind instead, and

@@ -139,6 +139,12 @@ public sealed class Gtk4SkiaView : IDisposable
     /// </remarks>
     internal PressRecord? LastPress { get; private set; }
 
+    /// <summary>
+    /// The click gesture every press arrives through, kept so a press the compositor takes can be
+    /// cancelled at the handoff.
+    /// </summary>
+    private Gtk.GestureClick? _click;
+
     private long _frames;
     private long _reportedAt;
     private long _reportedFrames;
@@ -1051,6 +1057,8 @@ public sealed class Gtk4SkiaView : IDisposable
         click.SetButton(0);
         click.OnPressed += OnPressed;
         click.OnReleased += OnReleased;
+        click.OnCancel += OnCancelled;
+        _click = click;
         _area.AddController(click);
 
         var motion = Gtk.EventControllerMotion.New();
@@ -1156,6 +1164,49 @@ public sealed class Gtk4SkiaView : IDisposable
         {
             Host.ProcessContextMenu(point);
         }
+    }
+
+    /// <summary>
+    /// Ends the press because the compositor took the gesture, without pretending the user released
+    /// the button.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Called by the backend right after <c>gdk_toplevel_begin_move</c> or
+    /// <c>gdk_toplevel_begin_resize</c> hands the press to the window manager. The compositor owns
+    /// the pointer until the drag ends, so the button release that would end this press never
+    /// reaches the drawing area: a capture left standing would route every later wheel turn to the
+    /// control the drag began on. The press is reset rather than left waiting, which is exactly what
+    /// GTK's own <c>GtkWindowHandle</c> does after <c>begin_move</c>.
+    /// </para>
+    /// <para>
+    /// The reset emits <c>GtkGesture::cancel</c>, so the notice travels through the same handler as
+    /// the cancels GTK raises itself - a sequence claimed by a parent, or a controller reset for a
+    /// grab. A release that still arrived after the reset no longer matches a tracked press, so GTK
+    /// reports it as <c>GtkGestureClick::unpaired-release</c> rather than <c>released</c>, and it
+    /// cannot end the host's gesture a second time.
+    /// </para>
+    /// </remarks>
+    internal void ReleasePressToPlatform()
+    {
+        if (_click is null)
+        {
+            LastPress = null;
+            Host.ProcessCaptureLost();
+            return;
+        }
+
+        _click.Reset();
+    }
+
+    /// <summary>
+    /// Handles a cancelled sequence: no release is coming, so the host stops routing to the control
+    /// the press began on.
+    /// </summary>
+    private void OnCancelled(Gtk.Gesture gesture, Gtk.Gesture.CancelSignalArgs args)
+    {
+        LastPress = null;
+        Host.ProcessCaptureLost();
     }
 
     private void OnMotion(Gtk.EventControllerMotion sender, Gtk.EventControllerMotion.MotionSignalArgs args)
