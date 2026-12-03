@@ -951,6 +951,119 @@ public sealed class RichLabelTests : HeadlessTestBase
         }
     }
 
+    [TestMethod]
+    public void ACtrlCOnASelectionSpanningThreeControlsReachesTheHostsBubbleSide()
+    {
+        Clipboard.Current = null!;
+
+        var panel = new Panel { Dock = DockStyle.Fill };
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
+        var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true };
+
+        panel.Controls.Add(one);
+        panel.Controls.Add(two);
+        panel.Controls.Add(three);
+
+        using var scene = HeadlessScene.Create(panel, 300f, 200f);
+
+        // The panel has the focus and claims nothing, so the key travels the whole path and is
+        // declined by every node on it - which is the only way the host's tier is reached.
+        panel.Focus();
+
+        var host = scene.Host;
+        host.Selection.Begin(
+            new SelectionPosition(one, 0f),
+            new SelectionPosition(three, three.Text.Length));
+        Assert.AreEqual(3, host.Selection.Ranges.Count, "the selection should span all three labels");
+        Assert.AreEqual("One\nTwo\nThree", host.Selection.GetText(), "and cover each of them whole");
+
+        Assert.IsTrue(
+            host.ProcessKeyDown(Key.C, Modifiers.Control),
+            "Ctrl+C is the host's to copy once the tree has declined it");
+        Assert.AreEqual(
+            "One\nTwo\nThree",
+            Clipboard.GetText(),
+            "the keyboard copies the aggregate the way the selection's Copy row does");
+    }
+
+    [TestMethod]
+    public void AFocusedTextBoxOwnsCtrlCOverASelectionSpanningThreeOtherControls()
+    {
+        using (TestFont.Pin())
+        {
+            Clipboard.Current = null!;
+
+            var panel = new Panel { Dock = DockStyle.Fill };
+            var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
+            var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
+            var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true };
+            var box = new TextBox { Text = "box text", Dock = DockStyle.Top };
+
+            panel.Controls.Add(one);
+            panel.Controls.Add(two);
+            panel.Controls.Add(three);
+            panel.Controls.Add(box);
+
+            using var scene = HeadlessScene.Create(panel, 300f, 240f);
+
+            // The box's own selection is made first: starting one clears the host's control-level
+            // selection, so the aggregate has to be taken afterwards to exist at the same time.
+            box.Select(0, 3);
+            box.Focus();
+
+            var host = scene.Host;
+            host.Selection.Begin(
+                new SelectionPosition(one, 0f),
+                new SelectionPosition(three, three.Text.Length));
+            Assert.AreEqual(3, host.Selection.Ranges.Count, "the aggregate should span the three labels");
+            Assert.AreEqual("One\nTwo\nThree", host.Selection.GetText(), "and leave the box's own text out");
+
+            Assert.IsTrue(host.ProcessKeyDown(Key.C, Modifiers.Control), "the box consumes its own Ctrl+C");
+            Assert.AreEqual(
+                "box",
+                Clipboard.GetText(),
+                "a focused box owns Copy for its own caret, so the aggregate is never reached (D18)");
+        }
+    }
+
+    [TestMethod]
+    public void AFocusedTextBoxThatCopiedNothingLetsCtrlCReachTheAggregate()
+    {
+        Clipboard.Current = null!;
+
+        var panel = new Panel { Dock = DockStyle.Fill };
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
+        var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true };
+        var box = new TextBox { Text = "box text", Dock = DockStyle.Top };
+
+        panel.Controls.Add(one);
+        panel.Controls.Add(two);
+        panel.Controls.Add(three);
+        panel.Controls.Add(box);
+
+        using var scene = HeadlessScene.Create(panel, 300f, 240f);
+
+        // The box has the focus but no selection of its own - the caret alone, which is the case
+        // where the box has nothing to consume and must not claim the key for that reason.
+        box.Focus();
+        Assert.IsFalse(box.HasSelection, "the box should have a caret and no selection");
+
+        var host = scene.Host;
+        host.Selection.Begin(
+            new SelectionPosition(one, 0f),
+            new SelectionPosition(three, three.Text.Length));
+
+        Assert.IsTrue(
+            host.ProcessKeyDown(Key.C, Modifiers.Control),
+            "the box declined, so the host's bubble side copies the aggregate");
+        Assert.AreEqual(
+            "One\nTwo\nThree",
+            Clipboard.GetText(),
+            "a control claims a consuming command only when it performed it (D18)");
+    }
+
     /// <summary>A shift resolved against a font the test measured itself, not the label's.</summary>
     private static void AssertResolved(float expected, float actual, float ifTheLabelFontWasUsed)
     {
