@@ -1746,23 +1746,26 @@ public sealed class UiHost
     }, false);
 
     /// <summary>
-    /// Routes a key press to the focused control. Returns true when the control consumed the
-    /// key, which tells the adapter to swallow the platform key event (and its text input).
+    /// Routes a key press along the input ladder and returns true when something consumed it,
+    /// which tells the adapter to swallow the platform key event (and its text input).
     /// </summary>
     /// <remarks>
     /// <para>
-    /// An input sink sees the key first - an open menu owns the keyboard while it is down - then the
-    /// window's menu bar, the way a native menu's accelerators do, so a shortcut is not shadowed by
-    /// whichever control happens to have the focus. macOS dispatches Command combinations through
-    /// its own menu bar before a view sees them at all, so the same lookup there only ever covers the
-    /// modifiers AppKit does not claim.
+    /// An input sink sees the key first - an open menu owns the keyboard while it is down. Then come
+    /// the window tier's capture side: the menu bar's Alt+mnemonic, the menu shortcuts, and focus
+    /// traversal. They answer before the path, the way a native menu and a native focus ring do, so a
+    /// shortcut is not shadowed by whichever control happens to have the focus, and Tab is never
+    /// offered to the tree. macOS dispatches Command combinations through its own menu bar before a
+    /// view sees them at all, so the same lookup there only ever covers the modifiers AppKit does
+    /// not claim; a disabled menu item declines and the key carries on (D24).
     /// </para>
     /// <para>
-    /// The focused control's turn is a path rather than a single node: the press is offered to that
-    /// control and then to each of its ancestors up to the root, on the bubble pass of
-    /// <see cref="Control.OnInputBubble"/>, so a container can watch a key its focused child
-    /// received. The control's own handling still runs, once, from the target's own visit to that
-    /// pass, and the walk ends as soon as a node claims the key.
+    /// The focused control's turn is a path rather than a single node. The press travels the capture
+    /// pass of <see cref="Control.OnInputCapture"/> from the root down to the target, then the bubble
+    /// pass of <see cref="Control.OnInputBubble"/> from the target back up, and the control's own
+    /// handling still runs once from the target's visit to the bubble pass. A node that stops
+    /// propagation in either pass ends the dispatch; stopped in the capture pass, the target's own
+    /// handling never runs at all.
     /// </para>
     /// <para>
     /// The last stop is the selection: when nothing above took the key, and only while something is
@@ -1784,33 +1787,21 @@ public sealed class UiHost
             return true;
         }
 
-        // Alt+mnemonic reaches the bar before anything else, the way a native menu bar is reached
-        // even when a control has the focus.
-        if (_menuBar is { } bar && bar.ProcessKeyDown(key, modifiers))
+        var e = new KeyEventArgs(key, modifiers)
         {
-            return true;
-        }
+            Kind = InputEventKind.KeyPress,
+        };
 
-        if (Window is { } window && window.TryInvokeShortcut(key, modifiers))
+        if (RunWindowCapture(e))
         {
-            return true;
-        }
-
-        if (key == Key.Tab)
-        {
-            MoveFocus((modifiers & Modifiers.Shift) != 0 ? -1 : 1);
             return true;
         }
 
         if (_focused is { } focused)
         {
-            var e = new KeyEventArgs(key, modifiers)
-            {
-                Target = focused,
-                Kind = InputEventKind.KeyPress,
-            };
+            e.Target = focused;
 
-            RouteBubble(e);
+            Route(e);
 
             if (e.Handled)
             {
@@ -1820,6 +1811,42 @@ public sealed class UiHost
 
         return CopyTheSelectionIfAsked(key, modifiers);
     }, false);
+
+    /// <summary>
+    /// The window tier's capture side: the menu bar's Alt+mnemonic, the menu accelerators, and
+    /// focus traversal, in the order they have always been offered. Each one claims the key by
+    /// stopping propagation, so the path and the selection never see it.
+    /// </summary>
+    /// <returns>True when the window tier claimed the key.</returns>
+    private bool RunWindowCapture(KeyEventArgs e)
+    {
+        e.IsCapturing = true;
+
+        try
+        {
+            if (_menuBar is { } bar && bar.ProcessKeyDown(e.Key, e.Modifiers))
+            {
+                // Alt+mnemonic reaches the bar before anything else, the way a native menu bar is
+                // reached even when a control has the focus.
+                e.StopPropagation();
+            }
+            else if (Window is { } window && window.TryInvokeShortcut(e.Key, e.Modifiers))
+            {
+                e.StopPropagation();
+            }
+            else if (e.Key == Key.Tab)
+            {
+                MoveFocus((e.Modifiers & Modifiers.Shift) != 0 ? -1 : 1);
+                e.StopPropagation();
+            }
+        }
+        finally
+        {
+            e.IsCapturing = false;
+        }
+
+        return e.Handled;
+    }
 
     /// <summary>
     /// Runs the selection's copy shortcut, if <paramref name="key"/> is one of them and there is a
@@ -1867,8 +1894,9 @@ public sealed class UiHost
     /// </para>
     /// <para>
     /// The release is aimed at the control that has the focus now, whatever had it when the key went
-    /// down, and travels the same path the press does: the focused control's own handling runs from
-    /// its visit to the bubble pass, and each ancestor is offered the release after it.
+    /// down, and travels the same path the press does: the capture pass from the root down to the
+    /// target, then the bubble pass back up, where the focused control's own handling runs from the
+    /// target's visit and each ancestor is offered the release after it.
     /// </para>
     /// </remarks>
     public void ProcessKeyUp(Key key, Modifiers modifiers = Modifiers.None) =>
@@ -1892,7 +1920,7 @@ public sealed class UiHost
 
             if (_focused is { } focused)
             {
-                RouteBubble(new KeyEventArgs(key, modifiers)
+                Route(new KeyEventArgs(key, modifiers)
                 {
                     Target = focused,
                     Kind = InputEventKind.KeyRelease,
@@ -1901,16 +1929,19 @@ public sealed class UiHost
         });
 
     /// <summary>
-    /// Runs the bubble pass for a routed input event: the target first, whose own handling is
-    /// dispatched from inside <see cref="Control.OnInputBubble"/>, then each ancestor up to the root.
-    /// A node that stops propagation ends the walk, so an event the target claimed is not seen by
-    /// the containers above it.
+    /// Runs both passes of a routed input event over the target's path: the capture pass from the
+    /// root down to the target, then - unless propagation was stopped - the bubble pass back up.
     /// </summary>
     /// <param name="e">
     /// The event, whose <see cref="InputEventArgs.Target"/> decides the route; an event with no
     /// target is not routed at all.
     /// </param>
-    private static void RouteBubble(InputEventArgs e)
+    /// <remarks>
+    /// The path is built once and read by both passes, in opposite directions, so an event costs one
+    /// allocation rather than one per pass. <see cref="InputEventArgs.IsCapturing"/> is set by the
+    /// capture pass and cleared before the bubble pass starts.
+    /// </remarks>
+    private static void Route(InputEventArgs e)
     {
         if (e.Target is not { } target)
         {
@@ -1918,6 +1949,53 @@ public sealed class UiHost
         }
 
         var path = target.BuildInputPath();
+
+        RouteCapture(e, path);
+
+        if (e.Handled)
+        {
+            return;
+        }
+
+        RouteBubble(e, path);
+    }
+
+    /// <summary>
+    /// Runs the capture pass: the root first, then each node down to the target, which is the last
+    /// node visited. A node that stops propagation ends the walk, and because the bubble pass then
+    /// never runs the target's own handling does not happen either.
+    /// </summary>
+    private static void RouteCapture(InputEventArgs e, Control[] path)
+    {
+        e.IsCapturing = true;
+
+        try
+        {
+            for (int i = 0; i < path.Length; i++)
+            {
+                path[i].RaiseInputCapture(e);
+
+                if (e.Handled)
+                {
+                    return;
+                }
+            }
+        }
+        finally
+        {
+            e.IsCapturing = false;
+        }
+    }
+
+    /// <summary>
+    /// Runs the bubble pass: the target first, whose own handling is dispatched from inside
+    /// <see cref="Control.OnInputBubble"/>, then each ancestor up to the root. A node that stops
+    /// propagation ends the walk, so an event the target claimed is not seen by the containers
+    /// above it.
+    /// </summary>
+    private static void RouteBubble(InputEventArgs e, Control[] path)
+    {
+        e.IsCapturing = false;
 
         for (int i = path.Length - 1; i >= 0; i--)
         {

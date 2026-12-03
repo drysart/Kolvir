@@ -132,10 +132,10 @@ of them appears on both sides of it. The whole dispatch, outermost first, reads:
 ```
 input sinks                 newest first: an open menu, a popup, an input blocker
   Host, capture             the input that manages the selection
-    Window, capture         Alt+mnemonic and the menu accelerators
+    Window, capture         Alt+mnemonic, the menu accelerators, focus traversal
       capture pass          root -> target, inclusive; opt-in; may stop propagation
       bubble pass           target -> root; the target's own handling is dispatched here
-    Window, bubble          shortcut lookup for what the tree declined; focus traversal
+    Window, bubble          window-level defaults for what the tree declined
   Host, bubble              the commands that consume the selection
 ```
 
@@ -571,9 +571,9 @@ the section answers where a popup's separate tree hangs on this ladder.
 | --- | --- | --- | --- |
 | Input sinks | before everything | `IInputSink`: open menus, popups, input blockers | A stack, not a tree. A popup's tree is a different root, and D25 makes this row say *whose* key it is rather than deliver it; the popup's path itself sits inside the host tiers and ahead of the window's |
 | `Host, capture` | outermost tier, before the path | the input that **manages** the selection (**D17**) | The host's entry point is what the platform calls, and it is where a press that begins, extends or clears a selection is decided |
-| `Window, capture` | next, still before the path | Alt+mnemonic; menu accelerators (**D5**) | Native platforms answer these before the focused view, and on macOS they cannot be made to answer later |
+| `Window, capture` | next, still before the path | Alt+mnemonic; menu accelerators (**D5**); focus traversal (**D4**) | Native platforms answer these before the focused view, and on macOS they cannot be made to answer later. Tab has to answer here for the same reason: `TabControl`'s `Key.Tab` cases are dead precisely because the host answers Tab before the tree, and moving focus traversal after the tree would wake them up |
 | Path | capture down, bubble up | controls; the target's own handling runs inside the bubble pass | The subject of the document |
-| `Window, bubble` | after the path | shortcut lookup for anything the tree declined; focus traversal | Window-level defaults, after the tree has had its turn |
+| `Window, bubble` | after the path | window-level defaults for anything the tree declined - nothing today | Window-level defaults, after the tree has had its turn |
 | `Host, bubble` | last | the commands that **consume** the selection (**D17**, **D18**); the application-wide handlers | A focused control may own these for its own caret, so the aggregate waits until it has |
 
 **D4. The capture pass is opt-in, rare, and has three named owners.** Alt+mnemonic, modal scope, and

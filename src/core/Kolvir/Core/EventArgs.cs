@@ -10,10 +10,11 @@ namespace Kolvir;
 /// <remarks>
 /// <para>
 /// An event aimed at a control travels a path: the control and its ancestors, root first. A key
-/// press or release is offered to each node on it by <see cref="Control.OnInputBubble"/>, the bubble
-/// pass, which runs from the target up to the root and dispatches the target's own handling.
-/// <see cref="Control.OnInputCapture"/> is the other half of the same path, the capture pass, which
-/// runs from the root down; no event travels that pass yet. Taken together they are what lets a
+/// press or release is offered to each node on it twice: first by
+/// <see cref="Control.OnInputCapture"/>, the capture pass, which runs from the root down to the
+/// target, then by <see cref="Control.OnInputBubble"/>, the bubble pass, which runs from the target
+/// up to the root and dispatches the target's own handling. The target is a node of both passes, and
+/// <see cref="IsCapturing"/> tells its two visits apart. Taken together they are what lets a
 /// container see an event a descendant received without taking the focus for itself.
 /// </para>
 /// <para>

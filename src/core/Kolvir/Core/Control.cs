@@ -252,7 +252,8 @@ public class Control : IDisposable
     /// <summary>
     /// Adds a handler that runs when a routed input event travels the capture pass over the
     /// control: from the root of the tree down to the target, before the target's own handling runs.
-    /// No event travels that pass yet, so nothing raises the handler today.
+    /// A handler on a container hears the key its focused child is about to receive, and may stop it
+    /// there.
     /// </summary>
     /// <param name="handler">The handler, which receives the control and the event data.</param>
     /// <returns>A subscription that removes the handler when it is disposed.</returns>
@@ -4025,6 +4026,18 @@ public class Control : IDisposable
     internal void RaiseInputBubble(InputEventArgs e) => OnInputBubble(e);
 
     /// <summary>
+    /// Offers a routed input event to the control on the capture pass: its capture handlers, before
+    /// the target's own handling and before any node of the bubble pass. The route calls this from
+    /// the root down to the target, inclusive.
+    /// </summary>
+    /// <remarks>
+    /// Like <see cref="RaiseInputBubble"/> this is the dispatcher, so it is not gated on the control
+    /// being enabled: an ancestor that is disabled is still on the route, and the gate that stops a
+    /// control acting lives inside <see cref="RaiseKeyDown"/> and its siblings.
+    /// </remarks>
+    internal void RaiseInputCapture(InputEventArgs e) => OnInputCapture(e);
+
+    /// <summary>
     /// The route a routed input event aimed at this control travels: this control and its
     /// ancestors, root first, with this control last. The capture pass reads it front to back and
     /// the bubble pass back to front, so a node is reached in either direction without the walk
@@ -4226,8 +4239,15 @@ public class Control : IDisposable
     /// <summary>
     /// Called on the capture pass of a routed input event, from the root of the tree down to the
     /// target: a container is offered the event before the control it was aimed at. The default
-    /// raises <see cref="AddInputCaptureHandler"/>; no event travels that pass yet.
+    /// raises <see cref="AddInputCaptureHandler"/> and claims nothing, so a control that does not
+    /// override this leaves every key to the bubble pass.
     /// </summary>
+    /// <remarks>
+    /// The target is on this pass as well as on the bubble pass, and
+    /// <see cref="InputEventArgs.IsCapturing"/> tells the two visits apart. Calling
+    /// <see cref="InputEventArgs.StopPropagation"/> here ends the dispatch, which means the target's
+    /// own handling never runs - the way a focused control says "nothing in here acts on this key".
+    /// </remarks>
     protected virtual void OnInputCapture(InputEventArgs e) => _inputCapture?.Invoke(this, e);
 
     /// <summary>
