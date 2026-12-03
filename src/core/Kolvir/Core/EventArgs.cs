@@ -3,11 +3,96 @@ using SkiaSharp;
 namespace Kolvir;
 
 /// <summary>
+/// One routed input event: a key press or release, or a pointer event. It carries the control it
+/// was aimed at - the target - and the two independent flags a node on the route sets: whether the
+/// event is claimed, and whether the target's own handling is skipped.
+/// </summary>
+/// <remarks>
+/// <para>
+/// An event aimed at a control travels a path: the control and its ancestors, root first. A key
+/// press or release is offered to each node on it by <see cref="Control.OnInputBubble"/>, the bubble
+/// pass, which runs from the target up to the root and dispatches the target's own handling.
+/// <see cref="Control.OnInputCapture"/> is the other half of the same path, the capture pass, which
+/// runs from the root down; no event travels that pass yet. Taken together they are what lets a
+/// container see an event a descendant received without taking the focus for itself.
+/// </para>
+/// <para>
+/// The two flags are independent of each other. <see cref="Handled"/> says no further node is
+/// asked, and at the target it also means "skip the control's own handling";
+/// <see cref="DefaultPrevented"/> says only that the target's own handling is skipped and lets the
+/// event travel on. A handler that wants to watch an event and let it through leaves both clear.
+/// </para>
+/// </remarks>
+public class InputEventArgs
+{
+    /// <summary>
+    /// The control the event was aimed at, or null for an event delivered straight to a control by
+    /// a caller that already decided which control it was for.
+    /// </summary>
+    /// <remarks>
+    /// This is what makes the target's own handling happen inside the bubble pass rather than in a
+    /// phase of its own: the default body of <see cref="Control.OnInputBubble"/> dispatches the
+    /// legacy virtual only on the node this names.
+    /// </remarks>
+    public Control? Target { get; internal set; }
+
+    /// <summary>
+    /// True during the capture pass, false during the bubble pass, so a control that is the target
+    /// can tell its two visits apart.
+    /// </summary>
+    public bool IsCapturing { get; internal set; }
+
+    /// <summary>
+    /// Set to true when the event is dealt with: no further node on the path is asked.
+    /// </summary>
+    /// <remarks>
+    /// At the target, setting this also skips the control's own handling, which is the meaning every
+    /// key override in the tree already gives it: an application handler that sets it expects a text
+    /// box not to insert the character the application filtered out.
+    /// </remarks>
+    public bool Handled { get; set; }
+
+    /// <summary>
+    /// Set to true when nothing should act on the event, without claiming it: the target's own
+    /// handling is skipped and the rest of the path still sees the event.
+    /// </summary>
+    public bool DefaultPrevented { get; set; }
+
+    /// <summary>No further node on the path is asked.</summary>
+    public void StopPropagation() => Handled = true;
+
+    /// <summary>The target's own handling is skipped; the walk carries on.</summary>
+    public void PreventDefault() => DefaultPrevented = true;
+
+    /// <summary>
+    /// Which half of a keystroke this is, so the default bubble body knows which legacy virtual to
+    /// dispatch at the target.
+    /// </summary>
+    internal InputEventKind Kind { get; set; }
+}
+
+/// <summary>Which legacy input virtual an event reaches at the target.</summary>
+internal enum InputEventKind
+{
+    /// <summary>A key going down, which reaches <see cref="Control.OnKeyDown"/> at the target.</summary>
+    KeyPress,
+
+    /// <summary>A key coming up, which reaches <see cref="Control.OnKeyUp"/> at the target.</summary>
+    KeyRelease,
+}
+
+/// <summary>
 /// Event data for a pointer event over a control: a move, a button press or release, or a wheel
 /// turn. <see cref="Location"/> is in the receiving control's own coordinates, so a handler can
 /// test it against that control's bounds.
 /// </summary>
-public class MouseEventArgs
+/// <remarks>
+/// <see cref="InputEventArgs.Handled"/> is a control's claim on the event. A wheel turn is offered
+/// to the control under the pointer and then to the containers above it until one claims it, so
+/// setting the flag on a turn stops it travelling further; for the other pointer events the flag is
+/// a convention between a handler and its control, which is free to ignore it.
+/// </remarks>
+public class MouseEventArgs : InputEventArgs
 {
     /// <summary>Creates the event data for one pointer event.</summary>
     /// <param name="location">Mouse position in the receiving control's coordinate space.</param>
@@ -63,21 +148,20 @@ public class MouseEventArgs
     /// fractional rather than a count of anything.
     /// </remarks>
     public float Delta { get; }
-
-    /// <summary>
-    /// Set to true to mark the event as dealt with. A wheel turn is offered to the control under the
-    /// pointer and then to the containers above it until one reports it handled, so setting this on
-    /// a turn stops it travelling further; for the other pointer events the flag is a convention
-    /// between a handler and its control, which is free to ignore it.
-    /// </summary>
-    public bool Handled { get; set; }
 }
 
 /// <summary>
 /// Event data for a key press or release. <see cref="Key"/> is a platform-neutral identifier, so a
 /// handler does not have to know Win32 virtual-key or macOS key codes.
 /// </summary>
-public class KeyEventArgs
+/// <remarks>
+/// <see cref="InputEventArgs.Handled"/> is the flag a handler sets to have the control leave the key
+/// alone: at the target a control runs its handlers first and skips its own handling when it is set,
+/// and the host then reports the key to the platform as consumed rather than letting the platform
+/// act on it too. A key release runs its handlers as well; the flag still ends the bubble pass there,
+/// but a release is not reported to the platform.
+/// </remarks>
+public class KeyEventArgs : InputEventArgs
 {
     /// <summary>Creates the event data for one key event.</summary>
     /// <param name="key">The key that was pressed or released.</param>
@@ -93,17 +177,6 @@ public class KeyEventArgs
 
     /// <summary>Modifier keys held when the event happened.</summary>
     public Modifiers Modifiers { get; }
-
-    /// <summary>
-    /// Set to true in a handler to make the control leave the key alone: for a key press a control
-    /// runs its handlers first and skips its own handling when this is set, and the host then
-    /// reports the key to the platform as consumed rather than letting the platform act on it too.
-    /// </summary>
-    /// <remarks>
-    /// A key release runs its handlers as well, but nothing consults the flag afterwards, so setting
-    /// it there has no effect.
-    /// </remarks>
-    public bool Handled { get; set; }
 }
 
 /// <summary>

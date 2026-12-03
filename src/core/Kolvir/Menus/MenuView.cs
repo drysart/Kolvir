@@ -781,7 +781,9 @@ public sealed class MenuView : Control, IInputSink
             return false;
         }
 
-        return focused.RaiseKeyDown(new KeyEventArgs(key, modifiers));
+        var e = new KeyEventArgs(key, modifiers);
+        focused.RaiseKeyDown(e);
+        return e.Handled;
     }
 
     private void HostControl(Control control, SKRect bounds)

@@ -102,7 +102,9 @@ internal sealed class PopupInputSink : IInputSink, IDisposable
             return true;
         }
 
-        return Target()?.RaiseKeyDown(new KeyEventArgs(key, modifiers)) == true;
+        var e = new KeyEventArgs(key, modifiers);
+        Target()?.RaiseKeyDown(e);
+        return e.Handled;
     }
 
     /// <inheritdoc />
@@ -138,7 +140,9 @@ internal sealed class PopupInputSink : IInputSink, IDisposable
         // A control that acts on the release - a Button raises its click here - gets it, and a
         // control that declines it declines the way it declines a press: the release carries on
         // down the window's own chain instead of stopping here.
-        return Target()?.RaiseKeyUp(new KeyEventArgs(key, modifiers)) == true;
+        var e = new KeyEventArgs(key, modifiers);
+        Target()?.RaiseKeyUp(e);
+        return e.Handled;
     }
 
     /// <inheritdoc />
