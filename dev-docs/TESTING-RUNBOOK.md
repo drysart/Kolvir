@@ -164,6 +164,20 @@ desktop and no message loop:
 `DISPLAY` is **empty in a non-interactive ssh session**; every command that touches the display has to
 start with `export DISPLAY=:10.0`.
 
+**The SDK that `dotnet` resolves to on `PATH` (10.0.115 as this pass found it) cannot build this
+head.** It fails in the VirtualDom source generator, which is pinned to Roslyn 5.9: `CS9057` (the
+analyzer references a newer compiler than the SDK has) and then `CS0246` on `VButton`, because the
+generator produced nothing. The 10.0.404 SDK installed at `~/dotnet-sdk` builds it clean, so put that
+one first:
+
+```sh
+export PATH="$HOME/dotnet-sdk:$PATH"
+dotnet --version   # 10.0.404
+```
+
+A runbook that cannot be followed is worse than no runbook, so treat a `CS9057` here as the wrong
+`dotnet`, not as a defect in the tree.
+
 ### Build and run
 
 ```sh
@@ -391,6 +405,16 @@ installed. Two caveats:
   Finder`), which is a useful confirmation that the click had a target.
 - **That same call on `mac` reached into the user's Safari window.** On a machine someone is using, GUI
   automation is not read-only, whatever the script says.
+
+**Synthesized scroll events need an active app with a key window.** Posting `NSEvent` scrolls at
+`AppKitSkiaView` does nothing until the process is frontmost and its window is key - thirty events
+produced zero movement until `Activate()` ran, after which the same events scrolled. Activate first,
+then post.
+
+**AppKit coalesces consecutive scroll events before the app sees them.** Two events of -3 arrived as
+one of -6, and 53 posted events arrived as 48 `NSEvent`s with the summed distance unchanged. So a
+stream's event count in the capture is not the count you posted, and the distance is the thing to
+reconcile - not the cardinality. Without both notes, a re-run concludes the feature is broken.
 
 ## `mac` (the Mac mini - ask first)
 

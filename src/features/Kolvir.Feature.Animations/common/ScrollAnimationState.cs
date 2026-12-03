@@ -23,9 +23,13 @@ namespace Kolvir.Feature.Animations;
 /// </para>
 /// <para>
 /// <b>Every way out reconciles.</b> The last frame lands exactly on the assigned pair, because the
-/// settle reads it from the container rather than remembering it. A request the state declines while a
-/// glide is running is the cancel the design asks for: the glide stops, the container snaps in the same
-/// call, and nothing is left owned. A container disposed mid-flight stops and releases. With no
+/// settle reads it from the container rather than remembering it: the finished handler calls
+/// <see cref="IScrollHost.ReleaseDisplay"/>, whose snap writes the assigned pair exactly - the
+/// container's frame dedup is for a motion's frames, not for the settle - and announces it. So even a
+/// last frame the dedup dropped as unchanged is recovered by the release. A request the state
+/// declines while a glide is running is the cancel the design asks for: the glide stops, the container
+/// snaps in the same call, and nothing is left owned. A container disposed mid-flight stops and
+/// releases. With no
 /// duration, or no scheduler, or a cause that is not this container's user scrolling, the state declines
 /// and the container snaps - never a control left frozen between two positions waiting for a clock that
 /// will not arrive.

@@ -366,12 +366,19 @@ internal sealed class ScrollBars
     /// Puts the displayed pair on the assigned one and applies it, which is what a scroll does when
     /// nobody is holding the display and what a decline or a release does when somebody was.
     /// </summary>
+    /// <remarks>
+    /// The snap is exact, and deliberately not deduped the way a motion's frame is
+    /// (<see cref="SetDisplayOffset"/>). A snap is not a scroll: there is no next frame to correct it,
+    /// so a threshold here leaves the paint a thousandth of a pixel off the assigned pair for good -
+    /// which is what a glide's last frame being dropped used to leave behind, and, because the moved
+    /// tail is what notifies, it also swallowed the settle's layout-completed notification. Nothing
+    /// moved <em>exactly</em> means nothing to do; any difference at all is written and announced.
+    /// </remarks>
     private void SnapDisplay()
     {
         _displayOwned = false;
 
-        if (MathF.Abs(_horizontalOffset - _displayHorizontal) < 0.01f &&
-            MathF.Abs(_verticalOffset - _displayVertical) < 0.01f)
+        if (_displayHorizontal == _horizontalOffset && _displayVertical == _verticalOffset)
         {
             return;
         }
@@ -453,6 +460,9 @@ internal sealed class ScrollBars
             vertical = MathF.Min(vertical, MaxVerticalOffset);
         }
 
+        // A motion's frame is deduped: two frames a hundredth of a pixel apart are the same frame, and
+        // painting the second is a repaint for nothing. This is the only place that dedup belongs -
+        // the snap that follows the last frame is exact (SnapDisplay), because it has no next frame.
         if (MathF.Abs(horizontal - _displayHorizontal) < 0.01f &&
             MathF.Abs(vertical - _displayVertical) < 0.01f)
         {

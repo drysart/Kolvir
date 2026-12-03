@@ -297,6 +297,18 @@ mid-glide cannot leave the paint behind the target. A request the handler accept
 is owned is a retarget: the container does not move the display, and the feature re-eases from the
 displayed pair it can read (`DisplayHorizontalOffset`).
 
+The snap is exact, and it is the one write that is not deduped. `SetDisplayOffset`'s hundredth of a
+pixel (`ScrollBars.cs:466`) is a *frame* dedup: two frames that close are the same frame and the
+second is a repaint for nothing. A snap is not a scroll - after it there is no next frame to correct
+it - so `SnapDisplay` (`:377`) compares the displayed pair with the assigned one for equality and
+writes `_horizontalOffset`/`_verticalOffset` directly, which is also what moves the tail that
+raises the layout-completed notification (`MoveDisplay` → `NotifyScrolled`). Two consequences are
+the rule, not a tolerance: **after a glide settles the displayed pair equals the assigned pair
+bit-for-bit**, and **the settle raises exactly one layout-completed notification** whenever that
+write moved anything - and none when the last frame had already landed exactly, so nothing moved
+twice. The motion's last frame may be deduped as unchanged; that is intended, and the snap - not the
+frame - is what announces the landing.
+
 **D9. No takeover happens inside a layout pass.** While `_layingOut` is set
 (`ScrollBars.cs:218`), `ScrollTo` does not invoke the handler and snaps as today. That is what
 keeps `ScrollAnchor` correct without teaching the anchor anything: its `Restore` runs inside
@@ -322,6 +334,7 @@ the display owned.**
 | A layout pass clamps the range | No request is raised (D9). The assigned pair is clamped, the displayed pair is clamped in the same pass; the feature's remaining frames write values the container clamps again, so nothing paints outside the new extent; the last frame writes the assigned value and the display lands exactly on it. The cost is a glide that reaches its clamped end before its duration is up, bounded by one duration, in a corner case. |
 | Content grows | Nothing. The range grows, the assigned target does not move, the glide continues. |
 | Content shrinks | The clamp above. |
+| The glide finishes | The timeline applies its last value, which may be the frame the dedup drops, and the finished handler calls `ReleaseDisplay`. That snap is exact (D8): it writes the assigned pair and raises the settle's layout-completed notification, so a glide that never quite reached its target in a frame still ends on it. |
 | The target changes without a request (a second layout pass, a clamp) | The glide is clamped and settles on the assigned value when its own frames run out; the feature reads the assigned pair at settle rather than holding a stale target. |
 | The host is disposed mid-flight | The state subscribes to `Control.AddDisposingHandler` (`Core/Control.cs:603`) and stops, releasing the display. Without that the animation's closure would keep a disposed control alive until its duration elapsed - the one thing the weak-table design is supposed to avoid. |
 | The defaults are replaced (`ScrollAnimationDefaults.Options = …`) | Nothing moves. The glide in flight finishes on the duration and easing it was created with; the new values apply from the next request onward - including a retarget of the same motion, which is a new request (above) - on every control that inherits them. Reason: the options are read once, when a glide starts, and never per frame (D13), and the alternative is a glide that changes speed because an unrelated settings page was saved. The package already treats a mid-flight curve change this way: `GAUGE.md:636`, "affects the next transition, not the current one". |
@@ -749,6 +762,9 @@ Pinned in `tests/core/Kolvir.Tests`, alongside the existing `ScrollBarTests`,
   offset moves; `SetDisplayOffset` then moves `ChildOffset` and the bar value together; `ReleaseDisplay`
   snaps. A handler returning `false` snaps immediately. A request refused mid-ownership snaps and
   clears the flag.
+- **The settle.** A displayed pair a hundredth of a pixel short of the assigned one, released, lands
+  on it *exactly* - `DisplayVerticalOffset == VerticalOffset`, not within a delta - and raises
+  exactly one layout-completed notification. A second release with nothing to move raises none.
 - **Layout.** A clamp and an anchor restore inside a pass both move the displayed pair with the
   assigned one and never invoke the handler.
 - **The `VirtualList` audit of §7**, asserted as behaviour rather than as reads: with the displayed
@@ -763,7 +779,8 @@ In `tests/features/Kolvir.Feature.Animations.Tests`, driven through the existing
 `ManualFrameSource` harness:
 
 - Per-frame displayed offsets under a known easing, and a last frame that lands exactly on the
-  target.
+  target - asserted as equality, including the frame that the dedup drops, which the settle's exact
+  snap is what recovers.
 - A retarget mid-flight starting from the displayed position, and the completed glide ending on the
   second target.
 - `ScrollTo`, a thumb drag and a disposal each stop the glide and leave the display on the assigned
@@ -787,34 +804,104 @@ alongside them - the one bullet this list did not have, because it is the test t
 mechanism rather than one the mechanism made possible.
 
 **What a headless test cannot prove:** that 200 ms and ease-out feel like scrolling rather than like
-lag; that the thumb following looks stable at the list's row boundary; that a continuous trackpad
-stream (below) is tolerable; and anything about the frame actually reaching the screen, since the
-harness produces frames on demand.
+lag, and anything about the frame actually reaching the screen, since the harness produces frames on
+demand. The hardware passes have since measured the rest - the thumb following the displayed position
+without a visible step, and a continuous trackpad stream's lag and convergence - and §11 records the
+numbers.
 
 ## 11. Hardware
 
-Nothing in this note has been measured on a real host. What has to be watched, per the hosts the
-[testing runbook](TESTING-RUNBOOK.md) names:
+Two hardware passes have run on this work: `linux` (GTK4 4.14.5, X11, Ubuntu 24.04, a 50 Hz display
+mode) and `macvm` (AppKit, macOS 27.2 build 26B123, arm64, a 1496x935 pt window at 2x, 60 Hz, .NET
+10.0.403, Xcode 27.2). Both were run at the head before this layer, and both measured one defect and
+the same one: a glide never landed exactly on its target. That is fixed below, and the readings that
+follow are what the fix was written against.
 
-- **`linux` (X11)** - one detent of 48 logical pixels (`UiHost.cs:17`) gliding over 200 ms; the
-  thumb following without a visible step; a `Panel` and a `VirtualList` side by side on the same
-  window to compare the two.
-- **`linux2` (Wayland)** - the same, because GTK4 is where a high-resolution touchpad reports
-  fractional deltas and the double-smoothing risk below is largest.
-- **`macvm` (canonical macOS host)** - AppKit already forwards trackpad deltas as points
-  (`AppKitSkiaView.cs:884`), so this is the host that decides whether a gesture that is already
-  smooth tolerates being animated again.
-- **`mac`** - only with the user's explicit consent; it is their desktop, and the runbook says so.
+**`linux` (X11).**
 
-The one risk worth naming before the pass, because it is a property of the input rather than of the
-animation: on macOS and GTK4 a touchpad delivers a stream of small deltas (`AppKitSkiaView.cs:884`;
-`Gtk4SkiaView.cs:1230` scales a wheel unit and passes a surface one through at `:1238`), so animating
-each one stacks a 200 ms ease on input that is already eased by the system.
-D10's retarget rule bounds the lag at one duration, and `ScrollDuration = TimeSpan.Zero` is the
-escape hatch, but whether that is enough is exactly the sort of judgement that has to be made with
-eyes on the machine. A precise-scroll flag on `MouseEventArgs` - set from
-`HasPreciseScrollingDeltas` and from GTK's scroll unit - is the likely first follow-up, and §12 says
-why it is not in this design.
+- One 48-logical-pixel detent (`UiHost.cs:17`) glided over **198.6 ms** of wall clock against the
+  200 ms asked: **12 animation ticks at ~16.2 ms**, and the first painted frame arrived ~24 ms after
+  the wheel. The offsets were monotonic: no overshoot, no backward step.
+- It did not land bit-exactly. The settled `DisplayVerticalOffset` was **47.998** against a
+  `VerticalOffset` of **48.000** - invisible, and wrong.
+- The thumb equalled the displayed offset on every frame, including with the target 35.7 px away. A
+  thumb drag was instant, one layout per move, and cancelled a glide in flight with nothing raised
+  after the release.
+- Four notches ~41-47 ms apart continued from the displayed position and converged; the worst
+  last-notch-to-landing was **192.2 ms**.
+- One real XTest notch into the demo moved 96 physical pixels (48 logical) in 4-6 captured steps
+  (0/22/54/75/92/95/96), not as one jump. One X11 notch produced exactly **one** GTK wheel event and
+  one animation, so the backend is not multiplying a detent.
+- **The frame rate is the host's, not the animation's.** The full-size demo on llvmpipe presents at
+  ~25-30 Hz (5-6 visible positions per glide), while an 840x520 window presents at ~55-60 Hz. Smoothness
+  at full size on this host is render-limited by software rasterisation, not by the animation; the
+  otherwise-smaller tick count is not a defect and must not be read as one.
+- Touchpad and `Surface`-unit streams, and the double-smoothing question, **could not be tested on this
+  host**: it has no touchpad, and XTest cannot emit XInput smooth scroll.
+
+**`macvm` (AppKit).**
+
+- Notches glided cleanly at 60 fps, and the same landing shortfall appeared: **0.0013-0.0039 px**.
+- One 48 px wheel event asking for 200 ms produced **12 notified frames**, the first at +22.1 ms and
+  the last at +197.7 ms reading 47.99778; `IsScrollAnimating` went false at +215.6 ms with no input and
+  no disposal in between - so the finished handler reached `Settle` → `ReleaseDisplay`, and the snap's
+  own deadband was what dropped it. Request to landing was **211-216 ms** in all four cases (200 ms of
+  timeline plus the frame that crosses it). The shape repeated on all four containers - `Panel`
+  vertical (delta 0.00222), `Panel` horizontal (0.00228), a `VirtualList` subclass (11 frames, one
+  32 ms gap, delta 0.00237) and the `TextBox` wheel (0.00205) - with zero overshoot and zero backward
+  steps. Twelve notifications for thirteen timeline frames is the same defect seen from the other side:
+  every glide was one notification short.
+- **`VirtualList` mid-glide.** At a display of 10.9920 with a 20 px item height the top row was
+  genuinely partial (0.5496 rows, its rect top at -8.9920, `TopIndex` 0); at 41.4560, `TopIndex` 2.
+  Row contiguity and row-height error were both **0.000000** in a real mid-glide paint: a partial top
+  row, contiguous rows, no gap, no doubled row.
+- **`TextBox` caret.** Forty Down presses produced 27 caret scrolls, **all instant** - scrolls while
+  animating 0, display different from target 0. The wheel-only declaration needs no special case.
+- **The thumb.** `bar.Value == display` at every frame of every glide (maximum error 0.000000). The
+  exact call the bar's drag handler makes, `ScrollTo(0, 168, Thumb)`, put the display at 168.0000
+  immediately and no later frame moved it.
+- **Streams.** 12x4 px at 8 ms: lag 37.4 → 0 px, converged 207.8 ms after the last event. 40x2 px at
+  16 ms: lag min 10.2 / median 12.7 / max 14.9 px, converged 215.4 ms. 5x48 px at 50 ms: lag min 33.3
+  / median 56.8 / max 73.8 px, converged 210.0 ms, with zero backward steps as the target stepped
+  48/96/144/192/240 under a display that kept moving smoothly.
+- A real gesture into the running demo moved it visibly in steps: a 45 px three-line gesture put the
+  list at 10.5, then 43, then 45 px, and a further 60 px precise stream took it to 105 px.
+- **AppKit's precise deltas do double-smooth, and the cost is bounded.** A gesture trails the finger by
+  ~10-15 px at normal speed and up to ~36 px during a fast flick (against a 45 px notch), converging
+  ~200 ms after the last event, with no overshoot, no backward step and no oscillation. That is the
+  number §12's deferred precise-scroll flag now rests on.
+- A macOS wheel line is **15 px**, so a typical three-line gesture is **45 px**, not the 48 px
+  `UiHost` detent the `linux` numbers quote. The two hosts' distances differ by construction; neither
+  is wrong.
+- **One unconfirmed performance observation, not a defect.** A sustained precise stream of 40x2 px
+  mostly held 16.7 ms but dropped to 33-50 ms on two or three frames out of fifty. That is the open
+  per-frame cost of §9 - one `Invalidate` + `PlaceBars` + `NotifyLayoutCompleted` per frame, plus the
+  subscribed `EffectiveInView` recomputation §9 flags - seen under load. The harness's own alternative
+  figure (22.8 ms average) is harness-inflated and was discarded rather than reported as a
+  measurement.
+
+**What the two passes changed in the code.** `SnapDisplay` no longer applies the frame dedup: a
+release writes the assigned pair exactly when it differs at all, and raises the settle's layout
+notification. The dedup stays in `SetDisplayOffset`, where a motion's frames are. The two tests that
+pin it - one core, one in the animations feature - fail on the head these passes measured and pass
+now. The readings above are therefore the *before*; the exact landing is verified by the tests, and a
+hardware re-check of the last hundredth of a pixel is optional (§12).
+
+**Still open, and honestly unmeasured:**
+
+- **`linux2` (Wayland).** Untouched by either pass. GTK4 is where a high-resolution touchpad reports
+  fractional deltas, so this is still the host that would exercise the double-smoothing question on
+  the platform that makes it largest.
+- **A real touchpad stream.** `linux` has no touchpad and XTest cannot emit XInput smooth scroll;
+  `macvm` is a VM with none, so only synthesized `NSEvent` streams were driven. The macOS gesture
+  figure above is the closest measurement to a real trackpad, and it was produced by synthetic events.
+- **Momentum and inertia phases.** Not exercised: the VM has no trackpad, and synthetic momentum
+  phases were not driven. By the law as measured - each event starts its own 200 ms ease - the
+  inertia tail is unquantified, which §12 records as the reason velocity is still out of scope.
+- **Screen tearing**, which cannot be observed from stills.
+- **Anything above 60 Hz**, and the subjective question of whether 200 ms with ease-out *feels* like
+  scrolling rather than lag, which no capture answers.
+- **`mac`**, the user's own desktop, which both passes left alone for the reason the runbook gives.
 
 ## 12. Not in this version
 
@@ -823,10 +910,15 @@ why it is not in this design.
   can join.
 - **A precise-scroll flag**, and with it "do not animate a stream that is already smooth". It changes
   `MouseEventArgs` and three backends, which is a core cost this design will not carry on a
-  hypothesis; the measurement in §11 is what would justify it.
+  hypothesis. §11 now supplies the number it would have to be justified by - AppKit's precise deltas
+  trail the finger by 10-15 px normally and up to 36 px in a fast flick, converging ~200 ms after the
+  last event - and the flag is still not in this work: it is a follow-up with evidence, not part of
+  this design.
 - **Momentum and velocity.** A retarget restarts the clock from the displayed position with the full
   duration. There is no velocity accumulator, so a burst of wheel events trails the input by one
-  duration rather than carrying any momentum. Deciding otherwise needs numbers nobody has.
+  duration rather than carrying any momentum. §11 measured a burst's lag and convergence, but no
+  momentum phase, and deciding otherwise still needs numbers nobody has: each event, momentum included,
+  would start its own 200 ms ease under the law as it stands.
 - **A per-control choice of which causes animate.** `UserScrollCauses` is the container's; an
   application can make a control instant but cannot say "wheel yes, keys no". It is one flags
   property away if it is ever wanted, and it must not be added speculatively.

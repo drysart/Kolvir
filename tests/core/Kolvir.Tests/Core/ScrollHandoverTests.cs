@@ -391,6 +391,44 @@ public sealed class ScrollHandoverTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void AReleaseLandsExactlyOnTheAssignedPairAndRaisesOneNotification()
+    {
+        var content = new Band(300f);
+
+        var panel = Scrolling();
+        panel.Controls.Add(content);
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+
+        using var recorder = Record(panel, take: true);
+
+        panel.ScrollTo(0f, 200f);
+
+        // The last frame of a glide can stop a few thousandths of a pixel short of the target, and the
+        // frame dedup is entitled to drop that write. The release that follows it has no next frame to
+        // correct it, so it is not: it writes the assigned pair exactly and announces the settle.
+        panel.SetDisplayOffset(0f, 199.995f);
+        Assert.AreEqual(199.995f, panel.DisplayVerticalOffset, "the near-miss frame moved the paint");
+
+        int layouts = 0;
+        using var layoutSubscription = UiHost.AddLayoutCompletedHandler(_ => layouts++);
+
+        panel.ReleaseDisplay();
+
+        Assert.AreEqual(
+            200f,
+            panel.DisplayVerticalOffset,
+            "a release lands the displayed pair exactly on the assigned one, not within a hundredth of it");
+        Assert.AreEqual(panel.VerticalOffset, panel.DisplayVerticalOffset, "and the two agree bit-for-bit");
+        Assert.AreEqual(-200f, content.GetPositionIn(panel).Y, "the paint followed the snap exactly");
+        Assert.AreEqual(1, layouts, "and the settle raised exactly one layout-completed notification");
+
+        // A release with nothing left to move is not a movement, so it announces nothing.
+        panel.ReleaseDisplay();
+        Assert.AreEqual(1, layouts, "a second release with the paint already on the target raises nothing");
+    }
+
+    [TestMethod]
     public void ADeclinedRequestSnaps()
     {
         var content = new Band(300f);

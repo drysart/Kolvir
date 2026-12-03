@@ -80,6 +80,34 @@ public sealed class ScrollAnimationTests : AnimationsTestBase
     }
 
     [TestMethod]
+    public void AGlideLandsTheDisplayExactlyOnTheAssignedOffset()
+    {
+        using var scene = Scene.Create(Panel(), TwoHundred);
+
+        var panel = scene.Panel;
+
+        scene.Wheel(-150f);
+
+        // Ease-out cubic is within a hundredth of a pixel of the target by 199 ms, so the frame the
+        // timeline finishes on writes a value the frame dedup drops: 150 against 149.99998. The
+        // settle that follows is the only thing left that can put the paint on the target, and it
+        // must do so exactly rather than skipping the write as "the same frame".
+        scene.Harness.Frame(199);
+
+        Assert.IsTrue(panel.IsScrollAnimating, "the timeline has not finished yet");
+        Assert.AreNotEqual(panel.VerticalOffset, panel.DisplayVerticalOffset, "and the paint is still short of it");
+
+        scene.Harness.Frame(1);
+
+        Assert.AreEqual(
+            150f,
+            panel.DisplayVerticalOffset,
+            "the settled glide is on the assigned offset exactly, not a hundredth of a pixel short");
+        Assert.AreEqual(panel.VerticalOffset, panel.DisplayVerticalOffset, "and the pair agrees bit-for-bit");
+        Assert.IsFalse(panel.IsScrollAnimating, "with nothing left running");
+    }
+
+    [TestMethod]
     public void AGlideLeavesTheAssignedTargetAloneForTheWholeMotion()
     {
         using var scene = Scene.Create(Panel(), TwoHundred);
