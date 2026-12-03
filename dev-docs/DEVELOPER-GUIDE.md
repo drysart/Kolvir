@@ -653,10 +653,14 @@ where the commands that **consume** the selection are reached. The selection is 
 scope rather than an element - the nearest thing here to `document.getSelection()` - so Ctrl+C over a
 selection spanning several controls copies the aggregate, and Ctrl+C with one text box focused copies
 that box's own caret selection instead. Both are the same rule seen from two sides: a control claims a
-consuming command only when it performed it, so `TextBox`'s Ctrl+C is a claim on `Copy()` succeeding
-and the host's Copy is offered only what the tree declined. A control that claims such a command
-without performing it is the one bug this arrangement is exposed to, and it is why the claim reads as
-`e.Handled = Copy()` rather than `Copy(); e.Handled = true;`.
+consuming command only when it performed it, so `TextBox`'s Ctrl+C and Ctrl+X are claims on `Copy()`
+and `Cut()` succeeding and the host's Copy is offered only what the tree declined. A control that
+claims such a command without performing it is the one bug this arrangement is exposed to, and it is
+why the claim reads as `e.Handled = Copy()` rather than `Copy(); e.Handled = true;`. Paste is the
+deliberate exception in that switch and not a gap: `Paste()` answers false when the field refuses what
+the clipboard holds, so its false is the field's answer rather than a command nobody performed, and
+nothing above a focused field pastes - declining could only hand its Ctrl+V to an unrelated
+accelerator.
 
 The input that **manages** the selection is the host's capture side, and it must stay ahead of the
 path: the press that begins, extends or clears a selection is decided before the control under the

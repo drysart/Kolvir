@@ -987,7 +987,9 @@ public class TextBox : Control
     /// the selection while Shift is held, Backspace and Delete edit, and Ctrl+A, C, X and V select
     /// all, copy, cut and paste. The undo history and the multi-line feature see the key first, so
     /// they can claim it before these decisions are made. Keys the box does not use are left
-    /// unhandled.
+    /// unhandled. Copy and Cut are claimed only when they performed the command, so a box with
+    /// nothing selected leaves the key to whatever owns the selection (D18); Paste is claimed
+    /// either way, because the focused field is the target of that request.
     /// </summary>
     protected override void OnKeyDown(KeyEventArgs e)
     {
@@ -1102,11 +1104,18 @@ public class TextBox : Control
                 break;
 
             case Key.X when control:
-                Cut();
-                e.Handled = true;
+                // A claim on success for the same reason as Copy: with nothing selected the box cut
+                // nothing, so the key carries on. A read-only box keeps its claim, because refusing
+                // an edit is the field answering its own key rather than a command that failed.
+                e.Handled = ReadOnly || Cut();
                 break;
 
             case Key.V when control:
+                // Deliberately not a claim on success. Paste() answers false when the box refuses
+                // what the clipboard holds - read-only, or nothing a single-line field can take -
+                // and a refusal is still the field's answer to its own key. Nothing above the box
+                // pastes, so declining could only hand a focused field's Ctrl+V to an unrelated
+                // accelerator.
                 Paste();
                 e.Handled = true;
                 break;

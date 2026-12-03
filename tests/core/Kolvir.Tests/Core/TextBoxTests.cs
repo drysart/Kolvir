@@ -164,6 +164,62 @@ public sealed class TextBoxTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void CtrlXIsAClaimOnSuccessLikeCtrlC()
+    {
+        Clipboard.Current = null!;
+
+        var panel = new Panel { Dock = DockStyle.Fill };
+        var box = new TextBox("cut this") { Dock = DockStyle.Top };
+        panel.Controls.Add(box);
+
+        using var scene = HeadlessScene.Create(panel, 320f, 80f);
+        box.Focus();
+
+        var seen = new List<Key>();
+        panel.AddInputBubbleHandler((_, e) => seen.Add(((KeyEventArgs)e).Key));
+
+        Assert.IsFalse(
+            scene.Host.ProcessKeyDown(Key.X, Modifiers.Control),
+            "a box with nothing selected cut nothing, so it does not claim the key");
+        CollectionAssert.AreEqual(new[] { Key.X }, seen, "and the key is still offered above the box");
+
+        box.Select(0, 3);
+        Assert.IsTrue(scene.Host.ProcessKeyDown(Key.X, Modifiers.Control), "a cut claims its own key");
+        Assert.AreEqual(" this", box.Text, "and performs it");
+    }
+
+    [TestMethod]
+    public void AReadOnlyFieldStillClaimsCtrlX()
+    {
+        Clipboard.Current = null!;
+
+        using var scene = Box("locked", out var box);
+        box.ReadOnly = true;
+        box.Select(0, 3);
+
+        Assert.IsTrue(
+            scene.Host.ProcessKeyDown(Key.X, Modifiers.Control),
+            "a read-only field answers Ctrl+X with a refusal, and the refusal keeps its claim");
+        Assert.AreEqual("locked", box.Text, "nothing is cut");
+    }
+
+    [TestMethod]
+    public void AFieldClaimsCtrlVEvenWhenTheClipboardHasNothingToPaste()
+    {
+        // An empty clipboard is the case Paste() answers false to, and the field claims the key
+        // anyway: the request is the field's, and nothing above it could paste instead.
+        Clipboard.Current = null!;
+
+        using var scene = Box("pasted", out var box);
+
+        Assert.IsFalse(box.Paste(), "there is nothing on the clipboard to paste");
+        Assert.IsTrue(
+            scene.Host.ProcessKeyDown(Key.V, Modifiers.Control),
+            "the focused field still claims Ctrl+V");
+        Assert.AreEqual("pasted", box.Text, "and the text is unchanged");
+    }
+
+    [TestMethod]
     public void TheCaretIsClampedToTheText()
     {
         using var scene = Box("abc", out var box);
