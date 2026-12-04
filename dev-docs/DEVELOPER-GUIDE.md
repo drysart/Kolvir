@@ -137,7 +137,7 @@ has to read `--classic-menus` before it can build a backend.
 | `SplitButton` / `DropDownButton` | `ToolStripSplitButton` / `ToolStripDropDownButton` | One button that is both a command and a menu: the main area raises a click and the arrow opens `Menu` in a popup; a drop-down button opens the menu from its whole face |
 | `CheckBox` | `CheckBox` | Square glyph plus label; two-state by default, `ThreeState` adds the indeterminate state |
 | `RadioButton` | `RadioButton` | Round glyph; one checked per group, grouped by parent or by `GroupName`, arrow keys move the selection |
-| `ProgressBar` | `ProgressBar` | Continuous/Blocks/Marquee fill between `Minimum` and `Maximum`; only a marquee bar runs a timer, at the display's refresh rate by default |
+| `ProgressBar` | `ProgressBar` | Continuous/Blocks/Marquee fill between `Minimum` and `Maximum`; only a marquee bar runs a timer, at the refresh rate the platform reports for the window's display by default - frame-paced animation takes its frames from the frame request service instead ([Frame requests](#frame-requests)) |
 | `Gauge` | - | A single value on a circular arc: a track for the whole sweep, a flat-coloured fill for the part reached, and the value centred in the cavity. No input, no tab stop, no timer |
 | `BusyIndicator` | - | An indeterminate spinner: a ring with a rotating arc, on a timer that runs only while it is on screen and busy |
 | `Overlay` | - | A modal layer: dims what is under it, takes every press and swallows every key while it shows |
@@ -1720,18 +1720,27 @@ around it, taking it out of the window or closing the window stops the sweep; sh
 resumes from the phase it stopped at, with the one timer the bar built. A continuous bar repaints
 only the strip the value actually crossed.
 
-A marquee that leaves `MarqueeAnimationSpeed` null asks
-`Screen.RefreshRate` for the refresh rate of the display the window is on and animates at that
-frame time, falling back to 30 ms when the platform cannot report one. The rate is read when the
-sweep starts, so a bar that begins animating on another display picks that display up; a running one
-does not query the platform from inside its paint. A platform timer cannot tick faster than the OS
-allows, so the wait itself belongs to the backend: on Windows, where the default timer cannot fire
-faster than its 15.625 ms period, a sub-period interval is run on a high-resolution waitable timer,
-which is why a 240 Hz display really does animate at about 240 frames a second instead of 64. Each
-frame advances by the time that actually passed rather than by the interval that was asked for, so
-the sweep runs at `MarqueeSweepsPerSecond` whatever the timer manages. The repaint rate is the
-display's, though, so a fast panel costs more repaints than a fixed 30 ms would: set a speed
-explicitly when that matters more than smoothness.
+A marquee that leaves `MarqueeAnimationSpeed` null asks `Screen.RefreshRate` for the refresh rate the
+platform *reports* for the window's display and animates on a timer at that frame time, falling back
+to 30 ms when the platform cannot report one. The rate is read when the sweep starts, so a bar that
+begins animating on another display picks that display up; a running one does not query the platform
+from inside its paint. A platform timer cannot tick faster than the OS allows, so the wait itself
+belongs to the backend: on Windows, where the default timer cannot fire faster than its 15.625 ms
+period, a sub-period interval is run on a high-resolution waitable timer, which is why a 240 Hz
+display really does animate at about 240 frames a second instead of 64. Each frame advances by the
+time that actually passed rather than by the interval that was asked for, so the sweep runs at
+`MarqueeSweepsPerSecond` whatever the timer manages. The repaint rate is the display's, though, so a
+fast panel costs more repaints than a fixed 30 ms would: set a speed explicitly when that matters more
+than smoothness.
+
+That timer is the marquee's own, as `BusyIndicator`'s sweep is that control's, and it is a timer
+paced by a *reported* rate: where the platform's report and its cadence disagree the sweep follows
+the timer, which is what a decoration wants and what a timed animation cannot afford. Animation that
+has to follow frames takes them from `IFrameRequestManager` instead - the request service
+`Kolvir.Feature.Animations` drives its scheduler from ([Frame requests](#frame-requests)) - and asks
+no rate at all. The manager deliberately exposes none, so what an application schedules against is
+time: a duration, not a frame count, and never a value multiplied by `Screen.RefreshRate`, because a
+clock that never asks the display how fast it is cannot get that answer wrong.
 
 ```csharp
 var progress = new ProgressBar { Dock = DockStyle.Top, Maximum = 200 };
@@ -8573,11 +8582,17 @@ The backend also supplies the **frame request service** (see [Frame requests](#f
 `Gtk4FrameRequestManager` is registered window-scoped and attaches one `Gtk.Widget.AddTickCallback`
 to that drawing area, and only while something has a handler registered. GTK runs a tick callback in
 the frame clock's update phase - before the frame is laid out and painted - so a handler's
-invalidation asks for the frame about to be drawn, and the clock is the compositor's, so its own
-suspension is the visibility gate: a minimised or unmapped window stops ticking, a window moved to a
-monitor at another rate follows that monitor, and the manager never reads the rate or re-hooks
-anything. GTK builds the native window on the main loop, later than the model's `Created` phase, so a
-registration made before then is attached the moment the drawing area exists.
+invalidation asks for the frame about to be drawn. The clock is the platform's and not the manager's:
+on Wayland it is the compositor's presentation clock, so the tick follows the panel's rate and what
+suspends it is the compositor holding back a buffer - which stops a minimised window's ticks while it
+is painting, and leaves a minimised window that paints nothing still ticking, since it never asked for
+a buffer. On X11 with no compositor there is no presentation feedback to pace from and GDK runs its
+own fallback timer instead, at about 5 ms on a 50 Hz display, so the rate there is GDK's rather than
+the panel's. Where the clock is the compositor's, a window moved to a monitor at another rate is
+expected to follow that monitor, though no host in the tree has two displays at different rates to
+show it. Either way the manager never reads the rate and never re-hooks anything. GTK builds the
+native window on the main loop, later than the model's `Created` phase, so a registration made before
+then is attached the moment the drawing area exists.
 
 Everything else mirrors the Win32 backend: `Gtk.GestureClick`, `Gtk.EventControllerMotion` and
 `Gtk.EventControllerKey` feed `UiHost.Process*`, and the system appearance is read from

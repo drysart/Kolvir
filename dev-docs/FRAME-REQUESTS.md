@@ -235,34 +235,63 @@ that is about to be drawn, which is exactly rAF's ordering.
 
 ### GTK4
 
-**D8. GTK4 uses `Gtk.Widget.AddTickCallback` on the window's drawing widget, and the frame clock's
-own suspension is the visibility gate.** The pinned binding (GirCore 0.8.1) exposes
-`AddTickCallback(TickCallback)` and `RemoveTickCallback(uint)` on `Gtk.Widget`, with
+**D8. GTK4 uses `Gtk.Widget.AddTickCallback` on the window's drawing widget, and neither the rate nor
+the visibility is the manager's to decide - both are whatever the platform's clock gives it.** The
+pinned binding (GirCore 0.8.1) exposes `AddTickCallback(TickCallback)` and
+`RemoveTickCallback(uint)` on `Gtk.Widget`, with
 `TickCallback` being `bool (Gtk.Widget, Gdk.FrameClock)`; `Gtk.Widget` also has `GetFrameClock()`,
 `GetMapped()`, `GetRealized()` and `IsVisible()`. This was read out of the package the project pins
 (`GirCore.Gtk-4.0` 0.8.1), not out of documentation.
 
 GTK's own documentation for `gtk_widget_add_tick_callback` says the callback runs before each frame
 and that returning `FALSE` removes it, and the `GdkFrameClock` documentation says the clock is
-throttled to the display's refresh rate. Those two together are the whole argument. It is the
-compositor's clock, so a tick that will not be painted is a tick GTK does not schedule - the window
-is not mapped, nothing is being drawn, and the clock does not advance. The throttling and clamping
-GTK does internally - `Gdk.FrameClock` reports its own refresh interval through `GetRefreshInfo`, so
-GTK is the thing deciding what a frame's rate is - is free in the sense that matters: it is not code
-we write, test or get wrong.
+throttled to the display's refresh rate. Those two together were the whole argument, and the hardware
+pass qualified both halves of it. What GTK is throttled to is the compositor's presentation clock, and
+there is one only when something is compositing. Where there is - `linux2`, GNOME on Wayland - the tick
+kept the panel's rate whether the handler painted or not, within 0.6 %: 16.765, 16.701 and 16.678 ms
+painted against 16.670 ms of presentation feedback, 16.667 ms idle, and a GTK4 control with no Kolvir
+in it agreeing with the manager within 0.4 % in both states. It followed the rate the renderer could
+actually sustain rather than free-running, and `GDK_DEBUG=frames` reported the true interval. Where
+there is not - `linux`, GNOME on X11 with no compositor - GDK reported the display's interval correctly,
+as 20.0 ms, and paced from its own fallback timer at about 5 ms anyway: 91 to 105 Hz with a frame
+painted per tick and 168 to 203 Hz with nothing painted, on a display whose only mode is 50 Hz,
+reproduced by a GTK4 probe that contains no Kolvir at all. So the rate claim above was **measured
+false in one supported configuration**, and what fails there is the platform honouring the interval
+rather than our reading of it - the rate is never read at all (D13) and there is no interval anywhere
+in `Gtk4FrameRequestManager`, which is exactly why the X11 numbers are GDK's timer.
 
-Two things follow, and one is a check.
+The visibility claim needed the same treatment, and it is not one answer: **it is right for a window
+that is painting and wrong for one that is idle.** The suspension is the buffer commit - a frame the
+compositor was asked for and has not released - and not the clock knowing the window is hidden. A
+window whose handler invalidated every frame stopped ticking at the minimise and resumed at the
+restore; the same gesture on a window whose handler painted nothing left the ticks running at a flat
+60 Hz while a screenshot confirmed the window was gone. For the case the design exists for - an
+animation is running, so every tick is painted - the claim holds and was verified on both hosts. §10
+has the numbers and the conditions they were taken under.
+
+Two things follow, and the second is where the measurements went.
 
 - **Stopping is two mechanisms, and both are needed.** Returning `false` from the tick removes it;
   `RemoveTickCallback` removes it immediately. The manager does both: `Remove` drops the id and
   clears its handler list, and the callback also returns `false` when it finds the list empty, which
   covers a removal that lands between the tick being scheduled and the tick arriving.
-- **What the hardware pass must confirm.** That a minimised GTK4 window really stops ticking, on
-  both X11 (where minimise unmaps) and Wayland (where the surface is unmapped but the compositor
-  decides when frames stop - the buffer-release path). That a window dragged to a 144 Hz monitor
-  starts ticking at 144 Hz. And that the callback is running before `Gtk4SkiaView` paints, not after,
-  by comparing a handler's `Invalidate` against the frame the user sees. None of the three can be
-  established from a headless run, and there is no GTK4 test project (§9).
+- **What the hardware pass found, and did not.** That a minimised window stops ticking is true on
+  X11 (three ticks in five seconds through a WM minimise, resuming on restore with the registration
+  intact) and true on Wayland when it is painting (three seconds of nothing in a twenty-four second
+  run, longest gap 3.59 s) - and false on Wayland when it is not (§10). That a frame is painted for
+  every tick was confirmed: 914 ticks to 914 paints on X11, one paint per tick on every Wayland run.
+  What it did not establish is the move: neither host has a second display at another rate, so a
+  window dragged to a 144 Hz monitor is unmeasured on GTK4, and the claim that it would follow is the
+  same mechanism as above rather than a result. Nor is a tick per paint a proof that the callback
+  runs before the paint - it is what the ordering predicts and what was seen, and the ordering itself
+  is still read out of GTK rather than measured.
+
+The throttling GTK does internally is `Gdk.FrameTimings`, which reports the interval the clock believes
+it has: `GetCurrentTimings().GetRefreshInterval()` reads **0** in every sample on Wayland GDK 4.22, in
+this manager and in a control with no Kolvir in it, and `GetFps()` reads 0.0 beside it. The field that
+is populated there is `GetPredictedPresentationTime()`, advancing 16663.7 to 16765 µs a frame, with
+`GetFrameCounter()` incrementing once per tick. It is still free in the sense that matters - not code
+we write, test or get wrong - and it is also, on that display server, the number that is missing.
 
 The widget the tick is attached to is the drawing area, which is the transparent input area the view
 keeps on top of whichever surface is presenting (`Gtk4SkiaView.cs:404` and the repaint it
@@ -467,17 +496,30 @@ any registration changing.
 
 **D13. Minimised, covered, restored and moved are handled by the platform's own answer plus a gate,
 never by re-hooking, and a move needs nothing at all.** When a window is minimised its frames stop -
-because the platform stops them (GTK: the surface is unmapped; AppKit: occlusion state and a
-minimised window; Win32: `IsIconic`) - and the handlers stay registered. Restoration resumes at the
-display's rate.
+because the platform stops them (GTK: the surface stops being presented, so the frame that was asked
+for is never released; AppKit: occlusion state and a minimised window; Win32: `IsIconic`) - and the
+handlers stay registered. Restoration resumes at the display's rate.
+
+Measured, that first half is true of a window that is painting and false of one that is not. On
+`linux2` a minimised window invalidating once per frame stopped ticking at the minimise and resumed
+at the restore - three seconds of nothing in a twenty-four second run, longest gap 3.59 s - and the
+same gesture on a window whose handler painted nothing left the ticks running at a flat 60 Hz while
+a screenshot confirmed the window was gone. The reason is in D8: what the compositor throttles is the
+buffer commit, and a handler that asks for no buffer never meets it. So the gate question as measured
+is **answered yes for minimised-and-painting and no for minimised-and-idle**, and §10 carries it in
+that form. What X11 does is unaffected and was confirmed there: a window minimised through the WM
+stops ticking, three ticks in five seconds, resuming on restore with the registration intact - though
+that pass ran the painting harness and did not repeat it with an idle handler.
 
 A move between monitors of different refresh rates changes nothing the manager does. On GTK and
 AppKit the frame comes from the display the window is on, so the platform follows the move itself;
-on Win32 the rate is the compositor's and a move does not change it. **The display's rate is
-therefore not a parameter of the clock at all** - it is read only for the fallback's interval (§6) and
-for anything that reports it. That is the strongest part of this design and the easiest to miss: a
-frame clock that never asks "how fast is this display" cannot get that answer wrong. It is also why
-`Window.AddLocationChangedHandler` (`Application/Window.cs:698`), which exists, is not needed here.
+on Win32 the rate is the compositor's and a move does not change it - and no host in the runbook has
+two displays at different rates, so on GTK4 it is still a mechanism rather than a result (§3). **The
+display's rate is therefore not a parameter of the clock at all** - it is read only for the fallback's
+interval (§6) and for anything that reports it. That is the strongest part of this design and the
+easiest to miss: a frame clock that never asks "how fast is this display" cannot get that answer
+wrong. It is also why `Window.AddLocationChangedHandler` (`Application/Window.cs:698`), which exists,
+is not needed here.
 
 **D14. Closing a window with handlers registered ends them, and the manager's own disposal is where
 that happens.** The manager is window-scoped, so it is disposed with the scope, after
@@ -783,9 +825,9 @@ and a callback id, none of which exists without a display.
 
 ## 10. Hardware
 
-Every number here was measured inside this session, on the Windows box, and every one of them is
-reproducible with the commands recorded in [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md), "The Windows
-box", "Frame timing".
+Every number here was measured on the host it names, in the session that ran the pass, and every one
+of them is reproducible with the commands recorded in [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md) - "The
+Windows box", "Frame timing" there, and the "Frame timing" section under `linux` and `linux2`.
 
 **The Windows box is this machine,** so a session created in this project can verify the Win32
 implementation rather than describing a host it does not have. What it is: Windows 11 Pro 26H2 build
@@ -884,9 +926,54 @@ resumes, that disposing the last token invalidates the link, and the `PreferredF
 question, on a VM with the same caveats `SMOOTH-SCROLLING.md` §11 already records for it.
 
 **`linux` and `linux2`** cover GTK4, and they are the only verification it gets, because there is no
-GTK4 test project: the tick callback firing before the paint, ticks stopping when the window is
-minimised (X11 unmap, Wayland surface), and the clock following the monitor a window is dragged to.
-`linux2` is also the only host where the Wayland half of that second question can be answered.
+GTK4 test project. They are also not interchangeable, and the difference is the whole of D8's
+qualifier: `linux` is GNOME on X11 with no compositor running, at 50 Hz, and `linux2` is GNOME on
+Wayland with Mutter compositing, at 60 Hz.
+
+| | `linux` | `linux2` |
+| --- | --- | --- |
+| Host | Ubuntu 24.04.5, GNOME 46, **X11, no compositor**, GTK 4.14.5, one output `rdp0` | Ubuntu 26.04.1 (kernel 7.0.0-43), GNOME Shell 50.1 / Mutter 50.1, **Wayland**, GTK 4.22.4 |
+| Panel | 3840 x 2160 at **50.00 Hz**, the only mode | 2560 x 1600 at **59.9866 Hz** - Mutter's `DisplayConfig.GetCurrentState` (59.986587), `Gdk.Monitor.get_refresh_rate()` (59986 mHz) and `wp_presentation_feedback` (16.670393 ms) all agree |
+| One `Invalidate` per frame, three runs each | 9.49 ms (105 Hz), 10.95 ms (91 Hz), 9.91 ms (101 Hz) over 10 s | 16.765 ms (59.65 Hz), 16.701 ms (59.88 Hz), 16.678 ms (59.96 Hz) |
+| Handler that paints nothing | 4.92 ms (203 Hz) and 5.94 ms (168 Hz) over 12 s | 16.667 ms (59.998 Hz) and 16.667 ms (59.999 Hz), sd 0.50 |
+| Paints per tick | 914 ticks to 914 paints | 1:1 on every run |
+| `GDK_DEBUG=frames` | `refresh_interval=20.0` while scheduling at ~5 ms | `refresh_interval=16.7` on all 423 frame lines, with real `present=` timestamps |
+| Kolvir-free GTK4 control | 6.95 ms (144 Hz); 8.01 ms (125 Hz) with a `queue_draw` per tick | 16.6673 ms painting and 16.6669 ms idle with 0 snapshots - within 0.4 % of the manager in both states |
+| Minimise through the WM | ticks stop (3 in 5 s), resume on restore, registration intact | painting: ticks stop (3 s of nothing, longest gap 3594.9 ms), resume on restore. idle: ticks never stop, a flat 60 a second |
+
+Read across the rows, that is three findings. On `linux2` the tick is the compositor's presentation
+clock: it read 16.765 to 16.678 ms painted against a 16.670 ms panel, a control that contains no Kolvir
+at all agreed with the manager within 0.4 % in both states, and under llvmpipe CPU load it followed the
+rate the renderer could sustain rather than free-running - one run read 60, 60, 58, 42, 44, 52, 43, 43,
+45, 42 ticks a second, seven of its ten seconds at 42-52 Hz, which is the throttling working. On
+`linux` it is not the panel's clock at all: 91 to 105 Hz painted and 168 to 203 Hz idle on a 50 Hz
+display, with the same behaviour from a probe written in PyGObject as a `Gtk.ApplicationWindow` and an
+`add_tick_callback` and nothing else, so what is being measured there is GDK's fallback timer and not
+this feature. A handler that slept 8 ms on that host read 763 ticks in 10 s, 13.1 ms, which is
+handler-bound rather than timer-bound and so is the slow-handler behaviour the design wants; a 200 ms
+glide landed bit-exact at 206 ms against its timeline, which is time as `AnimationSet` measures it and
+not a count of ticks.
+
+The gate question D13 states comes out split, and the last row above carries both halves: **yes for
+minimised-and-painting, no for minimised-and-idle.** A minimised window that was invalidating every
+frame stopped ticking and resumed at the restore; the same gesture on a window whose handler painted
+nothing left the ticks running while a screenshot confirmed the window was gone, because what the
+compositor throttles is the buffer commit. No code changed for it, because the gate is still the right
+one for the case the design exists for - an animation is running, so every tick is painted - and a
+window whose handler paints nothing is not asking for a frame, so no frame's absence is a defect.
+
+What neither host could establish: the move between displays of different rates, because each has one
+output at one mode. `linux2` answered the Wayland half of the *minimise* question; nobody has answered
+the move, so "the clock follows the monitor the window is dragged to" is still unmeasured on GTK4. Nor
+is a tick per paint a proof that the callback runs before the paint; it is what the ordering predicts
+and what was seen, and the ordering itself is still read out of GTK.
+
+**And one observation that is not this feature's.** On `linux2`, every harness run that ended through
+`Application.Exit()` died with SIGSEGV (139) *after* printing its result - including a run with no
+frame request registered at all - while `Environment.Exit(0)` exited cleanly and the pure-GTK4 control
+exited cleanly; an earlier `linux` pass had recorded one unreproduced segfault of the same shape. It is
+a Kolvir shutdown path that exists with or without a frame manager, it is recorded here so that no
+later pass reads it as this stack's defect, and nothing here diagnoses it.
 
 ## 11. Not decided
 
@@ -909,10 +996,12 @@ minimised (X11 unmap, Wayland surface), and the clock following the monitor a wi
 - **Whether `AnimationScheduler.FrameInterval` should be deleted** once a window source exists for
   every window an application animates. It is kept in §6 as the fallback's interval; a later version
   that can prove the fallback is unreachable can remove it.
-- **What a registration on a minimised window should do at the moment it is made.** The proposal is
-  that it simply waits, and that the platform decides - but "the platform decides" is a claim about
-  three platforms that §10 lists as unverified on two of them, and it is the first thing to check in
-  the hardware pass rather than a fact.
+- **What a registration on a minimised window should do at the moment it is made.** The proposal was
+  that it simply waits and the platform decides. Win32 answers it as measured (no frames for a second,
+  resuming on restore) and GTK4 answers it in two parts (§10): a minimised window that is painting
+  stops ticking, and one that is idle keeps receiving ticks that paint nothing - harmless, and not
+  zero. AppKit, where the gate is `OcclusionState` and `IsMiniaturized` rather than a clock's
+  suspension, is still unverified.
 - **Whether a window should gain `Visible`/`Hide`**, which is what `WindowPhase.Hiding` and `Hidden`
   are reserved for (`Hooks/WindowPhase.cs`). Out of scope here, and the manager does not need it: the
   platform's own visibility answer is the one that matters, and it is the one that knows about
