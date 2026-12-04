@@ -17,6 +17,10 @@ using Kolvir.Undo;
 using Kolvir.Feature.WoffFonts;
 using XDock = Kolvir.DockStyle;
 
+#if WINDOWS
+using Kolvir.Backend.Win32.HdrDiagnostics;
+#endif
+
 namespace Kolvir.Demo;
 
 /// <summary>
@@ -567,6 +571,21 @@ public sealed class DemoUi
             SetStatus($"Collected - {GC.GetTotalMemory(false) / 1024:N0} KB of managed heap in use.");
         });
 
+#if WINDOWS
+        // Skia's GPU resource cache is most of what a drag-resize settles at, and this sample is the
+        // only harness that drags a real window - the probes call the tier's Resize directly, so they
+        // never enter a size loop. Emptying the cache on demand is what lets the measurement be read:
+        // the status line pairs what the cache held with what the process held, either side.
+        var purgeButton = new Button("Purge GPU cache")
+        {
+            Dock = XDock.Right,
+            Style = ButtonStyle.Secondary,
+            AutoSize = true,
+            Margin = new Thickness(8f, 16f, 0f, 16f),
+        };
+        purgeButton.AddClickHandler(_ => SetStatus(Win32SkiaCachePurge.Purge(_chromeWindow).Describe()));
+#endif
+
         // Always visible, not a transient status: a screenshot of this window has to say which
         // presentation path produced whatever number the page is showing. The renderer string is
         // filled in from Shown, when the backend has actually created its surface.
@@ -588,6 +607,12 @@ public sealed class DemoUi
         footer.Controls.Add(_gfxLabel);
         footer.Controls.Add(resetButton);
         footer.Controls.Add(gcButton);
+#if WINDOWS
+        // Right-docked children take the next edge further left in declaration order, so this lands
+        // beside Run GC rather than displacing it. It is visible in a headless render as well, unlike
+        // _gfxLabel: a --render image of the sample now carries the control.
+        footer.Controls.Add(purgeButton);
+#endif
         return footer;
     }
 

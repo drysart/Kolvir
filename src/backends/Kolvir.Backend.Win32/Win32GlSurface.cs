@@ -1106,6 +1106,46 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
         _needsFull = true;
     }
 
+    /// <summary>What the context's resource cache holds, and its budget, in bytes.</summary>
+    public bool TryGetSkiaCacheUsage(out long bytes, out long limit)
+    {
+        if (_contextState is null || _contextState.IsAbandoned)
+        {
+            bytes = 0;
+            limit = 0;
+            return false;
+        }
+
+        _contextState.GetResourceCacheUsage(out _, out bytes);
+        limit = _contextState.GetResourceCacheLimit();
+        return true;
+    }
+
+    /// <summary>
+    /// Empties the resource cache on demand. The purge issues GL calls, so the context is made current
+    /// first exactly as a paint does - the same thread affinity, the same failure meaning.
+    /// </summary>
+    public bool PurgeSkiaCache()
+    {
+        if (_contextState is null || !_context.MakeCurrent())
+        {
+            return false;
+        }
+
+        _contextState.Flush();
+        _contextState.PurgeResources();
+        _needsFull = true;
+
+        if (Win32GlTrace.IsEnabled)
+        {
+            _contextState.GetResourceCacheUsage(out int resources, out long cached);
+            Win32GlTrace.Write(
+                $"kolvir-gl: skia cache {resources} resources, {cached / (1024 * 1024)} MiB of {_contextState.GetResourceCacheLimit() / (1024 * 1024)} MiB, purged on demand");
+        }
+
+        return true;
+    }
+
     public void Dispose()
     {
         // Releasing Skia's GPU resources wants the context current; if it is already gone, disposal

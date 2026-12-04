@@ -709,6 +709,42 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
         _needsFull = true;
     }
 
+    /// <summary>What the context's resource cache holds, and its budget, in bytes.</summary>
+    public bool TryGetSkiaCacheUsage(out long bytes, out long limit)
+    {
+        if (_skia is null || _skia.IsAbandoned)
+        {
+            bytes = 0;
+            limit = 0;
+            return false;
+        }
+
+        _skia.GetResourceCacheUsage(out _, out bytes);
+        limit = _skia.GetResourceCacheLimit();
+        return true;
+    }
+
+    /// <summary>Empties the resource cache on demand, the same flush and purge a resize does.</summary>
+    public bool PurgeSkiaCache()
+    {
+        if (_skia is null)
+        {
+            return false;
+        }
+
+        PurgeContext();
+        _needsFull = true;
+
+        if (Win32GlTrace.IsEnabled)
+        {
+            _skia.GetResourceCacheUsage(out int resources, out long cached);
+            Win32GlTrace.Write(
+                $"kolvir-vulkan: skia cache {resources} resources, {cached / (1024 * 1024)} MiB of {_skia.GetResourceCacheLimit() / (1024 * 1024)} MiB, purged on demand");
+        }
+
+        return true;
+    }
+
     private SKColorType ColorType => _format is FormatRgba8Unorm or FormatRgba8Srgb ? SKColorType.Rgba8888 : SKColorType.Bgra8888;
 
     /// <summary>Builds the whole stack or nothing, with the SDR working surface.</summary>

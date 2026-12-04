@@ -190,6 +190,12 @@ public sealed class Win32WindowBackend : IWindowBackend
     private IWin32GpuSurface? _gpu;
     private HdrPreference _hdrPreference = KolvirHdrFeature.IsEnabled ? Win32HdrStartup.Preference : HdrPreference.SdrOnly;
 
+    /// <summary>
+    /// Set while <see cref="OnPaint"/> is on the stack, so an on-demand purge cannot run in the middle
+    /// of a frame: the paint owns the context and the tier's surfaces until it returns.
+    /// </summary>
+    private bool _painting;
+
     /// <summary>The working surface the tier that exists was built with, for the toggle instrument.</summary>
     private string? _preferenceSurface;
 
@@ -2213,6 +2219,7 @@ public sealed class Win32WindowBackend : IWindowBackend
     private void OnPaint(IntPtr hwnd)
     {
         var hdc = NativeMethods.BeginPaint(hwnd, out var paint);
+        _painting = true;
         try
         {
             if (_gpu is not null)
@@ -2320,6 +2327,7 @@ public sealed class Win32WindowBackend : IWindowBackend
         }
         finally
         {
+            _painting = false;
             NativeMethods.EndPaint(hwnd, ref paint);
         }
     }
@@ -4192,6 +4200,58 @@ public sealed class Win32WindowBackend : IWindowBackend
     /// the tier is lost.
     /// </summary>
     private void ReportAcceleration() => _application.Acceleration.Report(_gpu);
+
+    /// <summary>
+    /// Empties the active tier's Skia GPU resource cache from outside the paint path, and reports what
+    /// the cache held on either side of it.
+    /// </summary>
+    /// <param name="tier">The tier that was purged, or the one that could not be.</param>
+    /// <param name="before">What the cache held before the purge, in bytes.</param>
+    /// <param name="after">What it held after the purge, in bytes.</param>
+    /// <param name="limit">The most the cache may hold, in bytes.</param>
+    /// <returns><see cref="Win32SkiaCacheRefusal.None"/> when a tier was purged, otherwise why not.</returns>
+    /// <remarks>
+    /// This exists to answer one question on real hardware: a drag-resize that settles above its
+    /// baseline may be a cache refilling toward its budget or memory the purge cannot reach. Emptying
+    /// the cache on demand and reading process memory either side of it is what separates the two, and
+    /// it has to happen here because the tier owns the context and the thread rule.
+    /// </remarks>
+    internal Win32SkiaCacheRefusal TryPurgeSkiaCache(out string tier, out long before, out long after, out long limit)
+    {
+        tier = _gpu?.Tier ?? string.Empty;
+        before = 0;
+        after = 0;
+        limit = 0;
+
+        if (_gpu is not { } gpu)
+        {
+            return Win32SkiaCacheRefusal.CpuPath;
+        }
+
+        // The same thread rule the acceleration switch obeys, for the same reason: a GL context is
+        // current on the thread that owns the window, and a purge elsewhere reaches the wrong one.
+        if (_painting)
+        {
+            return Win32SkiaCacheRefusal.Painting;
+        }
+
+        if (!OnOwningThread())
+        {
+            return Win32SkiaCacheRefusal.WrongThread;
+        }
+
+        if (!gpu.TryGetSkiaCacheUsage(out before, out limit) || !gpu.PurgeSkiaCache())
+        {
+            return Win32SkiaCacheRefusal.NoContext;
+        }
+
+        gpu.TryGetSkiaCacheUsage(out after, out _);
+
+        // The tier marks the retained contents undefined, so the next frame is a full paint rather
+        // than a damage update over whatever the purge released.
+        Invalidate();
+        return Win32SkiaCacheRefusal.None;
+    }
 
     /// <summary>
     /// Rebuilds this window's drawing surface so that it uses <paramref name="choice"/> from now on.
