@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A diagnostic tool that travels with the present-path fix, not a shipped artifact: it is not in
+       Kolvir.slnx, it is not packable, and nothing references it. It exists so the person who reported
+       the drag can measure the slope on the hardware we cannot reach.
+
+       The assembly name is deliberate and must not be "corrected": the backend already grants
+       InternalsVisibleTo to Kolvir.Backend.Win32.Tests, and that grant is the only reason this probe
+       can call Win32D3D12Surface.TryCreate and Present without a seam being added to production. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>Kolvir.Backend.Win32.Tests</AssemblyName>
+    <RootNamespace>PresentProbe</RootNamespace>
+    <IsAotCompatible>false</IsAotCompatible>
+    <IsPackable>false</IsPackable>
+    <!-- Documentation is for consumers, and this has none. -->
+    <ShipsToConsumers>false</ShipsToConsumers>
+  </PropertyGroup>
+
+  <!-- Relative, so the probe builds from whatever tree it sits in with no property overrides. -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\backends\Kolvir.Backend.Win32\Kolvir.Backend.Win32.csproj" />
+  </ItemGroup>
+
+</Project>

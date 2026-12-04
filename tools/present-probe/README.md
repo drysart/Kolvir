@@ -1,0 +1,90 @@
+# present-probe
+
+A diagnostic tool for the Direct3D 12 present path. It is **not shipped and not part of any
+package**: it is deliberately absent from `Kolvir.slnx`, `IsPackable` is false, and nothing in the
+repository references it. It exists because the fix it accompanies is justified by a measurement, and
+the machine that reported the defect is not a machine this project's build can reach.
+
+It builds the real `Win32D3D12Surface` — window, device, flip swap chain and retained surface — and
+presents a moving strip into it as fast as the tier allows, which is the shape a scrollbar drag
+produces. Once a second it records the process's private memory, working set, handle count, managed
+heap and the adapter's memory usage, then fits a slope over the run.
+
+## Do not rename the assembly
+
+`<AssemblyName>Kolvir.Backend.Win32.Tests</AssemblyName>` is load-bearing. The backend grants
+`InternalsVisibleTo` to exactly that name so its tests can drive it, and that grant is the only reason
+this probe can call `Win32D3D12Surface.TryCreate` and `Present` without a seam being added to
+production code for a diagnostic. Renaming the assembly breaks the build with "is inaccessible due to
+its protection level", and that is the failure, not a hint to widen the surface.
+
+## The two-run recipe
+
+Run it on the machine that shows the problem, in **Windows PowerShell**, from a fresh clone. Nothing
+outside the clone is used except the CSV files it writes. Replace `<branch>` with the PR branch
+(`d3d12-per-present-surface-leak`).
+
+```powershell
+git clone https://github.com/drysart/Kolvir.git kolvir-probe
+cd kolvir-probe
+git checkout <branch>
+
+# Control: develop plus the probe, so the unfixed present path is what runs.
+git checkout 06b3edb
+git checkout <branch> -- tools/present-probe
+dotnet build tools\present-probe\PresentProbe.csproj -c Release
+.\tools\present-probe\bin\Release\net10.0-windows\Kolvir.Backend.Win32.Tests.exe --width 3840 --height 2160 --seconds 180 --interval-ms 0 --cool-off 30 --gc --csv develop-4k.csv
+
+# Fixed.
+git checkout <branch>
+dotnet build tools\present-probe\PresentProbe.csproj -c Release
+.\tools\present-probe\bin\Release\net10.0-windows\Kolvir.Backend.Win32.Tests.exe --width 3840 --height 2160 --seconds 180 --interval-ms 0 --cool-off 30 --gc --csv fixed-4k.csv
+```
+
+**About the control run.** `git checkout <branch> -- tools/present-probe` copies the probe out of the
+fixed branch and into the working tree on top of `06b3edb`, so that checkout holds develop's backend
+and the probe. The copied files are then staged on a detached checkout — they are not "lost", and the
+following `git checkout <branch>` is the normal way back; git carries them because their content is
+identical to the branch's. If you would rather not think about it, the two runs can also be made in two
+clones: `git clone` twice, `git checkout 06b3edb` in one and copy `tools/present-probe` into it, leave
+the other on the branch.
+
+Use the size your window actually presents at — the reporter's case is 4K, so `3840 2160`. The probe
+prints the tier and the adapter it got, and exits with code 3 (printing the failing step) if the D3D12
+tier cannot be built at all.
+
+## What the CSV means
+
+One row per second:
+
+```
+seconds,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc2,video_used_bytes,video_budget_bytes,presents_per_second,draw_ms,present_ms,retained_surface
+```
+
+Three figures decide it:
+
+* `handles` — kernel handles the process owns. The unfixed path leaks about 1.3 per present.
+* `private_bytes` — the number Task Manager shows as the process's memory.
+* `video_used_bytes` — this process's usage of the adapter's local memory (`IDXGIAdapter3`).
+
+A **straight line in any of them at a steady `presents_per_second`** is the accumulation; the slope
+divided by the presents is the cost per frame. A flat line refutes it. `--cool-off 30` keeps sampling
+for 30 s after the last present, which separates a queue that drains from memory that is never
+released; `--gc` collects once at the end and prints the process afterwards, which separates
+collectable garbage from what is genuinely held.
+
+`draw_ms` is the probe's own paint of the moving strip; `present_ms` is the whole `Present()` call,
+GPU wait included. `presents_per_second` is what the repaint rate actually reached: a machine whose
+card is faster than the window's refresh will show a higher rate than this one did.
+
+## Flags
+
+| Flag | Meaning |
+|---|---|
+| `--width N` / `--height N` | window size in pixels (default 1024×768) |
+| `--seconds N` | how long the presenting phase runs (default 180) |
+| `--interval-ms N` | pause between presents; 0 (default) presents as fast as the tier allows |
+| `--cool-off N` | stop presenting after the run and keep sampling for N seconds |
+| `--idle` | present once, then only sample: the control for "does it grow with no repaints" |
+| `--gc` | collect at the end and report the process after it |
+| `--csv PATH` | also write the samples to PATH |
