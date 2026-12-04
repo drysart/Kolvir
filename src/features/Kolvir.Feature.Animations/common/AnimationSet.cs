@@ -54,6 +54,7 @@ public sealed class AnimationSet : IDisposable
     private readonly List<ValueAnimation> _animations = [];
     private Action<object>? _finished;
     private AnimationScheduler? _scheduler;
+    private readonly Window? _window;
     private TimeSpan _elapsedBase;
     private TimeSpan _length;
     private long _epoch;
@@ -87,9 +88,48 @@ public sealed class AnimationSet : IDisposable
         _scheduler = scheduler;
     }
 
+    /// <summary>
+    /// Creates a set that runs on <paramref name="scheduler"/> and is driven by the frames of
+    /// <paramref name="window"/>'s display when that window's backend provides a frame request
+    /// manager.
+    /// </summary>
+    /// <param name="scheduler">The clock to attach to.</param>
+    /// <param name="window">
+    /// The window whose display drives the set, or null to say nothing and keep the application's
+    /// timer. A test and a host that owns its own clock both use this form; so does animation code
+    /// that has a control from which it can read <see cref="Control.Window"/>.
+    /// </param>
+    /// <exception cref="ArgumentNullException"><paramref name="scheduler"/> is null.</exception>
+    public AnimationSet(AnimationScheduler scheduler, Window? window)
+        : this(scheduler) => _window = window;
+
+    /// <summary>Creates a set that runs on the application's scheduler and is driven by <paramref name="window"/>'s display.</summary>
+    /// <param name="window">The window whose display drives the set.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="window"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// No scheduler is registered, thrown by the first <see cref="Start"/> rather than here.
+    /// </exception>
+    public AnimationSet(Window window)
+    {
+        ArgumentNullException.ThrowIfNull(window);
+        _window = window;
+    }
+
     /// <summary>The scheduler this set runs on.</summary>
     /// <exception cref="InvalidOperationException">No scheduler is registered.</exception>
     public AnimationScheduler Scheduler => ResolveScheduler();
+
+    /// <summary>
+    /// The window whose display drives this set, or null for the application's timer, as the
+    /// constructor that built it said.
+    /// </summary>
+    /// <remarks>
+    /// It is fixed when the set is constructed, so <see cref="Start"/>, <see cref="Pause"/>,
+    /// <see cref="Resume"/> and <see cref="Restart"/> cannot disagree about which clock the set is
+    /// on. A set started with no window runs on the fallback for its whole life, and a set whose
+    /// control moves to another window finishes on the clock it began on.
+    /// </remarks>
+    public Window? Window => _window;
 
     /// <summary>Where the timeline is.</summary>
     public AnimationState State => _state;

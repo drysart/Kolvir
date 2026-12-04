@@ -261,10 +261,10 @@ internal sealed class ScrollAnimationState
         Func<double, double> easing)
     {
         // A retarget is a new glide from where the paint actually is, not a restart from the target the
-        // last one never reached and not a continuation of the old timeline.
+        // last one never reached. Every IScrollHost is a control, and a control names the window.
         Stop();
 
-        var set = new AnimationSet(scheduler);
+        var set = new AnimationSet(scheduler, (_host as Control)?.Window);
         set.Add(ValueAnimation.Create(from, to, duration, Apply, easing: easing));
         set.AddFinishedHandler(_ => Settle());
 

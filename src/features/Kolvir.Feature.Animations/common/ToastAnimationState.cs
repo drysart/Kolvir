@@ -148,7 +148,7 @@ internal sealed class ToastAnimationState
             return;
         }
 
-        var set = new AnimationSet(scheduler);
+        var set = new AnimationSet(scheduler, _toast.Window);
         set.Add(ValueAnimation.Create(
             from,
             to,

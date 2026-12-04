@@ -4874,10 +4874,14 @@ var options = new ApplicationOptions
 };
 ```
 
-The opt-in registers one **frame clock for the application**, not one per control. Every
-`AnimationSet` attaches to it, and it starts when the first set starts and stops when the last
-one finishes, pauses or is disposed - so an application sitting still runs no timer at all, which is
-the rule `CONTROLS-TODO.md` section 2 sets for everything time-based in the library.
+The opt-in registers one **scheduler for the application**, not one per control. Every
+`AnimationSet` attaches to it, and every clock it keeps starts when the first set for that clock
+starts and stops when the last one finishes, pauses or is disposed - so an application sitting still
+runs no timer at all, which is the rule `CONTROLS-TODO.md` section 2 sets for everything time-based
+in the library. The scheduler keeps one frame source per window: a set that knows its window is
+driven by that window's display when the backend provides a frame request service, and the timer is
+the fallback. The section after this one is the service behind that, and `AnimationSet.Window` is the
+member that says which clock a set is on.
 
 An **`AnimationSet`** is one or more value animations on a shared timeline:
 
@@ -4997,6 +5001,82 @@ instant one, which is the shortest way to see what the duration buys; **Toast an
 switch on the same page that takes both durations away, and **Overlay fade** shows a layer dimming in
 over the panel it holds still. The demo's **Gauge** page puts a duration on a gauge driven by a track
 bar, beside the same control without one.
+
+### Frame requests
+
+A backend that can tell the application when a frame is happening provides a **frame request
+service**: `IFrameRequestManager`, a window-scoped service resolved from the window's scope. The
+contract is in the core library because a backend cannot reference a feature - a backend registers
+its implementation over `IApplicationBackend.RegisterServices`, where the rest of the platform seam
+lives. A service rather than a control is what makes the display the clock: a window dragged to a
+monitor at another rate follows that monitor without code from the application, and a 200 ms glide
+on a slow panel is sampled fewer times while still taking 200 ms, because time is wall-clock rather
+than a frame count.
+
+Ask for it and expect it to be absent. Core registers no implementation, and the headless backend
+registers none either, because a headless application has no frames and a no-op implementation would
+be a facility that never fires:
+
+```csharp
+var manager = window.Services.GetService(typeof(IFrameRequestManager)) as IFrameRequestManager;
+```
+
+**Absence is the signal.** A window whose scope has no manager keeps the timer, and so does a set
+built without a window - application code animating by hand, or a control that is not in a host yet.
+The fallback ticks at `AnimationScheduler.DefaultFrameInterval` (60 Hz), and
+`AnimationScheduler.FrameInterval` retunes it. That interval is the fallback's only: a window whose
+display drives its set ignores the interval it is given, because the platform has answered the
+question better than we asked it.
+
+A registration is continuous and it is removed by its token, not by its handler:
+
+```csharp
+using var request = manager.AddFrameRequestedHandler(OnFrame);
+
+void OnFrame()
+{
+    // every frame this window is going to show, until the token is disposed
+}
+```
+
+- **The handler receives nothing** - no timestamp, no frame number, no predicted presentation time.
+  Measure time with a `TimeProvider`, as `AnimationSet` does. A value measured in frames moves at
+  the rate of delivery rather than at the rate of the clock, which is the drift wall-clock timing
+  exists to remove.
+- **Order is registration order**, with no priorities and no phases, and every handler runs on the
+  UI thread, so one may touch controls directly.
+- **A handler that throws is reported through `Application.HandleNativeBoundary` and stays
+  registered.** The rest of the frame still runs, so one bad animation cannot freeze the others; the
+  failing handler throws again next frame, which is loud and diagnosable rather than a bug that
+  looks like an animation that stopped.
+- **The token names the registration, not the delegate.** Two registrations of the same method - a
+  shared lambda, a `static` method - are two registrations a token tells apart, and a copy of the
+  token names the same registration. Whichever copy removes first removes it, so `using var` around
+  a value type is correct here rather than a trap.
+- **Every stale edge is a no-op.** Disposing twice, disposing after a removal, disposing
+  `default(FrameRequest)`, and disposing a token whose window - and therefore whose manager - has
+  gone all do nothing and never throw. `IsPending` reads false in every one of those cases, and on
+  `default`. A token that goes stale is an ordinary race between a frame and a window closing, not a
+  caller's mistake.
+- **The facility follows the registrations.** A manager with no handler holds no tick callback, no
+  display link and no frame thread; the first registration attaches the facility and the last
+  removal releases it before the removal returns, so an application that animates nothing pays
+  nothing at run time.
+
+A frame callback never runs inside a paint. Each backend delivers it from its own pre-paint point on
+the UI thread, so a handler that invalidates is asking for the frame that is about to be drawn
+rather than for a second one after it. That ordering is part of the contract, not an accident of a
+particular backend.
+
+An `AnimationSet` learns its window when it is built. `new AnimationSet()` and
+`new AnimationSet(scheduler)` say no window and always run on the timer;
+`new AnimationSet(scheduler, window)` and `new AnimationSet(window)` say the window whose backend may
+provide frames, the second using the application's scheduler.
+`AnimationSet.Window` reports what was said and never changes, so `Start`, `Pause`, `Resume` and
+`Restart` cannot disagree about the clock, and a set started with no window stays on the timer for
+its whole life. The five controls that animate pass `control.Window` themselves. A window that
+closes ends its sets: the finished handler runs and the value lands on its end, so a disposed control
+is not left mid-glide.
 
 ### Images and animations
 

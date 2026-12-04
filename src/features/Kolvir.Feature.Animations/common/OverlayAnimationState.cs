@@ -108,7 +108,7 @@ internal sealed class OverlayAnimationState
             return;
         }
 
-        var set = new AnimationSet(scheduler);
+        var set = new AnimationSet(scheduler, _overlay.Window);
         set.Add(ValueAnimation.Create(
             0f,
             1f,

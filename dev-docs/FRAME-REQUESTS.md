@@ -1,24 +1,26 @@
 # Frame requests
 
-Status: **design, not built.** Nothing in this document exists in the tree; every code sample is a
-proposal and has no implementation behind it. The facts it rests on do exist, and each carries the
-`file:line` that was read to establish it against `develop` at `5788…`.
+Status: **design, partly built.** The contract in section 2 and the scheduler change in section 5
+exist in the tree; the three backend implementations in section 3 do not, and each is its own layer.
+Everything below is still the design those layers are held to. The facts it rests on do exist, and
+each carries the `file:line` that was read to establish it against `develop` at `5788…`.
 
-This is the clock the animation scheduler has been missing. `AnimationScheduler` ticks from a fixed
-60 Hz timer and its own remark says so, along with the reason it does not use the display's rate
-(`AnimationScheduler.cs:84-88`):
+This is the clock the animation scheduler has been missing. `AnimationScheduler` used to tick from a
+fixed 60 Hz timer, and its own remark said so, along with the reason it did not use the display's
+rate. The implementation retired that sentence (D16): `DefaultFrameInterval` now documents itself as
+the fallback timer's default (`AnimationScheduler.cs:104-107`):
 
-> Matching the display's refresh rate would be better and is deliberately not attempted: no backend
-> reports it, and a rate the platform's timer cannot honour would make the animation both late and
-> uneven. A single interval for every display is the smaller lie.
+> How often the fallback clock ticks: sixty a second, which is a frame per screen refresh on the
+> displays most applications run on and is smooth enough that a short animation does not visibly
+> step.
 
-The first half of that is no longer true: all three backends report `Screen.RefreshRate`
+The old remark made two claims. The first - that no backend reports the rate - is no longer true:
+all three backends report `Screen.RefreshRate`
 (`Screen.cs:47`, filled from `Gtk4ApplicationBackend.cs:580-583`, `AppKitApplicationBackend.cs:664`
 and `NativeMethods.cs:1252-1260`), and two controls already read it (`BusyIndicator.cs:270`,
-`ProgressBar.cs:340`). The second half is the real reason a timer cannot do this job, and it is
-exactly what a platform frame callback fixes: the platform does not have to honour an interval we
-chose, because it tells us when a frame is. Retiring that sentence is work for the implementation,
-not for this document.
+`ProgressBar.cs:340`). The second - that a timer cannot honour a rate it was not designed for - is
+the real reason a timer cannot do this job, and it is exactly what a platform frame callback fixes:
+the platform does not have to honour an interval we chose, because it tells us when a frame is.
 
 Paths are relative to `src/`: `Application/`, `Controls/`, `Core/`, `Hooks/`, `Platform/`, `Services/`
 and bare file names such as `UiHost.cs` are all under `core/Kolvir/`; `common/` is
@@ -76,19 +78,19 @@ Verified in this tree; the decisions below rest on these.
   method. "Hidden" is not a state this library can currently produce, and the design below is
   written for the states that exist.
 - **The consumer already has a seam.** `AnimationScheduler` takes an `IAnimationFrameSource`
-  (`common/AnimationScheduler.cs:70`), whose contract is `Start(TimeSpan, Action)` /
+  (`common/AnimationScheduler.cs:94`), whose contract is `Start(TimeSpan, Action)` /
   `Stop()` (`common/IAnimationFrameSource.cs:30`, `:33`). Production uses
   `AnimationTimerFrameSource` (`common/AnimationTimerFrameSource.cs:21`), which is a `Timer` asking
   the backend for the wait; tests supply their own and fire `Tick` by hand.
 - **Time is wall-clock, not frames.** `AnimationSet` measures against
-  `scheduler.Time.GetTimestamp()` and `GetElapsedTime` (`common/AnimationSet.cs:214`, `:310`,
-  `:345`, `:403`). `SMOOTH-SCROLLING.md` §11 records why that matters: on a 50 Hz host a 200 ms
+  `scheduler.Time.GetTimestamp()` and `GetElapsedTime` (`common/AnimationSet.cs:254`, `:350`,
+  `:385`, `:443`). `SMOOTH-SCROLLING.md` §11 records why that matters: on a 50 Hz host a 200 ms
   glide took **198.6 ms**, because the timeline is time and not tick count.
 - **A control can name its window.** `Control.Host` (`Core/Control.cs:938`) and `Control.Window`
   (`:955`), and `UiHost.Services` is the window's provider (`UiHost.cs:413`).
 - **The scheduler is found through the application**, not through a control:
   `AnimationScheduler.FindRegistered()` reads `Application.Current.Services`
-  (`common/AnimationScheduler.cs:145-146`), and the scroll feature asks it twice
+  (`common/AnimationScheduler.cs:200-201`), and the scroll feature asks it twice
   (`common/ScrollAnimationState.cs:112`, `:222`).
 - **Every backend presents on demand, not continuously.** GTK4 queues a render on the GL area or a
   draw on the picture, from wherever a frame was asked for (`Gtk4SkiaView.cs:317`, `:714`, `:888`)
@@ -141,12 +143,20 @@ provide one, while a headless backend has no frames and a no-op implementation w
 costs an object per window. Absence is the signal, so the consumer uses `GetService` and falls back
 (§6).
 
+**The token is constructed only by the manager that owns the registration.** `FrameRequest`'s
+constructor and the registration bookkeeping are `internal`, because a token an application could
+build would be a token naming nothing, and the public surface then stays the interface and the
+token's two members. The backends reach the constructor as friends, the way this repository already
+lets a backend see an internal: `src/core/Kolvir/Kolvir.csproj` grants `InternalsVisibleTo` for the
+Win32 backend (the HDR switch), and the same group now names the GTK4 and AppKit backends.
+
 **D3. The pairing is `Add…Handler` / `Remove…Handler`, but `Remove` takes the token rather than the
 handler - a deliberate departure from `FEATURE-COST-POLICY.md` §5.4.** The policy's reason for
 handler-taking pairs is that an event has no other identity. This is not an event: two registrations
 of the same delegate are legal (a `static` method, a shared lambda), and no handler-taking `Remove`
-can tell them apart. The token can, and it is a 16-byte struct, so `using var request = …` allocates
-nothing. `AddLocationChangedHandler` (`IWindowBackend.cs:412`) and `Window.AddShownHandler`
+can tell them apart. The token can, and it is an 8-byte struct - one reference to the registration it
+names, which carries the registration's id and the manager that owns it - so `using var request = ...`
+allocates nothing. `AddLocationChangedHandler` (`IWindowBackend.cs:412`) and `Window.AddShownHandler`
 (`Application/Window.cs:598`) already return `IDisposable` for the same convenience; the token is
 that object without the object.
 
@@ -412,8 +422,8 @@ there is only one place the window comes from. The five call sites that build a 
 
 The two alternatives lose on the shape of the public surface. **`Start(Window)`** moves the choice to
 the moment of starting, which sounds truer to "the display it will be painted on" - and then `Resume`
-(`common/AnimationSet.cs:204`) and `Restart` (`:224`) each have to carry it too, because both
-re-attach through `Attach` (`:216`, `:347`); the third call site that forgets is a silent regression
+(`common/AnimationSet.cs:244`) and `Restart` (`:264`) each have to carry it too, because both
+re-attach through `Attach` (`:256`, `:387`); the third call site that forgets is a silent regression
 to the timer, and nothing in the set can answer "which clock is this on" for a test to assert. **An
 internal `Attach(set, window)`** with `AnimationSet` untouched is the smallest change on paper, and it
 is not: `Attach` is already called from two places inside the set and nowhere outside it, so the
@@ -448,14 +458,14 @@ The alternatives, and why each loses:
 - **Moving the scheduler per window.** Each window gets its own scheduler and one clock, which is
   clean locally and wrong globally: the application-scoped singleton is what
   `AddAnimations()` registers and what every consumer resolves
-  (`AnimationScheduler.cs:145-146`, `ScrollAnimationState.cs:112`, `:222`), and two windows
+  (`AnimationScheduler.cs:200-201`, `ScrollAnimationState.cs:112`, `:222`), and two windows
   animating one value would then be on two clocks that drift apart. A scene that moves together is
   the reason there is one scheduler at all.
 
 Two windows at different rates each advance their own sets at their own rate, which is what each
 window's display can show. A minimised window's sets simply stop advancing; their wall clock does
 not, so on restoration the first frame finds them past their end, they finish, and `End()`
-(`common/AnimationSet.cs:242`) runs the finished handler and releases the display - the content was
+(`common/AnimationSet.cs:282`) runs the finished handler and releases the display - the content was
 already where it was going and the user was not watching. A window that closes takes its sets with
 it: the scheduler drops the source and calls `End()` on every set attached to it, so a disposed
 control is not left mid-glide and `ScrollAnimationState` sees the same completion it sees for any
@@ -468,7 +478,7 @@ the default source honours (below) and what a test sets to make the timer path d
 replacement that only affects the fallback is a smaller change than a new name for the same thing.
 
 **D17. `AnimationSet`'s duration stays wall-clock, and this design does not touch it.**
-`GetElapsedTime` (`common/AnimationSet.cs:310`, `:403`) is unchanged. The frame clock changes when a
+`GetElapsedTime` (`common/AnimationSet.cs:350`, `:443`) is unchanged. The frame clock changes when a
 value is computed, not how time is measured. A 200 ms glide on a 32 Hz display now takes ~200 ms
 across about seven frames instead of ~200 ms across twelve ticks, of which the display showed six.
 That half of the work disappearing is the *point*; the duration being unchanged is what keeps
@@ -501,7 +511,7 @@ than "slower clock", and an application whose backend forgot to register would f
 falling back. The timer is the safe default precisely because it is the thing that always works.
 
 The fallback is not asked to match the display either. It runs at
-`DefaultFrameInterval` (`AnimationScheduler.cs:88`) and `FrameInterval` can retune it, and that is
+`DefaultFrameInterval` (`AnimationScheduler.cs:114`) and `FrameInterval` can retune it, and that is
 the end of its ambition: it is told an interval because it cannot be told a frame.
 
 ## 7. Smooth scrolling

@@ -124,7 +124,7 @@ internal sealed class GaugeAnimationState
             return;
         }
 
-        var set = new AnimationSet(scheduler);
+        var set = new AnimationSet(scheduler, _gauge.Window);
         set.Add(ValueAnimation.Create(
             from,
             to,
