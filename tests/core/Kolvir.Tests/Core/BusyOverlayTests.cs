@@ -352,11 +352,23 @@ public sealed class BusyOverlayTests : HeadlessTestBase
             scene.Paint();
             scene.Paint();
 
-            Thread.Sleep(70);
+            // The clock is stamped when the spinner starts, so the first frame would measure the
+            // test's own setup rather than a gap the test chose. Take one frame after the floor has
+            // certainly passed: it advances, and that advance moves the stamp, so everything below
+            // starts from here. The margin is half the floor, which is what keeps the first gap
+            // below it however slowly the runner dispatches.
+            Thread.Sleep(150);
             frames.Dispatch();
-            Assert.IsFalse(scene.Host.IsUpdatePending, "70 ms is below the 120 ms floor");
+            Assert.IsTrue(
+                scene.Host.IsUpdatePending,
+                "a frame past the floor advances and moves the clock's stamp");
+            scene.Paint();
 
-            Thread.Sleep(80);
+            Thread.Sleep(20);
+            frames.Dispatch();
+            Assert.IsFalse(scene.Host.IsUpdatePending, "20 ms is below the 120 ms floor");
+
+            Thread.Sleep(130);
             frames.Dispatch();
             Assert.IsTrue(
                 scene.Host.IsUpdatePending,
