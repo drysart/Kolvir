@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Kolvir.Backend.Win32;
@@ -441,9 +441,9 @@ internal static class Program
 
         Console.WriteLine();
         Console.WriteLine($"probe: run {(idle ? "idle (control)" : "presenting")}, {presents} presents, {fit.Count} fitted samples");
-        Console.WriteLine($"probe: private {privateSlope:F0} bytes/min ({privateSlope * 60 / 1024 / 1024:F2} MiB/min)");
-        Console.WriteLine($"probe: working set {workingSlope:F0} bytes/min ({workingSlope * 60 / 1024 / 1024:F2} MiB/min)");
-        Console.WriteLine($"probe: video used {videoSlope:F0} bytes/min ({videoSlope * 60 / 1024 / 1024:F2} MiB/min)");
+        Console.WriteLine($"probe: private {privateSlope:F0} bytes/min ({privateSlope / 1024 / 1024:F2} MiB/min)");
+        Console.WriteLine($"probe: working set {workingSlope:F0} bytes/min ({workingSlope / 1024 / 1024:F2} MiB/min)");
+        Console.WriteLine($"probe: video used {videoSlope:F0} bytes/min ({videoSlope / 1024 / 1024:F2} MiB/min)");
         Console.WriteLine($"probe: handles {fit[0].Handles} -> {fit[^1].Handles} across the fitted window ({handleDelta:+0;-0;0})");
 
         double windowPresents = fit.Sum(s => Math.Max(0, s.PresentsPerSecond));
@@ -452,6 +452,29 @@ internal static class Program
         {
             double perPresent = (fit[^1].Private - fit[0].Private) / windowPresents;
             Console.WriteLine($"probe: {perPresent:F0} bytes of private memory per present, and {handleDelta / windowPresents:F2} handles per present, across that window");
+        }
+
+        // A run that saturates and then settles has a warm-up ramp followed by a flat steady state,
+        // and one least-squares line through both reports the ramp as if it were the rate: a run that
+        // ended at 241,377,280 then 241,266,688 a hundred seconds later would be printed as
+        // 200 MiB/min. The last 60% is the steady state, the verdict uses it, and both are printed.
+        int steadyCount = Math.Max(8, (int)Math.Round(presenting.Count * 0.6));
+        var steady = presenting.Skip(Math.Max(0, presenting.Count - steadyCount)).ToList();
+        double steadyPrivateSlope = Slope(steady.Select(s => (s.Seconds, (double)s.Private)).ToList());
+        double steadyVideoSlope = Slope(steady.Select(s => (s.Seconds, (double)s.Video)).ToList());
+        double steadyWorkingSlope = Slope(steady.Select(s => (s.Seconds, (double)s.Working)).ToList());
+        int steadyHandleDelta = steady[^1].Handles - steady[0].Handles;
+
+        Console.WriteLine(
+            $"probe: steady state (last {steady.Count} s, t={steady[0].Seconds:F0}-{steady[^1].Seconds:F0}): private {steadyPrivateSlope / 1024 / 1024:F2} MiB/min, "
+            + $"working set {steadyWorkingSlope / 1024 / 1024:F2} MiB/min, video {steadyVideoSlope / 1024 / 1024:F2} MiB/min, "
+            + $"handles {steady[0].Handles} -> {steady[^1].Handles} ({steadyHandleDelta:+0;-0;0})");
+
+        if (Math.Abs(privateSlope) >= 2.0 * 1024 * 1024
+            && Math.Abs(steadyPrivateSlope) < PrivateSlopeThresholdBytesPerMinute
+            && Math.Abs(privateSlope) >= Math.Abs(steadyPrivateSlope) * 4)
+        {
+            Console.WriteLine("probe: the whole-window private slope is the warm-up, not the rate; from t=" + $"{steady[0].Seconds:F0} s the process is flat");
         }
 
         if (cooling.Count >= 2)
@@ -464,25 +487,25 @@ internal static class Program
 
         bool collected = liveHeapAfterCollection >= 0;
         long firstPrivate = fit[0].Private;
-        long highestPrivate = fit[^1].Private;
 
         // Both signatures the same defect produces are growth: on a software adapter the pending
         // submissions showed up as ~1.2 handles per present; on a real card the same queue showed up
         // as private memory alone (292 MB -> 4.93 GB in 82 s) with 498 -> 506 handles, which is why
-        // handles must not be required to move for this to read as a slope.
-        bool handlesGrowing = Math.Abs(handleDelta) > 16;
-        bool videoGrowing = Math.Abs(videoSlope) >= VideoSlopeThresholdBytesPerMinute;
+        // handles must not be required to move for this to read as a slope. All three are measured
+        // over the steady state, so a saturated run that then settles is judged on where it settled.
+        bool handlesGrowing = Math.Abs(steadyHandleDelta) > 16;
+        bool videoGrowing = Math.Abs(steadyVideoSlope) >= VideoSlopeThresholdBytesPerMinute;
 
         // Private memory counts committed pages, and the runtime does not hand them back at once, so
         // a clean run still drifts a few MiB/min. A slope well above that, or memory still held after
         // a forced collection, is the real thing.
-        bool privateGrowing = Math.Abs(privateSlope) >= PrivateSlopeThresholdBytesPerMinute
+        bool privateGrowing = Math.Abs(steadyPrivateSlope) >= PrivateSlopeThresholdBytesPerMinute
             || (collected && liveHeapAfterCollection >= 8L * 1024 * 1024)
             || (collected && postCollectionPrivate > 0 && postCollectionPrivate - firstPrivate > 128L * 1024 * 1024);
 
         bool flat = !privateGrowing && !handlesGrowing && !videoGrowing;
 
-        if (flat && Math.Abs(privateSlope) >= 2.0 * 1024 * 1024)
+        if (flat && Math.Abs(privateSlope) >= 2.0 * 1024 * 1024 && Math.Abs(steadyPrivateSlope) < 2.0 * 1024 * 1024)
         {
             // Say so rather than leaving the number to be read as a leak, but only once the other
             // figures agree - otherwise the sentence would describe a run it is not about.
@@ -491,11 +514,11 @@ internal static class Program
         }
 
         Console.WriteLine(
-            $"probe: thresholds - private {PrivateSlopeThresholdBytesPerMinute / 1024 / 1024} MiB/min (or >128 MiB held after a collection), "
-            + $"handles +/-16 across the window, video {VideoSlopeThresholdBytesPerMinute / 1024 / 1024} MiB/min");
+            $"probe: thresholds - private {PrivateSlopeThresholdBytesPerMinute / 1024 / 1024} MiB/min over the steady state (or >128 MiB held after a collection), "
+            + $"handles +/-16 across that window, video {VideoSlopeThresholdBytesPerMinute / 1024 / 1024} MiB/min");
 
         Console.WriteLine(flat
-            ? "probe: VERDICT flat - no growth in private memory, handles or video memory beyond the thresholds above"
+            ? "probe: VERDICT flat - the steady state grew in nothing beyond the thresholds above"
             : "probe: VERDICT slope - growth that a collection did not take back; the cool-off line says whether it is released when repainting stops");
     }
 
@@ -536,3 +559,4 @@ internal static class Program
         return IntPtr.Zero;
     }
 }
+

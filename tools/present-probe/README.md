@@ -138,6 +138,13 @@ card sustains, refutes it.
 that are printed just above it; if an older probe's verdict disagrees with three steadily climbing
 columns, the columns are the measurement.
 
+Both a whole-window and a steady-state figure are printed, and the verdict uses the steady state (the
+last 60 % of the presenting samples). A run that saturates and then settles has a warm-up ramp and a
+flat tail, and a single least-squares line through both reports the ramp as if it were the rate: one
+recorded fixed run went from 216 MB to 241 MB during its first minute and then moved by -111 KB over
+the next hundred seconds, which a whole-window fit prints as ~200 MiB/min. When that happens the probe
+says so on its own line.
+
 `--cool-off 30` keeps sampling for 30 s after the last present, which separates a queue that drains
 from memory that is never released; `--gc` collects once at the end and prints the process afterwards,
 which separates collectable garbage from what is genuinely held.
