@@ -128,6 +128,32 @@ public sealed class Win32FrameDeliveryTests
 
     [TestMethod]
     [Timeout(5000)]
+    public void AFrameQueuedWhenTheWindowClosedDispatchesNothing()
+    {
+        // The window closed between the post and the delivery. That is two things in order - the
+        // manager's close handler forgets the handle, and the last removal resets the hop - so the
+        // callback this left in the UI queue must find the gate shut and do nothing.
+        var dispatched = 0;
+        var (delivery, queued, isOpen) = Create(dispatch: () => dispatched++);
+
+        delivery.FrameArrived();
+        Assert.AreEqual(1, queued.Count);
+
+        isOpen.Value = false;
+        delivery.Reset();
+
+        queued.TryDequeue(out var frame);
+        frame!();
+
+        Assert.AreEqual(0, dispatched, "a frame for a window that closed mid-flight dispatches nothing");
+
+        delivery.FrameArrived();
+
+        Assert.IsTrue(queued.IsEmpty, "and a closed window queues nothing after that");
+    }
+
+    [TestMethod]
+    [Timeout(5000)]
     public void AFrameThatCouldNotBeQueuedLetsTheNextOneTry()
     {
         var posted = 0;
