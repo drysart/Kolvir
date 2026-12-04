@@ -14,8 +14,8 @@ photographed.
 | Host | `ssh` alias | What it is | Use it for |
 |---|---|---|---|
 | Windows box | (this machine) | Windows 11 Pro, 200% scale | The default for Windows work: builds, the Win32 backend, driving the sample with real input, headless renders. |
-| `linux` | `ssh linux` | Ubuntu 24.04, GNOME 46, **X11** | The X11 baseline. Everything GTK4-related except Wayland-specific behaviour. |
-| `linux2` | `ssh linux2` | Ubuntu 26.04, GNOME 50, **Wayland** | Anything that has to be proven on Wayland, which is the mode a user on a current GNOME desktop gets. |
+| `linux` | `ssh linux` | Ubuntu 24.04, GNOME 46, **X11 with no compositor**, 50 Hz | The X11 baseline. Everything GTK4-related except Wayland-specific behaviour, and frame cadence only in the sense of "does it tick at all". |
+| `linux2` | `ssh linux2` | Ubuntu 26.04, GNOME 50, **Wayland**, 60 Hz | Anything that has to be proven on Wayland, which is the mode a user on a current GNOME desktop gets - including any question about frame cadence. |
 | `macvm` | `ssh macvm` | macOS 27.2 VM, arm64 | The canonical macOS host. A VM, so nothing of the user's is on it. |
 | `mac` | `ssh mac` | macOS 27.0 Mac mini, arm64 | **Only after confirming with the user.** It is their real desktop. See below. |
 
@@ -32,6 +32,12 @@ photographed.
   in play.
 - `linux2` is the acceptance host for Wayland. If a change touches window chrome, focus, activation or
   anything GTK4 reports differently under Wayland, prove it here.
+- **`linux` and `linux2` are not interchangeable for frame cadence.** `linux` runs no compositor, so
+  GDK paces ticks from its own timer there; `linux2` ticks from Mutter's presentation clock. The same
+  handler reads 91-105 Hz painted and 168-203 Hz idle on a 50 Hz panel on `linux`, and 59.7-60.0 Hz on
+  a 60 Hz panel on `linux2`. Either host can answer "does it tick", "does it stop" and "was the handler
+  called before the paint"; only `linux2` can answer what the cadence *is*. Each host's "Frame timing"
+  section below has the numbers and the conditions.
 - The Windows box is the machine the agent runs on, so `Stop-Process`, `dotnet` and the file system are
   local and immediate. It is also a shared desktop: launching a window puts it on the user's screen.
 
@@ -302,8 +308,8 @@ None of this reaches a session without an input desktop; probe the pointer first
 | | |
 |---|---|
 | OS | Ubuntu 24.04.5 LTS, kernel 7.0.0-42-generic |
-| Desktop | GNOME Shell 46.0, **X11**, `ubuntu-dock@ubuntu.com` |
-| Display | `:10.0`, 3840 x 2160 (RDP); the sample opens 2560 x 1520 at DPI 192 |
+| Desktop | GNOME Shell 46.0, **X11 with no compositor running**, `ubuntu-dock@ubuntu.com`, GTK 4.14.5 |
+| Display | `:10.0`, one output `rdp0`, 3840 x 2160 at **50.00 Hz** (the only mode); the sample opens 2560 x 1520 at DPI 192 |
 | .NET | 10.0.114 at `/usr/lib/dotnet` (`dotnet` is on `PATH`) |
 | Installed | `xwd`, `ffmpeg`, `python3`, `libXtst.so.6` |
 | Missing | `xdotool`, `xte`, `ydotool`, `wmctrl`, `scrot`, `import`, `gnome-screenshot` |
@@ -338,6 +344,40 @@ xwininfo -root -tree | grep -i "kolvir -"       # handle + geometry, e.g. 0x3200
 Run the binary from a terminal you can see, or the demo's GTK warnings go to a log nobody reads - and
 those warnings matter: `Gtk-CRITICAL ... assertion 'GTK_IS_WIDGET (widget)' failed` is a real defect, not
 noise.
+
+### Frame timing
+
+This host is one to read a frame cadence from only with care, and it is the one that catches a clock
+that is not the display's. The panel is a single output, `rdp0`, at **3840 x 2160 and 50.00 Hz**, and
+that 50 Hz mode is the only one it reports. **No compositor is running** - GNOME Shell 46 is up under
+X11, but nothing is compositing, so there is no presentation feedback for GDK to pace frames from and
+it falls back to its own timer.
+
+Measured with GTK 4.14.5, a handler registered through the frame request manager and invalidating once
+per frame, three ten-second runs: 1054 ticks at a **9.49 ms** mean (105 Hz), 914 at **10.95 ms**
+(91 Hz) and 1053 at **9.91 ms** (101 Hz). With the handler painting nothing, twelve seconds each:
+2441 ticks at **4.92 ms** (203 Hz) and 2021 at **5.94 ms** (168 Hz). A handler that slept 8 ms read
+763 ticks in ten seconds, 13.1 ms - so the slow-handler behaviour is visible here even though the rate
+is not the panel's.
+
+Those are GDK's fallback timer. A probe written to contain no Kolvir at all - PyGObject,
+`Gtk.ApplicationWindow` plus `add_tick_callback` - read **6.95 ms** (144 Hz), and 8.01 ms (125 Hz) when
+it queued a draw per tick. `GDK_DEBUG=frames` is the tell, and it is worth running before believing
+any cadence number from this host:
+
+```sh
+GDK_DEBUG=frames ./src/demo/Kolvir.Demo.App/bin/Debug/net10.0/KolvirDemoApp 2>&1 | grep -m3 interval=
+# interval=5.3 ... predicted=20.0 refresh_interval=20.0
+```
+
+`refresh_interval` is the panel's 20 ms, reported correctly; the ticks still arrive every ~5 ms.
+Reporting the interval and honouring it are two different things on this host.
+
+What this host answers cleanly, and did: a window minimised through the WM stops ticking (three ticks
+in five seconds, resuming on restore with its registration intact); a frame is painted one for one
+with a tick (914 to 914); a window with no handler registered produces no ticks at all; a
+registration made before `Show` attaches when the drawing area appears; and a 200 ms glide landed
+bit-exact at 206 ms against its timeline.
 
 ### Screenshots
 
@@ -411,9 +451,9 @@ session down with it.
 
 | | |
 |---|---|
-| OS | Ubuntu 26.04.1 LTS, kernel 7.0.0-42-generic |
-| Desktop | GNOME Shell 50.1, **Wayland**, `ubuntu-dock@ubuntu.com`, GTK 4.22 |
-| Display | 2560 x 1600 (`Virtual-1`) |
+| OS | Ubuntu 26.04.1 LTS, kernel **7.0.0-43** (`7.0.0-42` is what an earlier pass recorded) |
+| Desktop | GNOME Shell 50.1 / Mutter 50.1, **Wayland**, `ubuntu-dock@ubuntu.com`, GTK 4.22.4 |
+| Display | 2560 x 1600 (`Virtual-1`) at **59.9866 Hz** |
 | .NET | 10.0.114 at `/usr/lib/dotnet` |
 | Installed | `ydotool` + `ydotoold`, `gnome-screenshot`, `python3`, `dbus-monitor` |
 | Missing | `xdotool`, `grim`, `wmctrl` |
@@ -431,6 +471,69 @@ export YDOTOOL_SOCKET=/run/user/1000/.ydotool_socket
 Same as `linux`. Note that the sample is single-instance: launching it twice only activates the window
 that is already open, so a "new build didn't change anything" is usually the old process still running.
 Check `pgrep -f KolvirDemoApp` before believing a build.
+
+### Frame timing
+
+This is the host to read a cadence from. The panel is **2560 x 1600 at 59.9866 Hz**, and three
+independent sources agree, which is what makes the numbers below worth more than the ones on `linux`.
+
+```sh
+gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
+  --object-path /org/gnome/Mutter/DisplayConfig \
+  --method org.gnome.Mutter.DisplayConfig.GetCurrentState
+# the current mode's refresh appears in the output as 59.986587
+```
+
+`Gdk.Monitor.get_refresh_rate()` answers **59986** mHz in the same process, and
+`wp_presentation_feedback`'s `presented` event carries **16670393** ns. When the question is what GTK
+thinks the rate is, read it from GTK rather than from the panel.
+
+Measured with GTK 4.22.4, a handler registered through the manager and invalidating once per frame,
+three runs: 596 ticks at a **16.765 ms** mean (59.65 Hz), 598 at **16.701 ms** (59.88 Hz) and 599 at
+**16.678 ms** (59.96 Hz), with one paint per tick every run. A handler that paints nothing:
+**16.667 ms** twice (59.998 and 59.999 Hz), sd 0.50. A pure-GTK4 control with no Kolvir in it read
+16.6673 ms painting and 16.6669 ms idle with 0 snapshots, agreeing with the manager within 0.4 % in
+both states. Under llvmpipe CPU load the clock followed what the renderer could sustain rather than
+free-running: one run read `60, 60, 58, 42, 44, 52, 43, 43, 45, 42` ticks a second.
+
+`GDK_DEBUG=frames` reports `refresh_interval=16.7` on every one of 423 frame lines here, with real
+`present=` timestamps - where `linux` reported 20.0 and paced at 5 ms. It is the right instrument on
+this host and a misleading one there.
+
+**The clock's own rate reads 0.** `GetCurrentTimings().GetRefreshInterval()` answers 0 in the manager
+and in a control that contains no Kolvir, across roughly six hundred samples a run; `GetFps()` reads
+0.0 beside it. The pinned binding (GirCore 0.8.1) does expose `GetCurrentTimings()`; GDK 4.22 leaves
+the field unpopulated on this display server. The usable field is `GetPredictedPresentationTime()`,
+which advances 16663.7 to 16765 µs a frame, and `GetFrameCounter()` increments exactly once per tick.
+A harness that wants the rate should read the predicted time or count ticks, and should not treat 0 as
+"the display said nothing".
+
+**Minimising, and getting the window back.** `Gtk.Window.Unminimize()` does not work here - GTK's
+`xdg_toplevel` has no unminimise request, the compositor owns the state, and `Present()` does not beat
+focus-stealing prevention - so a harness that calls it records a window that never came back. Use real
+`ydotool` evdev input and confirm each phase with a screenshot:
+
+```sh
+ydotool key 125:1 35:1 35:0 125:0   # Super+h, minimise
+ydotool key 56:1 15:1 15:0 56:0     # Alt+Tab, restore
+```
+
+That gesture is also where the two answers to "do ticks stop" come from, and they disagree for a
+reason worth knowing before writing the answer down. A window that is painting stops ticking at the
+minimise - `59, 60, 51, 44, 12, 0, 0, 1, 0, 55, 56, ...` ticks a second across twenty-four seconds,
+three seconds of nothing and a single tick in a fourth, longest gap 3594.9 ms - and resumes at the
+restore. A window whose handler paints nothing keeps ticking at a flat 60 a second through the same
+gesture, with the screenshot confirming the window was gone. Record which harness you ran.
+
+**The probe that produced these numbers was built from `bfe0905`**, the GTK4 head before the
+frame-request stack was restacked. The restacked head `73ddf2a` replays the same patch with an
+identical `git patch-id`, so the code measured is the code in the tree.
+
+**Every run that ended through `Application.Exit()` exited 139**, after printing its result -
+including a run with no frame request registered at all. `Environment.Exit(0)` exits 0, and so does
+the pure-GTK4 control. That is a Kolvir shutdown path rather than a frame-manager one (an earlier
+`linux` pass recorded one unreproduced segfault of the same shape), so do not chase it as this
+feature's defect, and do not read 139 as a failed run when the result line is already in the log.
 
 ### Screenshots
 
