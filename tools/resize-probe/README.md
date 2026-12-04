@@ -101,7 +101,7 @@ machines at different scales are **not** the same surface.
 One row per second, tagged with the phase it was taken in:
 
 ```
-second,phase,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc0,gc1,gc2,skia_cache_bytes,skia_cache_resources,retained_outstanding,trim_ms,presents_per_second,resizes_per_second,video_used_bytes,video_budget_bytes
+second,phase,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc0,gc1,gc2,skia_cache_bytes,skia_cache_resources,retained_outstanding,trim_ms,presents_per_second,resizes_per_second,video_used_bytes,video_budget_bytes,retained_surface
 ```
 
 `phase` is `idle` (the one sample before resizing starts), `resizing` (the drag) or `settle` (after it
@@ -128,6 +128,10 @@ Three figures decide it:
 `video_used_bytes` is this process's usage of the adapter's local memory (`IDXGIAdapter3::QueryVideoMemoryInfo`),
 which the Direct3D 12 tier can answer and the other two cannot; a machine with no `IDXGIAdapter3`
 prints 0 and the report line says the figure was not reported rather than implying it was.
+
+`retained_surface` is 1 while the tier is painting into its retained buffer. A 0 means it fell back to
+painting straight into the framebuffer after a failed present - a different kind of frame, and on the GL
+tier that is what a present path dying looks like. The summary names the seconds it happened at.
 
 `presents_per_second` and `resizes_per_second` are what the probe actually achieved, not what it asked
 for. A tier that cannot keep up with `--interval-ms` does fewer: at 12 ms the request is ~83/s, and a
@@ -175,6 +179,32 @@ purges Skia's cache and it is the tier that does not show the growth.
 | 2 | the window could not be created |
 | 4 | the tier was lost during the run (a resize or present failed); the samples taken are still reported |
 | 5 | the tier refused to be built on this machine - the reason is printed, and with `--all-tiers` this is not a failure |
+| 6 | **the window stopped tracking the requested size** (`SetWindowPos` failed, or `GetClientRect` disagreed more than three times). The run is refused rather than reported, because every column would be about a surface nobody asked for |
+
+## The window has to be composed, and it has to be the size it says
+
+Two separate things can go wrong with the window, and both were, in the first version of this probe:
+
+* **The queue has to be pumped.** A thread that resizes every 12 ms and never calls
+  `PeekMessage`/`DispatchMessage` is a thread Windows decides is not responding. Measured on Windows 11
+  with this loop: `IsHungAppWindow` flips to true **five seconds** into the run and stays there, while
+  the client rectangle keeps tracking perfectly. A window in that state is not composed - the
+  compositor keeps the last frame it had - so it looks frozen and gains black regions where it grew,
+  even though the tier is resizing to the size asked for. The probe pumps after every size change and
+  every present, and asks `IsHungAppWindow` each iteration; if a machine reports it anyway, the run says
+  so and says that it is then a memory measurement and not an observation of what a window shows.
+* **The size asked for has to be the size the window has.** After every `SetWindowPos` the probe calls
+  `GetClientRect` and compares. Any miss is counted and named; more than three ends the run with exit
+  6. This one did *not* catch the freeze above - the rectangle was right while the picture was not -
+  which is why both checks exist. It catches the other class: a shell or a minimum-size constraint
+  clamping the window so the tier presents a surface bigger or smaller than the client area.
+
+The console says which happened, so a run is never silently about something else:
+
+```
+probe: the window tracked every one of the 1952 requested client sizes
+probe: the window stayed responsive for the whole run, so it was composed throughout
+```
 
 ## Flags
 
@@ -196,10 +226,13 @@ purges Skia's cache and it is the tier that does not show the growth.
 
 * It calls the tier's `Resize` and `Present` directly, which is the pair the window makes from
   `WM_SIZE` and `WM_PAINT`; it does not send `WM_SIZE`, so a real drag's modal size loop
-  (`WM_ENTERSIZEMOVE`) is not exercised. The allocation path measured is the same one.
+  (`WM_ENTERSIZEMOVE`) is not exercised. The allocation path measured is the same one. The window
+  itself is resized and its queue pumped, so the sizes and the composition are real.
 * It does not paint the application's control tree. It paints a full frame - a background, a strip and
   text, so the glyph atlas is in play - which is enough for the surface, the targets and the cache, and
   is not the demo's per-control cost.
 * It reports process memory, the cache and the driver's own figure where the tier can ask. It cannot
   see the driver's internal pool, so "the driver is holding it" is a conclusion drawn from the shape,
   not something this tool reads.
+* It is not a visual test. It can tell you the window had the right rectangle and was composed; it
+  cannot tell you what was on the screen.

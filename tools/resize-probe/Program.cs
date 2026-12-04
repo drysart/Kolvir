@@ -64,6 +64,57 @@ internal static class Program
     [DllImport("user32.dll", EntryPoint = "GetClientRect")]
     private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
 
+    /// <summary>
+    /// Whether Windows itself has decided this window is not responding.
+    /// </summary>
+    /// <remarks>
+    /// The compositor stops updating such a window and keeps the last frame it had, so a window that
+    /// keeps resizing while its pictures stops moving is this question answering true. Measured on
+    /// Windows 11: a thread that resizes every 12 ms without pumping its queue flips this to true at
+    /// five seconds - the client rectangle keeps tracking perfectly, which is why this is asked
+    /// separately from <see cref="GetClientRect"/>.
+    /// </remarks>
+    [DllImport("user32.dll", EntryPoint = "IsHungAppWindow")]
+    private static extern bool IsHungAppWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll", EntryPoint = "PeekMessageW", CharSet = CharSet.Unicode)]
+    private static extern bool PeekMessage(out MSG message, IntPtr hwnd, uint filterMin, uint filterMax, uint remove);
+
+    [DllImport("user32.dll", EntryPoint = "TranslateMessage")]
+    private static extern bool TranslateMessage(ref MSG message);
+
+    [DllImport("user32.dll", EntryPoint = "DispatchMessageW", CharSet = CharSet.Unicode)]
+    private static extern IntPtr DispatchMessage(ref MSG message);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MSG
+    {
+        public IntPtr Hwnd;
+        public uint Message;
+        public IntPtr WParam;
+        public IntPtr LParam;
+        public uint Time;
+        public POINT Point;
+    }
+
+    /// <summary>Removes the message from the queue, which is what a pump has to do.</summary>
+    private const uint PmRemove = 0x0001;
+
+    /// <summary>How many size changes may miss before the run is refused rather than measured.</summary>
+    /// <remarks>
+    /// A window that is not the size the probe asked for makes every figure it prints about a surface
+    /// nobody asked for, and a plausible-looking table is worse than a failure. One or two misses can be
+    /// a rectangle the shell touched at start-up; more than a handful is the window not tracking.
+    /// </remarks>
+    private const int DivergenceLimit = 3;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT
     {
@@ -391,7 +442,7 @@ internal static class Program
         string csvPath)
     {
         using var csv = string.IsNullOrEmpty(csvPath) ? null : new StreamWriter(csvPath);
-        csv?.WriteLine("second,phase,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc0,gc1,gc2,skia_cache_bytes,skia_cache_resources,retained_outstanding,trim_ms,presents_per_second,resizes_per_second,video_used_bytes,video_budget_bytes");
+        csv?.WriteLine("second,phase,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc0,gc1,gc2,skia_cache_bytes,skia_cache_resources,retained_outstanding,trim_ms,presents_per_second,resizes_per_second,video_used_bytes,video_budget_bytes,retained_surface");
 
         var process = Process.GetCurrentProcess();
         IntPtr adapter = AdapterOf(surface);
@@ -427,6 +478,10 @@ internal static class Program
 
         long started = Stopwatch.GetTimestamp();
         int step = 0;
+        int diverged = 0;
+        int hung = 0;
+        bool reportedHung = false;
+        var missed = new List<string>();
 
         while (true)
         {
@@ -447,7 +502,45 @@ internal static class Program
 
             // The window first, so the tier's default framebuffer is the size it is told about - which
             // is what a size message means. This is the call the backend makes from WM_SIZE.
-            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, resizedWidth, resizedHeight, SwpNoZOrder | SwpNoActivate);
+            if (SetWindowPos(hwnd, IntPtr.Zero, 0, 0, resizedWidth, resizedHeight, SwpNoZOrder | SwpNoActivate) == 0)
+            {
+                Console.Error.WriteLine($"probe: SetWindowPos failed at step {step} (error {Marshal.GetLastWin32Error()}); the samples so far are not a measurement of the requested sizes");
+                return 6;
+            }
+
+            // A window that is not processing its messages is a window Windows stops showing, and one
+            // that is not the size the probe asked for makes every column about a surface nobody asked
+            // for. Both are checked on every size change rather than discovered in the console summary.
+            Pump();
+
+            var actual = ClientSize(hwnd);
+
+            if (IsHungAppWindow(hwnd))
+            {
+                if (!reportedHung)
+                {
+                    reportedHung = true;
+                    hung++;
+                    Console.Error.WriteLine(
+                        $"probe: WINDOW NOT RESPONDING at step {step} ({step / Math.Max(1.0, Stopwatch.GetElapsedTime(started).TotalSeconds):F1} size changes/s) - Windows has stopped composing this window, "
+                        + "so from here this run is a memory measurement and not an observation of what a window shows. The queue is pumped every iteration in this build, so seeing this means the pump was not enough on this machine.");
+                }
+            }
+
+            if (actual.Width != resizedWidth || actual.Height != resizedHeight)
+            {
+                diverged++;
+                missed.Add($"{step}: asked {resizedWidth}x{resizedHeight}, window is {actual.Width}x{actual.Height}");
+
+                if (diverged > DivergenceLimit)
+                {
+                    Console.Error.WriteLine(
+                        $"probe: the window stopped tracking the requested size at step {step} - asked {resizedWidth}x{resizedHeight}, client is {actual.Width}x{actual.Height}. "
+                        + "The figures above are not a measurement of the sizes this probe claims, so the run is refused.");
+                    Console.Error.WriteLine("probe: first divergences: " + string.Join("; ", missed.Take(4)));
+                    return 6;
+                }
+            }
 
             long resizeStarted = Stopwatch.GetTimestamp();
 
@@ -471,6 +564,10 @@ internal static class Program
             sampler.Sample("resizing");
             step++;
 
+            // The other half of a pump: the frame the tier just presented is composed when this thread
+            // is in its message loop, not while it is in a resize.
+            Pump();
+
             double spent = Stopwatch.GetElapsedTime(resizeStarted).TotalSeconds * 1000.0;
             int pause = intervalMilliseconds - (int)spent;
 
@@ -483,6 +580,15 @@ internal static class Program
         // Back to exactly the starting size, one last paint and present - the frame a drag ends on -
         // and then nothing at all while the reclaim is watched.
         SetWindowPos(hwnd, IntPtr.Zero, 0, 0, width, height, SwpNoZOrder | SwpNoActivate);
+        Pump();
+
+        var finalClient = ClientSize(hwnd);
+
+        if (finalClient.Width != width || finalClient.Height != height)
+        {
+            diverged++;
+            missed.Add($"end: asked {width}x{height}, window is {finalClient.Width}x{finalClient.Height}");
+        }
 
         if (surface.Resize(width, height))
         {
@@ -491,6 +597,14 @@ internal static class Program
         }
 
         Console.WriteLine($"probe: resizing stopped after {step} size changes; sampling for {settleSeconds} s");
+        Console.WriteLine(diverged == 0
+            ? $"probe: the window tracked every one of the {step} requested client sizes"
+            : $"probe: the window missed the requested client size {diverged} time(s): {string.Join("; ", missed.Take(4))}");
+
+        if (hung > 0)
+        {
+            Console.WriteLine("probe: the window was also marked not responding, so this run says what the tier allocated and nothing about what the window showed");
+        }
 
         sampler.Sample("settle", force: true);
 
@@ -498,7 +612,8 @@ internal static class Program
 
         while (Stopwatch.GetElapsedTime(settleStarted).TotalSeconds < settleSeconds)
         {
-            Thread.Sleep(100);
+            Pump();
+            Thread.Sleep(50);
             sampler.Sample("settle");
         }
 
@@ -519,9 +634,45 @@ internal static class Program
         }
 
         csv?.Flush();
-        Report(sampler.Samples, surface.Tier, width, height, videoBudget, postCollectionPrivate);
+        Report(sampler.Samples, surface.Tier, width, height, videoBudget, postCollectionPrivate, diverged, hung);
 
         return 0;
+    }
+
+    /// <summary>
+    /// The client area the window actually has, which is the only figure that says whether the probe
+    /// is measuring the surface it asked for.
+    /// </summary>
+    private static (int Width, int Height) ClientSize(IntPtr hwnd)
+    {
+        var rect = default(RECT);
+
+        if (!GetClientRect(hwnd, out rect))
+        {
+            return (0, 0);
+        }
+
+        return (Math.Max(0, rect.Right - rect.Left), Math.Max(0, rect.Bottom - rect.Top));
+    }
+
+    /// <summary>
+    /// Drains this thread's message queue.
+    /// </summary>
+    /// <remarks>
+    /// A window's thread that never pumps is a window Windows stops showing: it is marked as not
+    /// responding, the compositor keeps the last frame it had, and every size change after that is
+    /// applied to a rectangle nothing redraws. That is what "the window stopped resizing and turned
+    /// black along the right and bottom" looked like from outside - the tier was resizing to the size
+    /// asked for while the window was no longer being composed. Pumping is not optional for a windowed
+    /// tool, and it is the one thing this probe used to do without.
+    /// </remarks>
+    private static void Pump()
+    {
+        while (PeekMessage(out var message, IntPtr.Zero, 0, 0, PmRemove))
+        {
+            TranslateMessage(ref message);
+            DispatchMessage(ref message);
+        }
     }
 
     private static void Paint(
@@ -579,7 +730,8 @@ internal static class Program
         double PresentsPerSecond,
         double ResizesPerSecond,
         ulong VideoUsed,
-        ulong VideoBudget);
+        ulong VideoBudget,
+        bool Retained);
 
     /// <summary>Collects the once-a-second figures, and writes the row the CSV and the console share.</summary>
     private sealed class Sampler
@@ -668,7 +820,8 @@ internal static class Program
                 presentsPerSecond,
                 resizesPerSecond,
                 videoUsed,
-                videoBudget);
+                videoBudget,
+                _surface.HasRetainedBuffer);
 
             _samples.Add(sample);
             _presents = 0;
@@ -676,7 +829,7 @@ internal static class Program
 
             string line = string.Create(
                 CultureInfo.InvariantCulture,
-                $"{sample.Second},{sample.Phase},{sample.Private},{sample.Working},{sample.Handles},{sample.Managed},{sample.Gen0},{sample.Gen1},{sample.Gen2},{sample.Cache},{sample.CacheResources},{sample.Outstanding},{sample.TrimMilliseconds:F2},{sample.PresentsPerSecond:F1},{sample.ResizesPerSecond:F1},{sample.VideoUsed},{sample.VideoBudget}");
+                $"{sample.Second},{sample.Phase},{sample.Private},{sample.Working},{sample.Handles},{sample.Managed},{sample.Gen0},{sample.Gen1},{sample.Gen2},{sample.Cache},{sample.CacheResources},{sample.Outstanding},{sample.TrimMilliseconds:F2},{sample.PresentsPerSecond:F1},{sample.ResizesPerSecond:F1},{sample.VideoUsed},{sample.VideoBudget},{(sample.Retained ? 1 : 0)}");
 
             Console.WriteLine(line);
             _csv?.WriteLine(line);
@@ -699,7 +852,9 @@ internal static class Program
         int width,
         int height,
         ulong videoBudget,
-        long postCollectionPrivate)
+        long postCollectionPrivate,
+        int diverged,
+        int hung)
     {
         if (samples.Count < 4)
         {
@@ -732,6 +887,27 @@ internal static class Program
         }
 
         Console.WriteLine($"probe: skia resource cache peaked at {Megabytes(peakCache):F1} MiB while resizing; working set peaked at {Megabytes(peakWorking):F1} MiB; handles peaked at {peakHandles}");
+
+        if (diverged > 0)
+        {
+            Console.WriteLine(
+                $"probe: WARNING the window missed the requested client size {diverged} time(s), so the sizes this run measured are not the sizes it asked for");
+        }
+
+        Console.WriteLine(hung == 0
+            ? "probe: the window stayed responsive for the whole run, so it was composed throughout"
+            : "probe: the window was marked NOT RESPONDING during the run - the memory figures are still the tier's, but nothing here says what the window showed");
+
+        var withoutRetained = samples.Where(s => !s.Retained).ToList();
+
+        if (withoutRetained.Count > 0)
+        {
+            // A tier that drops its retained buffer is painting straight into the framebuffer from then
+            // on, which is a different frame and, on the GL tier, is what a present that failed looks
+            // like. It is reported rather than fixed here: it is a separate defect from the memory.
+            Console.WriteLine(
+                $"probe: the tier reported no retained buffer at second(s) {string.Join(", ", withoutRetained.Select(s => s.Second).Take(6))} - it fell back to painting directly, which is a separate defect and makes those rows a different kind of frame");
+        }
 
         if (resizing.Count > 0)
         {
