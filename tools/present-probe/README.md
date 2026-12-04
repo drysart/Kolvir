@@ -1,11 +1,11 @@
-# present-probe
+﻿# present-probe
 
 A diagnostic tool for the Direct3D 12 present path. It is **not shipped and not part of any
 package**: it is deliberately absent from `Kolvir.slnx`, `IsPackable` is false, and nothing in the
 repository references it. It exists because the fix it accompanies is justified by a measurement, and
 the machine that reported the defect is not a machine this project's build can reach.
 
-It builds the real `Win32D3D12Surface` — window, device, flip swap chain and retained surface — and
+It builds the real `Win32D3D12Surface` â€” window, device, flip swap chain and retained surface â€” and
 presents a moving strip into it as fast as the tier allows, which is the shape a scrollbar drag
 produces. Once a second it records the process's private memory, working set, handle count, managed
 heap and the adapter's memory usage, then fits a slope over the run.
@@ -26,7 +26,7 @@ outside the clone is used except the CSV files it writes.
 `<pr-head-sha>` is the head commit of the pull request: read it from the PR page (top right, beside
 the branch name), or, if you are already on the branch, from `git rev-parse HEAD`. **Use the SHA, not
 the branch name.** A branch that exists only on the remote cannot be used as the source in
-`git checkout <ref> -- <path>` until it has been checked out once — git answers
+`git checkout <ref> -- <path>` until it has been checked out once â€” git answers
 `error: pathspec 'tools/present-probe' did not match any file(s) known to git`, which points at the
 path rather than at the ref and sends the reader looking for the wrong thing. The SHA is always
 present after a clone. (`<remote>/<branch>` works too, if your remote is not named `origin`.)
@@ -42,12 +42,12 @@ cd kolvir-probe
 git checkout 06b3edb
 git checkout <pr-head-sha> -- tools/present-probe
 dotnet build tools\present-probe\PresentProbe.csproj -c Release
-.\tools\present-probe\bin\Release\net10.0-windows\Kolvir.Backend.Win32.Tests.exe --width 3840 --height 2160 --seconds 180 --interval-ms 0 --cool-off 30 --gc --csv develop-4k.csv
+.\tools\present-probe\bin\Release\net10.0-windows\Kolvir.Backend.Win32.Tests.exe --width 3840 --height 2160 --borderless --seconds 180 --interval-ms 0 --cool-off 30 --gc --max-private-mb 8192 --csv develop-3840x2160.csv
 
 # Fixed.
 git checkout <pr-head-sha>
 dotnet build tools\present-probe\PresentProbe.csproj -c Release
-.\tools\present-probe\bin\Release\net10.0-windows\Kolvir.Backend.Win32.Tests.exe --width 3840 --height 2160 --seconds 180 --interval-ms 0 --cool-off 30 --gc --csv fixed-4k.csv
+.\tools\present-probe\bin\Release\net10.0-windows\Kolvir.Backend.Win32.Tests.exe --width 3840 --height 2160 --borderless --seconds 180 --interval-ms 0 --cool-off 30 --gc --max-private-mb 8192 --csv fixed-3840x2160.csv
 ```
 
 **About the control run.** `git checkout <pr-head-sha> -- tools/present-probe` copies the probe out of
@@ -56,15 +56,48 @@ and the probe, and stages the three copied files. They are not "lost": the follo
 `git checkout <pr-head-sha>` carries them because their content is identical to that commit's, and it
 leaves you on a detached head at the PR head, which is all the probe needs.
 
-If the pathspec error above appears anyway, the ref could not be resolved — check that the SHA is the
+If the pathspec error above appears anyway, the ref could not be resolved â€” check that the SHA is the
 PR head and that it is a full commit id (`git rev-parse <sha>` should print it back). If you would
 rather not think about refs at all, run the two compositions in two clones:
 `git clone` twice, `git checkout 06b3edb` in one and copy `tools/present-probe` into it, leave the
 other on the PR head.
 
-Use the size your window actually presents at — the reporter's case is 4K, so `3840 2160`. The probe
+Use the size your window actually presents at â€” the reporter's case is 4K, so `3840 2160`. The probe
 prints the tier and the adapter it got, and exits with code 3 (printing the failing step) if the D3D12
 tier cannot be built at all.
+
+## Window size, DPI, and what "3840Ã—2160" means
+
+`--width` and `--height` are **physical pixels**. The probe makes itself per-monitor DPI aware before
+it creates the window, so a size given here is the number of real pixels presented; on a machine at
+150 % scale, `--width 3840 --height 2160` is 3840Ã—2160 of actual window, not 3840Ã—2160 of a virtual
+coordinate space that becomes 5760Ã—3240.
+
+Do not assume it â€” read the first two lines, which always print both numbers:
+
+```
+probe: window client 3840x2160 physical | dpi 192 (scale 2.00) | dpi aware True
+probe: tier d3d12 | renderer ... | chain 3840x2160 scaling 1 | retained True
+```
+
+The chain is built to the **client area that was actually created**, not to the requested number, so
+a window the shell clamped to the monitor (or one created without `--borderless` on a display exactly
+as large as the request) reports the smaller size and says so:
+
+```
+probe: NOTE asked for 3840x2160 but the window's client area is 3827x2135; the chain and the retained
+surface are built to the client area
+```
+
+Two things follow. `--borderless` is how a size equal to the whole display is really reached, because
+a bordered window that exactly fills the screen loses its edges to the frame. And if the process
+could not be made DPI aware (anything older than Windows 10 1703), the probe says
+`dpi aware False` and warns that the sizes are virtualised â€” in that case the same arguments on two
+machines at different scales are **not** the same surface, and the sizes in the two CSVs will differ.
+
+This is not pedantry. A run labelled 4K with a virtualised size measured a window spanning two 4K
+monitors, which is why its growth rate looked worse than a desk-sized window would; the mechanism is
+the same but the area, the present cost and the slope all scale with it.
 
 ## What the CSV means
 
@@ -74,30 +107,48 @@ One row per second:
 seconds,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc2,video_used_bytes,video_budget_bytes,presents_per_second,draw_ms,present_ms,retained_surface
 ```
 
-Three figures decide it:
+Three figures decide it, and **only one of them has to move**:
 
-* `handles` — kernel handles the process owns. The unfixed path leaks about 1.3 per present.
-* `private_bytes` — the number Task Manager shows as the process's memory.
-* `video_used_bytes` — this process's usage of the adapter's local memory (`IDXGIAdapter3`).
+* `private_bytes` â€” the number Task Manager shows as the process's memory.
+* `handles` â€” kernel handles the process owns.
+* `video_used_bytes` â€” this process's usage of the adapter's local memory (`IDXGIAdapter3`).
 
-A **straight line in any of them at a steady `presents_per_second`** is the accumulation; the slope
-divided by the presents is the cost per frame. A flat line refutes it. `--cool-off 30` keeps sampling
-for 30 s after the last present, which separates a queue that drains from memory that is never
-released; `--gc` collects once at the end and prints the process afterwards, which separates
-collectable garbage from what is genuinely held.
+The defect shows up in different columns on different hardware, which is why the verdict takes any of
+them. On a software adapter (WARP) at 800Ã—600 the unfixed path grew **~1.2 handles per present** and
+~19 MiB/s of private memory. On the machine that reported the bug â€” an RTX 5090 at 3840Ã—2160 â€” the
+same run grew **292 MB â†’ 4.93 GB of private memory in 82 s (â‰ˆ56 MB/s) while handles went 498 â†’ 506**
+and video memory rose 187 â†’ 336 MB, and then the process died with an access violation inside Skia's
+`gr_direct_context_flush_and_submit`. A run like that is a slope even though handles barely moved.
+
+So a **straight line in any of the three at a steady `presents_per_second`** is the accumulation; the
+slope divided by the presents is the cost per frame. A flat line in all three, at a present rate the
+card sustains, refutes it. `--cool-off 30` keeps sampling for 30 s after the last present, which
+separates a queue that drains from memory that is never released; `--gc` collects once at the end and
+prints the process afterwards, which separates collectable garbage from what is genuinely held.
 
 `draw_ms` is the probe's own paint of the moving strip; `present_ms` is the whole `Present()` call,
-GPU wait included. `presents_per_second` is what the repaint rate actually reached: a machine whose
-card is faster than the window's refresh will show a higher rate than this one did.
+GPU wait included. `presents_per_second` is what the repaint rate actually reached, and the pair
+`presents_per_second Ã— present_ms` is the fraction of the second the present path consumed: at 265
+presents/s and 3.65 ms the card is â‰ˆ97 % saturated on a 240 Hz panel, and the queue is growing.
+
+### The cap
+
+`--max-private-mb` (default 8192) is a safety line, not a measurement: the unfixed path on the 5090
+reached 4.6 GiB and then crashed inside Skia, which is the reporter's machine going down rather than a
+result. When the cap is passed the probe stops presenting, cools off if a cool-off was asked for,
+flushes the CSV, prints the verdict from the samples already taken and **exits 4**. The control run
+therefore ends as a measurement even on hardware where it would otherwise take the process with it.
 
 ## Flags
 
 | Flag | Meaning |
 |---|---|
-| `--width N` / `--height N` | window size in pixels (default 1024×768) |
+| `--width N` / `--height N` | window size in **physical pixels** (default 1024Ã—768); see the DPI section |
+| `--borderless` | create the window with no frame, which is how a size equal to the whole display is reached |
 | `--seconds N` | how long the presenting phase runs (default 180) |
 | `--interval-ms N` | pause between presents; 0 (default) presents as fast as the tier allows |
 | `--cool-off N` | stop presenting after the run and keep sampling for N seconds |
 | `--idle` | present once, then only sample: the control for "does it grow with no repaints" |
 | `--gc` | collect at the end and report the process after it |
+| `--max-private-mb N` | stop presenting once the process holds N MiB (default 8192; 0 disables). Exits 4 after reporting, so a runaway control run does not take the machine with it |
 | `--csv PATH` | also write the samples to PATH |

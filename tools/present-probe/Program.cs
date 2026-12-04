@@ -25,6 +25,7 @@ namespace PresentProbe;
 internal static class Program
 {
     private const uint WsOverlappedWindowVisible = 0x10CF0000;
+    private const uint WsPopupVisible = 0x90000000;
     private const int SwShow = 5;
 
     [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -39,6 +40,27 @@ internal static class Program
     [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandle(string? name);
 
+    [DllImport("user32.dll", EntryPoint = "SetProcessDpiAwarenessContext")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll", EntryPoint = "GetDpiForWindow")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll", EntryPoint = "GetClientRect")]
+    private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    /// <summary>The v2 per-monitor context value; negative, which is why it is not an enum here.</summary>
+    private static readonly IntPtr DpiAwarenessPerMonitorV2 = new(-4);
+
     private static int Main(string[] args)
     {
         int width = 1024;
@@ -48,6 +70,8 @@ internal static class Program
         int coolOffSeconds = 0;
         bool idle = false;
         bool collectAtEnd = false;
+        int maxPrivateMegabytes = 8192;
+        bool borderless = false;
         string csvPath = string.Empty;
 
         for (int index = 0; index < args.Length; index++)
@@ -61,6 +85,8 @@ internal static class Program
                 case "--cool-off": coolOffSeconds = int.Parse(args[++index]); break;
                 case "--idle": idle = true; break;
                 case "--gc": collectAtEnd = true; break;
+                case "--max-private-mb": maxPrivateMegabytes = int.Parse(args[++index]); break;
+                case "--borderless": borderless = true; break;
                 case "--csv": csvPath = args[++index]; break;
                 case "--help":
                     PrintUsage();
@@ -72,13 +98,28 @@ internal static class Program
         // The switch only widens the adapter list; a hardware adapter is still chosen when present.
         AllowSoftwareAdapter = true;
 
+        // Per-monitor DPI awareness, so the width and height on the command line and every rectangle
+        // read back below are physical pixels. Without it Windows virtualises a DPI-unaware process's
+        // coordinates and a window asked for at "3840x2160" on a 150% display is 5760x3240 of real
+        // pixels - which is how a run labelled 4K can measure a surface spanning two monitors.
+        bool dpiAware = false;
+
+        try
+        {
+            dpiAware = SetProcessDpiAwarenessContext(DpiAwarenessPerMonitorV2);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // Older than 10 1703. The line below says the sizes are virtualised, so a reader is told.
+        }
+
         IntPtr hwnd = CreateWindowExW(
             0,
             "STATIC",
             "kolvir present probe",
-            WsOverlappedWindowVisible,
-            40,
-            40,
+            borderless ? WsPopupVisible : WsOverlappedWindowVisible,
+            0,
+            0,
             width,
             height,
             IntPtr.Zero,
@@ -94,9 +135,41 @@ internal static class Program
 
         ShowWindow(hwnd, SwShow);
 
+        // The chain is built to the window's real client area, not to what was asked for: a window
+        // that the shell made bigger (a DPI-virtualised one, or one clamped to a monitor) must not be
+        // presented through a chain of the requested size while the report says otherwise.
+        var client = default(RECT);
+        GetClientRect(hwnd, out client);
+        int clientWidth = Math.Max(1, client.Right - client.Left);
+        int clientHeight = Math.Max(1, client.Bottom - client.Top);
+
+        uint dpi = 96;
+
         try
         {
-            var surface = Win32D3D12Surface.TryCreate(hwnd, Win32D3D12Probe.Instance, width, height, out string failure);
+            uint queried = GetDpiForWindow(hwnd);
+            dpi = queried == 0 ? 96u : queried;
+        }
+        catch (EntryPointNotFoundException)
+        {
+        }
+
+        Console.WriteLine(
+            $"probe: window client {clientWidth}x{clientHeight} physical | dpi {dpi} (scale {dpi / 96.0:F2}) | dpi aware {dpiAware}");
+
+        if (clientWidth != width || clientHeight != height)
+        {
+            Console.WriteLine($"probe: NOTE asked for {width}x{height} but the window's client area is {clientWidth}x{clientHeight}; the chain and the retained surface are built to the client area");
+        }
+
+        if (!dpiAware)
+        {
+            Console.WriteLine("probe: WARNING this process is not per-monitor DPI aware, so the sizes above are virtualised; run the same size on both machines or make the probe aware first");
+        }
+
+        try
+        {
+            var surface = Win32D3D12Surface.TryCreate(hwnd, Win32D3D12Probe.Instance, clientWidth, clientHeight, out string failure);
 
             if (surface is null)
             {
@@ -106,7 +179,7 @@ internal static class Program
 
             try
             {
-                return Run(surface, width, height, seconds, intervalMilliseconds, coolOffSeconds, idle, collectAtEnd, csvPath);
+                return Run(surface, clientWidth, clientHeight, seconds, intervalMilliseconds, coolOffSeconds, idle, collectAtEnd, maxPrivateMegabytes, csvPath);
             }
             finally
             {
@@ -123,8 +196,8 @@ internal static class Program
         """
         present-probe - measures the Win32 Direct3D 12 present path.
 
-          --width N          window width in pixels (default 1024)
-          --height N         window height in pixels (default 768)
+          --width N          window width in PHYSICAL pixels (default 1024)
+          --height N         window height in PHYSICAL pixels (default 768)
           --seconds N        how long to run (default 180)
           --interval-ms N    pause between presents; 0 (default) presents as fast as pacing allows
           --cool-off N       stop presenting after the run and keep sampling for N seconds, which
@@ -132,6 +205,12 @@ internal static class Program
           --idle             present once, then only sample: the control run
           --gc               collect at the end and report the process after it, which separates
                              collectable managed garbage from memory that is actually held
+          --max-private-mb N stop presenting once the process holds N MiB (default 8192, 0 = no cap),
+                             cool off, report what was sampled and exit 4. The unfixed path on a fast
+                             card grew 4.6 GiB in 82 s and then died inside Skia's submit; this is the
+                             line that turns that into a measurement instead of a crash.
+          --borderless       create the window with no frame, which is how a size equal to the whole
+                             display is actually reached
           --csv PATH         also write the samples to PATH
         """);
 
@@ -144,13 +223,13 @@ internal static class Program
         int coolOffSeconds,
         bool idle,
         bool collectAtEnd,
+        int maxPrivateMegabytes,
         string csvPath)
     {
         using var csv = string.IsNullOrEmpty(csvPath) ? null : new StreamWriter(csvPath);
         csv?.WriteLine("seconds,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc2,video_used_bytes,video_budget_bytes,presents_per_second,draw_ms,present_ms,retained_surface");
 
-        Console.WriteLine($"probe: tier {surface.Tier} | renderer {surface.Renderer} | chain {surface.Chain.Width}x{surface.Chain.Height} scaling {surface.Chain.Scaling} | retained {surface.HasRetainedBuffer}");
-        Console.WriteLine("probe: seconds,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc2,video_used_bytes,video_budget_bytes,presents_per_second,draw_ms,present_ms");
+        Console.WriteLine($"probe: tier {surface.Tier} | renderer {surface.Renderer} | chain {surface.Chain.Width}x{surface.Chain.Height} scaling {surface.Chain.Scaling} | retained {surface.HasRetainedBuffer}");        Console.WriteLine("probe: seconds,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc2,video_used_bytes,video_budget_bytes,presents_per_second,draw_ms,present_ms");
 
         int stripWidth = Math.Max(16, width / 8);
         int stripHeight = Math.Max(8, height / 40);
@@ -179,6 +258,7 @@ internal static class Program
 
         int totalSeconds = seconds + coolOffSeconds;
         bool cooling = false;
+        bool capped = false;
 
         while (true)
         {
@@ -268,9 +348,31 @@ internal static class Program
             windowDraw = 0;
             windowPresent = 0;
             windowPresents = 0;
+
+            // The cap the unfixed path needs: on a fast card the queue grew 4.6 GiB in 82 s and the
+            // process then died inside Skia's submit. Stopping here turns that into a measurement.
+            if (!cooling && maxPrivateMegabytes > 0 && process.PrivateMemorySize64 > maxPrivateMegabytes * 1024L * 1024L)
+            {
+                capped = true;
+                Console.WriteLine(
+                    $"probe: STOPPED presenting at {process.PrivateMemorySize64 / 1024 / 1024} MiB private, above the {maxPrivateMegabytes} MiB cap; the samples so far are the measurement");
+                csv?.WriteLine("# stopped at the private-memory cap");
+
+                if (coolOffSeconds > 0)
+                {
+                    cooling = true;
+                    totalSeconds = second + coolOffSeconds;
+                    Console.WriteLine($"probe: cooling off for {coolOffSeconds} s; the verdict below is from the samples taken");
+                }
+                else
+                {
+                    break;
+                }
+            }
         }
 
         long liveHeapAfterCollection = -1;
+        long postCollectionPrivate = -1;
 
         if (collectAtEnd)
         {
@@ -282,10 +384,19 @@ internal static class Program
             GC.Collect();
             process.Refresh();
             liveHeapAfterCollection = GC.GetTotalMemory(true);
-            Console.WriteLine($"probe: after a forced collection private {process.PrivateMemorySize64 / 1024 / 1024} MiB, working set {process.WorkingSet64 / 1024 / 1024} MiB, live managed heap {liveHeapAfterCollection / 1024} KiB");
+            postCollectionPrivate = process.PrivateMemorySize64;
+            Console.WriteLine($"probe: after a forced collection private {postCollectionPrivate / 1024 / 1024} MiB, working set {process.WorkingSet64 / 1024 / 1024} MiB, live managed heap {liveHeapAfterCollection / 1024} KiB");
         }
 
-        Report(samples, totalPresents, idle, liveHeapAfterCollection);
+        csv?.Flush();
+        Report(samples, totalPresents, idle, liveHeapAfterCollection, postCollectionPrivate);
+
+        if (capped)
+        {
+            Console.WriteLine($"probe: run stopped by --max-private-mb {maxPrivateMegabytes}; the CSV holds every sample taken before the cap");
+            return 4;
+        }
+
         return 0;
     }
 
@@ -304,7 +415,8 @@ internal static class Program
     /// <param name="presents">How many presents were driven.</param>
     /// <param name="idle">Whether the run never presented.</param>
     /// <param name="liveHeapAfterCollection">The live managed heap after a forced collection, or -1 when no collection was asked for.</param>
-    private static void Report(List<Sample> samples, long presents, bool idle, long liveHeapAfterCollection)
+    /// <param name="postCollectionPrivate">The process's private memory after that collection, or -1.</param>
+    private static void Report(List<Sample> samples, long presents, bool idle, long liveHeapAfterCollection, long postCollectionPrivate)
     {
         // Only the presenting window is fitted: the cool-off is a different question (does it come
         // back?) and folding it into the same line would flatten a slope that is real.
@@ -351,31 +463,47 @@ internal static class Program
         }
 
         bool collected = liveHeapAfterCollection >= 0;
-        bool handlesFlat = Math.Abs(handleDelta) <= 16;
-        bool videoFlat = Math.Abs(videoSlope) < 1024 * 1024;
-        bool heapSmall = collected && liveHeapAfterCollection < 8L * 1024 * 1024;
+        long firstPrivate = fit[0].Private;
+        long highestPrivate = fit[^1].Private;
 
-        if (collected && !heapSmall)
-        {
-            Console.WriteLine($"probe: the live managed heap after a collection is {liveHeapAfterCollection / 1024} KiB, so the heap itself is holding something");
-        }
+        // Both signatures the same defect produces are growth: on a software adapter the pending
+        // submissions showed up as ~1.2 handles per present; on a real card the same queue showed up
+        // as private memory alone (292 MB -> 4.93 GB in 82 s) with 498 -> 506 handles, which is why
+        // handles must not be required to move for this to read as a slope.
+        bool handlesGrowing = Math.Abs(handleDelta) > 16;
+        bool videoGrowing = Math.Abs(videoSlope) >= VideoSlopeThresholdBytesPerMinute;
 
-        bool flat = handlesFlat && videoFlat && (collected ? heapSmall : Math.Abs(privateSlope) < 2.0 * 1024 * 1024);
+        // Private memory counts committed pages, and the runtime does not hand them back at once, so
+        // a clean run still drifts a few MiB/min. A slope well above that, or memory still held after
+        // a forced collection, is the real thing.
+        bool privateGrowing = Math.Abs(privateSlope) >= PrivateSlopeThresholdBytesPerMinute
+            || (collected && liveHeapAfterCollection >= 8L * 1024 * 1024)
+            || (collected && postCollectionPrivate > 0 && postCollectionPrivate - firstPrivate > 128L * 1024 * 1024);
+
+        bool flat = !privateGrowing && !handlesGrowing && !videoGrowing;
 
         if (flat && Math.Abs(privateSlope) >= 2.0 * 1024 * 1024)
         {
-            // Private memory counts committed pages, and the runtime does not hand them back at once,
-            // so on a clean run it still slopes while nothing is held. Say so rather than leaving the
-            // number to be read as a leak - but only when the two unmanaged figures agree, which is
-            // what makes the claim true rather than reassuring.
+            // Say so rather than leaving the number to be read as a leak, but only once the other
+            // figures agree - otherwise the sentence would describe a run it is not about.
             Console.WriteLine(
-                $"probe: the private-memory slope above is collector lag, not held memory: handles and video memory are flat and the live managed heap after a collection is {liveHeapAfterCollection / 1024} KiB");
+                $"probe: the private-memory drift above is committed pages, not held memory: handles and video memory are flat and the live managed heap after a collection is {liveHeapAfterCollection / 1024} KiB");
         }
 
+        Console.WriteLine(
+            $"probe: thresholds - private {PrivateSlopeThresholdBytesPerMinute / 1024 / 1024} MiB/min (or >128 MiB held after a collection), "
+            + $"handles +/-16 across the window, video {VideoSlopeThresholdBytesPerMinute / 1024 / 1024} MiB/min");
+
         Console.WriteLine(flat
-            ? "probe: VERDICT flat - nothing that survives a collection grew on this box in this run"
+            ? "probe: VERDICT flat - no growth in private memory, handles or video memory beyond the thresholds above"
             : "probe: VERDICT slope - growth that a collection did not take back; the cool-off line says whether it is released when repainting stops");
     }
+
+    /// <summary>Private-memory growth above this, in bytes per minute, is a slope rather than drift.</summary>
+    private const double PrivateSlopeThresholdBytesPerMinute = 32.0 * 1024 * 1024;
+
+    /// <summary>Video-memory growth above this, in bytes per minute, is a slope rather than noise.</summary>
+    private const double VideoSlopeThresholdBytesPerMinute = 32.0 * 1024 * 1024;
 
     private static double Slope(List<(double X, double Y)> points)
     {
