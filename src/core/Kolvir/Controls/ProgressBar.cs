@@ -9,11 +9,20 @@ namespace Kolvir;
 /// for work of unknown length.
 /// </summary>
 /// <remarks>
+/// <para>
 /// The control takes no input and holds no focus - it is a readout, like the WinForms
-/// <c>ProgressBar</c>. Only a marquee bar starts a timer, and only while it is
-/// <see cref="Control.IsDisplayed"/> and an <see cref="Application"/> is running the loop
-/// that delivers its ticks: a bar that is hidden, inside a hidden container, or in a window that is
-/// not on screen stops, and starts again when it is shown.
+/// <c>ProgressBar</c>. Only a marquee bar animates, and only while it is
+/// <see cref="Control.IsDisplayed"/> and an <see cref="Application"/> is running the loop that
+/// drives it: a bar that is hidden, inside a hidden container, or in a window that is not on screen
+/// stops, and starts again when it is shown.
+/// </para>
+/// <para>
+/// Its clock is the window's display when the backend offers a frame request service - the bar takes
+/// a frame from <see cref="IFrameRequestManager"/> and advances on it - and its own timer when the
+/// backend offers none. It is never both. The fallback timer is paced by the rate
+/// <see cref="Screen.RefreshRate"/> <em>reports</em>, which can be wrong: it is a guess made when
+/// there is no frame to be told about, while the frame path is what the host actually delivers.
+/// </para>
 /// </remarks>
 public class ProgressBar : Control
 {
@@ -34,6 +43,8 @@ public class ProgressBar : Control
     private TimeSpan _marqueeInterval = FallbackMarqueeAnimationSpeed;
     private long _marqueeTimestamp;
     private Timer? _marquee;
+    private FrameRequest _marqueeFrameRequest;
+    private Window? _marqueeWindow;
 
     /// <summary>The bar's shape: rounded, with no frame and nothing taken for one.</summary>
     private static readonly SimpleBorder DefaultBorder = SimpleBorder.Thin.WithWidth(0f).WithCornerRadius(4f);
@@ -141,9 +152,22 @@ public class ProgressBar : Control
     }
 
     /// <summary>
-    /// How often a marquee bar advances. Null, the default, animates at the refresh rate of the
-    /// display the window is on, and falls back to 30 ms when the platform cannot report one.
+    /// How often a marquee bar advances. Null, the default, advances once per frame the window's
+    /// display shows, or at the fallback timer's interval when the backend offers no frames.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The sweep keeps its speed either way, because each advance uses the time that actually
+    /// passed: this is a floor on how often the bar advances, not the rate at which it moves. With
+    /// a frame clock, the time a skipped frame leaves unspent stays on the clock and is spent by the
+    /// next advance, so setting a speed throttles the repaints without slowing the bar.
+    /// </para>
+    /// <para>
+    /// Without a frame clock this is the timer's interval, and the sweep still advances by measured
+    /// time - a platform timer cannot tick faster than the OS allows, so the wait belongs to the
+    /// backend and the speed belongs to this property.
+    /// </para>
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is not positive.</exception>
     public TimeSpan? MarqueeAnimationSpeed
     {
@@ -277,15 +301,26 @@ public class ProgressBar : Control
     }
 
     /// <summary>
-    /// Runs the marquee clock only while the bar is on screen and there is a frame loop to drive it.
+    /// Runs the marquee clock only while the bar is on screen and there is something to drive it: the
+    /// window's frame request service when the backend offers one, and the fallback timer otherwise.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// <see cref="Control.IsDisplayed"/> is what makes the decision: a bar that is hidden, sits
     /// under a hidden container, has been taken off its host, or lives in a window that was never
     /// shown or has closed has nothing to animate and stops. This is called on every paint (for a
     /// host that paints a tree it never showed) and from <see cref="OnDisplayedChanged"/> and
     /// <see cref="OnEnabledChanged"/>, which is how a bar that is not being painted - because it is
     /// not visible - still finds out that it should stop.
+    /// </para>
+    /// <para>
+    /// A bar that is already animating in the window it is in returns immediately, which is what
+    /// makes the paint-time call a no-op rather than a re-registration per frame. The window is
+    /// compared rather than the manager kept: a bar removed from one window and added to another
+    /// releases the old window's frame request and takes the new window's clock on its next start.
+    /// Which clock that is - frames or the timer - is asked here and not per frame, so nothing is
+    /// cached across starts.
+    /// </para>
     /// </remarks>
     private void UpdateMarquee()
     {
@@ -296,25 +331,40 @@ public class ProgressBar : Control
 
         if (!run)
         {
-            if (_marquee is { Enabled: true } running)
-            {
-                running.Stop();
-            }
-
+            StopMarquee();
             return;
         }
 
-        // The display rate is read when the sweep starts rather than on every frame: a window that
-        // moved to another display, or a speed set while the bar was idle, is picked up by the next
-        // start, and a running bar does not query the platform from inside its paint.
+        Window? window = Window;
+
+        if ((_marqueeFrameRequest.IsPending || _marquee is { Enabled: true })
+            && ReferenceEquals(_marqueeWindow, window))
+        {
+            return;
+        }
+
+        // A start, or a start in a different window. Whatever the old window gave us goes first,
+        // so the bar never holds a frame request and a running timer at the same time.
+        StopMarquee();
+        _marqueeWindow = window;
+
+        var manager = window?.Services.GetService(typeof(IFrameRequestManager)) as IFrameRequestManager;
+        if (manager is not null)
+        {
+            // Stamped here rather than on the first frame, so the time between the start and the
+            // frame that follows it is part of the sweep. The handler runs on the UI thread, and
+            // the manager defers a registration made during a paint to the next frame.
+            _marqueeTimestamp = Stopwatch.GetTimestamp();
+            _marqueeFrameRequest = manager.AddFrameRequestedHandler(OnMarqueeFrame);
+            return;
+        }
+
+        // No frame clock: today's timer, which is the supported path and not the exception one. It
+        // is the only clock available to a backend without a frame facility.
         if (_marquee is null)
         {
             _marqueeInterval = ResolveMarqueeInterval();
             _marquee = CreateTimer(_marqueeInterval, OnMarqueeTick);
-        }
-        else if (_marquee.Enabled)
-        {
-            return;
         }
         else
         {
@@ -326,10 +376,33 @@ public class ProgressBar : Control
         _marquee.Start();
     }
 
+    /// <summary>Stops whichever clock the bar holds and forgets the window it was animating in.</summary>
+    /// <remarks>
+    /// Every member here is idempotent: a token that is already gone disposes to nothing, and a
+    /// stopped timer stops nothing. That is what lets the stop edge be an unconditional call from a
+    /// paint, a frame, or disposal.
+    /// </remarks>
+    private void StopMarquee()
+    {
+        _marqueeFrameRequest.Dispose();
+        _marqueeFrameRequest = default;
+        _marqueeWindow = null;
+
+        if (_marquee is { Enabled: true } timer)
+        {
+            timer.Stop();
+        }
+    }
+
     /// <summary>
-    /// The interval one marquee frame takes: the speed the application asked for, or the display's
-    /// own frame time when it asked for none.
+    /// The interval the fallback timer runs at: the speed the application asked for, or the frame
+    /// time of the rate the platform <em>reports</em> for the window's display.
     /// </summary>
+    /// <remarks>
+    /// The report can be wrong - a compositor can deliver frames at a rate the mode does not
+    /// describe - which is why this is only the guess made when the bar cannot be told about a
+    /// frame. That is the fallback's whole ambition; it is not asked to match the display.
+    /// </remarks>
     private TimeSpan ResolveMarqueeInterval()
     {
         if (_marqueeAnimationSpeed is { } speed)
@@ -353,7 +426,7 @@ public class ProgressBar : Control
         // that happens Timer ticks inline on a pool thread, which must not touch the UI.
         if (Application.Current is null || !IsDisplayed)
         {
-            _marquee?.Stop();
+            StopMarquee();
             return;
         }
 
@@ -366,6 +439,12 @@ public class ProgressBar : Control
             : Stopwatch.GetElapsedTime(_marqueeTimestamp, now);
 
         _marqueeTimestamp = now;
+        AdvanceMarquee(elapsed);
+    }
+
+    /// <summary>Advances the sweep by <paramref name="elapsed"/> and asks for the repaint.</summary>
+    private void AdvanceMarquee(TimeSpan elapsed)
+    {
         _marqueePhase += (float)(elapsed.TotalSeconds * MarqueeSweepsPerSecond);
         if (_marqueePhase >= 1f)
         {
@@ -373,5 +452,62 @@ public class ProgressBar : Control
         }
 
         Invalidate();
+    }
+
+    /// <summary>
+    /// One frame from the window's display, which is where the marquee is driven when the backend
+    /// offers a frame request service.
+    /// </summary>
+    /// <remarks>
+    /// It runs on the UI thread before the frame's paint, so unlike the timer's tick it needs no
+    /// marshalling and must not be treated as a foreign thread. A speed the application asked for
+    /// is a floor on how often the bar advances: a frame that arrives early leaves its time on the
+    /// clock and the increase is spent by a later frame, so the sweep keeps its real speed.
+    /// </remarks>
+    private void OnMarqueeFrame()
+    {
+        if (Application.Current is null || !IsDisplayed || _style != ProgressBarStyle.Marquee)
+        {
+            StopMarquee();
+            return;
+        }
+
+        long now = Stopwatch.GetTimestamp();
+
+        // Unstamped only if a frame arrived before the start's own stamp landed; measuring from
+        // the epoch instead would jump the sweep by however long the process has been running.
+        if (_marqueeTimestamp == 0)
+        {
+            _marqueeTimestamp = now;
+            return;
+        }
+
+        TimeSpan elapsed = Stopwatch.GetElapsedTime(_marqueeTimestamp, now);
+
+        if (_marqueeAnimationSpeed is { } speed && elapsed < speed)
+        {
+            return;
+        }
+
+        _marqueeTimestamp = now;
+        AdvanceMarquee(elapsed);
+    }
+
+    /// <summary>Whether the bar holds a frame request. A test seam for the one-clock invariant.</summary>
+    internal bool HasFrameRequest => _marqueeFrameRequest.IsPending;
+
+    /// <summary>Whether the fallback timer is running. A test seam for the one-clock invariant.</summary>
+    internal bool HasRunningTimer => _marquee is { Enabled: true };
+
+    /// <summary>Releases the clock, so a token held past the tree's teardown cannot keep a window alive.</summary>
+    /// <param name="disposing">True for an ordinary dispose rather than a finalizer.</param>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            StopMarquee();
+        }
+
+        base.Dispose(disposing);
     }
 }

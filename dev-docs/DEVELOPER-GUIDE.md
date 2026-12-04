@@ -137,7 +137,7 @@ has to read `--classic-menus` before it can build a backend.
 | `SplitButton` / `DropDownButton` | `ToolStripSplitButton` / `ToolStripDropDownButton` | One button that is both a command and a menu: the main area raises a click and the arrow opens `Menu` in a popup; a drop-down button opens the menu from its whole face |
 | `CheckBox` | `CheckBox` | Square glyph plus label; two-state by default, `ThreeState` adds the indeterminate state |
 | `RadioButton` | `RadioButton` | Round glyph; one checked per group, grouped by parent or by `GroupName`, arrow keys move the selection |
-| `ProgressBar` | `ProgressBar` | Continuous/Blocks/Marquee fill between `Minimum` and `Maximum`; only a marquee bar runs a timer, at the refresh rate the platform reports for the window's display by default - frame-paced animation takes its frames from the frame request service instead ([Frame requests](#frame-requests)) |
+| `ProgressBar` | `ProgressBar` | Continuous/Blocks/Marquee fill between `Minimum` and `Maximum`; only a marquee bar animates, taking one advance per frame the window's display shows when the backend offers a frame request service, and running its own timer when it does not ([Frame requests](#frame-requests)) |
 | `Gauge` | - | A single value on a circular arc: a track for the whole sweep, a flat-coloured fill for the part reached, and the value centred in the cavity. No input, no tab stop, no timer |
 | `BusyIndicator` | - | An indeterminate spinner: a ring with a rotating arc, on a timer that runs only while it is on screen and busy |
 | `Overlay` | - | A modal layer: dims what is under it, takes every press and swallows every key while it shows |
@@ -540,7 +540,8 @@ a timer never has to watch its ancestors itself:
 
 The marquee progress bar and the caret are the two controls whose clocks hang off this: they start
 when the control becomes displayed and stop the moment it stops being, including when only a
-container or the window changed, with no timer left running for a window nobody is looking at.
+container or the window changed, with no frame request or timer left running for a window nobody is
+looking at.
 
 ```csharp
 var busy = new ProgressBar { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee };
@@ -1711,36 +1712,41 @@ input, so it is neither focusable nor a tab stop.
 | `Minimum`, `Maximum`, `Value`, `Percent` | The range and where in it the bar sits; `Value` is clamped, `Percent` is the fraction as `0 ... 1` |
 | `Step`, `PerformStep()`, `Increment(amount)` | `Step` is what `PerformStep` adds; both clamp and repaint only when the value moved |
 | `Style` | `Continuous`, `Blocks` (a segmented fill) or `Marquee` |
-| `MarqueeAnimationSpeed` | How often a marquee frame is drawn. Null, the default, is the display's own frame time; a `TimeSpan` pins it |
+| `MarqueeAnimationSpeed` | The minimum interval between advances. Null, the default, advances on every frame the display shows; a `TimeSpan` is a floor, and the time a skipped frame leaves unspent is spent by the next advance |
 
-Only a `Marquee` bar starts a timer, and only while it is `IsDisplayed` - its own `Visible`,
-every container above it and a window that has been shown and has not closed - and there is an
-application to tick it, so an idle continuous bar costs nothing. Hiding the bar, hiding a container
-around it, taking it out of the window or closing the window stops the sweep; showing it again
-resumes from the phase it stopped at, with the one timer the bar built. A continuous bar repaints
-only the strip the value actually crossed.
+Only a `Marquee` bar animates, and only while it is `IsDisplayed` - its own `Visible`, every container
+above it and a window that has been shown and has not closed - and there is an application to drive
+it, so an idle continuous bar costs nothing. Hiding the bar, hiding a container around it, taking it
+out of the window or closing the window stops the sweep; showing it again resumes from the phase it
+stopped at, with the one clock it holds. A continuous bar repaints only the strip the value actually
+crossed.
 
-A marquee that leaves `MarqueeAnimationSpeed` null asks `Screen.RefreshRate` for the refresh rate the
-platform *reports* for the window's display and animates on a timer at that frame time, falling back
-to 30 ms when the platform cannot report one. The rate is read when the sweep starts, so a bar that
-begins animating on another display picks that display up; a running one does not query the platform
-from inside its paint. A platform timer cannot tick faster than the OS allows, so the wait itself
-belongs to the backend: on Windows, where the default timer cannot fire faster than its 15.625 ms
-period, a sub-period interval is run on a high-resolution waitable timer, which is why a 240 Hz
-display really does animate at about 240 frames a second instead of 64. Each frame advances by the
-time that actually passed rather than by the interval that was asked for, so the sweep runs at
-`MarqueeSweepsPerSecond` whatever the timer manages. The repaint rate is the display's, though, so a
-fast panel costs more repaints than a fixed 30 ms would: set a speed explicitly when that matters more
-than smoothness.
+A marquee's clock is the window's display when the backend offers a frame request service: it asks
+`IFrameRequestManager` for a callback before each frame the window is going to show and advances on
+that, so the sweep gets one repaint per *shown* frame wherever the window is - including on a display
+whose mode reports one rate while its compositor delivers another, which is the case
+[Frame requests](#frame-requests) exists for. A minimised or covered window is delivered no frames,
+so the sweep stops with no code of its own; the first frame after a restore has the whole time it was
+away to spend, because each advance uses the time that actually passed.
 
-That timer is the marquee's own, as `BusyIndicator`'s sweep is that control's, and it is a timer
-paced by a *reported* rate: where the platform's report and its cadence disagree the sweep follows
-the timer, which is what a decoration wants and what a timed animation cannot afford. Animation that
-has to follow frames takes them from `IFrameRequestManager` instead - the request service
-`Kolvir.Feature.Animations` drives its scheduler from ([Frame requests](#frame-requests)) - and asks
-no rate at all. The manager deliberately exposes none, so what an application schedules against is
-time: a duration, not a frame count, and never a value multiplied by `Screen.RefreshRate`, because a
-clock that never asks the display how fast it is cannot get that answer wrong.
+A window with no frame facility - the headless backend, or a backend that declines - keeps the bar's
+own timer, which is a supported clock rather than an error path. It runs at the rate
+`Screen.RefreshRate` reports for the window's display, falling back to 30 ms when the platform cannot
+report one. That report can be wrong, and the timer is the one place the library has to guess: it is
+what a decoration does when it cannot be told about a frame. The rate is read when the sweep starts,
+so a bar that begins animating on another display picks that display up; a running one does not query
+the platform from inside its paint. A platform timer cannot tick faster than the OS allows, so the
+wait itself belongs to the backend: on Windows, where the default timer cannot fire faster than its
+15.625 ms period, a sub-period interval is run on a high-resolution waitable timer. Each frame
+advances by the time that actually passed rather than by the interval that was asked for, so the
+sweep runs at `MarqueeSweepsPerSecond` whatever the clock manages - and a `MarqueeAnimationSpeed`
+set while a frame clock is driving it throttles the repaints without slowing the bar.
+
+Animation that has to follow frames takes them from the same `IFrameRequestManager` -
+`Kolvir.Feature.Animations` drives its scheduler from it - and asks no rate at all. The manager
+deliberately exposes none, so what an application schedules against is time: a duration, not a frame
+count, and never a value multiplied by `Screen.RefreshRate`, because a clock that never asks the
+display how fast it is cannot get that answer wrong.
 
 ```csharp
 var progress = new ProgressBar { Dock = DockStyle.Top, Maximum = 200 };
@@ -1752,7 +1758,7 @@ var calmer = new ProgressBar
 {
     Dock = DockStyle.Top,
     Style = ProgressBarStyle.Marquee,
-    MarqueeAnimationSpeed = TimeSpan.FromMilliseconds(50),   // ignore the display's own rate
+    MarqueeAnimationSpeed = TimeSpan.FromMilliseconds(50),   // at most one advance per 50 ms
 };
 ```
 
@@ -1856,11 +1862,13 @@ a spinner.
 | | `FadeDuration` | `Kolvir.Feature.Animations` only: how long the layer takes to dim in, or null - the default - to appear at once |
 
 The spinner is the second control whose value is time, so it obeys the rule the marquee bar set: it
-runs a timer only while it is `IsDisplayed` and `IsBusy` and there is an application to deliver the
-ticks, and it stops otherwise. It is also always a circle: the shorter of the control's two sides is
-the diameter and the ring is centred in the room that leaves, so a spinner in a wide row or a tall
-column is round and in the middle rather than an oval stretched to the control's edges, and the same
-side sets the stroke so a wide control does not get a heavier ring. The layer is an ordinary control,
+takes frames from the window's display when the backend offers them and runs a timer only when there
+is none, and only while it is `IsDisplayed` and `IsBusy` and there is an application to drive it, so
+hiding it, hiding a container around it, closing the window or clearing `IsBusy` stops it. It is also
+always a circle: the shorter of the control's two sides is the diameter and the ring is centred in the
+room that leaves, so a spinner in a wide row or a tall column is round and in the middle rather than
+an oval stretched to the control's edges, and the same side sets the stroke so a wide control does not
+get a heavier ring. The layer is an ordinary control,
 so it takes the presses by being the topmost thing in its container; putting it beside the content it
 holds still means both are `DockStyle.Fill` and cover the same area - a child docked to an edge keeps
 its band and is not covered. Keyboard input follows the focus rather than the pointer, so the layer
@@ -8103,8 +8111,9 @@ loop and the platform-wide services; `IWindowBackend` owns one native window and
    instead of a `Create*` member per service keeps adding a service from breaking every backend, and
    keeps them lazy, so the headless backend never constructs a clipboard it will not use.
 7. Implement `GetScreens`, reporting each display's refresh rate when the platform can supply one -
-   it is what a marquee progress bar animates at - and `Shutdown` releases whatever `Initialize`
-   took.
+   it is the interval the marquee's fallback timer runs at, and what anything else that reports a
+   rate quotes; a window with a frame facility takes its cadence from the display instead - and
+   `Shutdown` releases whatever `Initialize` took.
 8. Implement `CreateTimer`, returning an `ITimerBackend` that calls the callback it is handed
    once per interval. `new ThreadPoolTimerBackend(tick)` is the whole implementation for a platform
    whose own timer is fine-grained; the Win32 backend answers an interval under the 15.625 ms system

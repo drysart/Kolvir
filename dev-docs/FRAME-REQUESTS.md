@@ -179,9 +179,10 @@ alternative is rAF's default - the handler is dropped before it runs, and endure
 re-registers - and it is the wrong default here twice over. rAF's rule exists to bound the cost of a
 forgotten registration in a language where the registration is the only handle the caller holds;
 here the token is the handle, and a caller that wants one shot disposes from inside the handler in
-one line. And the only consumer in the tree wants every frame until it finishes: a one-shot contract
-would make `AnimationSet` re-register per frame, which is one allocation per frame in the
-bookkeeping - the precise thing §8 exists to forbid.
+one line. And every consumer in the tree wants every frame until it stops - an `AnimationSet` until
+it finishes, the marquee bar and the busy spinner until they are hidden - so a one-shot contract
+would make them re-register per frame, which is one allocation per frame in the bookkeeping - the
+precise thing §8 exists to forbid.
 
 **D5. A handler receives nothing.** No timestamp, no frame number, no predicted presentation time.
 The reasoning is the one §1 already establishes: `AnimationSet` must measure wall-clock, because a
