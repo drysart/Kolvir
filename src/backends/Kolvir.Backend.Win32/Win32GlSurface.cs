@@ -641,11 +641,24 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
     private int _samples;
     private bool _needsFull = true;
     private bool _offscreenUnavailable;
+    private readonly Win32ResizeRelease _release;
 
     private Win32GlSurface(Win32GlContext context, WorkingSpace working)
     {
         _context = context;
         _working = working;
+        _release = new Win32ResizeRelease(PurgeContext);
+    }
+
+    /// <summary>
+    /// Flushes and purges this tier's Skia context, which is what actually gives a replaced size's
+    /// surfaces back. Disposal alone does not: Skia keeps the texture in the context's resource cache
+    /// until something purges.
+    /// </summary>
+    private void PurgeContext()
+    {
+        _contextState?.Flush();
+        _contextState?.PurgeResources();
     }
 
     /// <summary>
@@ -953,6 +966,15 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
         _offscreen?.Dispose();
         _offscreen = null;
 
+        // Releasing them is the purge, not the dispose. A drag-resize replaces this stack dozens of
+        // times a second, and a surface Skia was handed is only really given back when the context is
+        // purged - without this the cache holds one full-size buffer per intermediate size the drag
+        // passed through, and the process settles above where it started even though the window ends
+        // where it began. Direct3D 12's reallocation has always done this, and it is the difference
+        // between this tier and that one under a drag.
+        _release.Replaced();
+        _release.Trim();
+
         // The default framebuffer is 0, and its real sample and stencil counts come from the context.
         // Passing 0/8 instead would render wrongly or trip a Skia assert on a multisampled format.
         var frameBuffer = new GRGlFramebufferInfo(
@@ -998,7 +1020,32 @@ internal sealed class Win32GlSurface : IWin32GpuSurface
         _height = height;
         _needsFull = true;
 
+        TraceCache($"{width}x{height}");
+
         return null;
+    }
+
+    /// <summary>
+    /// Reports what Skia is holding and what it may hold, in the shape the Direct3D tier prints.
+    /// </summary>
+    /// <remarks>
+    /// A drag-resize is where the cache either stays bounded or does not, and this is the number that
+    /// says which: one full-size buffer per resize that is not purged makes it climb, and the purge
+    /// above makes it fall. The trim's own cost is on the line too, because doing it on every size
+    /// message is only defensible if that figure stays small at the rate a drag sends them.
+    /// </remarks>
+    /// <param name="where">The moment the figure was taken.</param>
+    private void TraceCache(string where)
+    {
+        if (!Win32GlTrace.IsEnabled || _contextState is null)
+        {
+            return;
+        }
+
+        _contextState.GetResourceCacheUsage(out int resources, out long cached);
+        Win32GlTrace.Write(
+            $"kolvir-gl: skia cache {resources} resources, {cached / (1024 * 1024)} MiB of {_contextState.GetResourceCacheLimit() / (1024 * 1024)} MiB, " +
+            $"trimmed in {_release.LastTrimMilliseconds:F2}ms, {where}");
     }
 
     /// <summary>Presents the frame and swaps the back buffer onto the window.</summary>

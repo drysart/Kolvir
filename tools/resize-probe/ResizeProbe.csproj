@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A diagnostic tool that travels with the resize-path fix, not a shipped artifact: it is not in
+       Kolvir.slnx, it is not packable, and nothing references it. It exists so the person who saw a
+       drag-resize hold a gigabyte can measure the decay on the hardware we cannot reach.
+
+       The assembly name is deliberate and must not be "corrected": the backend grants
+       InternalsVisibleTo to Kolvir.Backend.Win32.Tests, and that grant is the only reason this probe
+       can build a tier on its own window and read the surface's own counters without a seam being
+       added to production code for a diagnostic. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>Kolvir.Backend.Win32.Tests</AssemblyName>
+    <RootNamespace>ResizeProbe</RootNamespace>
+    <IsAotCompatible>false</IsAotCompatible>
+    <IsPackable>false</IsPackable>
+    <!-- Documentation is for consumers, and this has none. -->
+    <ShipsToConsumers>false</ShipsToConsumers>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!-- Relative, so the probe builds from whatever tree it sits in with no property overrides. -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\backends\Kolvir.Backend.Win32\Kolvir.Backend.Win32.csproj" />
+  </ItemGroup>
+
+</Project>

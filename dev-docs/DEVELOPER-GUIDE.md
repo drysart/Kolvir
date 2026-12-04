@@ -7259,6 +7259,26 @@ live before a single glyph atlas, so a limit tight enough to be worth setting ev
 frame needs and pays a re-upload per frame - a drag that lags while every CPU-side figure stays
 healthy. The Vulkan tier keeps the default too, which is what makes the two comparable.
 
+**A resize has to purge that cache, not only dispose the surface it replaced.** Disposing an
+`SKSurface` hands its texture to the context's resource cache and stops there. A drag sends a size
+message dozens of times a second, so a tier that only disposes ends the drag holding one full-size
+buffer per intermediate size it passed through - up to the cache's limit - and settles above where it
+started even though the window is back at its original size. All three tiers therefore release at the
+point the old objects stop being needed: Direct3D 12 drains the queue and calls `Flush()` +
+`Submit(synchronous: true)` + `PurgeResources()` before `ResizeBuffers`, and the GL and Vulkan tiers
+call the same flush and purge, through `Win32ResizeRelease`, where they replace the retained surface
+and the render target. It costs one walk of the cache and the release of everything in it that has no
+owner left - the replaced surfaces, and whatever else was only being kept for a frame - and a resize
+forces a full repaint immediately afterwards, so the frame that rebuilds anything is one that was
+going to be painted anyway. Direct3D 12 has paid exactly this on every size message since #207, which
+is the precedent the other two follow, and the line below prints the cache and the purge's own
+milliseconds once per resize, so a machine that finds it too expensive says so in its own log. A
+smaller cache limit was tried and undone for the reason above, and a periodic trim would be a timer
+guessing at the moment a rebuild already knows. `tools/resize-probe` measures the same thing from
+outside: it resizes a real surface the way a drag does, samples for a minute after it stops, and says
+whether the residual is Skia's cache (its own figure) or the driver's pool (the cache is flat while
+process memory is not).
+
 With `KOLVIR_GL_TRACE=1` four lines say what the tier is holding, so a figure in task manager can be
 argued with rather than guessed at:
 

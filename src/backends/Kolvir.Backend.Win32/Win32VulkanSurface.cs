@@ -622,7 +622,9 @@ internal sealed unsafe class Win32VulkanDevice : IDisposable
 /// a texture this type owns, and presenting is one blit into the acquired image. The swap chain is
 /// destroyed and rebuilt on every size change, which is the whole point of this tier: the per-size
 /// drawables that made a WGL window grow are a driver cache with no release path, and recreating the
-/// swap chain is an explicit release.
+/// swap chain is an explicit release. The retained surface is released the same way the Direct3D tier
+/// releases its own: it is purged from Skia's resource cache where it is replaced, because a texture
+/// the context was handed is not given back by disposing the surface that wrapped it.
 /// </remarks>
 internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
 {
@@ -638,6 +640,18 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
         _usage = usage;
         _width = width;
         _height = height;
+        _release = new Win32ResizeRelease(PurgeContext);
+    }
+
+    /// <summary>
+    /// Flushes and purges this tier's Skia context, which is what actually gives a replaced size's
+    /// retained surface back. Disposal alone does not: Skia keeps the texture in the context's
+    /// resource cache until something purges.
+    /// </summary>
+    private void PurgeContext()
+    {
+        _skia?.Flush();
+        _skia?.PurgeResources();
     }
 
     private readonly Win32VulkanDevice _device;
@@ -648,6 +662,7 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
     private int _height;
     private GRContext? _skia;
     private SKSurface? _retained;
+    private readonly Win32ResizeRelease _release;
     private IntPtr[] _barrierPools = [];
     private IntPtr[] _barrierBuffers = [];
     private IntPtr[] _swapChainImages = [];
@@ -810,6 +825,14 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
             return false;
         }
 
+        // Disposing is not releasing: Skia moves the surface into the context's resource cache, and a
+        // drag-resize builds one per size message, so without this purge the cache holds a full-size
+        // texture per intermediate size until it reaches its budget and the process settles above
+        // where it started. The device is idle here - a resize waits for it before the chain is
+        // rebuilt - so nothing in flight can be reading the surface being given back.
+        _release.Replaced();
+        _release.Trim();
+
         // Unbudgeted on purpose: this texture is the frame, so it must not be discarded under memory
         // pressure the way a cache entry may be.
         //
@@ -818,7 +841,32 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
         // the acquired image is where the one conversion happens.
         _retained = SKSurface.Create(_skia, false, _working.CreateImageInfo(_width, _height), 1, GRSurfaceOrigin.TopLeft);
         _needsFull = true;
+
+        TraceCache($"{_width}x{_height}");
+
         return _retained is not null;
+    }
+
+    /// <summary>
+    /// Reports what Skia is holding and what it may hold, in the shape the Direct3D tier prints.
+    /// </summary>
+    /// <remarks>
+    /// A drag-resize is where the cache either stays bounded or does not, and this is the number that
+    /// says which. The trim's own cost is on the line too, because doing it on every size message is
+    /// only defensible if that figure stays small at the rate a drag sends them.
+    /// </remarks>
+    /// <param name="where">The moment the figure was taken.</param>
+    private void TraceCache(string where)
+    {
+        if (!Win32GlTrace.IsEnabled || _skia is null)
+        {
+            return;
+        }
+
+        _skia.GetResourceCacheUsage(out int resources, out long cached);
+        Win32GlTrace.Write(
+            $"kolvir-vulkan: skia cache {resources} resources, {cached / (1024 * 1024)} MiB of {_skia.GetResourceCacheLimit() / (1024 * 1024)} MiB, " +
+            $"trimmed in {_release.LastTrimMilliseconds:F2}ms, {where}");
     }
 
     public bool Resize(int width, int height)
