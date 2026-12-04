@@ -7279,6 +7279,19 @@ outside: it resizes a real surface the way a drag does, samples for a minute aft
 whether the residual is Skia's cache (its own figure) or the driver's pool (the cache is flat while
 process memory is not).
 
+The demo carries the same question as a button, because a probe cannot reproduce everything a person
+does: `tools/resize-probe` calls the tier's `Resize`/`Present` directly and never sends `WM_SIZE`, so
+the modal size loop a real drag runs through (`WM_ENTERSIZEMOVE`) is not exercised there - the sample
+is the only harness that drags a real window. `Purge GPU cache`, in the footer beside `Run GC`,
+empties the active tier's cache through the backend - the tier's own flush and purge, on the painting
+thread, with the next frame forced to be a full paint - and reports both numbers the question needs:
+what the cache held against its budget before and after, and the process's private bytes before and
+after. Emptying the cache to near zero and leaving private bytes where they were says the retention is
+not the cache; a cache that refills toward its budget says the settled figure is by design. On the
+Windows CPU path, where there is no `GRContext`, the line says there is nothing to purge rather than
+doing nothing, and the control exists only on Windows because the seam is in
+`Kolvir.Backend.Win32.HdrDiagnostics`.
+
 With `KOLVIR_GL_TRACE=1` four lines say what the tier is holding, so a figure in task manager can be
 argued with rather than guessed at:
 

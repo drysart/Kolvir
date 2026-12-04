@@ -15,6 +15,25 @@ internal enum Win32PresentResult
     Lost,
 }
 
+/// <summary>Why an on-demand Skia cache purge did not run.</summary>
+internal enum Win32SkiaCacheRefusal
+{
+    /// <summary>The purge ran.</summary>
+    None,
+
+    /// <summary>This window has no GPU tier at all: it draws on the CPU path.</summary>
+    CpuPath,
+
+    /// <summary>A frame was being painted, and the paint owns the context until it returns.</summary>
+    Painting,
+
+    /// <summary>The caller does not own the window's thread, which the context is bound to.</summary>
+    WrongThread,
+
+    /// <summary>The tier's context is gone, so there is nothing left to purge.</summary>
+    NoContext,
+}
+
 /// <summary>
 /// The window's drawing seam: whichever GPU tier is in use, it hands the host a Skia surface to paint
 /// into and turns what was painted into a frame on screen.
@@ -86,4 +105,19 @@ internal interface IWin32GpuSurface : IDisposable
 
     /// <summary>Drops the retained buffer so the next frame paints against the frame target.</summary>
     void DropRetainedBuffer();
+
+    /// <summary>
+    /// What Skia's GPU resource cache holds right now, in bytes, and the most it may hold - the pair a
+    /// drag-resize either keeps bounded or does not.
+    /// </summary>
+    /// <returns>False on a tier with no <c>GRContext</c> to ask.</returns>
+    bool TryGetSkiaCacheUsage(out long bytes, out long limit);
+
+    /// <summary>
+    /// Flushes and purges the tier's Skia context, the same sequence a resize uses, so what it was
+    /// holding can go back to the driver. The retained contents are then treated as undefined: a
+    /// purge can release the resources the painted frame was made from.
+    /// </summary>
+    /// <returns>False when the tier has no context to purge.</returns>
+    bool PurgeSkiaCache();
 }

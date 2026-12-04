@@ -705,6 +705,40 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
         _needsFull = true;
     }
 
+    /// <summary>What the context's resource cache holds, and its budget, in bytes.</summary>
+    public bool TryGetSkiaCacheUsage(out long bytes, out long limit)
+    {
+        if (_skia is null || _skia.IsAbandoned)
+        {
+            bytes = 0;
+            limit = 0;
+            return false;
+        }
+
+        _skia.GetResourceCacheUsage(out _, out bytes);
+        limit = _skia.GetResourceCacheLimit();
+        return true;
+    }
+
+    /// <summary>
+    /// Empties the resource cache on demand, the same drain and purge a reallocation does: the queue
+    /// is submitted synchronously first so the purge is not racing work still in flight.
+    /// </summary>
+    public bool PurgeSkiaCache()
+    {
+        if (_skia is null)
+        {
+            return false;
+        }
+
+        _skia.Flush();
+        _skia.Submit(synchronous: true);
+        _skia.PurgeResources();
+        _needsFull = true;
+        TraceCache("purged on demand");
+        return true;
+    }
+
     /// <summary>Builds the whole stack or nothing, with the SDR working surface.</summary>
     internal static Win32D3D12Surface? TryCreate(
         IntPtr hwnd,

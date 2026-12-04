@@ -229,6 +229,17 @@ public sealed class Win32GpuAccelerationTests
         {
         }
 
+        /// <summary>No Skia context, so there is no cache to report.</summary>
+        public bool TryGetSkiaCacheUsage(out long bytes, out long limit)
+        {
+            bytes = 0;
+            limit = 0;
+            return false;
+        }
+
+        /// <summary>No Skia context, so there is nothing to purge.</summary>
+        public bool PurgeSkiaCache() => false;
+
         public void Dispose()
         {
         }
