@@ -1,0 +1,709 @@
+# Frame requests
+
+Status: **design, not built.** Nothing in this document exists in the tree; every code sample is a
+proposal and has no implementation behind it. The facts it rests on do exist, and each carries the
+`file:line` that was read to establish it against `develop` at `5788…`.
+
+This is the clock the animation scheduler has been missing. `AnimationScheduler` ticks from a fixed
+60 Hz timer and its own remark says so, along with the reason it does not use the display's rate
+(`AnimationScheduler.cs:84-88`):
+
+> Matching the display's refresh rate would be better and is deliberately not attempted: no backend
+> reports it, and a rate the platform's timer cannot honour would make the animation both late and
+> uneven. A single interval for every display is the smaller lie.
+
+The first half of that is no longer true: all three backends report `Screen.RefreshRate`
+(`Screen.cs:47`, filled from `Gtk4ApplicationBackend.cs:580-583`, `AppKitApplicationBackend.cs:664`
+and `NativeMethods.cs:1252-1260`), and two controls already read it (`BusyIndicator.cs:270`,
+`ProgressBar.cs:340`). The second half is the real reason a timer cannot do this job, and it is
+exactly what a platform frame callback fixes: the platform does not have to honour an interval we
+chose, because it tells us when a frame is. Retiring that sentence is work for the implementation,
+not for this document.
+
+Paths are relative to `src/`: `Application/`, `Controls/`, `Core/`, `Hooks/`, `Platform/`, `Services/`
+and bare file names such as `UiHost.cs` are all under `core/Kolvir/`; `common/` is
+`features/Kolvir.Feature.Animations/common/`; and the backend directories
+(`Kolvir.Backend.AppKit/` and the rest) are named in full.
+
+## 0. Premises
+
+Given by the request, not argued here:
+
+1. **The service is per window.** A window-scoped DI service that invokes a registered handler once
+   per frame.
+2. **Per display where the platform allows it, per desktop where it does not.** A window's frames
+   should follow the display the window is on; a platform that cannot say which display gets the
+   desktop's rate instead, and that is acceptable.
+3. **Only real frames.** In spirit like `window.requestAnimationFrame`: a window that is not
+   visible - minimised, occluded - produces no calls, and a frame that will not be shown is not
+   delivered.
+4. **Each backend provides its own implementation**, registered when the DI container is built.
+5. **Lazy attachment.** The native facility is hooked up only while some application code has a
+   handler registered.
+
+The names are ours. Premise 1 fixes the shape of the surface, not its spelling.
+
+Two design facts about the feature this feeds into, stated as design rather than as history:
+
+- `AddAnimations()` is the opt-in. It registers the scheduler and the default
+  `ScrollAnimationOptions` - a 200 ms duration on the `EaseOutCubic` the record already defaults to -
+  and `ScrollAnimationDefaults.Options` is how an application replaces them.
+- An application that never calls `AddAnimations()` has no scheduler and no defaults, so nothing
+  animates and every scroll is instant.
+
+## 1. What is there today
+
+Verified in this tree; the decisions below rest on these.
+
+- **Per-window service scopes already exist.** `Window` creates one in its constructor
+  (`Application/Window.cs:77`), exposes it as `Services` (`:178`), and fills a `WindowAccessor`
+  inside it so that a factory can receive the window. `AddWindowScoped<TService>` is the helper for
+  precisely this shape (`Services/WindowScope.cs:32`): "created once per window, receives that
+  window, and is disposed when the window closes". Registration is lazy, so a window that never
+  resolves a service pays nothing for it.
+- **A backend already contributes registrations.** `IApplicationBackend.RegisterServices`
+  (`Platform/IApplicationBackend.cs:115`) is called from `Application.cs:110`, before the
+  application's own `ConfigureServices` runs, so an application can override anything a backend
+  registers. The headless backend registers a dialog service and nothing else
+  (`Kolvir.Backend.Headless/HeadlessApplicationBackend.cs:134-139`).
+- **Visibility has a public form.** `WindowState.Minimized` (`Application/WindowState.cs:13`),
+  reached through `Window.State` (`:319`) and the backend's `IWindowBackend.State`
+  (`Platform/IWindowBackend.cs:157`), with `AddStateChangedHandler` (`:424`) to hear about changes.
+  GTK4 polls it rather than being told: "minimize is polled because GTK does not notify on it"
+  (`Kolvir.Backend.Gtk4/Gtk4WindowBackend.cs:376-378`).
+- **There is no hide.** `WindowPhase.Hiding` and `WindowPhase.Hidden` are declared and raised by
+  nothing (`Hooks/WindowPhase.cs`), because `Window` has neither a `Visible` property nor a `Hide`
+  method. "Hidden" is not a state this library can currently produce, and the design below is
+  written for the states that exist.
+- **The consumer already has a seam.** `AnimationScheduler` takes an `IAnimationFrameSource`
+  (`common/AnimationScheduler.cs:70`), whose contract is `Start(TimeSpan, Action)` /
+  `Stop()` (`common/IAnimationFrameSource.cs:30`, `:33`). Production uses
+  `AnimationTimerFrameSource` (`common/AnimationTimerFrameSource.cs:21`), which is a `Timer` asking
+  the backend for the wait; tests supply their own and fire `Tick` by hand.
+- **Time is wall-clock, not frames.** `AnimationSet` measures against
+  `scheduler.Time.GetTimestamp()` and `GetElapsedTime` (`common/AnimationSet.cs:214`, `:310`,
+  `:345`, `:403`). `SMOOTH-SCROLLING.md` §11 records why that matters: on a 50 Hz host a 200 ms
+  glide took **198.6 ms**, because the timeline is time and not tick count.
+- **A control can name its window.** `Control.Host` (`Core/Control.cs:938`) and `Control.Window`
+  (`:955`), and `UiHost.Services` is the window's provider (`UiHost.cs:413`).
+- **The scheduler is found through the application**, not through a control:
+  `AnimationScheduler.FindRegistered()` reads `Application.Current.Services`
+  (`common/AnimationScheduler.cs:145-146`), and the scroll feature asks it twice
+  (`common/ScrollAnimationState.cs:112`, `:222`).
+- **Every backend presents on demand, not continuously.** GTK4 queues a render on the GL area or a
+  draw on the picture, from wherever a frame was asked for (`Gtk4SkiaView.cs:317`, `:714`, `:888`)
+  and from `QueueRepaint` (`:1555-1565`). AppKit paints in `UpdateLayer` because the view is
+  `WantsUpdateLayer` (`AppKitSkiaView.cs:352`, `:354`), and the Metal half says what the frame's
+  timing is: "The commit is what vsyncs the frame" (`AppKitMetalSurface.cs:620`). Win32 paints in
+  `WM_PAINT` → `OnPaint` (`Win32WindowBackend.cs:1943`, `:2185`), and its GL surface asks the driver
+  for a vsynced swap (`Win32GlSurface.cs:521`) whose present is `wglSwapBuffers` (`:565`); its
+  Direct3D 12 tier is instead paced by a swap-chain frame-latency waitable with a 2 ms timeout
+  (`Win32D3D12Surface.cs:1840`, `:1498`).
+- **No backend uses a platform frame facility today.** A search of `src/` for `FrameClock`,
+  `AddTickCallback`, `DisplayLink`, `CVDisplayLink`, `DwmFlush`, `D3DKMT` and `OcclusionState`
+  finds nothing. Everything below is new, and nothing below is a change of behaviour that already
+  exists.
+
+## 2. The contract
+
+**D1. The service is `IFrameRequestManager`: a public interface in `Kolvir`, resolved from a
+window's scope, and optional.** Concretely:
+
+```csharp
+namespace Kolvir;
+
+/// <summary>Asks the window's display for a callback before each frame it is going to show.</summary>
+public interface IFrameRequestManager
+{
+    FrameRequest AddFrameRequestedHandler(Action handler);
+    void RemoveFrameRequestedHandler(FrameRequest request);
+}
+
+/// <summary>One registration. Disposing it is the same as passing it to Remove.</summary>
+public readonly struct FrameRequest : IDisposable
+{
+    public bool IsPending { get; }
+    public void Dispose();
+}
+```
+
+The name accepts the request's own offer. `IFrameClock` was the alternative and is worse: the clock
+belongs to the display, and this object is the window's *permission to ask it* for something.
+`IFrameRequestService` matches `IDialogService` in spelling and says nothing more. "Manager" is
+vague and it is the word the user reached for.
+
+**D2. It lives in core and is unregistered by default, because a backend cannot reference a
+feature.** The premise says each backend supplies the implementation when the container is built,
+and backends reference only `Kolvir`. So the interface, the token and nothing else go in core; the
+three implementations live with their backends. The headless backend registers **nothing**, which is
+the one place this differs from `IDialogService`: dialogs are part of v1 and every backend must
+provide one, while a headless backend has no frames and a no-op implementation would be a lie that
+costs an object per window. Absence is the signal, so the consumer uses `GetService` and falls back
+(§6).
+
+**D3. The pairing is `Add…Handler` / `Remove…Handler`, but `Remove` takes the token rather than the
+handler - a deliberate departure from `FEATURE-COST-POLICY.md` §5.4.** The policy's reason for
+handler-taking pairs is that an event has no other identity. This is not an event: two registrations
+of the same delegate are legal (a `static` method, a shared lambda), and no handler-taking `Remove`
+can tell them apart. The token can, and it is a 16-byte struct, so `using var request = …` allocates
+nothing. `AddLocationChangedHandler` (`IWindowBackend.cs:412`) and `Window.AddShownHandler`
+(`Application/Window.cs:598`) already return `IDisposable` for the same convenience; the token is
+that object without the object.
+
+Because the token is a value, its edges have to be defined rather than left to whoever implements it
+first. **Removal is idempotent**: disposing a token twice, or disposing one that has already been
+passed to `RemoveFrameRequestedHandler`, does nothing the second time. `IsPending` reads `false` after
+removal, `false` once the window's manager has been disposed, and `false` on `default(FrameRequest)` -
+which is itself a legal token to remove and does nothing. **A token whose manager is gone is a no-op
+and never a throw:** a handler that disposes late is an ordinary race between a frame and a window
+closing, not a mistake by the caller, and throwing from inside a frame callback would turn that race
+into a faulted application. Copies of the struct are safe for the same reason - a copy carries the
+registration's identity, not a second registration, so two copies both name one entry and whichever
+removes first is the one that removes it. That is precisely why the token carries an id and not just
+the delegate, and it is what makes `using` around a value type correct rather than a trap.
+
+**D4. A registration is continuous until its token is disposed. There is no one-shot form.** The
+alternative is rAF's default - the handler is dropped before it runs, and endures only if it
+re-registers - and it is the wrong default here twice over. rAF's rule exists to bound the cost of a
+forgotten registration in a language where the registration is the only handle the caller holds;
+here the token is the handle, and a caller that wants one shot disposes from inside the handler in
+one line. And the only consumer in the tree wants every frame until it finishes: a one-shot contract
+would make `AnimationSet` re-register per frame, which is one allocation per frame - the precise
+thing §8 exists to forbid.
+
+**D5. A handler receives nothing.** No timestamp, no frame number, no predicted presentation time.
+The reasoning is the one §1 already establishes: `AnimationSet` must measure wall-clock, because a
+duration counted in frames makes the animation's *speed* depend on delivery (and `SMOOTH-SCROLLING.md`
+§11's 198.6 ms measurement is what that looks like when it works). A frame timestamp would be a
+second way to measure the same thing, and the tempting one - a consumer that measures against frames
+is exactly the drift the wall clock removes. rAF passes a timestamp because JavaScript has no other
+cheap monotonic clock; C# does, and this feature already depends on a `TimeProvider`.
+
+The alternative - a `FrameInfo` struct carrying the frame's start time from the application's
+`TimeProvider` - is deferred rather than dismissed, and §11 records why: the momentum and velocity
+work `SMOOTH-SCROLLING.md` §12 defers would want it, and there is nothing to build it against yet.
+
+**D6. Handlers run in registration order, on the UI thread, and one handler that throws does not
+stop the rest of the frame.** Order is registration order and nothing else; no priorities, no
+phases. A priority parameter (GTK has one; rAF has none) is a second ordering rule to learn for a
+consumer that is a list of animations. The thread is the UI thread for every member of the interface
+and for every handler, so a handler may touch controls directly - which is what
+`AnimationTimerFrameSource` already arranges through `Application.BeginInvoke`
+(`common/AnimationTimerFrameSource.cs`, and `Application.cs:572` for the call).
+
+The throw rule is per handler, each invocation wrapped so that an exception reaches
+`Application.HandleNativeBoundary` (`Application.cs:811`) - the codebase's answer to anything that
+would otherwise unwind into a native frame, and what the model's own `Guard`
+(`Application.cs:841`) does. The reason it is per handler rather than once around the frame: an
+application whose unhandled-exception handler returns `true` keeps running, and a single frame-wide
+guard would then leave every *other* animation frozen forever behind the one that throws. Per-handler
+isolation costs one `try` per handler per frame and keeps the failure local to the handler that
+caused it. A throwing handler stays registered - silently unregistering it would make a bug look
+like a feature that stopped working - so it throws again next frame, which is loud and diagnosable,
+which is the point.
+
+## 3. What "once per frame" means, platform by platform
+
+One rule first, because it constrains all three implementations.
+
+**D7. A frame callback never runs inside a paint.** Both backends that have a paint loop already
+treat "something invalidated while drawing" as a hazard and defer it: AppKit bounds the deferred
+repaint and says so when it gives up (`AppKitSkiaView.cs:381-392`), and GTK4 routes a repaint asked
+for from inside a frame through `IdleAdd` (`Gtk4SkiaView.cs:1524-1536`). A frame callback that ran
+*inside* the paint would be inside that state on every frame. So the callback runs before the paint
+begins - on the main loop, not in the paint - and a handler that invalidates is asking for the frame
+that is about to be drawn, which is exactly rAF's ordering.
+
+### GTK4
+
+**D8. GTK4 uses `Gtk.Widget.AddTickCallback` on the window's drawing widget, and the frame clock's
+own suspension is the visibility gate.** The pinned binding (GirCore 0.8.1) exposes
+`AddTickCallback(TickCallback)` and `RemoveTickCallback(uint)` on `Gtk.Widget`, with
+`TickCallback` being `bool (Gtk.Widget, Gdk.FrameClock)`; `Gtk.Widget` also has `GetFrameClock()`,
+`GetMapped()`, `GetRealized()` and `IsVisible()`. This was read out of the package the project pins
+(`GirCore.Gtk-4.0` 0.8.1), not out of documentation.
+
+GTK's own documentation for `gtk_widget_add_tick_callback` says the callback runs before each frame
+and that returning `FALSE` removes it, and the `GdkFrameClock` documentation says the clock is
+throttled to the display's refresh rate. Those two together are the whole argument. It is the
+compositor's clock, so a tick that will not be painted is a tick GTK does not schedule - the window
+is not mapped, nothing is being drawn, and the clock does not advance. The throttling and clamping
+GTK does internally - `Gdk.FrameClock` reports its own refresh interval through `GetRefreshInfo`, so
+GTK is the thing deciding what a frame's rate is - is free in the sense that matters: it is not code
+we write, test or get wrong.
+
+Two things follow, and one is a check.
+
+- **Stopping is two mechanisms, and both are needed.** Returning `false` from the tick removes it;
+  `RemoveTickCallback` removes it immediately. The manager does both: `Remove` drops the id and
+  clears its handler list, and the callback also returns `false` when it finds the list empty, which
+  covers a removal that lands between the tick being scheduled and the tick arriving.
+- **What the hardware pass must confirm.** That a minimised GTK4 window really stops ticking, on
+  both X11 (where minimise unmaps) and Wayland (where the surface is unmapped but the compositor
+  decides when frames stop - the buffer-release path). That a window dragged to a 144 Hz monitor
+  starts ticking at 144 Hz. And that the callback is running before `Gtk4SkiaView` paints, not after,
+  by comparing a handler's `Invalidate` against the frame the user sees. None of the three can be
+  established from a headless run, and there is no GTK4 test project (§9).
+
+The widget the tick is attached to is the one the backend already invalidates
+(`Gtk4SkiaView.cs:1555-1565`): the drawing area, which is the same widget whose draw function paints
+the frame, so "the widget's clock" and "the window's frames" are the same thing by construction.
+
+### AppKit
+
+**D9. AppKit uses `NSView.GetDisplayLink(target, selector)` and `NSWindow.OcclusionState`;
+`CVDisplayLink` is not used.**
+
+The binding targets `net10.0-macos` with `SupportedOSPlatformVersion` 14.0, and
+`NSView.GetDisplayLink(NSObject, Selector)` - `-[NSView displayLinkWithTarget:selector:]` - is
+present in the macOS 26 reference assembly the target framework compiles against, returning a
+`CoreAnimation.CADisplayLink` with `AddToRunLoop(NSRunLoop, NSRunLoopMode)`, `Paused`,
+`Invalidate()`, `PreferredFrameRateRange` and `TargetTimestamp`. Apple's documentation says the
+display link belongs to the view, and that is why it ships: **it is per display by construction**,
+because it is the display the view is on that drives it, and a window dragged to another monitor
+follows that monitor with no code from us. That is premise 2 satisfied without a mixed-rate problem
+to argue about.
+
+`CVDisplayLink` was the alternative and loses on three counts. Apple deprecated it (macOS 15 - a
+documentation fact, not one this tree can show: the binding at this version carries no
+`[ObsoleteAttribute]` on `CoreVideo.CVDisplayLink`, so nothing would warn). It calls back on a
+thread of its own, which means the frame has to be marshalled to the main thread before any handler
+can touch a control, which is the one hop GTK and AppKit's own display link do not need. And it is
+attached to a display, not to a view, so the window-to-display mapping is ours to maintain and to
+fix when the window moves. The modern API is strictly less work.
+
+Visibility is `NSWindow.OcclusionState` rather than `WindowState.Minimized`, because occlusion is
+what AppKit can answer and what actually stops the frames: a window that is fully covered by another
+application is occluded, produces no frames, and needs none. `Paused` on the display link is how the
+manager stops it. Note the caveats honestly: Apple documents the occlusion state as a hint and says
+it is not updated instantly, so a frame or two may arrive after the window is covered - which is
+harmless, because a handler that runs is a handler that produced a value nobody saw.
+
+What the hardware pass must confirm: that the selector is delivered on the main thread; that setting
+`Paused` stops delivery promptly rather than after one more callback; that a minimised window
+(`NSWindow.IsMiniaturized`) delivers nothing; and `PreferredFrameRateRange` on a ProMotion panel,
+where the display link may legitimately choose less than 120 Hz for content that is not moving
+quickly.
+
+### Win32
+
+This is the platform that has to take premise 2's "per desktop is acceptable".
+
+**D10. Win32 takes `DwmFlush` on one application-wide worker thread, marshalled to the UI thread,
+with `IsIconic` and DWM cloaking as the visibility gate.** The three candidates and what each is:
+
+- **`DwmFlush`** (`dwmapi.h`, documented as flushing the composition queue and waiting for the DWM to
+  complete composition). It is asynchronous with respect to *this window's* output and waits on the
+  desktop's composition pass, so it is the per-desktop option by definition. It is documented, it is
+  supported, it needs no device and no adapter handle, and it works the same whatever present tier a
+  window fell back to.
+- **`D3DKMTWaitForVerticalBlankEvent`** (declared in `d3dkmthk.h`, and present on this machine -
+  see §10) waits on a specific adapter's VidPn source, so it *is* per display, which is premise 2's
+  preference. It was opened and driven here and paced at the same interval as `DwmFlush`. It is not
+  chosen: `d3dkmthk.h` is the header the D3D runtime and display drivers share, and Microsoft does
+  not document it as an application contract. A shipping clock whose failure mode is "an escape
+  struct grew a field in the next Windows build" is not a clock this library should own. Named,
+  measured, deferred (§11) - and it is the upgrade path for a mixed-rate desktop.
+- **Driving the callback from the existing present path.** The GL tier really does block on vsync -
+  `swapInterval(1)` is set when the extension is present (`Win32GlSurface.cs:516-521`) and the
+  present is `wglSwapBuffers` (`:565`) - so a callback run immediately after the swap would be
+  perfectly placed, per window and per display, with no new wait at all. It is rejected as a *clock*
+  because it would run at three different rates depending on which tier a window landed on: the
+  Direct3D 12 tier is paced by a frame-latency waitable that is waited on with a 2 ms timeout
+  (`Win32D3D12Surface.cs:1840`, `:1498`), and the GDI fallback has no vsync at all. A clock whose rate
+  is a property of the renderer is not a clock. It is kept as the *sanity check*: the manager's
+  cadence should agree with the present path's, and a disagreement is the first thing to look at when
+  a frame looks late.
+
+The cost of the choice, concretely: **one thread** for the whole application while any window has a
+handler (not one per window, because the wait is desktop-wide), one blocking kernel wait per frame
+off the UI thread, one `BeginInvoke` per frame with a single-pending flag so that a busy UI thread
+queues one frame and not four, and no allocation per frame. The thread is created by the first
+registration anywhere in the application and joined - not idled - when the last one is released,
+because a thread is the largest thing here.
+
+Failure modes, each with its answer:
+
+| Failure | What happens | Answer |
+| --- | --- | --- |
+| Composition is off (`DwmIsCompositionEnabled` false) | `DwmFlush` returns immediately and the loop would free-run | Fall back to the timer for the whole application (§6). Measured on here: composition is on. |
+| A busy UI thread | Frames wait behind the work that is late | One pending frame is coalesced; frames are missed, never accumulated, which is what rAF does. |
+| A slow handler | The next wait starts after it returns, so the rate falls to what the handler can sustain | Correct: a frame the machine cannot draw is not a frame. The alternative - running the handler on the worker - is rejected outright; handlers touch controls. |
+| Moving the window to another monitor of a different rate | Nothing; the compositor's rate applies to every window | Accepted by premise 2, and the single-display host this was measured on cannot distinguish the two (§10). |
+| A window that is cloaked (another virtual desktop) | Windows does not paint it | `DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, …)` is checked in the same gate as `IsIconic`; the call is already declared (`NativeMethods.cs:1440`) and wrapped for colour attributes at `:1396`. |
+| Recreating the native window | The handle the gate reads is gone | Everything re-registers at `WindowPhase.NativeWindowRecreated`, the phase that exists for exactly this (`Hooks/WindowPhase.cs`); the Win32 backend already raises it and its own remark says "everything bound to the old handle lets go". |
+
+The gate itself is `IsIconic` beside `WindowState.Minimized` - the backend already tests it at
+`Win32WindowBackend.cs:1109` and `:1850` - plus cloaking. Checking it per frame costs two calls and
+is what makes "a minimised window stops" true rather than hoped for.
+
+## 4. The lazy hookup
+
+**D11. The native facility is reference-counted by registration: the first `AddFrameRequestedHandler`
+attaches it, and the last removal or token disposal releases it before returning.** This is premise
+5, stated so that it can be tested:
+
+> With no handler registered on a window, that window holds no platform frame facility: no tick
+> callback id, no display-link object, no reference to the application's frame thread. The
+> application's Win32 frame thread exists only while at least one window anywhere in it has at least
+> one handler. Adding a handler attaches the facility; removing the last one detaches it
+> synchronously; and repeating add/remove a thousand times leaves no thread, handle or callback
+> behind.
+
+Nothing about that statement needs a display to check: it is a state machine over a count, and §9
+pins it with a fake.
+
+**D12. Attachment happens on the first registration, not on `Shown`.** An animation can start from a
+`Created` handler or from a control that is not yet shown; gating on `Shown` would silently drop the
+first registration's frame. Every backend has what it needs by `Created`: GTK has its drawing widget
+because `CreateWindow` builds it, AppKit has its view, and Win32 has its `HWND`. What the manager
+does *not* do at attach time is ask whether the window is currently visible - that is a per-frame
+question, asked by the gate, because a window can be covered and uncovered without any registration
+changing.
+
+**D13. Minimised, covered, restored and moved are handled by the platform's own answer plus a gate,
+never by re-hooking, and a move needs nothing at all.** When a window is minimised its frames stop -
+because the platform stops them (GTK: the surface is unmapped; AppKit: occlusion state and a
+minimised window; Win32: `IsIconic`) - and the handlers stay registered. Restoration resumes at the
+display's rate.
+
+A move between monitors of different refresh rates changes nothing the manager does. On GTK and
+AppKit the frame comes from the display the window is on, so the platform follows the move itself;
+on Win32 the rate is the compositor's and a move does not change it. **The display's rate is
+therefore not a parameter of the clock at all** - it is read only for the fallback's interval (§6) and
+for anything that reports it. That is the strongest part of this design and the easiest to miss: a
+frame clock that never asks "how fast is this display" cannot get that answer wrong. It is also why
+`Window.AddLocationChangedHandler` (`Application/Window.cs:698`), which exists, is not needed here.
+
+**D14. Closing a window with handlers registered ends them, and the manager's own disposal is where
+that happens.** The manager is window-scoped, so it is disposed with the scope, after
+`WindowPhase.Disposed` (`Application/Window.cs:888-889`). The scheduler has to know, because a set
+attached to that window would otherwise sit attached to a clock that will never tick (§5).
+
+## 5. The scheduler
+
+`AnimationScheduler` is one per application and stays that way; the frames are now per window. The
+question is how one application-scoped list of `AnimationSet`s is driven by several windows' clocks.
+
+**D15. The scheduler keeps one frame source per window and advances only that window's sets.** An
+`AnimationSet` learns its window when it is constructed - from `Control.Window`
+(`Core/Control.cs:955`) at the call site that builds it - and the scheduler keeps it beside the set.
+A source's tick advances the sets attached to *its* window and nothing else.
+
+**Which member carries it, exactly.** `AnimationSet` gains a constructor overload and a readonly
+property, and nothing else:
+
+```csharp
+public AnimationSet()                                              // unchanged: no window
+public AnimationSet(AnimationScheduler scheduler)                  // unchanged: no window
+public AnimationSet(AnimationScheduler scheduler, Window? window)   // new
+public AnimationSet(Window window)                                 // new: the application's scheduler
+
+/// <summary>The window whose display drives this set, or null for the application's timer.</summary>
+public Window? Window { get; }
+```
+
+`AnimationScheduler.Attach(AnimationSet set)` keeps its signature and reads `set.Window`;
+`Resume` and `Restart` therefore cannot disagree with `Start` about which clock a set is on, because
+there is only one place the window comes from. The five call sites that build a set are the five
+`…AnimationState` classes, each of which holds the control at that moment and passes
+`control.Window`: `ScrollAnimationState.cs:267`, `ExpanderAnimationState.cs:112`,
+`GaugeAnimationState.cs:127`, `OverlayAnimationState.cs:111` and `ToastAnimationState.cs:151`.
+
+The two alternatives lose on the shape of the public surface. **`Start(Window)`** moves the choice to
+the moment of starting, which sounds truer to "the display it will be painted on" - and then `Resume`
+(`common/AnimationSet.cs:204`) and `Restart` (`:224`) each have to carry it too, because both
+re-attach through `Attach` (`:216`, `:347`); the third call site that forgets is a silent regression
+to the timer, and nothing in the set can answer "which clock is this on" for a test to assert. **An
+internal `Attach(set, window)`** with `AnimationSet` untouched is the smallest change on paper, and it
+is not: `Attach` is already called from two places inside the set and nowhere outside it, so the
+window would still have to travel from the state into the set - as a private field, which is the same
+eight bytes as the property while being invisible in the API and impossible to assert. A public
+property costs those eight bytes openly and makes "no window" a value a test can read rather than a
+branch it has to infer.
+
+**Nothing about it is required.** `new AnimationSet()` and `new AnimationSet(scheduler)` keep working,
+and a set built either way runs on the application's timer for its whole life - which is what the
+headless tests and any application animating by hand already do, and what §6 relies on. The overload
+is how a caller that *has* a window says so; a caller that has none says nothing and gets the clock
+that always works.
+
+The binding is made once and never reconsidered: a set started with no window stays on the fallback
+source for its whole life, and a set whose control moves to another window finishes on the clock it
+started on. Both are deliberate. A migration rule would have to answer what a half-finished
+interpolation means on a display that is at a different rate - the value is a position, the position
+is still wanted, and the fraction of the way there is a fraction of elapsed time, so nothing is
+actually lost by finishing where it began - and a control that changes windows mid-glide is usually a
+control being torn down with its host. The alternative, re-tagging on `LocationChanged`-style events,
+buys a case nobody has and a rule somebody would get wrong.
+
+The alternatives, and why each loses:
+
+- **One application frame, deduped across sources.** Any window's tick advances everything, with a
+  guard so a frame is not counted twice. It is the smallest change and it is wrong in both
+  directions: a 30 Hz window's set would be advanced by a 60 Hz window's ticks - computing values
+  nobody sees - and a 60 Hz window's set would be advanced by a 30 Hz window's ticks, so the smooth
+  window would move in the slow window's steps. The dedupe also has to define "the same frame" for
+  two clocks that were never synchronized, which is a heuristic dressed as a rule.
+- **Moving the scheduler per window.** Each window gets its own scheduler and one clock, which is
+  clean locally and wrong globally: the application-scoped singleton is what
+  `AddAnimations()` registers and what every consumer resolves
+  (`AnimationScheduler.cs:145-146`, `ScrollAnimationState.cs:112`, `:222`), and two windows
+  animating one value would then be on two clocks that drift apart. A scene that moves together is
+  the reason there is one scheduler at all.
+
+Two windows at different rates each advance their own sets at their own rate, which is what each
+window's display can show. A minimised window's sets simply stop advancing; their wall clock does
+not, so on restoration the first frame finds them past their end, they finish, and `End()`
+(`common/AnimationSet.cs:242`) runs the finished handler and releases the display - the content was
+already where it was going and the user was not watching. A window that closes takes its sets with
+it: the scheduler drops the source and calls `End()` on every set attached to it, so a disposed
+control is not left mid-glide and `ScrollAnimationState` sees the same completion it sees for any
+other stop.
+
+**D16. `AnimationScheduler.FrameInterval` stops being the clock's rate and becomes the fallback's
+only.** With a window source in place, the interval is the platform's and the property has no effect
+on it, which the property's own documentation is where to say. It keeps existing because it is what
+the default source honours (below) and what a test sets to make the timer path deterministic; a
+replacement that only affects the fallback is a smaller change than a new name for the same thing.
+
+**D17. `AnimationSet`'s duration stays wall-clock, and this design does not touch it.**
+`GetElapsedTime` (`common/AnimationSet.cs:310`, `:403`) is unchanged. The frame clock changes when a
+value is computed, not how time is measured. A 200 ms glide on a 32 Hz display now takes ~200 ms
+across about seven frames instead of ~200 ms across twelve ticks, of which the display showed six.
+That half of the work disappearing is the *point*; the duration being unchanged is what keeps
+`SMOOTH-SCROLLING.md` §11's numbers meaning what they say.
+
+One consequence worth stating because it is visible: on a slow display a glide is now sampled fewer
+times - seven eased positions rather than twelve - and that is correct rather than worse. There is
+nothing to show between two frames, and easing a value that is never painted is not smoothness.
+
+## 6. The fallback
+
+**D18. The timer stays, and the frame manager upgrades it per window.** `IAnimationFrameSource` is
+untouched, and everything that has no native clock keeps the timer:
+
+- a set with no window - application code animating by hand, a control that is not in a host yet;
+- a window whose scope has no `IFrameRequestManager` - the headless backend registers none;
+- a backend or a window that declines, including the Win32 case where composition is off.
+
+The upgrade happens where the scheduler activates a set: it asks the window's scope for an
+`IFrameRequestManager` and, when there is one, uses a window-scoped `IAnimationFrameSource` adapter
+over it for that window's sets. The adapter is what `Start(interval, tick)` / `Stop()` mean in terms
+of `AddFrameRequestedHandler` - `Start` registers, `Stop` disposes the token - and the `interval` it
+is given is ignored, which is the correct thing to do with a request the platform has answered
+better than we asked.
+
+The alternative arrangement - frame manager by default, timer only for backends that admit they have
+nothing - reads better and is worse in practice. It makes every window's first frame depend on a
+scoped resolution that can legitimately be absent, so "absent" has to mean "silent no clock" rather
+than "slower clock", and an application whose backend forgot to register would freeze instead of
+falling back. The timer is the safe default precisely because it is the thing that always works.
+
+The fallback is not asked to match the display either. It runs at
+`DefaultFrameInterval` (`AnimationScheduler.cs:88`) and `FrameInterval` can retune it, and that is
+the end of its ambition: it is told an interval because it cannot be told a frame.
+
+## 7. Smooth scrolling
+
+`SMOOTH-SCROLLING.md`'s rule - a glide reads `ScrollAnimationOptions` once, when it starts, and
+never per frame - is untouched. The clock changes how often the frame arrives, not what a frame
+reads, and a faster or slower clock gives that rule more or less to do, never a different rule.
+
+Its §9 records the frame cost as the one thing it could not measure: "the frame time of a
+`VirtualList` glide ... has not been measured". This work makes that measurable, in three numbers
+that the same harness can now produce:
+
+1. **Ticks per glide against frames presented per glide.** Today they are two different numbers by
+   construction - a 60 Hz timer on the 32 Hz host of §10 produces roughly twice the ticks. After
+   this, they should be equal, and a count that is not equal is a bug in the manager rather than in
+   the animation.
+2. **The interval between ticks against `Screen.RefreshRate`.** Median and p95, per window.
+3. **The glide's wall-clock duration**, which must stay at the requested 200 ms while the frame count
+   changes with the display. This is the one number that proves the clock did not become the
+   timeline.
+
+The per-frame *cost* (one `Invalidate`, one `PlaceBars`, one `NotifyLayoutCompleted`) is unchanged by
+this design and is now measurable against a known frame count, which is what §9 wanted.
+
+## 8. Cost
+
+**D19. The interface is core surface that every application that names a backend pays for, and the
+claim it must defend is narrower than "pays nothing".** By rung
+([FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) §4) this is not a clean rung-1 feature and it should
+not be described as one. Every backend registers its implementation unconditionally in
+`RegisterServices`, so the interface, the token and the chosen backend's implementation are retained
+in every application that references a backend, whether or not it animates. What *is* rung 1 is
+everything else: no member is added to `Control`, `UiHost`, `Window` or `Application`, and the
+animations feature keeps its opt-in, so nothing in the animation path is retained by an application
+that never calls `AddAnimations()`.
+
+| Piece | Where | Rung | Retained when |
+| --- | --- | --- | --- |
+| `IFrameRequestManager`, `FrameRequest` | `Kolvir` | 1 except for reachability from the backend's registration | always, once a backend is referenced |
+| The backend's implementation and its interop | one per backend | same | always, once that backend is referenced |
+| Per-window instance and its counter | `AddWindowScoped`, resolved lazily | per window | a window that resolves it |
+| Native facility: tick id / display link / thread | the backend | per window or per application | only while a handler exists |
+| The adapter and the per-window sources | `Kolvir.Feature.Animations` | 3, behind `AddAnimations()` | only when opted in |
+
+The policy's own number for the animation clock is the one to quote, and to re-measure:
+
+> The use check is the same fixture with the package referenced, `AddAnimations()` called and one
+> eased animation started: it publishes at 3,438,080 bytes, so the feature costs 237,056 bytes when
+> an application actually uses it … and the whole of the timeline, its easings, its blends and one
+> `TimeProvider`-driven frame clock.
+> ([FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md), "A feature that is not opted into is trimmed
+> where it lives")
+
+That number already contains a frame clock. What this adds is that the clock moves: the *timer* half
+of it leaves the feature's retained set when a window source is in use, and the per-frame plumbing
+arrives in the backend instead - where it is already resident, because every backend is. The
+prediction to measure is that the feature's published size falls slightly and the base three
+images rise slightly, with the fixture's number for `Kolvir.Minimal` the one that matters, because
+it is the only row that answers "did anything become always-retained". The `Kolvir.Minimal` fixture
+is one window and one label with no animation (`demo/Kolvir.Minimal/Program.cs:39`), so it cannot
+construct the per-window path; its delta answers the always-retained question and nothing else.
+
+**The runtime claim, stated exactly:** an application that animates nothing pays nothing at run
+time - no thread, no timer, no tick callback, no display link, not one call into the platform per
+frame - because the manager is resolved only by a window that animates and the facility is attached
+only by a registration. It does not pay nothing in *bytes*. Those are two different claims and only
+the first one is unqualified.
+
+## 9. Testing
+
+**In core (`tests/core/Kolvir.Tests`), against a fake manager.** A `FakeFrameRequestManager` that
+implements the interface and lets a test deliver a frame on demand buys:
+
+- the token: add, dispose, dispose again (a no-op), remove by token, `IsPending` at each step;
+- two registrations of the same delegate getting two frames and one removal leaving the other;
+- registration order, and a handler that disposes its own token mid-frame not disturbing the others;
+- a handler that throws being reported once and the remaining handlers still running - asserted as
+  "the rest ran", not as "no exception escaped", because `HandleNativeBoundary` is the in-tree way an
+  exception leaves;
+- every handler and every member running on the calling thread.
+
+**In `tests/features/Kolvir.Feature.Animations.Tests`, through the existing harness.** The
+`ManualFrameSource` tests must not need changing - that they do not is the proof that §6's fallback is
+the same clock as before. New:
+
+- two windows, two sources, one set each: window A's tick advances A's set only, and B's set is
+  untouched;
+- a set with no window uses the default source, still driven by hand;
+- `FrameInterval` has no effect on a window whose source is the manager;
+- a window whose source is dropped ends its sets: the finished handler runs, the display is released,
+  and the set is not advanced again;
+- a minimised window's set is not advanced while its clock is stopped, and completes on the first
+  frame after restoration.
+
+**In `tests/backends/Kolvir.Backend.Win32.Tests`, headlessly.** The interop sits behind an internal
+interface so no DWM is needed: that the thread starts on the first registration and is gone after the
+last, that a frame is coalesced while the UI thread is busy, that the visibility gate is consulted
+before every dispatch, and that a missing `DwmFlush` or a disabled composition falls back to the
+timer. What it cannot prove is cadence - see §10.
+
+**In `tests/backends/Kolvir.Backend.AppKit.Tests`, which runs under `dotnet test` but builds AppKit
+objects on the main thread.** That the manager creates a `CADisplayLink`, adds it to the run loop,
+and that `Paused` follows the gate; that a second registration does not create a second link; that
+disposing the last token invalidates it. Delivery needs a real run loop and a real window, which is
+the harness project's job.
+
+**Nothing on GTK4.** There is no GTK4 test project - `tests/backends` holds the AppKit pair and the
+Win32 one and nothing else - so the GTK4 implementation is verified on hardware or not at all. That
+is the strongest argument for the hardware pass below being mandatory rather than nice to have.
+
+## 10. Hardware
+
+Every number here was measured inside this session, on the Windows box, and every one of them is
+reproducible with the commands recorded in [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md), "The Windows
+box", "Frame timing".
+
+**The Windows box is this machine,** so a session created in this project can verify the Win32
+implementation rather than describing a host it does not have. What it is: Windows 11 Pro 26H2 build
+26300.9974, x64, a 13th Gen i9-13900K, one attached display (`\\.\DISPLAY17`, primary) delivered by
+an RDP virtual adapter, **3840 x 2160 at 192 DPI (200% scale)**, and **32 Hz** - the only mode the
+adapter reports. That last fact is the interesting one: 32 Hz is not a number any design would
+choose, it is a rate below 60, and it therefore *can* distinguish a clock that follows the display
+from one that ticks at 60.
+
+Measured, 120 samples each:
+
+| Facility | Median interval | Min | Max | Implied rate |
+| --- | --- | --- | --- | --- |
+| `DwmFlush`, composition on | 31.27 ms | 29.62 ms | 32.84 ms | 32.0 Hz |
+| `D3DKMTWaitForVerticalBlankEvent` on `\\.\DISPLAY17` source 0 | 31.24 ms | 30.82 ms | 31.72 ms | 32.0 Hz |
+| High-resolution waitable timer at 16.67 ms | 16.06 ms | 15.90 ms | 16.58 ms | 62.3 Hz |
+| `Thread.Sleep(1)` | 14.91 ms | - | - | the 15.625 ms system period |
+
+Read together, those rows say four things the design leans on. The compositor really runs at the
+display's reported rate, and both candidate facilities agree with it - so on **this** host the
+per-desktop and per-display options are indistinguishable, exactly as premise 2 anticipates, and this
+host cannot be used to argue that they are equivalent on a mixed-rate desktop. The high-resolution
+waitable timer honours 60 Hz even on a 32 Hz display, so the existing scheduler is genuinely
+producing about twice the frames the display can show: the 60 Hz timer is not the bottleneck and
+never was. And the system timer period is still 15.625 ms, so anything built on `Sleep`-class waits
+in this tree would round 16.67 ms to 31.25 ms - which is what `Win32TimerBackend`'s
+`CreateWaitableTimerExW` path already avoids (`Win32TimerBackend.cs:60`).
+
+**What a session on this machine can verify**, through the public API and the demo:
+
+1. **Frames delivered against the display's rate.** A harness registers a handler, counts frames for
+   ten seconds and reports the mean interval; it must read ~31.3 ms, not ~16.7 ms. That is the whole
+   difference between this work and the timer, and this host can see it.
+2. **A minimised window stops delivering.** Register, count, minimise with `SetWindowPos`
+   (`SWP_MINIMIZE`) or `ShowWindow`, count again: zero, and nothing raised while it is down.
+3. **A window with no handlers costs nothing.** Start the demo, do not animate, and compare the
+   process's thread count and CPU time against a build without the manager; the thread the design
+   adds must not exist until something registers.
+4. **A glide's duration stays wall-clock while its frame count follows the panel.** A 200 ms glide on
+   a 32 Hz display must take ~200 ms across about seven frames, where today's timer produces twelve
+   ticks. Measure the duration with the same `TimeProvider` the animation uses, and the frames by
+   counting the handler.
+5. **The present-path cross-check** of §3: the manager's cadence and the GL present path's should
+   agree, since both are waiting on the same compositor. A disagreement means one of them is not
+   where it is thought to be.
+6. **Real input.** A wheel turn injected at the window's centre (`SetCursorPos` + `mouse_event`, both
+   already in the runbook) drives a glide, which is what makes the measurement a measurement of the
+   application rather than of a harness.
+
+**What a session on this machine cannot judge**, stated plainly rather than assumed: whether it
+feels right with a real mouse and a real panel - the display here is an RDP virtual adapter, so
+"feel" is a compressed video stream's feel; anything about a 60, 120 or 144 Hz panel, because this
+host has one mode at 32 Hz and offers no other; a mixed-rate desktop, because there is one display
+and the per-desktop choice is therefore untested against the per-display one; and whether the 32 Hz
+is a vblank at all rather than the remote session's frame timer, because both facilities agree with
+it but nothing in this session can tell those two apart.
+
+**`macvm`** covers AppKit: the display link, the occlusion gate, and the `PreferredFrameRateRange`
+question, on a VM with the same caveats `SMOOTH-SCROLLING.md` §11 already records for it.
+
+**`linux` and `linux2`** cover GTK4, and they are the only verification it gets, because there is no
+GTK4 test project: the tick callback firing before the paint, ticks stopping when the window is
+minimised (X11 unmap, Wayland surface), and the clock following the monitor a window is dragged to.
+`linux2` is also the only host where the Wayland half of that second question can be answered.
+
+## 11. Not decided
+
+- **The per-display Win32 upgrade.** `D3DKMTWaitForVerticalBlankEvent` is measured, working here, and
+  not chosen, for the support reason §3 gives. If a mixed-rate Windows desktop ever has to be served
+  properly, that is the mechanism, behind the same manager interface, with `DwmFlush` as its fallback
+  - and the decision needs a machine with two displays at different rates, which no host in the
+  runbook is.
+- **A frame timestamp, and with it velocity.** §2 D5 defers it. The design that would need it is the
+  momentum work `SMOOTH-SCROLLING.md` §12 defers, and adding a parameter to the handler is a breaking
+  change to a shape that will by then have a consumer - which is an argument for getting it right the
+  first time and an argument for not guessing now.
+- **Whether `AnimationScheduler.FrameInterval` should be deleted** once a window source exists for
+  every window an application animates. It is kept in §6 as the fallback's interval; a later version
+  that can prove the fallback is unreachable can remove it.
+- **What a registration on a minimised window should do at the moment it is made.** The proposal is
+  that it simply waits, and that the platform decides - but "the platform decides" is a claim about
+  three platforms that §10 lists as unverified on two of them, and it is the first thing to check in
+  the hardware pass rather than a fact.
+- **Whether a window should gain `Visible`/`Hide`**, which is what `WindowPhase.Hiding` and `Hidden`
+  are reserved for (`Hooks/WindowPhase.cs`). Out of scope here, and the manager does not need it: the
+  platform's own visibility answer is the one that matters, and it is the one that knows about
+  occlusion, which a Kolvir-level `Visible` flag never would.
+- **The animation *policy* on a frame clock.** Nothing here decides whether an application should
+  animate on a 32 Hz display at all, or whether a glide should shorten when frames are scarce. Those
+  are `SMOOTH-SCROLLING.md`'s questions and this design deliberately does not reopen them.

@@ -41,7 +41,7 @@ photographed.
 |---|---|
 | OS | Windows 11 Pro, build 26300 (`Microsoft Windows NT 10.0.26300.0`) |
 | CPU | 13th Gen Intel Core i9-13900K |
-| Display | **3840 x 2160 physical**, 200% scale (system DPI 192) - a logical desktop of 1920 x 1080, delivered by an RDP virtual display |
+| Display | **3840 x 2160 physical**, 200% scale (system DPI 192) - a logical desktop of 1920 x 1080, delivered by an RDP virtual display, at **32 Hz** (the only mode the adapter reports; see "Frame timing") |
 | Shell | Windows PowerShell 5.1 |
 | .NET SDK | 10.0.403, including the `macos` and `maui` workloads |
 
@@ -61,6 +61,8 @@ Add-Type -Namespace Native -Name Dpi -MemberDefinition @'
 ```
 
 before the first `user32` call, and then use **physical** pixels everywhere: 3840 x 2160 of them. The
+same lie reaches `GetDpiForMonitor`: in an unaware process it answers 96 DPI for this 192 DPI
+display, and the same call after the line above answers 192. The
 same `Add-Type` trick gives you the rest: `GetWindowRect`, `ClientToScreen`, `SetCursorPos`,
 `mouse_event`, `SetWindowPos`.
 
@@ -94,6 +96,58 @@ The window does have a minimum size - asking for 1900 x 1050 comes back about 15
 [IntPtr]$hwnd = (Get-Process -Name KolvirDemoApp).MainWindowHandle
 [Native.Pos]::SetWindowPos($hwnd, [IntPtr]::Zero, 10, 20, 1900, 1500, 0x0004)   # SWP_NOZORDER
 ```
+
+### Frame timing
+
+Anything that delivers or measures frames needs a handful of numbers about this host, and all of
+them were measured here rather than inferred.
+
+The display's current mode is **3840 x 2160 at 32 Hz**, and 32 Hz is the only frequency the adapter
+offers - `EnumDisplaySettings` with `ENUM_CURRENT_SETTINGS` reports one mode and a sweep of every mode
+index reports 32 for all of them. It is a rate below 60, which makes this host unusually useful: a
+clock that follows the display and a clock ticking at 60 Hz are told apart here, where on a 60 Hz
+display they would not be.
+
+Read the mode with `EnumDisplaySettings` - it needs a `DEVMODE` struct whose layout up to
+`dmDisplayFrequency` is exact, which is the same declaration the Win32 backend carries
+(`src/backends/Kolvir.Backend.Win32/NativeMethods.cs:481-514`), so borrow it rather than retyping it.
+Two calls with no struct at all answer the adjacent questions:
+
+```powershell
+Add-Type -Namespace Native -Name Dwm -MemberDefinition @'
+    [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+    [DllImport("dwmapi.dll")] public static extern int DwmIsCompositionEnabled(out bool enabled);
+'@
+$enabled = $false; [Native.Dwm]::DwmIsCompositionEnabled([ref]$enabled)   # True here
+
+$sw = [Diagnostics.Stopwatch]::StartNew()
+for ($i = 0; $i -lt 120; $i++) { [Native.Dwm]::DwmFlush(); "{0:0.00}" -f $sw.Elapsed.TotalMilliseconds }
+$sw.Stop()
+```
+
+`DwmFlush` paces itself to the compositor, so the gaps between those stamps are the desktop's frame
+interval. The equivalent per-display wait is `D3DKMTWaitForVerticalBlankEvent` in `gdi32.dll`, opened
+with `D3DKMTOpenAdapterFromGdiDisplayName` for `\\.\DISPLAY17` and driven with `hDevice = 0`,
+`VidPnSourceId = 0`; both are present on this build.
+
+| Measured here, 120 samples | Median | Min | Max | Implied rate |
+|---|---|---|---|---|
+| `DwmFlush`, composition on | 31.27 ms | 29.62 ms | 32.84 ms | 32.0 Hz |
+| `D3DKMTWaitForVerticalBlankEvent` on `DISPLAY17` | 31.24 ms | 30.82 ms | 31.72 ms | 32.0 Hz |
+| High-resolution waitable timer asked for 16.67 ms | 16.06 ms | 15.90 ms | 16.58 ms | 62.3 Hz |
+| `Thread.Sleep(1)` | 14.91 ms | - | - | the 15.625 ms system period |
+
+Two of those rows are traps. The **waitable timer** honours 60 Hz on a 32 Hz display, so a 60 Hz
+timer here produces about twice the frames the screen can show and nothing about that is a bug in
+the timer. And **`Sleep(1)` costing 14.9 ms** is the system timer period still being 15.625 ms, so
+anything built on `Sleep`-class waits rounds 16.67 ms up to 31.25 ms - which is exactly what
+`Win32TimerBackend`'s high-resolution path exists to avoid (`Win32TimerBackend.cs:60`).
+
+What cannot be established from a session on this machine: whether the 32 Hz is a real vblank or the
+RDP session's frame timer (both waits above agree with it, and nothing here separates them), how any
+real panel behaves at 60, 120 or 144 Hz, and anything about a mixed-rate desktop - there is one
+display, so a per-desktop clock and a per-display one are indistinguishable here. Say so rather than
+generalising from these numbers.
 
 ### Screenshots
 
