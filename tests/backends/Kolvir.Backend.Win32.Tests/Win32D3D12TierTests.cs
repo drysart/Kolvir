@@ -306,4 +306,75 @@ public sealed class Win32D3D12TierTests
             Assert.AreNotEqual(IntPtr.Zero, device.Queue, "the queue exists");
         }
     }
+
+    [TestMethod]
+    public void RepaintsDoNotLeaveNativeObjectsBehind()
+    {
+        // The measured defect: a repaint that arrives faster than the card retires the previous one
+        // left that frame's surface, its render target and the driver's objects alive. The probe read
+        // about 120 handles and 19 MiB a second while repainting at ~90 Hz on a device that retires
+        // ~32 a second, and neither figure came back when the repainting stopped. The handle count is
+        // the observable that needs no seam of its own - it is this process's own figure, and the
+        // present path is the only thing here that creates anything per frame.
+        Assert.IsTrue(D3D12.IsAvailable, "dxgi.dll and d3d12.dll are present");
+
+        IntPtr hwnd = CreateWindowExW(0, "STATIC", "kolvir d3d12 repaints", 0x00CF0000, 0, 0, 640, 480, IntPtr.Zero, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
+        Assert.AreNotEqual(IntPtr.Zero, hwnd, "the test window was created");
+
+        bool allowing = D3D12.AllowSoftwareAdapter;
+        D3D12.AllowSoftwareAdapter = true;
+
+        try
+        {
+            var surface = Win32D3D12Surface.TryCreate(hwnd, Win32D3D12Probe.Instance, 640, 480, out var failure);
+
+            if (surface is null)
+            {
+                Assert.Inconclusive(failure);
+                return;
+            }
+
+            try
+            {
+                using var strip = new SKPaint { Color = new SKColor(200, 40, 90), BlendMode = SKBlendMode.Src };
+
+                // Three presents first, so the figures below are steady state rather than the tier's
+                // own first-frame cost.
+                for (int frame = 0; frame < 3; frame++)
+                {
+                    surface.Surface!.Canvas.DrawRect(0, frame * 8, 80, 8, strip);
+                    Assert.AreEqual(Win32PresentResult.Presented, surface.Present(), $"warm-up frame {frame} was presented");
+                }
+
+                using var process = System.Diagnostics.Process.GetCurrentProcess();
+                process.Refresh();
+                int handlesBefore = process.HandleCount;
+
+                for (int frame = 0; frame < Repaints; frame++)
+                {
+                    surface.Surface!.Canvas.DrawRect(0, (frame * 8) % 400, 80, 8, strip);
+                    Assert.AreEqual(Win32PresentResult.Presented, surface.Present(), $"repaint {frame} was presented");
+                }
+
+                process.Refresh();
+                int handlesAfter = process.HandleCount;
+
+                Assert.IsTrue(
+                    handlesAfter - handlesBefore <= 16,
+                    $"{Repaints} repaints added {handlesAfter - handlesBefore} handles ({handlesBefore} -> {handlesAfter}): the present left a frame's native objects alive, so a drag that outruns the card accumulates them");
+            }
+            finally
+            {
+                surface.Dispose();
+            }
+        }
+        finally
+        {
+            D3D12.AllowSoftwareAdapter = allowing;
+            DestroyWindow(hwnd);
+        }
+    }
+
+    /// <summary>How many repaints <see cref="RepaintsDoNotLeaveNativeObjectsBehind"/> drives.</summary>
+    private const int Repaints = 120;
 }
