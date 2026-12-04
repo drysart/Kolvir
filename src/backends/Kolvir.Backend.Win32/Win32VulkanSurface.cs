@@ -1045,7 +1045,10 @@ internal sealed unsafe class Win32VulkanSurface : IWin32GpuSurface
 
         // UNDEFINED, not PRESENT_SRC: the acquire handed the image to us and the retained frame covers
         // every pixel, so its previous contents do not matter. Skia refuses to wrap PRESENT_SRC.
-        var backendTexture = new GRBackendTexture(_width, _height, new GRVkImageInfo
+        //
+        // Disposed at the end of the present like every other wrapper this path makes: it is a native
+        // object per present, and leaving it to the finalizer lets one accumulate per frame.
+        using var backendTexture = new GRBackendTexture(_width, _height, new GRVkImageInfo
         {
             Image = (ulong)images[index],
             Alloc = new GRVkAlloc(),
