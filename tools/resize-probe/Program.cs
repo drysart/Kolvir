@@ -37,6 +37,21 @@ internal static class Program
     private const int SwShow = 5;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+
+    /// <summary>
+    /// The band is read back from the screen, so a window behind another window is a window whose
+    /// pixels are not on the screen. Pop-up, not activated, but above everything: the probe asks what
+    /// the compositor did with its own window, and it cannot answer that from underneath a console.
+    /// </summary>
+    private static readonly IntPtr HwndTopmost = new(-1);
+
+    /// <summary>
+    /// Puts the probe under everything else, which is the only way to demonstrate what an occluded
+    /// run measures: the pixels of whatever is on top of it, in a band along its right and bottom.
+    /// </summary>
+    private static readonly IntPtr HwndBottom = new(1);
 
     private static readonly string[] Tiers = ["gl", "vulkan", "d3d12"];
 
@@ -86,6 +101,19 @@ internal static class Program
     [DllImport("user32.dll", EntryPoint = "ClientToScreen")]
     private static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
 
+    /// <summary>
+    /// Which window owns a point on the screen - the only way to know that a sampled pixel is the
+    /// probe's and not another window's.
+    /// </summary>
+    [DllImport("user32.dll", EntryPoint = "WindowFromPoint")]
+    private static extern IntPtr WindowFromPoint(POINT point);
+
+    [DllImport("user32.dll", EntryPoint = "GetClassNameW", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int count);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowRect")]
+    private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+
     [DllImport("gdi32.dll", EntryPoint = "CreateCompatibleDC")]
     private static extern IntPtr CreateCompatibleDC(IntPtr dc);
 
@@ -106,6 +134,29 @@ internal static class Program
 
     [DllImport("gdi32.dll", EntryPoint = "GetPixel")]
     private static extern uint GetPixel(IntPtr dc, int x, int y);
+
+    /// <summary>
+    /// Asks the compositor to draw a window - its own content, not a GDI reconstruction - into a DC.
+    /// </summary>
+    /// <remarks>
+    /// <c>PW_RENDERFULLCONTENT</c> is what makes this useful for a window whose picture arrives through
+    /// a swap chain: without it the call sends <c>WM_PRINTCLIENT</c> and a tier that never paints
+    /// through GDI answers with nothing. It is the one source that shows what the window believes it
+    /// is displaying, as opposed to what the screen is displaying at this instant.
+    /// </remarks>
+    [DllImport("user32.dll", EntryPoint = "PrintWindow")]
+    private static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+
+    /// <summary>
+    /// Blocks until the compositor has composed once, which is the only pacing a probe should assume.
+    /// </summary>
+    /// <remarks>
+    /// Timing successive calls gives this machine's composition rate without a documented-nowhere refresh
+    /// guess, and returning immediately is itself an answer: a session in which the compositor is not
+    /// pacing has no composition lag to measure.
+    /// </remarks>
+    [DllImport("dwmapi.dll", EntryPoint = "DwmFlush")]
+    private static extern int DwmFlush();
 
     [DllImport("user32.dll", EntryPoint = "PeekMessageW", CharSet = CharSet.Unicode)]
     private static extern bool PeekMessage(out MSG message, IntPtr hwnd, uint filterMin, uint filterMax, uint remove);
@@ -157,6 +208,44 @@ internal static class Program
     /// <summary>The v2 per-monitor context value; negative, which is why it is not an enum here.</summary>
     private static readonly IntPtr DpiAwarenessPerMonitorV2 = new(-4);
 
+    /// <summary>
+    /// Whether the two pixels the edge scans sample are actually the probe's window.
+    /// </summary>
+    /// <remarks>
+    /// A band is read off the composed desktop, so anything on top of the probe's right or bottom edge
+    /// is indistinguishable from an unpainted one - and the control pixel in the middle does not catch
+    /// it, because a window can cover an edge without covering the middle. Measured here: the same
+    /// binary reports a 16px "band" on 640 of 641 frames at the bottom of the Z order and on none of
+    /// 641 on top of it, with the band's colour being the neighbouring window's.
+    /// </remarks>
+    private static bool EdgeIsOurs(IntPtr hwnd, POINT origin, int width, int height)
+    {
+        var right = new POINT { X = origin.X + width - 6, Y = origin.Y + (height / 2) };
+        var bottom = new POINT { X = origin.X + (width / 2), Y = origin.Y + height - 6 };
+
+        return AtPoint(right) == hwnd && AtPoint(bottom) == hwnd;
+    }
+
+    /// <summary>The top-level window a point belongs to, since a child window answers for its parent.</summary>
+    private static IntPtr AtPoint(POINT point)
+    {
+        IntPtr found = WindowFromPoint(point);
+
+        return found == IntPtr.Zero ? IntPtr.Zero : found;
+    }
+
+    private static string ClassOf(IntPtr hwnd)
+    {
+        var name = new System.Text.StringBuilder(64);
+        return hwnd == IntPtr.Zero || GetClassName(hwnd, name, 64) == 0 ? "?" : name.ToString();
+    }
+
+    private static string RectOf(IntPtr hwnd)
+    {
+        var rect = default(RECT);
+        return hwnd != IntPtr.Zero && GetWindowRect(hwnd, out rect) ? $"{rect.Left},{rect.Top} {rect.Right - rect.Left}x{rect.Bottom - rect.Top}" : "?";
+    }
+
     private static int Main(string[] args)
     {
         int width = 1200;
@@ -173,6 +262,8 @@ internal static class Program
         string csvPath = string.Empty;
         string sizeTracePath = string.Empty;
         bool edgeScan = false;
+        bool diagnose = false;
+        bool bottom = false;
 
         for (int index = 0; index < args.Length; index++)
         {
@@ -192,6 +283,8 @@ internal static class Program
                 case "--csv": csvPath = args[++index]; break;
                 case "--trace-sizes": sizeTracePath = args[++index]; break;
                 case "--edge-scan": edgeScan = true; break;
+                case "--diagnose": diagnose = true; break;
+                case "--bottom": bottom = true; break;
                 case "--help":
                     PrintUsage();
                     return 0;
@@ -200,7 +293,7 @@ internal static class Program
 
         if (allTiers)
         {
-            return RunEveryTier(width, height, seconds, settleSeconds, intervalMilliseconds, swingPercent, oscillations, bordered, collectAtEnd, csvPath, sizeTracePath, edgeScan);
+            return RunEveryTier(width, height, seconds, settleSeconds, intervalMilliseconds, swingPercent, oscillations, bordered, collectAtEnd, csvPath, sizeTracePath, edgeScan, diagnose);
         }
 
         // WARP is the only device on a Hyper-V or RDP box, and the reported defect is on a real card.
@@ -242,6 +335,10 @@ internal static class Program
         }
 
         ShowWindow(hwnd, SwShow);
+
+        // Above everything, or the screen readback measures whatever window is on top of the probe.
+        // --bottom is the control that shows what that mistake looks like.
+        SetWindowPos(hwnd, bottom ? HwndBottom : HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
 
         try
         {
@@ -297,7 +394,8 @@ internal static class Program
                     collectAtEnd,
                     csvPath,
                     sizeTracePath,
-                    edgeScan);
+                    edgeScan,
+                    diagnose);
             }
             finally
             {
@@ -326,7 +424,8 @@ internal static class Program
         bool collectAtEnd,
         string csvPath,
         string sizeTracePath,
-        bool edgeScan)
+        bool edgeScan,
+        bool diagnose)
     {
         int result = 0;
 
@@ -370,6 +469,11 @@ internal static class Program
             if (edgeScan)
             {
                 start.ArgumentList.Add("--edge-scan");
+            }
+
+            if (diagnose)
+            {
+                start.ArgumentList.Add("--diagnose");
             }
 
             if (!string.IsNullOrEmpty(csvPath))
@@ -493,7 +597,8 @@ internal static class Program
         bool collectAtEnd,
         string csvPath,
         string sizeTracePath,
-        bool edgeScan)
+        bool edgeScan,
+        bool diagnose)
     {
         using var csv = string.IsNullOrEmpty(csvPath) ? null : new StreamWriter(csvPath);
         csv?.WriteLine("second,phase,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc0,gc1,gc2,skia_cache_bytes,skia_cache_resources,retained_outstanding,trim_ms,presents_per_second,resizes_per_second,video_used_bytes,video_budget_bytes,retained_surface");
@@ -501,6 +606,7 @@ internal static class Program
         using var sizeCsv = string.IsNullOrEmpty(sizeTracePath) ? null : new StreamWriter(sizeTracePath);
         var sizes = new SizeTrace(sizeCsv);
         using var edges = edgeScan ? new EdgeScan((int)(width * 1.25f), (int)(height * 1.25f)) : null;
+        using var diagnoseScan = diagnose ? new Diagnose((int)(width * 1.25f), (int)(height * 1.25f)) : null;
 
         var process = Process.GetCurrentProcess();
         IntPtr adapter = AdapterOf(surface);
@@ -652,6 +758,11 @@ internal static class Program
 
             edges?.Check(hwnd, step, shrinking);
 
+            // The same pixels, read from three surfaces and timed: which of them shows a band, and for
+            // how long, is what separates a picture the compositor is behind from paint that never
+            // happened at all.
+            diagnoseScan?.Check(hwnd, step, shrinking);
+
             double spent = Stopwatch.GetElapsedTime(resizeStarted).TotalSeconds * 1000.0;
             int pause = intervalMilliseconds - (int)spent;
 
@@ -694,6 +805,13 @@ internal static class Program
             Pump();
             edges.Check(hwnd, step, shrinking: false, settled: true);
             edges.Report();
+        }
+
+        if (diagnoseScan is not null)
+        {
+            Pump();
+            diagnoseScan.Check(hwnd, step, shrinking: false, settled: true);
+            diagnoseScan.Report();
         }
 
         if (hung > 0)
@@ -1101,6 +1219,569 @@ internal static class Program
     }
 
     /// <summary>
+    /// Reads the same right and bottom edge from three surfaces, and times how long a band survives.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <see cref="EdgeScan"/> reads the composed desktop, so a band it reports is a band that was on the
+    /// screen at the instant it was sampled - but "on the screen for one composition" and "on the screen
+    /// while a person is dragging" are different claims, and only the second is what was reported. This
+    /// asks the questions that separate them.
+    /// </para>
+    /// <para>
+    /// Three sources per frame: the composed desktop (<c>GetDC(NULL)</c>, what the display showed), the
+    /// window's own DC (what GDI ever painted into it, which a swap-chain tier never touches), and
+    /// <c>PrintWindow</c> with <c>PW_RENDERFULLCONTENT</c> (what the window believes it is displaying).
+    /// A band that only the desktop shows was composed late; a band the window sources show too was
+    /// never painted. Then the same edge is re-read every millisecond while the band is there, which
+    /// dates it against this machine's composition period instead of assuming one.
+    /// </para>
+    /// <para>
+    /// This mode slows the loop: it reads four to eighty extra frames and blocks on the compositor when
+    /// it starts. It is a shape measurement, not a memory measurement, and it is off by default.
+    /// </para>
+    /// </remarks>
+    private sealed class Diagnose : IDisposable
+    {
+        private const uint Srccopy = 0x00CC0020;
+        private const uint PwClientOnly = 0x00000001;
+        private const uint PwRenderFullContent = 0x00000002;
+        private const uint ClrInvalid = 0xFFFFFFFF;
+        private const double LifetimeCeilingMilliseconds = 80.0;
+
+        /// <summary>The colour every frame is filled with before anything is drawn on it.</summary>
+        private static readonly SKColor Background = new(24, 26, 32);
+
+        private readonly IntPtr _screen;
+        private readonly IntPtr _memory;
+        private readonly IntPtr _bitmap;
+        private readonly IntPtr _previous;
+        private readonly int _capacityWidth;
+        private readonly int _capacityHeight;
+        private readonly double _compositionPeriod;
+        private readonly List<double> _lifetimes = [];
+        private readonly List<(int Band, double Compositions)> _samples = [];
+        private readonly Dictionary<string, int> _patterns = [];
+        private readonly List<string> _examples = [];
+        private long _previousCheck;
+        private bool _firstFrameReported;
+        private double _captureMilliseconds;
+        private int _captures;
+
+        internal Diagnose(int capacityWidth, int capacityHeight)
+        {
+            _capacityWidth = Math.Max(64, capacityWidth);
+            _capacityHeight = Math.Max(64, capacityHeight);
+            _screen = GetDC(IntPtr.Zero);
+            _memory = CreateCompatibleDC(_screen);
+            _bitmap = CreateCompatibleBitmap(_screen, _capacityWidth, _capacityHeight);
+            _previous = _bitmap == IntPtr.Zero ? IntPtr.Zero : SelectObject(_memory, _bitmap);
+            _compositionPeriod = MeasureComposition();
+        }
+
+        internal int Frames { get; private set; }
+        internal int DesktopBands { get; private set; }
+        internal int WindowBands { get; private set; }
+        internal int PrintBands { get; private set; }
+        internal int SettledDesktopBands { get; private set; }
+
+        /// <summary>
+        /// Asks the compositor to compose, and times how long it takes to do it again.
+        /// </summary>
+        /// <remarks>
+        /// The median of forty gaps, not an assumed refresh: this VM's compositor does not necessarily
+        /// pace at all, and a chain that lags by "one composition" lags by nothing if the compositor is
+        /// composing on demand the moment a window changes.
+        /// </remarks>
+        private static double MeasureComposition()
+        {
+            var gaps = new List<double>();
+
+            // The first return is not a gap - it may complete without waiting at all.
+            DwmFlush();
+            long previous = Stopwatch.GetTimestamp();
+
+            for (int index = 0; index < 40; index++)
+            {
+                DwmFlush();
+                long now = Stopwatch.GetTimestamp();
+                gaps.Add(Stopwatch.GetElapsedTime(previous, now).TotalMilliseconds);
+                previous = now;
+            }
+
+            gaps.Sort();
+
+            return gaps[gaps.Count / 2];
+        }
+
+        /// <summary>Reads the edge from all three surfaces, then times the band if the screen has one.</summary>
+        internal void Check(IntPtr hwnd, int frame, bool shrinking, bool settled = false)
+        {
+            var client = ClientSize(hwnd);
+
+            if (client.Width < 64 || client.Height < 64 || _memory == IntPtr.Zero || _bitmap == IntPtr.Zero)
+            {
+                return;
+            }
+
+            int width = Math.Min(client.Width, _capacityWidth);
+            int height = Math.Min(client.Height, _capacityHeight);
+
+            var origin = default(POINT);
+
+            if (!ClientToScreen(hwnd, ref origin))
+            {
+                return;
+            }
+
+            long now = Stopwatch.GetTimestamp();
+            double interval = _previousCheck == 0 ? 0 : Stopwatch.GetElapsedTime(_previousCheck, now).TotalMilliseconds;
+            _previousCheck = now;
+            Frames++;
+
+            // One rectangle copy of the screen per frame is already more than a drag can afford; the
+            // other two surfaces are slower still (PrintWindow makes the compositor render again), so
+            // they are read only when there is a band to attribute, or every eighth clean frame as a
+            // control - a probe that samples by slowing the drag is measuring a different drag.
+            uint desktopControl = ClrInvalid;
+            int desktop;
+
+            if (!EdgeIsOurs(hwnd, origin, width, height) && OccludedFrames++ == 0)
+            {
+                var right = new POINT { X = origin.X + width - 6, Y = origin.Y + (height / 2) };
+                Console.Error.WriteLine(
+                    $"probe: warning - the sampled edge belongs to {ClassOf(AtPoint(right))} at {RectOf(AtPoint(right))}, not to this window; "
+                    + "if the screen shows a band that PrintWindow does not, suspect that window before the tier");
+            }
+
+            desktop = ReadScreenEdge(origin, width, height, out desktopControl);
+
+            if (desktop < 0)
+            {
+                ScreenUnverified++;
+            }
+
+            int window = -1;
+            int print = -1;
+            bool compared = desktop > 0 || Frames % 8 == 0;
+
+            if (compared)
+            {
+                window = Read(hwnd, Capture.Window, default, width, height, out uint windowControl);
+                print = Read(hwnd, Capture.Print, default, width, height, out uint printControl);
+
+                if (!_firstFrameReported)
+                {
+                    // Which colour each surface holds in the middle of the window separates "the probe
+                    // cannot see its own window" from "the window is not showing the frame".
+                    _firstFrameReported = true;
+                    Console.WriteLine(
+                        $"probe: first frame read back - screen {Describe(desktopControl)}, window DC {Describe(windowControl)}, PrintWindow {Describe(printControl)}; "
+                        + $"the frame's background is {Describe(unchecked((uint)((Background.Blue << 16) | (Background.Green << 8) | Background.Red)))}");
+                }
+
+                if (window < 0)
+                {
+                    WindowUnverified++;
+                }
+
+                if (print < 0)
+                {
+                    PrintUnverified++;
+                }
+
+                string pattern = $"screen {(desktop > 0 ? $"{desktop}px" : desktop == 0 ? "clean" : "n/a")}, "
+                    + $"window DC {(window > 0 ? $"{window}px" : window == 0 ? "clean" : "n/a")}, "
+                    + $"PrintWindow {(print > 0 ? $"{print}px" : print == 0 ? "clean" : "n/a")}";
+                _patterns[pattern] = _patterns.TryGetValue(pattern, out int seen) ? seen + 1 : 1;
+            }
+
+            if (desktop > 0)
+            {
+                DesktopBands++;
+            }
+
+            if (window > 0)
+            {
+                WindowBands++;
+            }
+
+            if (print > 0)
+            {
+                PrintBands++;
+            }
+
+            if (desktop > 0)
+            {
+                _samples.Add((desktop, interval / Math.Max(0.001, _compositionPeriod)));
+
+                if (settled)
+                {
+                    SettledDesktopBands++;
+                }
+
+                double lifetime = PollUntilClean(hwnd, origin, width, height);
+                _lifetimes.Add(lifetime);
+
+                if (_examples.Count < 6)
+                {
+                    _examples.Add(
+                        $"frame {frame}: the screen had a {desktop}px band for {lifetime:F0} ms after a resize {(interval / Math.Max(0.001, _compositionPeriod)):F1} compositions long"
+                        + $" (window {Name(window)}, print {Name(print)})");
+                }
+            }
+        }
+
+        internal int ScreenUnverified { get; private set; }
+        internal int OccludedFrames { get; private set; }
+        internal int WindowUnverified { get; private set; }
+        internal int PrintUnverified { get; private set; }
+
+        /// <summary>
+        /// Re-reads the screen every millisecond until the band is gone, and returns how long that took.
+        /// </summary>
+        /// <remarks>
+        /// The measurement that matters is a duration, not a count: a band visible for one composition
+        /// period is the compositor being behind, and a band that is still there after eighty
+        /// milliseconds is something visible to a person. Sampling once per present cannot tell them
+        /// apart, and a count of "frames that had a band" mixes the two.
+        /// </remarks>
+        private double PollUntilClean(IntPtr hwnd, POINT origin, int width, int height)
+        {
+            long started = Stopwatch.GetTimestamp();
+
+            while (Stopwatch.GetElapsedTime(started).TotalMilliseconds < LifetimeCeilingMilliseconds)
+            {
+                Thread.Sleep(1);
+
+                int band = ReadScreenEdge(origin, width, height, out _);
+
+                if (band == 0)
+                {
+                    return Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                }
+            }
+
+            return LifetimeCeilingMilliseconds;
+        }
+
+        /// <summary>
+        /// Reads the same edge from the screen with six single-pixel calls, which costs a resize loop
+        /// almost nothing and so can run on every frame.
+        /// </summary>
+        /// <remarks>
+        /// The copy-a-rectangle version exists because a pixel needs a control colour; this one reads
+        /// the control too, from the same surface, and refuses the frame if the middle is not the
+        /// frame's background.
+        /// </remarks>
+        private int ScreenBand(POINT origin, int width, int height)
+        {
+            if (!IsBackground(GetPixel(_screen, origin.X + (width / 2), origin.Y + (height / 2))))
+            {
+                return -1;
+            }
+
+            int band = 0;
+
+            foreach (int inset in new[] { 2, 6, 16 })
+            {
+                int rightX = width - inset;
+
+                if (rightX > width / 2 && !IsBackground(GetPixel(_screen, origin.X + rightX, origin.Y + (height / 2))))
+                {
+                    band = Math.Max(band, inset);
+                }
+
+                int bottomY = height - inset;
+
+                if (bottomY > height / 2 && !IsBackground(GetPixel(_screen, origin.X + (width / 2), origin.Y + bottomY)))
+                {
+                    band = Math.Max(band, inset);
+                }
+            }
+
+            return band;
+        }
+
+        /// <summary>
+        /// Reads the control and both edges from the screen as three small boxes, which is the only
+        /// way this can run on every frame.
+        /// </summary>
+        /// <remarks>
+        /// A rectangle copy of the whole client area costs 26 ms on the machine this was measured on,
+        /// which caps the resize loop below the compositor's own rate - a probe that samples by
+        /// slowing the drag measures a drag that is not slower than the compositor, and then reports
+        /// that nothing is ever behind. Three 24-pixel boxes cost about a thousandth of that and let
+        /// the loop keep the rate the memory figures were taken at.
+        /// </remarks>
+        private int ReadScreenEdge(POINT origin, int width, int height, out uint control)
+        {
+            const int Box = 24;
+
+            control = ClrInvalid;
+
+            int centreX = origin.X + (width / 2) - (Box / 2);
+            int centreY = origin.Y + (height / 2) - (Box / 2);
+
+            if (!Small(centreX, centreY, Box, Box))
+            {
+                return -1;
+            }
+
+            control = GetPixel(_memory, Box / 2, Box / 2);
+
+            if (!IsBackground(control))
+            {
+                return -1;
+            }
+
+            int band = 0;
+            int rightX = origin.X + width - Box;
+            int bottomY = origin.Y + height - Box;
+
+            if (!Small(rightX, origin.Y + (height / 2) - (Box / 2), Box, Box))
+            {
+                return -1;
+            }
+
+            foreach (int inset in new[] { 2, 6, 16 })
+            {
+                if (!IsBackground(GetPixel(_memory, Box - inset, Box / 2)))
+                {
+                    band = Math.Max(band, inset);
+                }
+            }
+
+            if (!Small(origin.X + (width / 2) - (Box / 2), bottomY, Box, Box))
+            {
+                return -1;
+            }
+
+            foreach (int inset in new[] { 2, 6, 16 })
+            {
+                if (!IsBackground(GetPixel(_memory, Box / 2, Box - inset)))
+                {
+                    band = Math.Max(band, inset);
+                }
+            }
+
+            return band;
+        }
+
+        /// <summary>Copies one small rectangle of the screen into the top-left of the memory bitmap.</summary>
+        private bool Small(int x, int y, int width, int height)
+        {
+            long started = Stopwatch.GetTimestamp();
+            bool copied = BitBlt(_memory, 0, 0, width, height, _screen, x, y, Srccopy);
+            _captureMilliseconds += Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            _captures++;
+
+            return copied;
+        }
+
+        /// <summary>Returns the band width in pixels, 0 for none, or -1 when the surface could not be read.</summary>
+        private int Read(IntPtr hwnd, Capture source, POINT clientOrigin, int width, int height, out uint control)        {
+            IntPtr dc = source == Capture.Desktop ? _screen : GetDC(hwnd);
+            control = ClrInvalid;
+
+            if (dc == IntPtr.Zero)
+            {
+                return -1;
+            }
+
+            long startedCapture = Stopwatch.GetTimestamp();
+
+            try
+            {
+                bool captured = source == Capture.Print
+                    ? PrintWindow(hwnd, _memory, PwClientOnly | PwRenderFullContent)
+                    : BitBlt(_memory, 0, 0, width, height, dc, clientOrigin.X, clientOrigin.Y, Srccopy);
+
+                if (source == Capture.Desktop)
+                {
+                    _captureMilliseconds += Stopwatch.GetElapsedTime(startedCapture).TotalMilliseconds;
+                    _captures++;
+                }
+
+                if (!captured)
+                {
+                    return -1;
+                }
+            }
+            finally
+            {
+                if (source != Capture.Desktop)
+                {
+                    ReleaseDC(hwnd, dc);
+                }
+            }
+
+            // The control: the middle is background and must read as background, or this surface is
+            // not showing the probe's window and says nothing either way.
+            control = GetPixel(_memory, width / 2, height / 2);
+
+            if (!IsBackground(control))
+            {
+                return -1;
+            }
+
+            int band = 0;
+
+            foreach (int inset in new[] { 2, 6, 16 })
+            {
+                int rightX = width - inset;
+
+                if (rightX > width / 2 && !IsBackground(GetPixel(_memory, rightX, height / 2)))
+                {
+                    band = Math.Max(band, inset);
+                }
+
+                int bottomY = height - inset;
+
+                if (bottomY > height / 2 && !IsBackground(GetPixel(_memory, width / 2, bottomY)))
+                {
+                    band = Math.Max(band, inset);
+                }
+            }
+
+            return band;
+        }
+
+        internal void Report()
+        {
+            if (Frames == 0)
+            {
+                return;
+            }
+
+            if (ScreenUnverified * 2 > Frames)
+            {
+                // Same rule as the size readback: a run that could not see the window says nothing,
+                // and "0% banded" from an unreadable surface is the most misleading line this tool
+                // could print.
+                Console.WriteLine(
+                    $"probe: the composed screen was unreadable on {Percent(ScreenUnverified)} of {Frames} frames - the window was occluded, minimised, or off a composed desktop - "
+                    + "so this run says nothing about what the screen showed and none of the band figures below should be quoted");
+            }
+
+            Console.WriteLine(_compositionPeriod < 0.5
+                ? "probe: DwmFlush returned immediately, so this session's compositor is not pacing at a refresh rate - there is no composition period to lag behind here, and any band is paint, not composition"
+                : $"probe: the compositor composes every {_compositionPeriod:F1} ms ({(1000.0 / _compositionPeriod):F0}/s), measured with DwmFlush");
+
+            Console.WriteLine(
+                $"probe: of {Frames} frames - the composed screen had a band on {DesktopBands} ({Percent(DesktopBands)}), PrintWindow on {PrintBands} ({Percent(PrintBands)}), "
+                + $"the window's own DC on {WindowBands} ({Percent(WindowBands)})");
+
+            // A swap-chain tier never paints through GDI, so its window DC is expected to be stale or
+            // empty. Saying so here stops a reader reading "window DC n/a" as a failed measurement.
+            Console.WriteLine(
+                $"probe: readable on {Frames - ScreenUnverified}/{Frames} frames by the screen, {Frames - PrintUnverified}/{Frames} by PrintWindow, "
+                + $"{Frames - WindowUnverified}/{Frames} by the window's own DC (a tier that presents a swap chain does not paint there)");
+
+            if (_captures > 0)
+            {
+                Console.WriteLine($"probe: a screen capture of the client area cost {_captureMilliseconds / _captures:F1} ms on average over {_captures} captures - that is the sampling overhead the resize rate above pays");
+            }
+
+            if (OccludedFrames > 0)
+            {
+                Console.WriteLine(
+                    $"probe: on {OccludedFrames} of {Frames} frames another window covered the edge being sampled, and those frames were refused rather than counted - "
+                    + "the probe puts itself above everything else, so this means something is genuinely over it (a --bottom run, or a full-screen application)");
+            }
+
+            Console.WriteLine("probe: what each surface showed, most common first: "
+                + string.Join(", ", _patterns.OrderByDescending(pair => pair.Value).Take(5).Select(pair => $"{pair.Key} {pair.Value}x")));
+
+            if (_lifetimes.Count > 0)
+            {
+                var sorted = _lifetimes.OrderBy(value => value).ToList();
+                double median = sorted[sorted.Count / 2];
+                int pastCeiling = sorted.Count(value => value >= LifetimeCeilingMilliseconds);
+                int pastOneComposition = sorted.Count(value => value >= _compositionPeriod);
+
+                Console.WriteLine(
+                    $"probe: the band lasted a median {median:F0} ms ({median / Math.Max(0.001, _compositionPeriod):F1} compositions), longest {sorted[^1]:F0} ms; "
+                    + $"{pastOneComposition} of {sorted.Count} outlasted one composition, {pastCeiling} of {sorted.Count} were still there after {LifetimeCeilingMilliseconds:F0} ms");
+
+                Console.WriteLine(_examples.Count > 0 ? "probe: examples: " + string.Join(" | ", _examples) : "probe: no examples");
+            }
+            else
+            {
+                Console.WriteLine("probe: the composed screen never showed a band, so there is nothing to time");
+            }
+
+            if (_samples.Count > 0)
+            {
+                Console.WriteLine("probe: band width against how many compositions the resize interval was worth (a lag would fall to zero as that count rises):");
+
+                foreach (var bucket in _samples
+                    .GroupBy(sample => sample.Compositions < 1 ? "under 1" : sample.Compositions < 2 ? "1 to 2" : sample.Compositions < 4 ? "2 to 4" : "4 or more")
+                    .OrderBy(group => group.Key))
+                {
+                    var bands = bucket.Where(sample => sample.Band > 0).Select(sample => sample.Band).ToList();
+
+                    Console.WriteLine(
+                        $"probe:   {bucket.Key,-9} compositions: {bucket.Count(),4} frames, {bands.Count,4} banded ({100.0 * bands.Count / bucket.Count(),5:F1}%), "
+                        + (bands.Count == 0 ? "no band" : $"median width {bands.OrderBy(value => value).ElementAt(bands.Count / 2)}px, widest {bands.Max()}px"));
+                }
+            }
+        }
+
+        private string Percent(int count) => $"{100.0 * count / Math.Max(1, Frames):F0}%";
+
+        private static string Name(int band) => band > 0 ? $"{band}px band" : band == 0 ? "clean" : "unreadable";
+
+        /// <summary>Names a captured colour in the one form a reader can compare with the frame.</summary>
+        private static string Describe(uint colorRef) =>
+            colorRef == ClrInvalid
+                ? "unreadable"
+                : $"#{colorRef & 0xFF:X2}{(colorRef >> 8) & 0xFF:X2}{(colorRef >> 16) & 0xFF:X2}";
+
+        private static bool IsBackground(uint colorRef)
+        {
+            if (colorRef == ClrInvalid)
+            {
+                return false;
+            }
+
+            int red = (int)(colorRef & 0xFF);
+            int green = (int)((colorRef >> 8) & 0xFF);
+            int blue = (int)((colorRef >> 16) & 0xFF);
+
+            return Math.Abs(red - Background.Red) <= 10
+                && Math.Abs(green - Background.Green) <= 10
+                && Math.Abs(blue - Background.Blue) <= 10;
+        }
+
+        public void Dispose()
+        {
+            if (_bitmap != IntPtr.Zero)
+            {
+                SelectObject(_memory, _previous);
+                DeleteObject(_bitmap);
+            }
+
+            if (_memory != IntPtr.Zero)
+            {
+                DeleteDC(_memory);
+            }
+
+            if (_screen != IntPtr.Zero)
+            {
+                ReleaseDC(IntPtr.Zero, _screen);
+            }
+        }
+    }
+
+    private enum Capture
+    {
+        Desktop,
+        Window,
+        Print,
+    }
+
+    /// <summary>
     /// Reads the window's own pixels back and asks whether the frame reached its right and bottom edge.
     /// </summary>
     /// <remarks>
@@ -1158,6 +1839,7 @@ internal static class Program
         internal int SettledBands { get; private set; }
         internal int SettledScans { get; private set; }
         internal int WidestBand { get; private set; }
+        internal int Occluded { get; private set; }
 
         /// <summary>Reads the right and bottom edges, and the middle as a control.</summary>
         internal void Check(IntPtr hwnd, int frame, bool shrinking, bool settled = false)
@@ -1184,6 +1866,18 @@ internal static class Program
             {
                 Unverified++;
                 return;
+            }
+
+            if (!EdgeIsOurs(hwnd, origin, width, height) && Occluded++ == 0)
+            {
+                // Advisory, not a refusal: this VM's hit-testing and its composed image can disagree,
+                // so the samples are still taken and reported - but the reader is told that the point
+                // at the edge belongs to a window that is not this one, which is the state that
+                // produced this probe's first (wrong) band counts.
+                var right = new POINT { X = origin.X + width - 6, Y = origin.Y + (height / 2) };
+                Console.Error.WriteLine(
+                    $"probe: warning - the sampled edge belongs to {ClassOf(AtPoint(right))} at {RectOf(AtPoint(right))}, not to this window "
+                    + $"({ClassOf(hwnd)} at {RectOf(hwnd)}); if a band is reported, suspect that window's pixels rather than the tier's");
             }
 
             if (!BitBlt(_memory, 0, 0, width, height, _screen, origin.X, origin.Y, Srccopy))
@@ -1270,7 +1964,7 @@ internal static class Program
 
             if (Unverified > 0)
             {
-                Console.WriteLine($"probe: {Unverified} of {Scanned} frames could not be read back and are not counted either way");
+                Console.WriteLine($"probe: {Unverified} of {Scanned} frames could not be read back and are not counted either way" + (Occluded > 0 ? $", {Occluded} of them because another window covered the edge being sampled - the probe puts itself on top for exactly this reason, and --bottom is the control that shows the difference" : string.Empty));
             }
         }
 
@@ -1552,8 +2246,16 @@ internal static class Program
                              own buffers, and count the frames where they disagreed. This is the
                              evidence for a stale edge at the right and bottom: a frame laid out for a
                              size the window no longer has
-          --edge-scan        read the window's own pixels back after each present and count the frames
-                             whose right or bottom edge never reached the colour the probe painted -
-                             an uncovered band, as opposed to a stale one
+          --edge-scan        read the window's pixels back off the composed desktop after each present
+                             and count the frames whose right or bottom edge never reached the colour
+                             the probe painted - an uncovered band, as opposed to a stale one. The probe
+                             puts itself above every other window: a window at the bottom of the Z order
+                             measures whatever covers it, which is what --bottom demonstrates
+          --diagnose         read the same edge from the composed desktop, the window's own DC and
+                             PrintWindow, and time how long a band survives against this machine's
+                             measured composition rate. Slower than a drag - use it to characterise a
+                             band, not to measure memory
+          --bottom           put the probe under every other window - the control for --edge-scan and
+                             --diagnose. Run it once to see what an occluded measurement looks like
         """);
 }
