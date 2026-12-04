@@ -37,6 +37,7 @@ public sealed class Win32WindowBackend : IWindowBackend
     private Action<object>? _locationChanged;
     private Action<object>? _scaleChanged;
     private Action<object>? _stateChanged;
+    private Action? _nativeWindowRecreated;
     private static int _nextClassId;
 
     private readonly UiHost _host = new();
@@ -1155,6 +1156,33 @@ public sealed class Win32WindowBackend : IWindowBackend
     {
         ArgumentNullException.ThrowIfNull(handler);
         _shown -= handler;
+    }
+
+    /// <summary>
+    /// Adds a handler for the moment the native window has been replaced and the new handle is
+    /// live.
+    /// </summary>
+    /// <param name="handler">The handler. It receives nothing; the new handle is <see cref="Handle"/>.</param>
+    /// <returns>The token that removes it.</returns>
+    /// <remarks>
+    /// This is the internal half of <see cref="WindowPhase.NativeWindowRecreated"/>. It exists
+    /// because a service that is not a hook still has to hear the phase - the frame request manager
+    /// reads the handle every frame - and paying for a hook registration would make every window
+    /// resolve the service whether it animates or not. It is raised before the window's hooks, with
+    /// the replacement on screen, so anything bound to the old handle can let go.
+    /// </remarks>
+    internal IDisposable AddNativeWindowRecreatedHandler(Action handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _nativeWindowRecreated += handler;
+        return new HandlerToken<Action>(RemoveNativeWindowRecreatedHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddNativeWindowRecreatedHandler"/> added.</summary>
+    internal void RemoveNativeWindowRecreatedHandler(Action handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _nativeWindowRecreated -= handler;
     }
 
     /// <inheritdoc />
@@ -4481,6 +4509,11 @@ public sealed class Win32WindowBackend : IWindowBackend
         // The window is on the screen with its first frame in it, so the transitions the user does ask
         // for go back on: minimising and restoring it should behave like any other window.
         NativeMethods.SetTransitionsDisabled(_hwnd, false);
+
+        // The replacement is on the screen and the old handle is about to go, so anything that reads
+        // the handle hears first - including the frame clock's gate, which must ask the new window
+        // for the next frame - and the window's hooks after it.
+        _nativeWindowRecreated?.Invoke();
 
         if (_modelWindow is { } model)
         {

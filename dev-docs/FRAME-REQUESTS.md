@@ -1,10 +1,11 @@
 # Frame requests
 
-Status: **design, partly built.** The contract in section 2, the scheduler change in section 5 and
-GTK4's and AppKit's implementations from section 3 exist in the tree; the Win32 implementation does
-not, and it is the last layer.
-Everything below is still the design those layers are held to. The facts it rests on do exist, and
-each carries the `file:line` that was read to establish it against `develop` at `5788…`.
+Status: **built.** The contract in section 2, the scheduler change in section 5 and all three
+implementations from section 3 - GTK4's, AppKit's and Win32's - exist in the tree.
+Everything below is still the design those layers are held to, and where reality contradicted it the
+correction is recorded beside the decision that made it. The facts the design rests on do exist, and
+each carries the `file:line` that was read to establish it against `develop` at `5788…`; a reference
+whose file has moved since the design was written is corrected rather than left to drift.
 
 This is the clock the animation scheduler has been missing. `AnimationScheduler` used to tick from a
 fixed 60 Hz timer, and its own remark said so, along with the reason it did not use the display's
@@ -98,7 +99,7 @@ Verified in this tree; the decisions below rest on these.
   and from `QueueRepaint` (`:1555-1565`). AppKit paints in `UpdateLayer` because the view is
   `WantsUpdateLayer` (`AppKitSkiaView.cs:352`, `:354`), and the Metal half says what the frame's
   timing is: "The commit is what vsyncs the frame" (`AppKitMetalSurface.cs:620`). Win32 paints in
-  `WM_PAINT` → `OnPaint` (`Win32WindowBackend.cs:1943`, `:2185`), and its GL surface asks the driver
+  `WM_PAINT` → `OnPaint` (`Win32WindowBackend.cs:1971`, `:2213`), and its GL surface asks the driver
   for a vsynced swap (`Win32GlSurface.cs:521`) whose present is `wglSwapBuffers` (`:565`); its
   Direct3D 12 tier is instead paced by a swap-chain frame-latency waitable with a 2 ms timeout
   (`Win32D3D12Surface.cs:1840`, `:1498`).
@@ -179,8 +180,8 @@ re-registers - and it is the wrong default here twice over. rAF's rule exists to
 forgotten registration in a language where the registration is the only handle the caller holds;
 here the token is the handle, and a caller that wants one shot disposes from inside the handler in
 one line. And the only consumer in the tree wants every frame until it finishes: a one-shot contract
-would make `AnimationSet` re-register per frame, which is one allocation per frame - the precise
-thing §8 exists to forbid.
+would make `AnimationSet` re-register per frame, which is one allocation per frame in the
+bookkeeping - the precise thing §8 exists to forbid.
 
 **D5. A handler receives nothing.** No timestamp, no frame number, no predicted presentation time.
 The reasoning is the one §1 already establishes: `AnimationSet` must measure wall-clock, because a
@@ -357,9 +358,11 @@ with `IsIconic` and DWM cloaking as the visibility gate.** The three candidates 
 The cost of the choice, concretely: **one thread** for the whole application while any window has a
 handler (not one per window, because the wait is desktop-wide), one blocking kernel wait per frame
 off the UI thread, one `BeginInvoke` per frame with a single-pending flag so that a busy UI thread
-queues one frame and not four, and no allocation per frame. The thread is created by the first
-registration anywhere in the application and joined - not idled - when the last one is released,
-because a thread is the largest thing here.
+queues one frame and not four, and no allocation in the manager's own bookkeeping - the gate, the
+single-pending flag, the queued callback and the wait allocate nothing. What a frame does allocate
+is the marshal: one delegate dispatch's worth, measured at **127 bytes per frame** on this box
+(§10). The thread is created by the first registration anywhere in the application and joined - not
+idled - when the last one is released, because a thread is the largest thing here.
 
 Failure modes, each with its answer:
 
@@ -369,12 +372,60 @@ Failure modes, each with its answer:
 | A busy UI thread | Frames wait behind the work that is late | One pending frame is coalesced; frames are missed, never accumulated, which is what rAF does. |
 | A slow handler | The next wait starts after it returns, so the rate falls to what the handler can sustain | Correct: a frame the machine cannot draw is not a frame. The alternative - running the handler on the worker - is rejected outright; handlers touch controls. |
 | Moving the window to another monitor of a different rate | Nothing; the compositor's rate applies to every window | Accepted by premise 2, and the single-display host this was measured on cannot distinguish the two (§10). |
-| A window that is cloaked (another virtual desktop) | Windows does not paint it | `DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, …)` is checked in the same gate as `IsIconic`; the call is already declared (`NativeMethods.cs:1440`) and wrapped for colour attributes at `:1396`. |
+| A window that is cloaked (another virtual desktop) | Windows does not paint it | `DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, …)` is checked in the same gate as `IsIconic`; the call is already declared (`NativeMethods.cs:1473`) and wrapped for colour attributes at `:1437`. |
 | Recreating the native window | The handle the gate reads is gone | Everything re-registers at `WindowPhase.NativeWindowRecreated`, the phase that exists for exactly this (`Hooks/WindowPhase.cs`); the Win32 backend already raises it and its own remark says "everything bound to the old handle lets go". |
 
+The busy-UI-thread row is about coalescing and not about cost: the frame that is queued still pays
+the marshal - 7,344 bytes across 58 frames in five seconds, against 0 for the same loop with no
+manager (§10) - and a frame that is dropped before it is queued pays nothing at all. Coalescing makes
+the frames sparse under a slow handler; it does not make them free.
+
 The gate itself is `IsIconic` beside `WindowState.Minimized` - the backend already tests it at
-`Win32WindowBackend.cs:1109` and `:1850` - plus cloaking. Checking it per frame costs two calls and
+`Win32WindowBackend.cs:1110` and `:1878` - plus cloaking. Checking it per frame costs two calls and
 is what makes "a minimised window stops" true rather than hoped for.
+
+As built (layer 5), and read back out of the tree rather than assumed from the paragraphs above:
+
+- **The facility is a thread, not a handle binding.** `Win32FrameClock` is an application-scoped
+  singleton created by the first `Subscribe` and joined by the last `Subscription.Dispose`
+  (`Win32FrameClock.cs`). Windows join it through `Win32FrameRequestManager`, which is registered
+  window-scoped from `Win32ApplicationBackend.RegisterServices`. Nothing about the wait needs a
+  window, so a registration made before the window exists attaches immediately and its frames are
+  refused until the gate has one - D12's answer without D12's premise (see below).
+- **The gate** is `Win32FrameGate`: one published handle and the two interop answers. The handle is
+  taken from the backend on construction, republished on `Shown` and on
+  `WindowPhase.NativeWindowRecreated`, and forgotten on `Closed`. The recreation is what forced one
+  addition to the backend: `Win32WindowBackend.AddNativeWindowRecreatedHandler`, an internal
+  sibling of the GTK4 and AppKit `AddViewCreatedHandler`, raised just before the hooks hear that
+  phase (`Win32WindowBackend.cs:4516`). The manager cannot be a window hook, because
+  `RunWindowHooks` resolves every `IWin32WindowHook` at every phase and that would build a manager
+  for every window in the application.
+- **The hop** is `Win32FrameDelivery`: one frame in flight, the gate answered before the queue and
+  again before the handlers, and the frame thread waiting for the delivery before its next
+  `DwmFlush`. The last clause is the table's slow-handler row, and the wait is released by a reset
+  as well as by delivery so a teardown cannot wait on a frame its window will never show.
+- **Composition is probed once, when the container is built, and the answer is whether the service
+  exists at all** - not whether it delivers. `RegisterServices` registers the manager only when
+  `IsCompositionEnabled` and `IsFlushAvailable`; otherwise the window scope has no
+  `IFrameRequestManager` and the scheduler's timer drives every window (§6). That is the only shape
+  in which "no manager" and "manager that declined" can be the same answer, because the scheduler
+  asks once, when a set starts, and keeps the answer for the set's life.
+- **Composition that goes away after registration is not handled**, and the design never said what
+  it should do. A `DwmFlush` that fails is not a frame, so nothing is dispatched and the loop backs
+  off one 16 ms step rather than spinning; the sets keep the manager they chose. This is recorded in
+  §11 rather than answered.
+- **The interop is behind an internal seam**, `IWin32FrameInterop` (`IWin32FrameInterop.cs`), with
+  the real `Win32FrameInterop` as its only implementation in an application. That is what makes the
+  thread's lifetime, the coalescing, the gate and the decline testable with no compositor.
+- **"No allocation per frame" is the manager's bookkeeping, not the marshal.** The gate, the
+  single-pending flag, the queued callback and the wait allocate nothing; the one allocation a
+  delivered frame makes is `Application.BeginInvoke`, which wraps the action in its own guard before
+  queueing it. Measured on this box: **127 bytes a frame**, 7,344 bytes over 58 frames in five
+  seconds, against **0** for a control run of the same loop with no manager (§10). That is one
+  delegate dispatch's worth, it is the API's cost rather than this feature's, and the AppKit manager
+  pays the same one on the frames it marshals - but it is not zero, and no manager that marshals to
+  the UI thread can make it zero. The lazy-hookup and thread-lifetime claims are untouched: they are
+  about what exists, and this is about what a frame costs while it does.
 
 ## 4. The lazy hookup
 
@@ -394,7 +445,15 @@ pins it with a fake.
 
 **D12. Attachment happens on the first registration, not on `Shown`.** An animation can start from a
 `Created` handler or from a control that is not yet shown; gating on `Shown` would silently drop the
-first registration's frame. Win32 has its `HWND` by `Created`. AppKit does **not** have its view by
+first registration's frame. Win32 does **not** have its `HWND` by `Created` either - that was the
+design's third wrong premise, and layer 5's: `Win32WindowBackend` builds the native window lazily in
+`EnsureCreated`, on the first `Show` (`Win32WindowBackend.cs:1501`, `:1545`), which is later than the
+model's `Created` phase. It does not need one. The facility is a thread and a wait, neither of which
+belongs to a window, so the first registration attaches it there and then, and the gate holds
+whatever handle the platform currently reports - zero until the window exists, published again on
+`Shown`, and replaced at `NativeWindowRecreated`. A window that is never shown attaches a thread and
+is never delivered to, which is the same claim GTK4 and AppKit make by attaching nothing until
+their view exists. AppKit does **not** have its view by
 `Created` in this tree, which corrects the design's premise: `AppKitWindowBackend` builds the
 `NSWindow` and its `AppKitSkiaView` lazily in `EnsureCreated`, on the first `Show`. So AppKit is a
 second exception, for the same reason as GTK4 and with the same answer: the manager attaches at the
@@ -609,6 +668,31 @@ it is the only row that answers "did anything become always-retained". The `Kolv
 is one window and one label with no animation (`demo/Kolvir.Minimal/Program.cs:39`), so it cannot
 construct the per-window path; its delta answers the always-retained question and nothing else.
 
+**Measured for the Win32 layer, and it is the layer that paid.** The four layers below it measured
+zero on `Kolvir.Minimal`, twice over: GTK4's and AppKit's managers are registered from their own
+backends, which that fixture does not reference on Windows, and the contract and the scheduler are
+either in core or behind `AddAnimations()`. Win32 is different because
+`Win32ApplicationBackend.RegisterServices` is reachable from the container build, so the trimmer
+cannot prove the manager away. Published with `dotnet publish -c Release -r win-x64
+-p:EmbedSkiaSharpNative=false` from two build roots of equal length (68 characters), the fixture at
+the parent commit and at this one:
+
+| Measurement | Bytes |
+| --- | ---: |
+| `Kolvir.Minimal` before this layer | 3,985,920 |
+| `Kolvir.Minimal` after this layer | 4,004,352 |
+| Delta | +18,432 (+0.46 %) |
+
+The 512-byte alignment the policy warns about is what makes this quotable: 18,432 is 36 steps of it,
+far above the method's resolution, and the same figure came out of two publishes. Nothing new is
+shipped as a native asset - `dwmapi.dll` and `user32.dll` are operating-system components - and the
+publish with `-p:TrimmerSingleWarn=false` produced no IL2xxx/IL3xxx warning at all, which is the
+half of the policy's check that says nothing was rooted accidentally. The honest reading of the
+number is the one the design predicted: not a rung-1 feature, and not hidden. What it does *not* say
+is that an application pays at run time - the thread still exists only while a handler does, measured
+on this box as 20 threads at rest, 21 with one handler and 19 after the last release (§10).
+
+
 **The runtime claim, stated exactly:** an application that animates nothing pays nothing at run
 time - no thread, no timer, no tick callback, no display link, not one call into the platform per
 frame - because the manager is resolved only by a window that animates and the facility is attached
@@ -648,6 +732,34 @@ interface so no DWM is needed: that the thread starts on the first registration 
 last, that a frame is coalesced while the UI thread is busy, that the visibility gate is consulted
 before every dispatch, and that a missing `DwmFlush` or a disabled composition falls back to the
 timer. What it cannot prove is cadence - see §10.
+
+As built (layer 5), that is four files and twenty-two tests, and each pins a decision rather than a
+line of code:
+
+- `Win32FrameClockTests` - no subscription means no thread (`Waits` stays zero); the first
+  subscription starts it; two subscriptions share one thread and one frame reaches each; the last
+  release stops the loop before it returns; two hundred add/remove cycles leave nothing spinning;
+  and a registration after the last release starts the thread again. The claim is measured as "the
+  fake's wait count stops growing", which is what a joined thread looks like from outside.
+- `Win32FrameDeliveryTests` - a queued frame is waited for until its handlers returned (asserted as
+  an ordering, not a duration); a second frame while one is in flight is dropped; a frame that could
+  not be queued is dropped rather than waited for; a hidden window queues nothing; a window hidden
+  while its frame is queued is not delivered to; and a reset releases a frame that will never run,
+  which is the teardown path.
+- `Win32FrameGateTests` - no handle is closed; a plain window is open; minimised and cloaked are
+  each closed; restoration reopens it without anything being re-attached; a recreated window is
+  asked about its new handle; a closed window is closed.
+- `Win32FrameServiceRegistrationTests` - a composing desktop gets a window-scoped manager and an
+  application-scoped clock; composition off and a missing `DwmFlush` each produce neither, so the
+  scheduler's timer is the whole fallback.
+
+What only a real display can prove, and what a run on this box did prove (numbers in §10): that
+`DwmFlush` really paces at the compositor's rate, that the interval the manager delivers agrees with
+it, that a real minimised window (`IsIconic` on a live handle) stops and a restore resumes, that the
+process gains exactly one thread when the first handler registers and loses it after the last
+release, and that a slow handler actually lowers the delivered rate. None of those is a unit test's
+to assert: three of them are numbers about a compositor, and the fourth is a count of a process's
+threads.
 
 **AppKit has no display-free half to test here.** `tests/backends/Kolvir.Backend.AppKit.Tests`
 targets `net10.0-macos` self-contained with the host's runtime identifier, so off macOS it does not
@@ -721,7 +833,41 @@ in this tree would round 16.67 ms to 31.25 ms - which is what `Win32TimerBackend
    where it is thought to be.
 6. **Real input.** A wheel turn injected at the window's centre (`SetCursorPos` + `mouse_event`, both
    already in the runbook) drives a glide, which is what makes the measurement a measurement of the
-   application rather than of a harness.
+   application rather than of a harness. It needs a session with an input desktop, which an agent
+   session on this box may not have; the runbook's Windows section gives the probe and the four
+   answers that say so.
+
+**Measured again after layer 5 was built**, in the session that built it, and reported because it
+corrects one of the numbers above rather than confirming it. The same 120-sample `DwmFlush` loop,
+run against the same display, read **93.57 ms median** (min 80.28, max 103.97) - 10.7 Hz, not
+31.27 ms. The compositor's rate on this box is therefore not a constant: it was 32 Hz when the
+design was measured and 10.7 Hz later on the same RDP adapter, with nothing about the display
+changed. That makes the *comparison* the useful number rather than the absolute one, and the manager
+was measured against the compositor rather than against a remembered figure:
+
+| What was measured | Result |
+| --- | --- |
+| Raw `DwmFlush`, 120 samples, no manager | median 93.57 ms (10.7 Hz) |
+| The manager, one window, idle | 21 frames / 2.00 s, mean 95.24 ms - the compositor's interval plus the delivery hop's couple of milliseconds |
+| The manager, a handler that sleeps 300 ms | 4 frames / 1.50 s, mean 375.00 ms - the wait really does restart after the handler returns |
+| The manager, the window minimised | 0 frames / 1.00 s, and delivery resumed on restore |
+| A real 200 ms `ValueAnimation` from the scheduler, through the manager | finished after 240.8 ms of wall clock across 4 frames - the duration is time, the frame count is the compositor's, where the timer would have produced about twelve ticks |
+| Process threads, at rest / one handler / after the last release | 20 / 21 / 19 - the thread appears with the first handler and does not survive the last |
+| Allocation, one window, 58 frames in 5 s | 7,344 bytes over 58 frames - 127 a frame; the same loop with no manager, 0 |
+
+The row that matters most for the design is the third: 375 ms is 300 ms of handler plus one
+compositor interval, which is D10's slow-handler row as a measurement rather than as an argument,
+and it is also the row that would read ~95 ms if the frame thread were racing ahead of the UI
+thread instead of waiting for it. The first two rows together are the present-path cross-check of
+item 5 above: the manager's interval is the compositor's, because the only thing between them is one
+`WM_APP_INVOKE` hop. The fourth row is D17 as an application sees it, and it is the one that also
+proves the teardown: the set's own completion released the last token, the thread was joined, the
+finished handler ran and `Exit` returned normally. The last row is the one that corrects D10 rather
+than confirming it: a delivered frame allocates, because the marshal is `Application.BeginInvoke`,
+and 127 bytes is what that costs. The control run of the identical loop with no manager allocating
+nothing is what attributes the bytes to the frame and not to the measuring code. What these numbers
+do not say is how a *glide* feels under real input (item 6) - that needs a session with an input
+desktop, which an agent session here may not have.
 
 **What a session on this machine cannot judge**, stated plainly rather than assumed: whether it
 feels right with a real mouse and a real panel - the display here is an RDP virtual adapter, so
@@ -729,7 +875,8 @@ feels right with a real mouse and a real panel - the display here is an RDP virt
 host has one mode at 32 Hz and offers no other; a mixed-rate desktop, because there is one display
 and the per-desktop choice is therefore untested against the per-display one; and whether the 32 Hz
 is a vblank at all rather than the remote session's frame timer, because both facilities agree with
-it but nothing in this session can tell those two apart.
+it but nothing in this session can tell those two apart. A composition rate that moves between
+sessions, as it did, is evidence for the last of those rather than against it.
 
 **`macvm`** covers AppKit: the display link firing at the display's rate, that its selector arrives
 on the main thread, that the occlusion and miniaturisation gate stops delivery and restoration
@@ -748,6 +895,13 @@ minimised (X11 unmap, Wayland surface), and the clock following the monitor a wi
   properly, that is the mechanism, behind the same manager interface, with `DwmFlush` as its fallback
   - and the decision needs a machine with two displays at different rates, which no host in the
   runbook is.
+- **A composition that goes away at run time on Win32.** Layer 5 detects composition when the
+  container is built, which is the only place the answer can be "no manager, so the timer" for a
+  scheduler that asks once per set (§6). A desktop that turns composition off afterwards leaves the
+  manager chosen and the wait failing: nothing is dispatched, the loop backs off a step, and no
+  timer takes over. Whether it should - and how, without a second clock the scheduler does not know
+  about - is unanswered. It is worth noting that Windows 8 and later do not let a user turn
+  composition off, so this needs a session type rather than a setting to happen at all.
 - **A frame timestamp, and with it velocity.** §2 D5 defers it. The design that would need it is the
   momentum work `SMOOTH-SCROLLING.md` §12 defers, and adding a parameter to the handler is a breaking
   change to a shape that will by then have a consumer - which is an argument for getting it right the

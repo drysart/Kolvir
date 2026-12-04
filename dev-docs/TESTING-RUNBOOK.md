@@ -81,9 +81,42 @@ $exe = "src/demo/Kolvir.Demo.App\bin\Debug\net10.0-windows\KolvirDemoApp.exe"
 Start-Process -FilePath $exe -PassThru | ForEach-Object { $_.Id }   # remember the pid
 ```
 
-The window title is `Kolvir - Win32`. Find it with `Get-Process -Name KolvirDemoApp` and read
-`MainWindowHandle`: `FindWindow` with the title failed here, and the handle from the process is what the
-user actually sees.
+The window title is `Kolvir - Win32` and its class name is `Kolvir.Window.1`.
+
+Do not find it through `Process.MainWindowHandle`. That property is a guess about which of the
+process's windows the user is looking at, the guess is not always there to be read - it answers `0x0`
+at the moment of launch, and it has answered `0x0` with the window on screen - and a zero handle
+fails silently: `ShowWindow(SW_MINIMIZE)` on `0x0` does nothing and reports nothing, so a test that
+meant to minimise the window reads as a frame clock that did not stop. Enumerate the process's
+top-level windows and match the class name, which is the only thing that identifies the window the
+user sees:
+
+```powershell
+Add-Type -Namespace Native -Name Windows -MemberDefinition @'
+    public delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int maxLength);
+'@
+[uint32]$target = (Get-Process -Name KolvirDemoApp).Id
+$script:hwnd = [IntPtr]::Zero
+[Native.Windows]::EnumWindows({
+    param([IntPtr]$h, [IntPtr]$l)
+    [uint32]$owner = 0
+    [Native.Windows]::GetWindowThreadProcessId($h, [ref]$owner) | Out-Null
+    if ($owner -eq $target) {
+        $class = New-Object System.Text.StringBuilder 256
+        [Native.Windows]::GetClassName($h, $class, 256) | Out-Null
+        if ($class.ToString() -eq 'Kolvir.Window.1') { $script:hwnd = $h }
+    }
+    return $true
+}, [IntPtr]::Zero) | Out-Null
+"0x{0:X}" -f [int64]$script:hwnd
+```
+
+That prints one handle. It is worth using the enumeration rather than the property even beyond the
+silent failure: the process owns three top-level windows and two of them are invisible IME helpers
+(`MSCTFIME UI`, `Default IME`), so "the process's window" is a choice someone has to make.
 
 At 200% scale the sample opens around 2586 x 1711 physical, which fits the 3840 x 2160 display, so
 nothing has to be moved on this host. The 59-item navigation list is longer than the visible list box
@@ -93,9 +126,10 @@ The window does have a minimum size - asking for 1900 x 1050 comes back about 15
 `SetWindowPos` as a request:
 
 ```powershell
-[IntPtr]$hwnd = (Get-Process -Name KolvirDemoApp).MainWindowHandle
 [Native.Pos]::SetWindowPos($hwnd, [IntPtr]::Zero, 10, 20, 1900, 1500, 0x0004)   # SWP_NOZORDER
 ```
+
+`$hwnd` is the one the enumeration above printed.
 
 ### Frame timing
 
@@ -186,7 +220,66 @@ desktop and no message loop:
 & $exe --render "$env:TEMP\page.png" 1400 900 --page 58 --dark
 ```
 
+### Input, and the sessions that cannot deliver it
+
+Injected input needs an **input desktop**. A session can be active, drawing normally, and not have
+one: `quser` reports the session `Active` and the window is up while every call that touches input
+refuses. Measured that way on this box:
+
+| Call | Result |
+|---|---|
+| `OpenInputDesktop` | fails |
+| `SetCursorPos(500, 400)` | `false`, Win32 error 203 |
+| `GetCursorPos` | `(0, 0)` |
+| `GetForegroundWindow` | `0` |
+
+Probe the pointer before trusting anything that clicks or types - this moves the real cursor:
+
+```powershell
+Add-Type -Namespace Native -Name Input -MemberDefinition @'
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out System.Drawing.Point point);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+'@ -ReferencedAssemblies System.Drawing
+[Native.Input]::SetCursorPos(500, 400) | Out-Null
+$point = New-Object System.Drawing.Point
+[Native.Input]::GetCursorPos([ref]$point) | Out-Null
+"{0},{1} foreground=0x{2:X}" -f $point.X, $point.Y, [int64][Native.Input]::GetForegroundWindow()
+```
+
+Reading `500,400` back means the session has an input desktop and the rest of this section works.
+Reading `0,0`, or a foreground window of `0`, means it has none, and **real injected input cannot be
+synthesised from this session** however the session is described: a click, a wheel turn, and the
+`Win+Ctrl+D` that would put the window on another virtual desktop all have nowhere to go. Two checks
+that depend on them are unreachable from such a session as this runbook is written - the "real input"
+item in [FRAME-REQUESTS.md](FRAME-REQUESTS.md)'s hardware pass, and a cloak caused by that switch.
+Their absence is not a pass.
+
+What such a session can still exercise is the gate's other half, because cloaking is an attribute
+rather than a keystroke. Set `DWMWA_CLOAK` (13) on a window the harness owns and read `DWMWA_CLOAKED`
+(14) back:
+
+```powershell
+Add-Type -Namespace Native -Name Cloak -MemberDefinition @'
+    [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+'@
+$on = 1
+[Native.Cloak]::DwmSetWindowAttribute($hwnd, 13, [ref]$on, 4) | Out-Null
+$reason = 0
+[Native.Cloak]::DwmGetWindowAttribute($hwnd, 14, [ref]$reason, 4) | Out-Null
+$reason                                  # 1 = DWM_CLOAKED_APP
+```
+
+Measured here: `DWM_CLOAKED_APP` from the read-back and zero frames delivered for as long as it was
+set, which is the manager's gate refusing a window the compositor says it is not painting. Only
+`DWM_CLOAKED_SHELL` (value 2, what a virtual-desktop switch sets) is left unmeasured, and that one
+needs the switch, so it needs an input desktop. Set the attribute from inside the harness that owns
+the window: setting it on the demo's window from a shell was refused with `0x80070005`.
+
 ### Mouse and keyboard
+
+None of this reaches a session without an input desktop; probe the pointer first, as above.
 
 ```powershell
 [Native]::SetCursorPos($x, $y)                       # physical pixels

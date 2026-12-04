@@ -1284,6 +1284,39 @@ internal static class NativeMethods
     private const int DwmwaTransitionsForceDisabled = 3;
 
     /// <summary>
+    /// <c>DWMWA_CLOAKED</c>: non-zero while DWM is not painting the window - another virtual
+    /// desktop, or a window the compositor has been told to leave out.
+    /// </summary>
+    private const int DwmwaCloaked = 14;
+
+    /// <summary>
+    /// True while DWM is composing the desktop, which is what makes <c>DwmFlush</c> a wait rather
+    /// than an immediate return.
+    /// </summary>
+    internal static bool IsDwmCompositionEnabled =>
+        DwmIsCompositionEnabled(out var enabled) == 0 && enabled;
+
+    /// <summary>
+    /// True when DWM is not painting <paramref name="hwnd"/>, for any of its reasons - another
+    /// virtual desktop being the one this library cares about.
+    /// </summary>
+    /// <param name="hwnd">The window.</param>
+    /// <remarks>
+    /// A handle DWM will not answer about is reported as cloaked. The handle is published by the UI
+    /// thread and a frame thread may ask after it has gone, and a window whose frame cannot be shown
+    /// is refused rather than delivered to; so is one DWM declines to describe.
+    /// </remarks>
+    internal static bool IsWindowCloaked(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return true;
+        }
+
+        return DwmGetWindowAttribute(hwnd, DwmwaCloaked, out var value, sizeof(int)) != 0 || value != 0;
+    }
+
+    /// <summary>
     /// Suppresses, or restores, the system's transition animations for one window.
     /// </summary>
     /// <param name="hwnd">The window.</param>
@@ -1438,6 +1471,16 @@ internal static class NativeMethods
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmIsCompositionEnabled(out bool enabled);
+
+    /// <summary>
+    /// Blocks until DWM has completed the desktop's next composition pass, which is the wait the
+    /// frame clock is built on. Zero when it waited; non-zero when DWM refused.
+    /// </summary>
+    [DllImport("dwmapi.dll")]
+    internal static extern int DwmFlush();
 
     // Message box: the flags, the ids it returns, and the one call.
     internal const uint MbOk = 0x00000000;

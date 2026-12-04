@@ -67,6 +67,17 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
     /// </summary>
     internal bool IsSingleThreadedApartment { get; private set; }
 
+    /// <summary>
+    /// The platform calls the frame clock makes: the wait that paces it and the questions its gate
+    /// asks.
+    /// </summary>
+    /// <remarks>
+    /// Internal and defaulted to the real DWM one, so no application can substitute a fake while the
+    /// headless tests can answer without a compositor. It is read when the container is built, which
+    /// is why a machine with composition off simply never registers a frame manager.
+    /// </remarks>
+    internal IWin32FrameInterop FrameInterop { get; set; } = Win32FrameInterop.Instance;
+
     /// <inheritdoc />
     public void Initialize(Application application)
     {
@@ -263,6 +274,31 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
         services.AddSingleton(SystemTheme);
         services.AddSingleton(this);
         services.AddSingleton<IDialogService, Win32DialogService>();
+
+        // The frame facility is application-wide, because DwmFlush waits on the desktop's
+        // composition pass rather than on one window's display (D10), while the manager itself is
+        // window-scoped: a window that never registers a handler never resolves one, and the thread
+        // exists only while some window anywhere in the application has a handler.
+        //
+        // It is registered only when the compositor can pace it. DwmFlush returns immediately when
+        // composition is off, so a worker looping on it would free-run; and a dwmapi that does not
+        // export it would fail on the frame thread. Declining here leaves the window scope with no
+        // manager, which is the fallback the scheduler already has - so "no manager" is the timer,
+        // not a frozen animation (D10, D18).
+        if (FrameInterop.IsCompositionEnabled && FrameInterop.IsFlushAvailable)
+        {
+            services.AddSingleton<IWin32FrameInterop>(FrameInterop);
+            services.AddSingleton(provider =>
+                new Win32FrameClock(provider.GetRequiredService<IWin32FrameInterop>()));
+            services.AddWindowScoped<IFrameRequestManager>(static (window, provider) =>
+                window.Backend is Win32WindowBackend backend
+                    ? new Win32FrameRequestManager(
+                        backend,
+                        provider.GetRequiredService<Win32FrameClock>(),
+                        provider.GetRequiredService<IWin32FrameInterop>())
+                    : throw new InvalidOperationException(
+                        "A Win32 frame request manager needs a Win32 window."));
+        }
 
         // Over the CPU-only default the core registered: this backend can enumerate real GPUs, and it
         // owns the windows a switch has to rebuild.
