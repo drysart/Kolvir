@@ -15,13 +15,19 @@ namespace Kolvir.Backend.Gtk4;
 /// itself cannot arrive there.
 /// </para>
 /// <para>
-/// The clock is the compositor's, so the platform answers both of the questions this manager would
-/// otherwise have to: the display decides the rate, and a window that is not being drawn - minimised
-/// or unmapped, and on Wayland a surface whose buffer the compositor has stopped releasing - stops
-/// ticking. Nothing here checks visibility and nothing re-hooks when the window comes back: restoring
-/// it restores the clock. A window moved to a monitor at another rate follows that monitor for the
-/// same reason, and so there is no interval anywhere in this class - the display's rate is never
-/// read, and a tick is never turned into one.
+/// The clock is the platform's, so the platform answers the rate and the manager does not: on Wayland
+/// the tick is the compositor's presentation clock, and it follows the panel. What suspends it is the
+/// compositor holding back a buffer this window asked for, so a minimised window that is painting
+/// stops ticking and resumes at the restore. It is not the clock knowing that a window is hidden: a
+/// handler that paints nothing asks for no buffer, nothing suspends it, and the tick keeps arriving
+/// while the window is minimised. Neither is gated here, because a handler that paints nothing is not
+/// waiting for a frame. On X11 with no compositor there is no presentation feedback to pace from and
+/// GDK runs its own fallback timer instead, at about 5 ms on a 50 Hz display - so the rate there is
+/// GDK's rather than the panel's, and nothing in this class can change that. Nothing here checks
+/// visibility and nothing re-hooks when the window comes back. A window moved to a monitor at another
+/// rate is expected to follow that monitor for the same reason, though nothing in this tree has two
+/// displays at different rates to show it; and whatever the platform does, there is no interval
+/// anywhere in this class - the display's rate is never read, and a tick is never turned into one.
 /// </para>
 /// <para>
 /// The widget is the transparent drawing area the view keeps on top of whichever surface is

@@ -8573,11 +8573,17 @@ The backend also supplies the **frame request service** (see [Frame requests](#f
 `Gtk4FrameRequestManager` is registered window-scoped and attaches one `Gtk.Widget.AddTickCallback`
 to that drawing area, and only while something has a handler registered. GTK runs a tick callback in
 the frame clock's update phase - before the frame is laid out and painted - so a handler's
-invalidation asks for the frame about to be drawn, and the clock is the compositor's, so its own
-suspension is the visibility gate: a minimised or unmapped window stops ticking, a window moved to a
-monitor at another rate follows that monitor, and the manager never reads the rate or re-hooks
-anything. GTK builds the native window on the main loop, later than the model's `Created` phase, so a
-registration made before then is attached the moment the drawing area exists.
+invalidation asks for the frame about to be drawn. The clock is the platform's and not the manager's:
+on Wayland it is the compositor's presentation clock, so the tick follows the panel's rate and what
+suspends it is the compositor holding back a buffer - which stops a minimised window's ticks while it
+is painting, and leaves a minimised window that paints nothing still ticking, since it never asked for
+a buffer. On X11 with no compositor there is no presentation feedback to pace from and GDK runs its
+own fallback timer instead, at about 5 ms on a 50 Hz display, so the rate there is GDK's rather than
+the panel's. Where the clock is the compositor's, a window moved to a monitor at another rate is
+expected to follow that monitor, though no host in the tree has two displays at different rates to
+show it. Either way the manager never reads the rate and never re-hooks anything. GTK builds the
+native window on the main loop, later than the model's `Created` phase, so a registration made before
+then is attached the moment the drawing area exists.
 
 Everything else mirrors the Win32 backend: `Gtk.GestureClick`, `Gtk.EventControllerMotion` and
 `Gtk.EventControllerKey` feed `UiHost.Process*`, and the system appearance is read from
