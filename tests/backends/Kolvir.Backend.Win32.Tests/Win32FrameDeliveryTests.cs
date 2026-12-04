@@ -9,12 +9,24 @@ namespace Kolvir.Backend.Win32.Tests;
 /// test drains by hand.
 /// </summary>
 /// <remarks>
-/// D10's table makes three claims that can be checked without a display: a frame is not queued for a
-/// window that cannot show it, a busy UI thread queues one frame and not four, and a slow handler
-/// stops the next wait rather than being raced by it. All three are the difference between a frame
-/// clock and a frame piling machine, so all three are pinned here rather than inferred from the
-/// demo. Cadence is not among them: a fake's interval is the test's, and only a real display can
-/// answer what the compositor's is.
+/// <para>
+/// D10's table makes claims that can be checked without a display: a frame is not queued for a
+/// window that cannot show it, a busy UI thread queues one frame and not four, and the frame thread is
+/// not held for a delivery it has only just asked for. All of them are the difference between a frame
+/// clock and a frame piling machine, so all of them are pinned here rather than inferred from the
+/// demo.
+/// </para>
+/// <para>
+/// The third used to be the opposite - the loop waited for the handlers before its next
+/// <c>DwmFlush</c> - and the wait was removed because it quantised the delivered rate to whole
+/// compositor passes. <see cref="TheLoopIsNotHeldForAFrameItHasJustQueued"/> is the invariant that
+/// replaced it: the frame thread asks for the next frame whether or not the UI thread has taken the
+/// last one, and the pending flag is what keeps the total at one.
+/// </para>
+/// <para>
+/// Cadence is not among them: a fake's interval is the test's, and only a real display can answer
+/// what the compositor's is.
+/// </para>
 /// </remarks>
 [TestClass]
 [TestCategory("Platform.Win32")]
@@ -22,33 +34,26 @@ public sealed class Win32FrameDeliveryTests
 {
     [TestMethod]
     [Timeout(5000)]
-    public void AQueuedFrameIsWaitedForUntilItsHandlersHaveRun()
+    public void TheLoopIsNotHeldForAFrameItHasJustQueued()
     {
-        var order = new List<string>();
-        var (delivery, queued, _) = Create(dispatch: () => order.Add("handlers"));
+        var dispatched = 0;
+        var (delivery, queued, _) = Create(dispatch: () => dispatched++);
 
-        var worker = new Thread(() =>
-        {
-            delivery.FrameArrived();
-            order.Add("arrived-returned");
-        });
+        // Nothing drains the queue: this is a UI thread that is busy painting. The frame thread must
+        // still return, which is what stops delivery being snapped to a whole compositor pass.
+        delivery.FrameArrived();
 
-        worker.Start();
+        Assert.AreEqual(1, queued.Count, "the frame was queued");
 
-        Assert.IsTrue(
-            SpinWait.SpinUntil(() => !queued.IsEmpty, TimeSpan.FromSeconds(2)),
-            "the frame was queued");
+        // A second arrival while the first is still queued is a coalesced frame.
+        delivery.FrameArrived();
 
-        Assert.IsFalse(order.Contains("arrived-returned"), "the frame thread waits for the UI thread");
+        Assert.AreEqual(1, queued.Count, "a busy UI thread queues one frame and not four");
 
         queued.TryDequeue(out var frame);
         frame!();
 
-        Assert.IsTrue(worker.Join(TimeSpan.FromSeconds(2)), "the wait ends when the frame ran");
-        CollectionAssert.AreEqual(
-            new[] { "handlers", "arrived-returned" },
-            order,
-            "the next wait starts only after the handlers returned");
+        Assert.AreEqual(1, dispatched, "the queued frame ran its handlers exactly once");
     }
 
     [TestMethod]
@@ -57,22 +62,19 @@ public sealed class Win32FrameDeliveryTests
     {
         var (delivery, queued, _) = Create();
 
-        var worker = new Thread(delivery.FrameArrived);
-        worker.Start();
-
-        Assert.IsTrue(
-            SpinWait.SpinUntil(() => !queued.IsEmpty, TimeSpan.FromSeconds(2)),
-            "the first frame was queued");
-
-        // The UI thread is still busy with the first frame, so this one has nowhere to go.
+        delivery.FrameArrived();
+        delivery.FrameArrived();
         delivery.FrameArrived();
 
-        Assert.AreEqual(1, queued.Count, "a busy UI thread queues one frame and not four");
+        Assert.AreEqual(1, queued.Count, "three arrivals on a busy UI thread are one frame");
 
         queued.TryDequeue(out var frame);
         frame!();
 
-        Assert.IsTrue(worker.Join(TimeSpan.FromSeconds(2)), "the first frame still completed");
+        // The flag is down again, so the next compositor pass can queue one more.
+        delivery.FrameArrived();
+
+        Assert.AreEqual(1, queued.Count, "a delivered frame lets the next one through");
     }
 
     [TestMethod]
@@ -94,41 +96,39 @@ public sealed class Win32FrameDeliveryTests
         var dispatched = 0;
         var (delivery, queued, isOpen) = Create(dispatch: () => dispatched++);
 
-        var worker = new Thread(delivery.FrameArrived);
-        worker.Start();
+        delivery.FrameArrived();
 
-        Assert.IsTrue(SpinWait.SpinUntil(() => !queued.IsEmpty, TimeSpan.FromSeconds(2)));
+        Assert.AreEqual(1, queued.Count);
 
         isOpen.Value = false;
         queued.TryDequeue(out var frame);
         frame!();
 
         Assert.AreEqual(0, dispatched, "the gate is answered again before the handlers run");
-        Assert.IsTrue(worker.Join(TimeSpan.FromSeconds(2)));
     }
 
     [TestMethod]
     [Timeout(5000)]
-    public void ResetReleasesAFrameThatWillNeverRun()
+    public void ResetLetsTheNextFrameBeQueued()
     {
-        var dispatched = 0;
-        var (delivery, _, _) = Create(dispatch: () => dispatched++);
+        var (delivery, queued, _) = Create();
 
-        var worker = new Thread(delivery.FrameArrived);
-        worker.Start();
+        // A frame the window will never show, abandoned when its last handler is removed.
+        delivery.FrameArrived();
+        Assert.AreEqual(1, queued.Count);
 
-        // What the last removal does: the queued frame has no window left to run for.
         delivery.Reset();
 
-        Assert.IsTrue(
-            worker.Join(TimeSpan.FromSeconds(2)),
-            "a teardown cannot be left waiting on a frame it will never deliver");
-        Assert.AreEqual(0, dispatched);
+        // A registration made after the last one was removed must be able to ask for a frame of its
+        // own: the flag alone is what would otherwise hold it back for ever.
+        delivery.FrameArrived();
+
+        Assert.AreEqual(2, queued.Count, "a reset frame does not hold the next registration back");
     }
 
     [TestMethod]
     [Timeout(5000)]
-    public void AFrameThatCouldNotBeQueuedIsNotWaitedFor()
+    public void AFrameThatCouldNotBeQueuedLetsTheNextOneTry()
     {
         var posted = 0;
         var delivery = new Win32FrameDelivery(
