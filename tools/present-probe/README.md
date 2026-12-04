@@ -21,33 +21,46 @@ its protection level", and that is the failure, not a hint to widen the surface.
 ## The two-run recipe
 
 Run it on the machine that shows the problem, in **Windows PowerShell**, from a fresh clone. Nothing
-outside the clone is used except the CSV files it writes. Replace `<branch>` with the PR branch
-(`d3d12-per-present-surface-leak`).
+outside the clone is used except the CSV files it writes.
+
+`<pr-head-sha>` is the head commit of the pull request: read it from the PR page (top right, beside
+the branch name), or, if you are already on the branch, from `git rev-parse HEAD`. **Use the SHA, not
+the branch name.** A branch that exists only on the remote cannot be used as the source in
+`git checkout <ref> -- <path>` until it has been checked out once — git answers
+`error: pathspec 'tools/present-probe' did not match any file(s) known to git`, which points at the
+path rather than at the ref and sends the reader looking for the wrong thing. The SHA is always
+present after a clone. (`<remote>/<branch>` works too, if your remote is not named `origin`.)
+
+Do not quote a SHA in this file: a commit that names its own SHA stops pointing at itself the moment
+the text changes, and the next person inherits a recipe that checks out the wrong tree.
 
 ```powershell
 git clone https://github.com/drysart/Kolvir.git kolvir-probe
 cd kolvir-probe
-git checkout <branch>
 
 # Control: develop plus the probe, so the unfixed present path is what runs.
 git checkout 06b3edb
-git checkout <branch> -- tools/present-probe
+git checkout <pr-head-sha> -- tools/present-probe
 dotnet build tools\present-probe\PresentProbe.csproj -c Release
 .\tools\present-probe\bin\Release\net10.0-windows\Kolvir.Backend.Win32.Tests.exe --width 3840 --height 2160 --seconds 180 --interval-ms 0 --cool-off 30 --gc --csv develop-4k.csv
 
 # Fixed.
-git checkout <branch>
+git checkout <pr-head-sha>
 dotnet build tools\present-probe\PresentProbe.csproj -c Release
 .\tools\present-probe\bin\Release\net10.0-windows\Kolvir.Backend.Win32.Tests.exe --width 3840 --height 2160 --seconds 180 --interval-ms 0 --cool-off 30 --gc --csv fixed-4k.csv
 ```
 
-**About the control run.** `git checkout <branch> -- tools/present-probe` copies the probe out of the
-fixed branch and into the working tree on top of `06b3edb`, so that checkout holds develop's backend
-and the probe. The copied files are then staged on a detached checkout — they are not "lost", and the
-following `git checkout <branch>` is the normal way back; git carries them because their content is
-identical to the branch's. If you would rather not think about it, the two runs can also be made in two
-clones: `git clone` twice, `git checkout 06b3edb` in one and copy `tools/present-probe` into it, leave
-the other on the branch.
+**About the control run.** `git checkout <pr-head-sha> -- tools/present-probe` copies the probe out of
+the PR head and into the working tree on top of `06b3edb`, so that checkout holds develop's backend
+and the probe, and stages the three copied files. They are not "lost": the following
+`git checkout <pr-head-sha>` carries them because their content is identical to that commit's, and it
+leaves you on a detached head at the PR head, which is all the probe needs.
+
+If the pathspec error above appears anyway, the ref could not be resolved — check that the SHA is the
+PR head and that it is a full commit id (`git rev-parse <sha>` should print it back). If you would
+rather not think about refs at all, run the two compositions in two clones:
+`git clone` twice, `git checkout 06b3edb` in one and copy `tools/present-probe` into it, leave the
+other on the PR head.
 
 Use the size your window actually presents at — the reporter's case is 4K, so `3840 2160`. The probe
 prints the tier and the adapter it got, and exits with code 3 (printing the failing step) if the D3D12
