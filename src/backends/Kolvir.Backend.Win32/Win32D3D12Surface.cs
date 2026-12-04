@@ -1935,10 +1935,17 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
                     }
                 }
 
-                // Submitted rather than waited on: the CPU's job is to record the next frame, and the
-                // present call is where DXGI applies the pacing.
+                // Waited for, not merely submitted. Skia keeps everything a submission references -
+                // this frame's surface, its render target, the command list's allocator - alive until
+                // the GPU retires it, and DXGI's present does not wait for the command queue. A
+                // repaint that arrives faster than the card retires frames therefore queues without a
+                // bound: each repaint leaves its frame objects in that queue, so process memory and
+                // driver handles climb at the repaint rate and the picture on screen falls further
+                // behind the pointer with them. Waiting here makes one frame in flight the ceiling,
+                // which is the rule the unpaced path above already follows and the property that
+                // keeps a drag attached to the pointer.
                 skia.Flush();
-                skia.Submit(synchronous: false);
+                skia.Submit(synchronous: true);
             }
         }
         finally
