@@ -351,18 +351,26 @@ internal static class Program
         }
 
         bool collected = liveHeapAfterCollection >= 0;
-        bool flatManaged = collected ? liveHeapAfterCollection < 8L * 1024 * 1024 : Math.Abs(privateSlope) < 2.0 * 1024 * 1024;
+        bool handlesFlat = Math.Abs(handleDelta) <= 16;
+        bool videoFlat = Math.Abs(videoSlope) < 1024 * 1024;
+        bool heapSmall = collected && liveHeapAfterCollection < 8L * 1024 * 1024;
 
-        if (collected && Math.Abs(privateSlope) >= 2.0 * 1024 * 1024 && flatManaged)
+        if (collected && !heapSmall)
         {
-            Console.WriteLine(
-                "probe: the private-memory slope above is collector lag, not held memory: the live managed heap after a collection is " +
-                $"{liveHeapAfterCollection / 1024} KiB. Re-run with --gc on both machines if you want the two shaped alike.");
+            Console.WriteLine($"probe: the live managed heap after a collection is {liveHeapAfterCollection / 1024} KiB, so the heap itself is holding something");
         }
 
-        bool flat = flatManaged
-            && Math.Abs(videoSlope) < 1024 * 1024
-            && Math.Abs(handleDelta) <= 16;
+        bool flat = handlesFlat && videoFlat && (collected ? heapSmall : Math.Abs(privateSlope) < 2.0 * 1024 * 1024);
+
+        if (flat && Math.Abs(privateSlope) >= 2.0 * 1024 * 1024)
+        {
+            // Private memory counts committed pages, and the runtime does not hand them back at once,
+            // so on a clean run it still slopes while nothing is held. Say so rather than leaving the
+            // number to be read as a leak - but only when the two unmanaged figures agree, which is
+            // what makes the claim true rather than reassuring.
+            Console.WriteLine(
+                $"probe: the private-memory slope above is collector lag, not held memory: handles and video memory are flat and the live managed heap after a collection is {liveHeapAfterCollection / 1024} KiB");
+        }
 
         Console.WriteLine(flat
             ? "probe: VERDICT flat - nothing that survives a collection grew on this box in this run"
