@@ -8543,6 +8543,16 @@ surface behind it is resized; aliasing the pixels with `NewStatic` instead fault
 driver on the first resize, because the renderer still holds the previous frame's node. The copy is
 the price of that - about 1.3 ms of a 4.4 ms frame at 2560x1452 on llvmpipe.
 
+The backend also supplies the **frame request service** (see [Frame requests](#frame-requests)):
+`Gtk4FrameRequestManager` is registered window-scoped and attaches one `Gtk.Widget.AddTickCallback`
+to that drawing area, and only while something has a handler registered. GTK runs a tick callback in
+the frame clock's update phase - before the frame is laid out and painted - so a handler's
+invalidation asks for the frame about to be drawn, and the clock is the compositor's, so its own
+suspension is the visibility gate: a minimised or unmapped window stops ticking, a window moved to a
+monitor at another rate follows that monitor, and the manager never reads the rate or re-hooks
+anything. GTK builds the native window on the main loop, later than the model's `Created` phase, so a
+registration made before then is attached the moment the drawing area exists.
+
 Everything else mirrors the Win32 backend: `Gtk.GestureClick`, `Gtk.EventControllerMotion` and
 `Gtk.EventControllerKey` feed `UiHost.Process*`, and the system appearance is read from
 `org.gnome.desktop.interface color-scheme` (falling back to `GTK_THEME` and

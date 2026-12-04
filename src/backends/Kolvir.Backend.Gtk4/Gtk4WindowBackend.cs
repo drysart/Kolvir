@@ -25,6 +25,7 @@ namespace Kolvir.Backend.Gtk4;
 public sealed class Gtk4WindowBackend : IWindowBackend
 {
     private Action<object>? _shown;
+    private Action<Gtk4SkiaView>? _viewCreated;
     private Action<object>? _graphicsPathChanged;
     private Action<object>? _closeRequested;
     private Action<object>? _closed;
@@ -791,6 +792,7 @@ public sealed class Gtk4WindowBackend : IWindowBackend
         _container = null;
         _overlay = null;
         _view = null;
+        _viewCreated = null;
         _controls = null;
         _presenter = null;
         _menuBarWidget = null;
@@ -884,6 +886,42 @@ public sealed class Gtk4WindowBackend : IWindowBackend
 
     /// <summary>The view that shows the host, or null before the window has been shown.</summary>
     public Gtk4SkiaView? View => _view;
+
+    /// <summary>
+    /// Adds a handler that runs once the window's drawing area exists, or immediately when it
+    /// already does.
+    /// </summary>
+    /// <param name="handler">The handler, called with the view and never more than once.</param>
+    /// <returns>A registration that removes the handler.</returns>
+    /// <remarks>
+    /// GTK4 cannot build a window before the display is open, so the native window - and with it
+    /// every widget a control tree is painted into - appears on the main loop, later than the
+    /// model's <see cref="WindowPhase.Created"/>. This is the seam for the one kind of work that
+    /// cannot be deferred to an invalidation: a service that has to register with a widget rather
+    /// than wait for one to ask it something.
+    /// </remarks>
+    internal IDisposable AddViewCreatedHandler(Action<Gtk4SkiaView> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+
+        _viewCreated += handler;
+
+        // Answering now is not instead of listening: a caller that attaches after the window was
+        // built still has to hear the answer, and a window has one view for its whole life.
+        if (_view is { } view)
+        {
+            handler(view);
+        }
+
+        return new HandlerToken<Action<Gtk4SkiaView>>(RemoveViewCreatedHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddViewCreatedHandler"/> added.</summary>
+    internal void RemoveViewCreatedHandler(Action<Gtk4SkiaView> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _viewCreated -= handler;
+    }
 
     /// <summary>
     /// Registers a native object that has to be released while the native window still exists.
@@ -1189,6 +1227,10 @@ public sealed class Gtk4WindowBackend : IWindowBackend
         ApplyWindowChrome();
         ApplyChrome();
         ApplyIcon();
+
+        // The drawing area exists from here on. Anything that had to wait for a widget rather than
+        // for the window to be shown is attached at this point, still before the first frame.
+        _viewCreated?.Invoke(view);
 
         return true;
     }

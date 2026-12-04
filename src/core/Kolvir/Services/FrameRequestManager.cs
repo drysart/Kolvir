@@ -140,7 +140,11 @@ internal sealed class FrameRequestRegistration
 /// reported through <see cref="Application.HandleNativeBoundary"/> and the rest of the frame still
 /// runs - the failure stays local to the handler that caused it, and that handler stays registered.
 /// A handler removed during a frame is skipped and compacted afterwards, so the dispatch itself
-/// allocates nothing. A handler added during a frame starts on the next one.
+/// allocates nothing. A handler added during a frame starts on the next one. A dispatch that
+/// arrives while one is already running is ignored: a handler that opens a modal dialog runs a
+/// nested loop, and both GTK and AppKit deliver frames from inside it - the handlers are already
+/// running for that frame, and running them again inside it would advance every registration
+/// twice for one thing the display showed once.
 /// </para>
 /// </remarks>
 internal sealed class FrameRequestHandlers
@@ -224,7 +228,9 @@ internal sealed class FrameRequestHandlers
     /// <summary>Runs every live handler once, in registration order, one guard each.</summary>
     internal void Dispatch()
     {
-        if (Count == 0)
+        // A frame that arrives from a nested loop while the handlers are running is the same frame:
+        // it is dropped rather than delivered twice.
+        if (Count == 0 || _dispatching)
         {
             return;
         }

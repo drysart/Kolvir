@@ -292,4 +292,23 @@ public sealed class FrameRequestTests : HeadlessTestBase
 
         Assert.AreEqual(expected, seen, "a fake has no thread of its own to marshal from");
     }
+
+    [TestMethod]
+    public void AFrameAskedForFromInsideAFrameIsNotDeliveredTwice()
+    {
+        using var manager = new FakeFrameRequestManager();
+        int calls = 0;
+
+        // A handler that opens a modal dialog hands control to a nested loop, and GTK and AppKit
+        // both deliver frames from inside it. The handlers are already running for this frame.
+        manager.AddFrameRequestedHandler(() =>
+        {
+            calls++;
+            manager.Dispatch();
+        });
+
+        manager.Dispatch();
+
+        Assert.AreEqual(1, calls, "a nested loop does not advance every registration twice");
+    }
 }

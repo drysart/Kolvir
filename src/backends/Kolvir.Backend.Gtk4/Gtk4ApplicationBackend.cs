@@ -313,6 +313,16 @@ public sealed class Gtk4ApplicationBackend : IApplicationBackend, IGtk4Accelerat
         services.AddSingleton(SystemTheme);
         services.AddSingleton<IDialogService, Gtk4DialogService>();
 
+        // The frame facility is per window and only exists while something is registered, so this
+        // is the weak registration: the instance is created when a window first asks for it, and a
+        // window that never animates never asks. It is registered as the interface a consumer
+        // resolves rather than as its own type, and the type itself is internal to this assembly.
+        services.AddWindowScoped<IFrameRequestManager>(static (window, _) =>
+            window.Backend is Gtk4WindowBackend backend
+                ? new Gtk4FrameRequestManager(backend)
+                : throw new InvalidOperationException(
+                    "A GTK4 frame request manager needs a GTK4 window."));
+
         // Over the CPU-only default the core registered: this backend can offer the GL seam, and it owns
         // the windows a switch has to rebuild.
         Acceleration = new Gtk4GpuAccelerationService(this);

@@ -1,7 +1,8 @@
 # Frame requests
 
-Status: **design, partly built.** The contract in section 2 and the scheduler change in section 5
-exist in the tree; the three backend implementations in section 3 do not, and each is its own layer.
+Status: **design, partly built.** The contract in section 2, the scheduler change in section 5 and
+GTK4's implementation from section 3 exist in the tree; the AppKit and Win32 implementations do
+not, and each is its own layer.
 Everything below is still the design those layers are held to. The facts it rests on do exist, and
 each carries the `file:line` that was read to establish it against `develop` at `5788…`.
 
@@ -16,7 +17,7 @@ the fallback timer's default (`AnimationScheduler.cs:104-107`):
 
 The old remark made two claims. The first - that no backend reports the rate - is no longer true:
 all three backends report `Screen.RefreshRate`
-(`Screen.cs:47`, filled from `Gtk4ApplicationBackend.cs:580-583`, `AppKitApplicationBackend.cs:664`
+(`Screen.cs:47`, filled from `Gtk4ApplicationBackend.cs:580-586`, `AppKitApplicationBackend.cs:664`
 and `NativeMethods.cs:1252-1260`), and two controls already read it (`BusyIndicator.cs:270`,
 `ProgressBar.cs:340`). The second - that a timer cannot honour a rate it was not designed for - is
 the real reason a timer cannot do this job, and it is exactly what a platform frame callback fixes:
@@ -212,6 +213,13 @@ caused it. A throwing handler stays registered - silently unregistering it would
 like a feature that stopped working - so it throws again next frame, which is loud and diagnosable,
 which is the point.
 
+One more rule the dispatch keeps, because a backend's own callback is what asks for it: **a frame
+that arrives while a frame is being dispatched is the same frame and is dropped.** A handler that
+opens a modal dialog hands control to a nested loop - GTK's and AppKit's both run the frame source
+from inside it - and delivering the handlers again there would advance every registration twice for
+something the display showed once. The guard lives in the shared half (§4), so no backend has to
+remember it.
+
 ## 3. What "once per frame" means, platform by platform
 
 One rule first, because it constrains all three implementations.
@@ -255,9 +263,14 @@ Two things follow, and one is a check.
   by comparing a handler's `Invalidate` against the frame the user sees. None of the three can be
   established from a headless run, and there is no GTK4 test project (§9).
 
-The widget the tick is attached to is the one the backend already invalidates
-(`Gtk4SkiaView.cs:1555-1565`): the drawing area, which is the same widget whose draw function paints
-the frame, so "the widget's clock" and "the window's frames" are the same thing by construction.
+The widget the tick is attached to is the drawing area, which is the transparent input area the view
+keeps on top of whichever surface is presenting (`Gtk4SkiaView.cs:404` and the repaint it
+shares, `:1555-1565`). In the CPU tier that area is also the widget whose draw function paints the
+frame. In the GL tier the painting moves to the `Gtk.GLArea`, and the tick stays where it is: all
+three children - area, picture, GL area - hang off the one toplevel, so they have the one
+`GdkFrameClock`, which is the window's. The area is the one that is mapped in both tiers - the
+picture and the GL area trade visibility with the seam - so "the widget's clock" is the window's
+frames by construction rather than by which tier happens to be live.
 
 ### AppKit
 
@@ -365,8 +378,11 @@ pins it with a fake.
 
 **D12. Attachment happens on the first registration, not on `Shown`.** An animation can start from a
 `Created` handler or from a control that is not yet shown; gating on `Shown` would silently drop the
-first registration's frame. Every backend has what it needs by `Created`: GTK has its drawing widget
-because `CreateWindow` builds it, AppKit has its view, and Win32 has its `HWND`. What the manager
+first registration's frame. AppKit has its view by `Created`, and Win32 has its `HWND`. GTK4 is the
+exception, and the exception is about when a widget can exist rather than when it should be used: it
+builds the native window - and with it the drawing area - on the main loop, so the manager there
+attaches at the moment the view appears, which is before the first frame and without waiting for
+`Shown`. What the manager
 does *not* do at attach time is ask whether the window is currently visible - that is a per-frame
 question, asked by the gate, because a window can be covered and uncovered without any registration
 changing.
@@ -591,6 +607,8 @@ implements the interface and lets a test deliver a frame on demand buys:
 - a handler that throws being reported once and the remaining handlers still running - asserted as
   "the rest ran", not as "no exception escaped", because `HandleNativeBoundary` is the in-tree way an
   exception leaves;
+- a handler that asks for a frame from inside a frame getting one dispatch and not two, which is
+  what a modal dialog's nested loop would otherwise cause;
 - every handler and every member running on the calling thread.
 
 **In `tests/features/Kolvir.Feature.Animations.Tests`, through the existing harness.** The
@@ -620,7 +638,13 @@ the harness project's job.
 
 **Nothing on GTK4.** There is no GTK4 test project - `tests/backends` holds the AppKit pair and the
 Win32 one and nothing else - so the GTK4 implementation is verified on hardware or not at all. That
-is the strongest argument for the hardware pass below being mandatory rather than nice to have.
+is the strongest argument for the hardware pass below being mandatory rather than nice to have. What
+GTK4 shares with the other two - the token, the ordering, the per-handler guard - is
+`FrameRequestHandlers`, and that is covered here in core; the manager's own half is a count, a
+widget and a callback id, none of which exists without a display. What
+GTK4 does share with the other two - the token, the ordering, the per-handler guard - is
+`FrameRequestHandlers`, and that is tested here in core; the manager's own half is a count, a widget
+and a callback id, none of which exists without a display.
 
 ## 10. Hardware
 
