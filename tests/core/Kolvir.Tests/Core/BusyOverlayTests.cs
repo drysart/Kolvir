@@ -1,5 +1,6 @@
-using SkiaSharp;
 using Kolvir;
+using Kolvir.Backend.Headless;
+using SkiaSharp;
 
 namespace Kolvir.Tests;
 
@@ -279,6 +280,229 @@ public sealed class BusyOverlayTests : HeadlessTestBase
         Assert.IsTrue(left >= 55, $"the ring starts at {left}, well inside the left edge");
         Assert.IsTrue(right <= 145, $"and ends at {right}, well inside the right edge");
         Assert.AreEqual(200, left + right, 6, "which puts its middle in the control's middle");
+    }
+
+    [TestMethod]
+    public void ASpinnerWithAFrameClockTakesFramesAndRunsNoTimer()
+    {
+        var windows = new FrameWindows();
+        var backend = new TestApplicationBackend();
+        var spinner = new BusyIndicator { Dock = DockStyle.Fill };
+
+        using var scene = HeadlessScene.Create(backend, Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-frames"));
+        var frames = windows.Provide(scene.Window);
+
+        scene.RunWhileShown(() =>
+        {
+            scene.Paint();
+
+            Assert.AreEqual(1, frames.Registrations, "the on-screen spinner took one frame request");
+            Assert.IsTrue(spinner.HasFrameRequest);
+            Assert.IsFalse(spinner.HasRunningTimer, "and no fallback timer is running beside it");
+            Assert.IsFalse(backend.Timer.IsRunning);
+        });
+    }
+
+    [TestMethod]
+    public void FramesAdvanceTheSpinnerAndAPaintBetweenThemDoesNot()
+    {
+        var windows = new FrameWindows();
+        var spinner = new BusyIndicator { Dock = DockStyle.Fill };
+
+        using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-frames"));
+        var frames = windows.Provide(scene.Window);
+
+        scene.RunWhileShown(() =>
+        {
+            // The first paint registers, so this is also the registration-from-inside-a-paint case.
+            scene.Paint();
+            scene.Paint();
+            Assert.IsFalse(scene.Host.IsUpdatePending, "a spinner that has not been advanced asks for nothing");
+
+            for (var i = 0; i < 3; i++)
+            {
+                Thread.Sleep(20);
+                frames.Dispatch();
+
+                Assert.IsTrue(scene.Host.IsUpdatePending, $"frame {i + 1} turned the ring and asked for a repaint");
+
+                scene.Paint();
+                Assert.IsFalse(scene.Host.IsUpdatePending, "and the paint that followed it consumed the request");
+            }
+
+            Assert.AreEqual(1, frames.Registrations, "three frames and their paints did not register a second request");
+        });
+    }
+
+    [TestMethod]
+    public void AFrameSpeedIsAFloorOnHowOftenTheSpinnerAdvances()
+    {
+        var windows = new FrameWindows();
+        var spinner = new BusyIndicator
+        {
+            Dock = DockStyle.Fill,
+            AnimationSpeed = TimeSpan.FromMilliseconds(120),
+        };
+
+        using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-frames"));
+        var frames = windows.Provide(scene.Window);
+
+        scene.RunWhileShown(() =>
+        {
+            scene.Paint();
+            scene.Paint();
+
+            Thread.Sleep(70);
+            frames.Dispatch();
+            Assert.IsFalse(scene.Host.IsUpdatePending, "70 ms is below the 120 ms floor");
+
+            Thread.Sleep(80);
+            frames.Dispatch();
+            Assert.IsTrue(
+                scene.Host.IsUpdatePending,
+                "150 ms is past the floor only because the frame that was held kept its time");
+        });
+    }
+
+    [TestMethod]
+    public void TheSpinnerNeverHoldsAFrameRequestAndATimerAtOnce()
+    {
+        var windows = new FrameWindows();
+        var spinner = new BusyIndicator { Dock = DockStyle.Fill };
+
+        using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-frames"));
+        var frames = windows.Provide(scene.Window);
+
+        scene.RunWhileShown(() =>
+        {
+            scene.Paint();
+            AssertOnlyFrames(spinner);
+
+            spinner.Visible = false;
+            AssertNoClock(spinner);
+            spinner.Visible = true;
+            AssertOnlyFrames(spinner);
+
+            spinner.IsBusy = false;
+            AssertNoClock(spinner);
+            spinner.IsBusy = true;
+            AssertOnlyFrames(spinner);
+
+            spinner.Enabled = false;
+            AssertNoClock(spinner);
+            spinner.Enabled = true;
+            AssertOnlyFrames(spinner);
+
+            Assert.AreEqual(1, frames.Registrations);
+        });
+    }
+
+    [TestMethod]
+    public void ClearingBusyReleasesTheFrameRequestAndSettingItAsksForAnother()
+    {
+        var windows = new FrameWindows();
+        var spinner = new BusyIndicator { Dock = DockStyle.Fill };
+
+        using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-frames"));
+        var frames = windows.Provide(scene.Window);
+
+        scene.RunWhileShown(() =>
+        {
+            scene.Paint();
+            Assert.AreEqual(1, frames.Registrations);
+
+            spinner.IsBusy = false;
+            Assert.AreEqual(0, frames.Registrations, "an idle spinner holds no frame request");
+            Assert.IsFalse(spinner.HasFrameRequest);
+
+            spinner.IsBusy = true;
+            Assert.AreEqual(1, frames.Registrations, "and going back to work asks again");
+
+            scene.Paint();
+            scene.Paint();
+            Assert.AreEqual(1, frames.Registrations, "the paints in between did not register a third request");
+        });
+    }
+
+    [TestMethod]
+    public void ASpinnerMovedToAnotherWindowsClockTakesThatWindowsFrames()
+    {
+        var windows = new FrameWindows();
+        var spinner = new BusyIndicator { Dock = DockStyle.Fill };
+
+        using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-frames"));
+        var first = windows.Provide(scene.Window);
+
+        scene.RunWhileShown(() =>
+        {
+            scene.Paint();
+            Assert.AreEqual(1, first.Registrations);
+
+            var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+            var second = new Window("frames", root) { ClientSize = new SKSize(120f, 80f) };
+            var secondFrames = windows.Provide(second);
+            second.Show();
+
+            root.Controls.Add(spinner);
+            PaintWindow(second);
+
+            Assert.AreEqual(0, first.Registrations, "the old window's manager was not left holding a token");
+            Assert.AreEqual(1, secondFrames.Registrations, "and the spinner took the new window's frames");
+            Assert.IsTrue(spinner.HasFrameRequest);
+            Assert.IsFalse(spinner.HasRunningTimer);
+        });
+    }
+
+    [TestMethod]
+    public void DisposingTheSpinnerReleasesTheFrameRequest()
+    {
+        var windows = new FrameWindows();
+        var spinner = new BusyIndicator { Dock = DockStyle.Fill };
+
+        using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-frames"));
+        var frames = windows.Provide(scene.Window);
+
+        scene.RunWhileShown(() =>
+        {
+            scene.Paint();
+            Assert.AreEqual(1, frames.Registrations);
+
+            spinner.Dispose();
+
+            Assert.AreEqual(0, frames.Registrations, "the token went with the control");
+            Assert.IsFalse(spinner.HasFrameRequest);
+            Assert.IsFalse(spinner.HasRunningTimer);
+
+            frames.Dispatch();
+        });
+    }
+
+    private static void AssertOnlyFrames(BusyIndicator spinner)
+    {
+        Assert.IsTrue(spinner.HasFrameRequest, "the spinner is on the window's frame clock");
+        Assert.IsFalse(spinner.HasRunningTimer, "and the fallback timer is not also running");
+    }
+
+    private static void AssertNoClock(BusyIndicator spinner)
+    {
+        Assert.IsFalse(spinner.HasFrameRequest, "the spinner holds no frame request");
+        Assert.IsFalse(spinner.HasRunningTimer, "and no timer");
+    }
+
+    private static Panel Hosting(Control control)
+    {
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        root.Controls.Add(control);
+        return root;
+    }
+
+    /// <summary>Paints a window that the scene did not build, the way its own backend would.</summary>
+    private static void PaintWindow(Window window)
+    {
+        var backend = (Kolvir.Backend.Headless.HeadlessWindowBackend)window.Backend;
+        using var bitmap = new SKBitmap(120, 80);
+        using var canvas = new SKCanvas(bitmap);
+        backend.RenderTo(canvas);
     }
 
     private static Panel Muted() => new()

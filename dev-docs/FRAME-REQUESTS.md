@@ -179,9 +179,10 @@ alternative is rAF's default - the handler is dropped before it runs, and endure
 re-registers - and it is the wrong default here twice over. rAF's rule exists to bound the cost of a
 forgotten registration in a language where the registration is the only handle the caller holds;
 here the token is the handle, and a caller that wants one shot disposes from inside the handler in
-one line. And the only consumer in the tree wants every frame until it finishes: a one-shot contract
-would make `AnimationSet` re-register per frame, which is one allocation per frame in the
-bookkeeping - the precise thing §8 exists to forbid.
+one line. And every consumer in the tree wants every frame until it stops - an `AnimationSet` until
+it finishes, the marquee bar and the busy spinner until they are hidden - so a one-shot contract
+would make them re-register per frame, which is one allocation per frame in the bookkeeping - the
+precise thing §8 exists to forbid.
 
 **D5. A handler receives nothing.** No timestamp, no frame number, no predicted presentation time.
 The reasoning is the one §1 already establishes: `AnimationSet` must measure wall-clock, because a
@@ -884,8 +885,16 @@ corrects one of the numbers above rather than confirming it. The same 120-sample
 run against the same display, read **93.57 ms median** (min 80.28, max 103.97) - 10.7 Hz, not
 31.27 ms. The compositor's rate on this box is therefore not a constant: it was 32 Hz when the
 design was measured and 10.7 Hz later on the same RDP adapter, with nothing about the display
-changed. That makes the *comparison* the useful number rather than the absolute one, and the manager
-was measured against the compositor rather than against a remembered figure:
+changed. That pass was one **without an input desktop** - the runbook's probe answered `(0, 0)` for
+the pointer and `OpenInputDesktop` failed - and layer 7 measured the same adapter again at **192
+frames in 6.000 s, mean 31.25 ms (32.0 Hz)**, in a session that had one. The pair is recorded with
+its conditions rather than as a cause: the presentation state is the difference anyone has noticed,
+and nobody has run the probe with the session deliberately disconnected to watch the rate change, so
+whether being presented is *why* is unproven. What that makes safe to say is narrower and more
+useful - the compositor's pass rate depends on what it is doing, so a cadence measurement here means
+nothing without the session's presentation state beside it ([TESTING-RUNBOOK.md](TESTING-RUNBOOK.md),
+"Frame timing"). That makes the *comparison* the useful number rather than the absolute one, and the
+manager was measured against the compositor rather than against a remembered figure:
 
 | What was measured | Result |
 | --- | --- |
