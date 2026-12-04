@@ -15,9 +15,11 @@ namespace Kolvir.Backend.Win32;
 /// </para>
 /// <para>
 /// A subscription's callback runs on this thread. It must not touch a control: a window's manager
-/// uses it to answer its visibility gate, queue one frame on the UI thread and wait for that frame
-/// to be delivered - that wait is what stops the next <c>DwmFlush</c> running on work the UI thread
-/// has not finished - and nothing else.
+/// uses it to answer its visibility gate and queue at most one frame on the UI thread - it does not
+/// wait for that frame, because waiting would quantise the delivered rate to whole composition
+/// passes (D10's correction) - and nothing else. Because this thread never blocks on the UI thread,
+/// the rate a window's handlers run at is the UI thread's own rate rather than that rate rounded up
+/// to the next pass, and the loop cannot be wedged by a thread that has stopped pumping.
 /// </para>
 /// <para>
 /// The thread is a background thread as a safety net rather than as the lifetime rule: the join on

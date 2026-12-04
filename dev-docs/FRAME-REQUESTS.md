@@ -400,7 +400,7 @@ Failure modes, each with its answer:
 | --- | --- | --- |
 | Composition is off (`DwmIsCompositionEnabled` false) | `DwmFlush` returns immediately and the loop would free-run | Fall back to the timer for the whole application (§6). Measured on here: composition is on. |
 | A busy UI thread | Frames wait behind the work that is late | One pending frame is coalesced; frames are missed, never accumulated, which is what rAF does. |
-| A slow handler | The next wait starts after it returns, so the rate falls to what the handler can sustain | Correct: a frame the machine cannot draw is not a frame. The alternative - running the handler on the worker - is rejected outright; handlers touch controls. |
+| A slow handler | The pending flag stays set until the UI thread takes the frame, so the rate falls to what the handler can sustain | Correct: a frame the machine cannot draw is not a frame. The alternative - running the handler on the worker - is rejected outright; handlers touch controls. **Corrected (D10's wait removed):** the thread used to wait for the delivery, which made the rate the handler could sustain round *up* to the next composition pass. At 60-120 Hz that rounding is invisible; at 240 Hz (4.17 ms a pass) a paint a little over one pass lands alternately on one pass and two, and the picture stutters at half the panel's rate instead of running smoothly at a lower one. The flag keeps the row's promise without the quantisation. Reported against the stack top on a 240 Hz machine as "rapid wheel scrolling drops frames"; the pre-stack timer delivered every ~16.7 ms and never overran a pass, which is why `develop` looked smooth. |
 | Moving the window to another monitor of a different rate | Nothing; the compositor's rate applies to every window | Accepted by premise 2, and the single-display host this was measured on cannot distinguish the two (§10). |
 | A window that is cloaked (another virtual desktop) | Windows does not paint it | `DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, …)` is checked in the same gate as `IsIconic`; the call is already declared (`NativeMethods.cs:1473`) and wrapped for colour attributes at `:1437`. |
 | Recreating the native window | The handle the gate reads is gone | Everything re-registers at `WindowPhase.NativeWindowRecreated`, the phase that exists for exactly this (`Hooks/WindowPhase.cs`); the Win32 backend already raises it and its own remark says "everything bound to the old handle lets go". |
@@ -431,9 +431,13 @@ As built (layer 5), and read back out of the tree rather than assumed from the p
   `RunWindowHooks` resolves every `IWin32WindowHook` at every phase and that would build a manager
   for every window in the application.
 - **The hop** is `Win32FrameDelivery`: one frame in flight, the gate answered before the queue and
-  again before the handlers, and the frame thread waiting for the delivery before its next
-  `DwmFlush`. The last clause is the table's slow-handler row, and the wait is released by a reset
-  as well as by delivery so a teardown cannot wait on a frame its window will never show.
+  again before the handlers. The frame thread does **not** wait for the delivery before its next
+  `DwmFlush`; the pending flag is what bounds the hop at one. The table's slow-handler row is kept by
+  that flag - a slow handler leaves the flag set, so the frames it cannot draw are dropped rather
+  than queued - but the rate the handlers run at is the UI thread's own rather than that rate rounded
+  up to the next composition pass (D10's correction below). The reset still clears the flag, so a
+  teardown leaves nothing set for the window's next life and a registration made after the last
+  removal can queue a frame of its own.
 - **Composition is probed once, when the container is built, and the answer is whether the service
   exists at all** - not whether it delivers. `RegisterServices` registers the manager only when
   `IsCompositionEnabled` and `IsFlushAvailable`; otherwise the window scope has no
@@ -448,14 +452,16 @@ As built (layer 5), and read back out of the tree rather than assumed from the p
   the real `Win32FrameInterop` as its only implementation in an application. That is what makes the
   thread's lifetime, the coalescing, the gate and the decline testable with no compositor.
 - **"No allocation per frame" is the manager's bookkeeping, not the marshal.** The gate, the
-  single-pending flag, the queued callback and the wait allocate nothing; the one allocation a
-  delivered frame makes is `Application.BeginInvoke`, which wraps the action in its own guard before
-  queueing it. Measured on this box: **127 bytes a frame**, 7,344 bytes over 58 frames in five
-  seconds, against **0** for a control run of the same loop with no manager (§10). That is one
-  delegate dispatch's worth, it is the API's cost rather than this feature's, and the AppKit manager
-  pays the same one on the frames it marshals - but it is not zero, and no manager that marshals to
-  the UI thread can make it zero. The lazy-hookup and thread-lifetime claims are untouched: they are
-  about what exists, and this is about what a frame costs while it does.
+  single-pending flag and the queued callback allocate nothing; the one allocation a delivered frame
+  makes is `Application.BeginInvoke`, which wraps the action in its own guard before queueing it.
+  Measured on this box: **127 bytes a frame**, 7,344 bytes over 58 frames in five seconds, against
+  **0** for a control run of the same loop with no manager (§10). That is one delegate dispatch's
+  worth, it is the API's cost rather than this feature's, and the AppKit manager pays the same one on
+  the frames it marshals - but it is not zero, and no manager that marshals to the UI thread can make
+  it zero. The lazy-hookup and thread-lifetime claims are untouched: they are about what exists, and
+  this is about what a frame costs while it does. **Amended:** the wait that used to follow the queue
+  is gone (D10's correction), so the bookkeeping is now one exchange on the flag and nothing else;
+  the marshal's 127 bytes are unchanged.
 
 ## 4. The lazy hookup
 
@@ -784,11 +790,12 @@ line of code:
   release stops the loop before it returns; two hundred add/remove cycles leave nothing spinning;
   and a registration after the last release starts the thread again. The claim is measured as "the
   fake's wait count stops growing", which is what a joined thread looks like from outside.
-- `Win32FrameDeliveryTests` - a queued frame is waited for until its handlers returned (asserted as
-  an ordering, not a duration); a second frame while one is in flight is dropped; a frame that could
-  not be queued is dropped rather than waited for; a hidden window queues nothing; a window hidden
-  while its frame is queued is not delivered to; and a reset releases a frame that will never run,
-  which is the teardown path.
+- `Win32FrameDeliveryTests` - the frame thread is not held for a frame it has just queued (asserted
+  directly: the call returns and the queued frame still runs its handlers once); a second frame while
+  one is in flight is dropped; a delivered frame lets the next one through; a frame that could not be
+  queued is dropped rather than waited for; a hidden window queues nothing; a window hidden while its
+  frame is queued is not delivered to; and a reset clears the flag so the next registration can queue
+  a frame of its own.
 - `Win32FrameGateTests` - no handle is closed; a plain window is open; minimised and cloaked are
   each closed; restoration reopens it without anything being re-attached; a recreated window is
   asked about its new handle; a closed window is closed.
