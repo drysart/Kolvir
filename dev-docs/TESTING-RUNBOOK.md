@@ -189,6 +189,31 @@ real panel behaves at 60, 120 or 144 Hz, and anything about a mixed-rate desktop
 display, so a per-desktop clock and a per-display one are indistinguishable here. Say so rather than
 generalising from these numbers.
 
+#### The rate is not a property of the box
+
+Two passes over the same wait, on the same adapter, disagree by a factor of three, and the
+difference anyone has recorded is what the session was doing at the time:
+
+| Pass | What the frame source delivered | Sampled |
+|---|---|---|
+| **no input desktop** - `OpenInputDesktop` failed, `SetCursorPos` returned `false` with Win32 error 203, `GetCursorPos` read `(0, 0)`, `GetForegroundWindow` was `0` | raw `DwmFlush` median **93.57 ms** (10.7 Hz); the manager, one window idle, delivered 21 frames in 2.00 s, mean **95.24 ms** | 120 `DwmFlush` samples, and 2 s of manager delivery |
+| **input desktop** - `SetCursorPos(500, 400)` read back as `500,400`, a real foreground window | the manager delivered **192 frames in 6.000 s**, mean **31.25 ms** (32.0 Hz) - the mode the adapter reports | 6 s, one window, the frame path holding the clock and the fallback timer stopped |
+
+The table above reads 31.27 ms for the same call, which agrees with the second row rather than the
+first. The first row is what an unpresented session looks like.
+
+Whether a session nobody is watching has its composition quieted is the most likely reading of that
+pair, and it is **unproven**: nobody has run the probe with the session deliberately disconnected and
+reconnected to watch the same call change, so what is recorded is two numbers with their conditions
+and not a cause. Do not write the low figure as a property of the display, and do not write a
+mechanism for it that this session's logs cannot show.
+
+What a verifier should take from this: **the compositor's pass rate depends on what it is doing, so a
+cadence measurement on this host is only meaningful with the session presented, and a rate three
+times lower than the mode is a measurement artifact, not a platform defect.** Probe the input desktop
+in the same script as the measurement - the probe and its four answers are under "Input, and the
+sessions that cannot deliver it" below - and record which answer came back beside the number.
+
 ### Screenshots
 
 ```powershell
