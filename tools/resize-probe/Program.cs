@@ -77,6 +77,36 @@ internal static class Program
     [DllImport("user32.dll", EntryPoint = "IsHungAppWindow")]
     private static extern bool IsHungAppWindow(IntPtr hwnd);
 
+    [DllImport("user32.dll", EntryPoint = "GetDC")]
+    private static extern IntPtr GetDC(IntPtr hwnd);
+
+    [DllImport("user32.dll", EntryPoint = "ReleaseDC")]
+    private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+
+    [DllImport("user32.dll", EntryPoint = "ClientToScreen")]
+    private static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
+
+    [DllImport("gdi32.dll", EntryPoint = "CreateCompatibleDC")]
+    private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+
+    [DllImport("gdi32.dll", EntryPoint = "CreateCompatibleBitmap")]
+    private static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int width, int height);
+
+    [DllImport("gdi32.dll", EntryPoint = "SelectObject")]
+    private static extern IntPtr SelectObject(IntPtr dc, IntPtr handle);
+
+    [DllImport("gdi32.dll", EntryPoint = "DeleteObject")]
+    private static extern bool DeleteObject(IntPtr handle);
+
+    [DllImport("gdi32.dll", EntryPoint = "DeleteDC")]
+    private static extern bool DeleteDC(IntPtr dc);
+
+    [DllImport("gdi32.dll", EntryPoint = "BitBlt")]
+    private static extern bool BitBlt(IntPtr destination, int x, int y, int width, int height, IntPtr source, int sourceX, int sourceY, uint operation);
+
+    [DllImport("gdi32.dll", EntryPoint = "GetPixel")]
+    private static extern uint GetPixel(IntPtr dc, int x, int y);
+
     [DllImport("user32.dll", EntryPoint = "PeekMessageW", CharSet = CharSet.Unicode)]
     private static extern bool PeekMessage(out MSG message, IntPtr hwnd, uint filterMin, uint filterMax, uint remove);
 
@@ -141,6 +171,8 @@ internal static class Program
         bool collectAtEnd = false;
         int oscillations = 40;
         string csvPath = string.Empty;
+        string sizeTracePath = string.Empty;
+        bool edgeScan = false;
 
         for (int index = 0; index < args.Length; index++)
         {
@@ -158,6 +190,8 @@ internal static class Program
                 case "--bordered": bordered = true; break;
                 case "--gc": collectAtEnd = true; break;
                 case "--csv": csvPath = args[++index]; break;
+                case "--trace-sizes": sizeTracePath = args[++index]; break;
+                case "--edge-scan": edgeScan = true; break;
                 case "--help":
                     PrintUsage();
                     return 0;
@@ -166,7 +200,7 @@ internal static class Program
 
         if (allTiers)
         {
-            return RunEveryTier(width, height, seconds, settleSeconds, intervalMilliseconds, swingPercent, oscillations, bordered, collectAtEnd, csvPath);
+            return RunEveryTier(width, height, seconds, settleSeconds, intervalMilliseconds, swingPercent, oscillations, bordered, collectAtEnd, csvPath, sizeTracePath, edgeScan);
         }
 
         // WARP is the only device on a Hyper-V or RDP box, and the reported defect is on a real card.
@@ -261,7 +295,9 @@ internal static class Program
                     swingPercent,
                     oscillations,
                     collectAtEnd,
-                    csvPath);
+                    csvPath,
+                    sizeTracePath,
+                    edgeScan);
             }
             finally
             {
@@ -288,7 +324,9 @@ internal static class Program
         int oscillations,
         bool bordered,
         bool collectAtEnd,
-        string csvPath)
+        string csvPath,
+        string sizeTracePath,
+        bool edgeScan)
     {
         int result = 0;
 
@@ -329,6 +367,11 @@ internal static class Program
                 start.ArgumentList.Add("--gc");
             }
 
+            if (edgeScan)
+            {
+                start.ArgumentList.Add("--edge-scan");
+            }
+
             if (!string.IsNullOrEmpty(csvPath))
             {
                 // One file per tier, so the three runs do not overwrite each other's samples.
@@ -336,6 +379,15 @@ internal static class Program
                 string name = Path.GetFileNameWithoutExtension(csvPath);
                 string extension = Path.GetExtension(csvPath);
                 start.ArgumentList.Add("--csv");
+                start.ArgumentList.Add(Path.Combine(directory, $"{name}-{tier}{extension}"));
+            }
+
+            if (!string.IsNullOrEmpty(sizeTracePath))
+            {
+                string directory = Path.GetDirectoryName(sizeTracePath) ?? ".";
+                string name = Path.GetFileNameWithoutExtension(sizeTracePath);
+                string extension = Path.GetExtension(sizeTracePath);
+                start.ArgumentList.Add("--trace-sizes");
                 start.ArgumentList.Add(Path.Combine(directory, $"{name}-{tier}{extension}"));
             }
 
@@ -439,10 +491,16 @@ internal static class Program
         double swingPercent,
         int oscillations,
         bool collectAtEnd,
-        string csvPath)
+        string csvPath,
+        string sizeTracePath,
+        bool edgeScan)
     {
         using var csv = string.IsNullOrEmpty(csvPath) ? null : new StreamWriter(csvPath);
         csv?.WriteLine("second,phase,private_bytes,working_set_bytes,handles,gc_heap_bytes,gc0,gc1,gc2,skia_cache_bytes,skia_cache_resources,retained_outstanding,trim_ms,presents_per_second,resizes_per_second,video_used_bytes,video_budget_bytes,retained_surface");
+
+        using var sizeCsv = string.IsNullOrEmpty(sizeTracePath) ? null : new StreamWriter(sizeTracePath);
+        var sizes = new SizeTrace(sizeCsv);
+        using var edges = edgeScan ? new EdgeScan((int)(width * 1.25f), (int)(height * 1.25f)) : null;
 
         var process = Process.GetCurrentProcess();
         IntPtr adapter = AdapterOf(surface);
@@ -480,6 +538,8 @@ internal static class Program
         int step = 0;
         int diverged = 0;
         int hung = 0;
+        int previousWidth = width;
+        int previousHeight = height;
         bool reportedHung = false;
         var missed = new List<string>();
 
@@ -554,6 +614,28 @@ internal static class Program
 
             Paint(surface, background, strip, text, font, surface.Tier, resizedWidth, resizedHeight, step);
 
+            bool shrinking = resizedWidth < previousWidth || resizedHeight < previousHeight;
+
+            int tierWidth = PrivateInt(surface, "_width");
+            int tierHeight = PrivateInt(surface, "_height");
+            var (surfaceWidth, surfaceHeight) = RetainedSize(surface);
+            var (chainWidth, chainHeight) = ChainSize(surface);
+            var atPresent = ClientSize(hwnd);
+
+            sizes.Frame(
+                step,
+                shrinking,
+                resizedWidth,
+                resizedHeight,
+                atPresent,
+                (tierWidth, tierHeight),
+                (surfaceWidth, surfaceHeight),
+                (chainWidth, chainHeight),
+                surface.HasRetainedBuffer);
+
+            previousWidth = resizedWidth;
+            previousHeight = resizedHeight;
+
             if (surface.Present() != Win32PresentResult.Presented)
             {
                 Console.Error.WriteLine($"probe: present failed at step {step}; the samples so far are the measurement");
@@ -567,6 +649,8 @@ internal static class Program
             // The other half of a pump: the frame the tier just presented is composed when this thread
             // is in its message loop, not while it is in a resize.
             Pump();
+
+            edges?.Check(hwnd, step, shrinking);
 
             double spent = Stopwatch.GetElapsedTime(resizeStarted).TotalSeconds * 1000.0;
             int pause = intervalMilliseconds - (int)spent;
@@ -600,6 +684,17 @@ internal static class Program
         Console.WriteLine(diverged == 0
             ? $"probe: the window tracked every one of the {step} requested client sizes"
             : $"probe: the window missed the requested client size {diverged} time(s): {string.Join("; ", missed.Take(4))}");
+
+        sizes.Report();
+
+        if (edges is not null)
+        {
+            // One scan after the size messages have stopped: the artifact is meant to be gone by then,
+            // so a scan that still finds it is a different defect from one that clears with the drag.
+            Pump();
+            edges.Check(hwnd, step, shrinking: false, settled: true);
+            edges.Report();
+        }
 
         if (hung > 0)
         {
@@ -694,11 +789,13 @@ internal static class Program
         }
 
         var canvas = target.Canvas;
+        var extent = canvas.DeviceClipBounds;
 
         // A full frame, every time: a resize allocates a new buffer whose contents are undefined, so
         // the window's own paint is a full paint on the frame that follows one. Painting only part of
-        // it would measure a cheaper frame than the defect is about.
-        canvas.DrawRect(0, 0, width, height, background);
+        // it would measure a cheaper frame than the defect is about - and, worse, would leave the
+        // probe's own unpainted band looking exactly like the artifact this tool is meant to catch.
+        canvas.DrawRect(0f, 0f, extent.Width, extent.Height, background);
         canvas.DrawRect(24, height - 96, Math.Max(16, width / 3), 16, strip);
 
         // Text, because a glyph atlas is one of the things a purge decides about, and a frame with no
@@ -1003,6 +1100,365 @@ internal static class Program
         Console.WriteLine($"probe: believe the columns over the shape line if they disagree; the CSV holds every sample of both phases");
     }
 
+    /// <summary>
+    /// Reads the window's own pixels back and asks whether the frame reached its right and bottom edge.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The size trace says the tier's target and the window agree; this says whether the picture did.
+    /// A swap chain presented at one-to-one (<c>DXGI_SCALING_NONE</c>) shows black wherever its buffer
+    /// is smaller than the window, and a frame laid out for the previous size leaves whatever the last
+    /// frame had in the band it does not cover. Both look identical from the console and different from
+    /// the screen, which is why the check is a pixel and not an inference.
+    /// </para>
+    /// <para>
+    /// A pixel well inside the client area is read as a control: if it is not the colour the probe
+    /// painted, the window was not captured (occluded, minimised, or a session with no composed
+    /// desktop) and the frame is counted as unverified rather than as clean.
+    /// </para>
+    /// </remarks>
+    private sealed class EdgeScan : IDisposable
+    {
+        private const uint Srccopy = 0x00CC0020;
+        private const uint ClrInvalid = 0xFFFFFFFF;
+
+        /// <summary>The colour every frame is filled with before anything is drawn on it.</summary>
+        private static readonly SKColor Background = new(24, 26, 32);
+
+        private readonly List<string> _examples = [];
+        private readonly IntPtr _screen;
+        private readonly IntPtr _memory;
+        private readonly IntPtr _bitmap;
+        private readonly IntPtr _previous;
+        private readonly int _capacityWidth;
+        private readonly int _capacityHeight;
+
+        /// <summary>
+        /// Builds the capture surface once, big enough for the largest size the run will ask for.
+        /// </summary>
+        /// <remarks>
+        /// Once, because this runs inside a memory measurement: a compatible bitmap the size of the
+        /// window allocated and freed sixty times a second would be several megabytes a frame of the
+        /// probe's own churn, in the columns that are supposed to describe the tier.
+        /// </remarks>
+        internal EdgeScan(int capacityWidth, int capacityHeight)
+        {
+            _capacityWidth = Math.Max(64, capacityWidth);
+            _capacityHeight = Math.Max(64, capacityHeight);
+            _screen = GetDC(IntPtr.Zero);
+            _memory = CreateCompatibleDC(_screen);
+            _bitmap = CreateCompatibleBitmap(_screen, _capacityWidth, _capacityHeight);
+            _previous = _bitmap == IntPtr.Zero ? IntPtr.Zero : SelectObject(_memory, _bitmap);
+        }
+
+        internal int Scanned { get; private set; }
+        internal int Unverified { get; private set; }
+        internal int ShrinkBands { get; private set; }
+        internal int GrowBands { get; private set; }
+        internal int SettledBands { get; private set; }
+        internal int SettledScans { get; private set; }
+        internal int WidestBand { get; private set; }
+
+        /// <summary>Reads the right and bottom edges, and the middle as a control.</summary>
+        internal void Check(IntPtr hwnd, int frame, bool shrinking, bool settled = false)
+        {
+            var client = ClientSize(hwnd);
+
+            if (client.Width < 64 || client.Height < 64 || _memory == IntPtr.Zero || _bitmap == IntPtr.Zero)
+            {
+                return;
+            }
+
+            int width = Math.Min(client.Width, _capacityWidth);
+            int height = Math.Min(client.Height, _capacityHeight);
+            Scanned++;
+
+            if (settled)
+            {
+                SettledScans++;
+            }
+
+            var origin = default(POINT);
+
+            if (!ClientToScreen(hwnd, ref origin))
+            {
+                Unverified++;
+                return;
+            }
+
+            if (!BitBlt(_memory, 0, 0, width, height, _screen, origin.X, origin.Y, Srccopy))
+            {
+                Unverified++;
+                return;
+            }
+
+            // The control: the middle of the window is background and must read as background, or the
+            // capture is of something else entirely.
+            if (!IsBackground(GetPixel(_memory, width / 2, height / 2)))
+            {
+                Unverified++;
+                return;
+            }
+
+            int band = 0;
+            uint sample = ClrInvalid;
+
+            foreach (int inset in new[] { 2, 6, 16 })
+            {
+                int rightX = width - inset;
+
+                if (rightX > width / 2 && !IsBackground(sample = GetPixel(_memory, rightX, height / 2)))
+                {
+                    band = Math.Max(band, inset);
+                    continue;
+                }
+
+                int bottomY = height - inset;
+
+                if (bottomY > height / 2 && !IsBackground(sample = GetPixel(_memory, width / 2, bottomY)))
+                {
+                    band = Math.Max(band, inset);
+                }
+            }
+
+            if (band == 0)
+            {
+                return;
+            }
+
+            WidestBand = Math.Max(WidestBand, band);
+
+            if (settled)
+            {
+                SettledBands++;
+            }
+            else if (shrinking)
+            {
+                ShrinkBands++;
+            }
+            else
+            {
+                GrowBands++;
+            }
+
+            if (_examples.Count < 8)
+            {
+                _examples.Add(
+                    $"frame {frame} {(settled ? "settled" : shrinking ? "shrink" : "grow")} {client.Width}x{client.Height}: an edge at {band}px is {Describe(sample)}, not the frame's colour");
+            }
+        }
+
+        internal void Report()
+        {
+            if (Scanned == 0)
+            {
+                return;
+            }
+
+            if (Unverified == Scanned)
+            {
+                Console.WriteLine("probe: the edge scan could not capture the window at all (occluded, minimised, or no composed desktop), so it says nothing");
+                return;
+            }
+
+            int bands = ShrinkBands + GrowBands + SettledBands;
+
+            Console.WriteLine(bands == 0
+                ? $"probe: the edge scan read the frame's own colour at the right and bottom edge on all {Scanned - Unverified} captured frames, "
+                    + $"{SettledScans} of them after the drag stopped - no uncovered band, in either direction"
+                : $"probe: the edge scan found an uncovered band on {ShrinkBands} shrinking, {GrowBands} growing and {SettledBands} settled frames of {Scanned - Unverified} captured (widest {WidestBand}px): {string.Join(" | ", _examples)}");
+
+            if (Unverified > 0)
+            {
+                Console.WriteLine($"probe: {Unverified} of {Scanned} frames could not be read back and are not counted either way");
+            }
+        }
+
+        /// <summary>Names a captured colour in the one form a reader can compare with the frame.</summary>
+        private static string Describe(uint colorRef) =>
+            colorRef == ClrInvalid
+                ? "unreadable"
+                : $"#{colorRef & 0xFF:X2}{(colorRef >> 8) & 0xFF:X2}{(colorRef >> 16) & 0xFF:X2}";
+
+        private static bool IsBackground(uint colorRef)
+        {
+            if (colorRef == ClrInvalid)
+            {
+                return false;
+            }
+
+            // COLORREF is 0x00BBGGRR, and the chain is 8-bit SDR unless the window opted into another
+            // working space, so a tolerance of a few codes covers rounding without hiding a band.
+            int red = (int)(colorRef & 0xFF);
+            int green = (int)((colorRef >> 8) & 0xFF);
+            int blue = (int)((colorRef >> 16) & 0xFF);
+
+            return Math.Abs(red - Background.Red) <= 10
+                && Math.Abs(green - Background.Green) <= 10
+                && Math.Abs(blue - Background.Blue) <= 10;
+        }
+
+        public void Dispose()
+        {
+            if (_bitmap != IntPtr.Zero)
+            {
+                SelectObject(_memory, _previous);
+                DeleteObject(_bitmap);
+            }
+
+            if (_memory != IntPtr.Zero)
+            {
+                DeleteDC(_memory);
+            }
+
+            if (_screen != IntPtr.Zero)
+            {
+                ReleaseDC(IntPtr.Zero, _screen);
+            }
+        }
+    }
+
+    /// <summary>
+    /// One present's geometry, and whether the four sizes that have to agree disagreed.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A frame laid out for a different size than the window is the mechanism behind a stale strip
+    /// along the right and bottom edge: the tier draws the snapshot at the origin into a target of its
+    /// own size, so anything outside that target keeps whatever the previous frame left there. The four
+    /// sizes are the ones that decide it - what the probe asked for, what the window's client area is,
+    /// the extent the tier thinks it has, the retained surface it paints into, and (where the tier can
+    /// be asked) the swap chain's own buffers.
+    /// </para>
+    /// <para>
+    /// A difference of one pixel counts, which is why these are compared exactly rather than with a
+    /// tolerance: an edge that is one pixel short is one pixel of something else.
+    /// </para>
+    /// </remarks>
+    private sealed class SizeTrace
+    {
+        private readonly StreamWriter? _csv;
+        private readonly List<string> _examples = [];
+
+        internal SizeTrace(StreamWriter? csv)
+        {
+            _csv = csv;
+            _csv?.WriteLine("frame,shrinking,requested_w,requested_h,client_w,client_h,tier_w,tier_h,surface_w,surface_h,chain_w,chain_h,retained,violation");
+        }
+
+        /// <summary>Size changes that went down, and disagreed.</summary>
+        internal int ShrinkingViolations { get; private set; }
+
+        /// <summary>Size changes that went up, and disagreed.</summary>
+        internal int GrowingViolations { get; private set; }
+
+        internal int Frames { get; private set; }
+
+        internal void Frame(
+            int frame,
+            bool shrinking,
+            int requestedWidth,
+            int requestedHeight,
+            (int Width, int Height) client,
+            (int Width, int Height) tier,
+            (int Width, int Height) surface,
+            (int Width, int Height) chain,
+            bool retained)
+        {
+            Frames++;
+
+            var problems = new List<string>(3);
+
+            if (tier.Width != client.Width || tier.Height != client.Height)
+            {
+                problems.Add("tier");
+            }
+
+            if (retained && (surface.Width != client.Width || surface.Height != client.Height))
+            {
+                problems.Add("retained");
+            }
+
+            if (chain.Width != client.Width || chain.Height != client.Height)
+            {
+                problems.Add("chain");
+            }
+
+            string violation = problems.Count == 0 ? "none" : string.Join("+", problems);
+
+            if (problems.Count > 0)
+            {
+                if (shrinking)
+                {
+                    ShrinkingViolations++;
+                }
+                else
+                {
+                    GrowingViolations++;
+                }
+
+                if (_examples.Count < 8)
+                {
+                    _examples.Add(
+                        $"frame {frame} {(shrinking ? "shrink" : "grow")}: asked {requestedWidth}x{requestedHeight}, client {client.Width}x{client.Height}, "
+                        + $"tier {tier.Width}x{tier.Height}, retained {(retained ? $"{surface.Width}x{surface.Height}" : "none")}, chain {chain.Width}x{chain.Height}");
+                }
+            }
+
+            _csv?.WriteLine(
+                $"{frame},{(shrinking ? 1 : 0)},{requestedWidth},{requestedHeight},{client.Width},{client.Height},{tier.Width},{tier.Height},{surface.Width},{surface.Height},{chain.Width},{chain.Height},{(retained ? 1 : 0)},{violation}");
+        }
+
+        /// <summary>Prints what the four sizes did, and names the frames where they disagreed.</summary>
+        internal void Report()
+        {
+            if (Frames == 0)
+            {
+                return;
+            }
+
+            Console.WriteLine(
+                ShrinkingViolations + GrowingViolations == 0
+                    ? $"probe: geometry agreed at all {Frames} presents - the client area, the tier's extent, the retained surface and the chain's buffers were the same size every frame"
+                    : $"probe: geometry DISAGREED at {ShrinkingViolations} shrinking and {GrowingViolations} growing presents of {Frames}; the first are: {string.Join(" | ", _examples)}");
+        }
+    }
+
+    /// <summary>
+    /// The retained surface the tier paints into, or (0, 0) when it has none - which is a tier painting
+    /// straight into the window and is reported as such rather than as a size of zero.
+    /// </summary>
+    private static (int Width, int Height) RetainedSize(IWin32GpuSurface surface)
+    {
+        object? retained = FieldOf<object>(surface, "_offscreen") ?? FieldOf<object>(surface, "_retained");
+
+        return retained is SKSurface skia
+            ? (skia.Canvas.DeviceClipBounds.Width, skia.Canvas.DeviceClipBounds.Height)
+            : (0, 0);
+    }
+
+    /// <summary>
+    /// The chain's own buffer size, where the tier can be asked for one. Direct3D 12 can; the GL tier's
+    /// present target is the window's framebuffer and the Vulkan tier's extent is the chain's, so both
+    /// answer with the extent they hold.
+    /// </summary>
+    private static (int Width, int Height) ChainSize(IWin32GpuSurface surface)
+    {
+        if (surface is Win32D3D12Surface d3d12)
+        {
+            var chain = d3d12.Chain;
+            return (chain.Width, chain.Height);
+        }
+
+        return (PrivateInt(surface, "_width"), PrivateInt(surface, "_height"));
+    }
+
+    /// <summary>Reads a private int field, or -1 when it is not there.</summary>
+    private static int PrivateInt(object instance, string name) =>
+        instance.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(instance) is int value
+            ? value
+            : -1;
+
     private static double Megabytes(long bytes) => bytes / 1024.0 / 1024.0;
 
     /// <summary>
@@ -1091,5 +1547,13 @@ internal static class Program
           --gc               collect at the end and report what is left, which separates collectable
                              garbage from memory that is actually held
           --csv PATH         also write the samples to PATH (with --all-tiers: one file per tier)
+          --trace-sizes PATH write one row per present with what the probe asked for, the window's
+                             client area, the tier's extent, the retained surface and the swap chain's
+                             own buffers, and count the frames where they disagreed. This is the
+                             evidence for a stale edge at the right and bottom: a frame laid out for a
+                             size the window no longer has
+          --edge-scan        read the window's own pixels back after each present and count the frames
+                             whose right or bottom edge never reached the colour the probe painted -
+                             an uncovered band, as opposed to a stale one
         """);
 }

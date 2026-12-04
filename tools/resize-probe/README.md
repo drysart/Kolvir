@@ -159,6 +159,44 @@ Believe the columns over the shape line if they disagree.
 garbage from memory that is genuinely held: on this class of defect the residual is not managed, and a
 collection leaving it in place is what says so.
 
+## Two instruments for a stale edge: `--trace-sizes` and `--edge-scan`
+
+A band of the wrong colour along the right and bottom edge during a resize has two possible causes, and
+telling them apart decides who owns the bug. Both instruments are opt-in and both print a verdict.
+
+**`--trace-sizes PATH`** writes one row per present with what the probe asked for, the window's client
+area, the tier's own extent, the retained surface it paints into, and (where the tier can be asked) the
+swap chain's own buffers, then counts the frames where they disagreed - a one-pixel difference counts.
+If they agree at every present, the tier is drawing the whole of a target that is the size of the
+client, and the band is not a size the tier got wrong:
+
+```
+probe: geometry agreed at all 800 presents - the client area, the tier's extent, the retained surface and the chain's buffers were the same size every frame
+```
+
+**`--edge-scan`** reads the window's own pixels back after each present (one `BitBlt` of the client
+rectangle into a bitmap allocated once, then six `GetPixel`s) and asks whether the frame's own
+background colour reaches the right and bottom edge. A pixel in the middle of the window is read as a
+control: if it is not the colour the probe painted, the window was not captured - occluded, or a session
+with no composed desktop - and that frame is counted as unverified rather than as clean. What it found
+on this VM, on the Direct3D 12 tier at 1200x800:
+
+```
+probe: the edge scan found an uncovered band on 0 shrinking, 440 growing and 1 settled frames of 962 captured (widest 16px): frame 2 grow 1215x810: an edge at 6px is #D4D0C8, not the frame's colour | ...
+```
+
+`#D4D0C8` is the window class's background brush, which is what is under the frame - so the band is
+**uncovered window, not stale content**. A later run of the same loop found no bands at all (0 of 801),
+which is the point: the band is a race, not a state. A flip-model chain is presented one-to-one
+(`DXGI_SCALING_NONE`, `Win32D3D12Interop.cs`), so while the compositor is still showing the frame from
+before a size change, the newly exposed area has nothing in it and is drawn in the window's background.
+Whether a capture lands on the near side of that composition or the far side is scheduling, which is why
+the count varies between runs and why the artifact is a flicker that goes away when the drag stops.
+
+Two things follow, and both are worth checking before blaming a tier: the band appears where the window
+is momentarily **larger** than the last composed frame, and it cannot appear on a tier with no chain to
+be behind - which is why the GL tier, drawing into the window's own framebuffer, does not show it.
+
 ## One tier per process
 
 A GL run's driver pool would otherwise be counted in the Vulkan run's figures, so `--all-tiers`
@@ -221,6 +259,8 @@ probe: the window stayed responsive for the whole run, so it was composed throug
 | `--bordered` | create a framed window instead of a borderless one; the frame's insets make the client area differ from the request |
 | `--gc` | collect at the end and report what is left |
 | `--csv PATH` | also write the samples to PATH (with `--all-tiers`: one file per tier) |
+| `--trace-sizes PATH` | one row per present with the requested size, the client area, the tier's extent, the retained surface and the chain's buffers, plus a count of the frames where they disagreed |
+| `--edge-scan` | read the window's pixels back after each present and count the frames whose right or bottom edge did not reach the frame's own colour |
 
 ## What it does not do
 
