@@ -567,7 +567,7 @@ Where the flag comes from is per platform, and none of it is derived in the rout
 
 The flag travels on `ProcessKeyDown`, so it is not a Win32 concern even though Windows is where it is
 easiest to source. Only the AppKit accelerator feed is synthesized and cannot be a repeat
-(`AppKitApplicationBackend.cs:593-596`); the physical presses can.
+(`AppKitApplicationBackend.cs:603-606`); the physical presses can.
 
 **Fundamental text-entry behaviour follows the platform, and a text box does not impose uniformity
 where the platform has its own answer.** Repeat is the instance that produced the rule. On GTK4 the
@@ -679,8 +679,8 @@ subscribing a handler to one, has to stay a declaration a container or an applic
 them last: a text box that handles Ctrl+S wins, and the accelerator is the browser's default when
 nothing did. That is a defensible design, and it is not available here, for a platform reason: AppKit
 dispatches a menu item's key equivalent before the view ever sees the key
-(`AppKitApplicationBackend.cs:584-585`), and the backend's answer is to feed the editing accelerators
-*back* into the host with a synthesized `Modifiers.Control` (`AppKitApplicationBackend.cs:587-596`). An
+(`AppKitApplicationBackend.cs:594-595`), and the backend's answer is to feed the editing accelerators
+*back* into the host with a synthesized `Modifiers.Control` (`AppKitApplicationBackend.cs:597-606`). An
 accelerator that ran last on Windows and Linux would run first on macOS, so the same application would
 have two behaviours. Keeping accelerators in the capture pass matches every native platform and keeps
 one story. What it does not decide is whether a *disabled* item still claims the key - that is D24.
@@ -750,7 +750,7 @@ The case that looks like a conflict and is not: a selection is active when a men
 key is outside the host's set, so it reaches the menu and the selection is neither managed nor
 disturbed by it. A selection stays painted and intact while a menu is open, and a menu item that
 consumes it consumes it the way the keyboard would - on macOS the Edit menu's Copy is literally Ctrl+C
-handed back to the host (`AppKitApplicationBackend.cs:587-596`), so it arrives at `Host, bubble`
+handed back to the host (`AppKitApplicationBackend.cs:597-606`), so it arrives at `Host, bubble`
 through the same chain, under the same ownership rule, and no application hears a different answer
 than it would from the key.
 
@@ -964,7 +964,7 @@ clears the capture at the point where the handoff happens, before the gesture st
   another window took the pointer, or it was given up without a release on this side - and both clear
   `_pressActive` as well as the capture.
 - **AppKit**: `PerformWindowDrag` calls `_view.NotifyPointerHandedOff()` before
-  `performWindowDragWithEvent:` (`AppKitWindowBackend.cs:579-581`), and that sets a flag and calls
+  `performWindowDragWithEvent:` (`AppKitWindowBackend.cs:617-619`), and that sets a flag and calls
   `ProcessCaptureLost` (`AppKitSkiaView.cs:834-838`). The flag also makes a mouse-up that does arrive
   after the handoff be dropped rather than routed (`AppKitSkiaView.cs:793-802`): it ends a press the
   platform finished, and the control under the pointer never saw the press that would make it
