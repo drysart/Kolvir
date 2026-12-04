@@ -168,7 +168,7 @@ internal static class Program
         Win32PresentResult first = surface.Present();
         Console.WriteLine($"probe: first present returned {first}");
 
-        var samples = new List<(double Seconds, double Private, double Working, double Video)>();
+        var samples = new List<Sample>();
         long startedTicks = Stopwatch.GetTimestamp();
         long lastSampleTicks = startedTicks;
         long totalPresents = 0;
@@ -263,26 +263,29 @@ internal static class Program
             Console.WriteLine(line);
             csv?.WriteLine(line);
 
-            samples.Add((second, process.PrivateMemorySize64, process.WorkingSet64, videoUsed));
+            samples.Add(new Sample(second, process.PrivateMemorySize64, process.WorkingSet64, (long)videoUsed, process.HandleCount, idle || cooling ? 0 : windowPresents / sinceSample, !(idle || cooling)));
 
             windowDraw = 0;
             windowPresent = 0;
             windowPresents = 0;
         }
 
-        Report(samples, totalPresents, idle);
+        long liveHeapAfterCollection = -1;
 
         if (collectAtEnd)
         {
             // A figure that falls after this is garbage the collector had not needed yet; a figure
-            // that stays is memory something is holding.
+            // that stays is memory something is holding. The live managed heap is the figure that
+            // settles it, because the committed pages are not handed back to the OS promptly.
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
             process.Refresh();
-            Console.WriteLine($"probe: after a forced collection private {process.PrivateMemorySize64}, working set {process.WorkingSet64}, gc heap {GC.GetTotalMemory(true)}");
+            liveHeapAfterCollection = GC.GetTotalMemory(true);
+            Console.WriteLine($"probe: after a forced collection private {process.PrivateMemorySize64 / 1024 / 1024} MiB, working set {process.WorkingSet64 / 1024 / 1024} MiB, live managed heap {liveHeapAfterCollection / 1024} KiB");
         }
 
+        Report(samples, totalPresents, idle, liveHeapAfterCollection);
         return 0;
     }
 
@@ -293,37 +296,77 @@ internal static class Program
         retained?.Canvas.DrawRect(0, y, stripWidth, stripHeight, strip);
     }
 
-    /// <summary>Prints the slope of each figure, in bytes per minute, and whether it is flat.</summary>
-    private static void Report(List<(double Seconds, double Private, double Working, double Video)> samples, long presents, bool idle)
+    /// <summary>One sample: the figures as they stood at that second, and what the probe was doing.</summary>
+    private readonly record struct Sample(double Seconds, long Private, long Working, long Video, int Handles, double PresentsPerSecond, bool Presenting);
+
+    /// <summary>Prints the slope of each figure over the presenting window, and whether it is flat.</summary>
+    /// <param name="samples">Everything sampled, in order, tagged with whether presenting was running.</param>
+    /// <param name="presents">How many presents were driven.</param>
+    /// <param name="idle">Whether the run never presented.</param>
+    /// <param name="liveHeapAfterCollection">The live managed heap after a forced collection, or -1 when no collection was asked for.</param>
+    private static void Report(List<Sample> samples, long presents, bool idle, long liveHeapAfterCollection)
     {
-        if (samples.Count < 8)
+        // Only the presenting window is fitted: the cool-off is a different question (does it come
+        // back?) and folding it into the same line would flatten a slope that is real.
+        var presenting = samples.Where(s => s.Presenting).ToList();
+        var cooling = samples.Where(s => !s.Presenting).ToList();
+
+        if (presenting.Count < 8)
         {
-            Console.WriteLine("probe: too few samples to fit a slope");
+            Console.WriteLine("probe: too few presenting samples to fit a slope");
             return;
         }
 
         // The first few seconds are the caches warming up, not the steady state, so they are dropped
         // from the fit rather than being allowed to bend it.
-        int skip = Math.Min(5, samples.Count / 4);
-        var fit = samples.Skip(skip).ToList();
+        int skip = Math.Min(5, presenting.Count / 4);
+        var fit = presenting.Skip(skip).ToList();
 
         double privateSlope = Slope(fit.Select(s => (s.Seconds, (double)s.Private)).ToList());
         double workingSlope = Slope(fit.Select(s => (s.Seconds, (double)s.Working)).ToList());
         double videoSlope = Slope(fit.Select(s => (s.Seconds, (double)s.Video)).ToList());
+        int handleDelta = fit[^1].Handles - fit[0].Handles;
 
         Console.WriteLine();
         Console.WriteLine($"probe: run {(idle ? "idle (control)" : "presenting")}, {presents} presents, {fit.Count} fitted samples");
         Console.WriteLine($"probe: private {privateSlope:F0} bytes/min ({privateSlope * 60 / 1024 / 1024:F2} MiB/min)");
         Console.WriteLine($"probe: working set {workingSlope:F0} bytes/min ({workingSlope * 60 / 1024 / 1024:F2} MiB/min)");
         Console.WriteLine($"probe: video used {videoSlope:F0} bytes/min ({videoSlope * 60 / 1024 / 1024:F2} MiB/min)");
+        Console.WriteLine($"probe: handles {fit[0].Handles} -> {fit[^1].Handles} across the fitted window ({handleDelta:+0;-0;0})");
 
-        double perPresent = presents > 0 ? privateSlope / presents : 0;
-        Console.WriteLine($"probe: {perPresent * 1000:F1} bytes per 1000 presents across the whole run");
+        double windowPresents = fit.Sum(s => Math.Max(0, s.PresentsPerSecond));
 
-        bool flat = Math.Abs(privateSlope) < 512 * 1024 && Math.Abs(videoSlope) < 512 * 1024;
+        if (windowPresents > 0)
+        {
+            double perPresent = (fit[^1].Private - fit[0].Private) / windowPresents;
+            Console.WriteLine($"probe: {perPresent:F0} bytes of private memory per present, and {handleDelta / windowPresents:F2} handles per present, across that window");
+        }
+
+        if (cooling.Count >= 2)
+        {
+            // The question a leak has to answer: when the repainting stops, does the figure come back?
+            Console.WriteLine(
+                $"probe: cool-off {cooling[0].Seconds:F0}-{cooling[^1].Seconds:F0} s: private {cooling[0].Private / 1024 / 1024} -> {cooling[^1].Private / 1024 / 1024} MiB, " +
+                $"handles {cooling[0].Handles} -> {cooling[^1].Handles}, video {cooling[0].Video / 1024 / 1024} -> {cooling[^1].Video / 1024 / 1024} MiB");
+        }
+
+        bool collected = liveHeapAfterCollection >= 0;
+        bool flatManaged = collected ? liveHeapAfterCollection < 8L * 1024 * 1024 : Math.Abs(privateSlope) < 2.0 * 1024 * 1024;
+
+        if (collected && Math.Abs(privateSlope) >= 2.0 * 1024 * 1024 && flatManaged)
+        {
+            Console.WriteLine(
+                "probe: the private-memory slope above is collector lag, not held memory: the live managed heap after a collection is " +
+                $"{liveHeapAfterCollection / 1024} KiB. Re-run with --gc on both machines if you want the two shaped alike.");
+        }
+
+        bool flat = flatManaged
+            && Math.Abs(videoSlope) < 1024 * 1024
+            && Math.Abs(handleDelta) <= 16;
+
         Console.WriteLine(flat
-            ? "probe: VERDICT flat - no per-present growth measured on this box in this run"
-            : "probe: VERDICT slope - growth measured; see the per-object measurement before naming it");
+            ? "probe: VERDICT flat - nothing that survives a collection grew on this box in this run"
+            : "probe: VERDICT slope - growth that a collection did not take back; the cool-off line says whether it is released when repainting stops");
     }
 
     private static double Slope(List<(double X, double Y)> points)

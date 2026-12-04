@@ -19,6 +19,7 @@
     <IsPackable>false</IsPackable>
     <!-- Documentation is for consumers, and this has none. -->
     <ShipsToConsumers>false</ShipsToConsumers>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>
 
   <!-- Relative, so the probe builds from whatever tree it sits in with no property overrides. -->
