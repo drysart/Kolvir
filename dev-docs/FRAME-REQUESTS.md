@@ -180,8 +180,8 @@ re-registers - and it is the wrong default here twice over. rAF's rule exists to
 forgotten registration in a language where the registration is the only handle the caller holds;
 here the token is the handle, and a caller that wants one shot disposes from inside the handler in
 one line. And the only consumer in the tree wants every frame until it finishes: a one-shot contract
-would make `AnimationSet` re-register per frame, which is one allocation per frame - the precise
-thing §8 exists to forbid.
+would make `AnimationSet` re-register per frame, which is one allocation per frame in the
+bookkeeping - the precise thing §8 exists to forbid.
 
 **D5. A handler receives nothing.** No timestamp, no frame number, no predicted presentation time.
 The reasoning is the one §1 already establishes: `AnimationSet` must measure wall-clock, because a
@@ -358,9 +358,11 @@ with `IsIconic` and DWM cloaking as the visibility gate.** The three candidates 
 The cost of the choice, concretely: **one thread** for the whole application while any window has a
 handler (not one per window, because the wait is desktop-wide), one blocking kernel wait per frame
 off the UI thread, one `BeginInvoke` per frame with a single-pending flag so that a busy UI thread
-queues one frame and not four, and no allocation per frame. The thread is created by the first
-registration anywhere in the application and joined - not idled - when the last one is released,
-because a thread is the largest thing here.
+queues one frame and not four, and no allocation in the manager's own bookkeeping - the gate, the
+single-pending flag, the queued callback and the wait allocate nothing. What a frame does allocate
+is the marshal: one delegate dispatch's worth, measured at **127 bytes per frame** on this box
+(§10). The thread is created by the first registration anywhere in the application and joined - not
+idled - when the last one is released, because a thread is the largest thing here.
 
 Failure modes, each with its answer:
 
@@ -372,6 +374,11 @@ Failure modes, each with its answer:
 | Moving the window to another monitor of a different rate | Nothing; the compositor's rate applies to every window | Accepted by premise 2, and the single-display host this was measured on cannot distinguish the two (§10). |
 | A window that is cloaked (another virtual desktop) | Windows does not paint it | `DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, …)` is checked in the same gate as `IsIconic`; the call is already declared (`NativeMethods.cs:1473`) and wrapped for colour attributes at `:1437`. |
 | Recreating the native window | The handle the gate reads is gone | Everything re-registers at `WindowPhase.NativeWindowRecreated`, the phase that exists for exactly this (`Hooks/WindowPhase.cs`); the Win32 backend already raises it and its own remark says "everything bound to the old handle lets go". |
+
+The busy-UI-thread row is about coalescing and not about cost: the frame that is queued still pays
+the marshal - 7,344 bytes across 58 frames in five seconds, against 0 for the same loop with no
+manager (§10) - and a frame that is dropped before it is queued pays nothing at all. Coalescing makes
+the frames sparse under a slow handler; it does not make them free.
 
 The gate itself is `IsIconic` beside `WindowState.Minimized` - the backend already tests it at
 `Win32WindowBackend.cs:1110` and `:1878` - plus cloaking. Checking it per frame costs two calls and
@@ -410,12 +417,15 @@ As built (layer 5), and read back out of the tree rather than assumed from the p
 - **The interop is behind an internal seam**, `IWin32FrameInterop` (`IWin32FrameInterop.cs`), with
   the real `Win32FrameInterop` as its only implementation in an application. That is what makes the
   thread's lifetime, the coalescing, the gate and the decline testable with no compositor.
-- **"No allocation per frame" is the manager's own plumbing and not the hop's.** The gate, the
-  single-pending flag, the queued callback and the wait allocate nothing; `Application.BeginInvoke`
-  allocates a closure per call, because it wraps the action in its own guard before queueing it.
-  That is the API's cost and the design's own prescribed mechanism, and the AppKit manager pays the
-  same one on the frames it marshals, but the claim as written is one object per frame too
-  generous and is corrected here rather than quietly not met.
+- **"No allocation per frame" is the manager's bookkeeping, not the marshal.** The gate, the
+  single-pending flag, the queued callback and the wait allocate nothing; the one allocation a
+  delivered frame makes is `Application.BeginInvoke`, which wraps the action in its own guard before
+  queueing it. Measured on this box: **127 bytes a frame**, 7,344 bytes over 58 frames in five
+  seconds, against **0** for a control run of the same loop with no manager (§10). That is one
+  delegate dispatch's worth, it is the API's cost rather than this feature's, and the AppKit manager
+  pays the same one on the frames it marshals - but it is not zero, and no manager that marshals to
+  the UI thread can make it zero. The lazy-hookup and thread-lifetime claims are untouched: they are
+  about what exists, and this is about what a frame costs while it does.
 
 ## 4. The lazy hookup
 
@@ -823,7 +833,9 @@ in this tree would round 16.67 ms to 31.25 ms - which is what `Win32TimerBackend
    where it is thought to be.
 6. **Real input.** A wheel turn injected at the window's centre (`SetCursorPos` + `mouse_event`, both
    already in the runbook) drives a glide, which is what makes the measurement a measurement of the
-   application rather than of a harness.
+   application rather than of a harness. It needs a session with an input desktop, which an agent
+   session on this box may not have; the runbook's Windows section gives the probe and the four
+   answers that say so.
 
 **Measured again after layer 5 was built**, in the session that built it, and reported because it
 corrects one of the numbers above rather than confirming it. The same 120-sample `DwmFlush` loop,
@@ -841,6 +853,7 @@ was measured against the compositor rather than against a remembered figure:
 | The manager, the window minimised | 0 frames / 1.00 s, and delivery resumed on restore |
 | A real 200 ms `ValueAnimation` from the scheduler, through the manager | finished after 240.8 ms of wall clock across 4 frames - the duration is time, the frame count is the compositor's, where the timer would have produced about twelve ticks |
 | Process threads, at rest / one handler / after the last release | 20 / 21 / 19 - the thread appears with the first handler and does not survive the last |
+| Allocation, one window, 58 frames in 5 s | 7,344 bytes over 58 frames - 127 a frame; the same loop with no manager, 0 |
 
 The row that matters most for the design is the third: 375 ms is 300 ms of handler plus one
 compositor interval, which is D10's slow-handler row as a measurement rather than as an argument,
@@ -849,8 +862,12 @@ thread instead of waiting for it. The first two rows together are the present-pa
 item 5 above: the manager's interval is the compositor's, because the only thing between them is one
 `WM_APP_INVOKE` hop. The fourth row is D17 as an application sees it, and it is the one that also
 proves the teardown: the set's own completion released the last token, the thread was joined, the
-finished handler ran and `Exit` returned normally. What these numbers do not say is how a *glide*
-feels under real input (item 6) - that still needs the demo and a mouse.
+finished handler ran and `Exit` returned normally. The last row is the one that corrects D10 rather
+than confirming it: a delivered frame allocates, because the marshal is `Application.BeginInvoke`,
+and 127 bytes is what that costs. The control run of the identical loop with no manager allocating
+nothing is what attributes the bytes to the frame and not to the measuring code. What these numbers
+do not say is how a *glide* feels under real input (item 6) - that needs a session with an input
+desktop, which an agent session here may not have.
 
 **What a session on this machine cannot judge**, stated plainly rather than assumed: whether it
 feels right with a real mouse and a real panel - the display here is an RDP virtual adapter, so
