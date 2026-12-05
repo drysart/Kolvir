@@ -54,7 +54,11 @@ public sealed class HeadlessDemoAutomationTests
 
         try
         {
-            using RawAutomationClient client = DemoProcess.Connect(process, port, output);
+            // The harness has to be answering before anything is asserted about it: a first request that
+            // lands while a cold runner is still building the sample is a statement about the runner,
+            // and connecting through the probe is what tells that apart from a server that answers
+            // nothing at all.
+            using RawAutomationClient client = DemoProcess.ConnectAnswering(process, port, output);
 
             using (JsonDocument hello = ProtocolHarness.Json(client.Send("""{"id":"hello","cmd":"hello"}""")))
             {

@@ -59,7 +59,7 @@ public sealed class DemoAutomationSessionTests
 
         try
         {
-            using RawAutomationClient client = DemoProcess.Connect(process, port, output);
+            using RawAutomationClient client = DemoProcess.ConnectAnswering(process, port, output);
 
             using (JsonDocument hello = ProtocolHarness.Json(client.Send("""{"id":"hello","cmd":"hello"}""")))
             {
@@ -163,7 +163,7 @@ public sealed class DemoAutomationSessionTests
 
         try
         {
-            using RawAutomationClient client = DemoProcess.Connect(process, port, output);
+            using RawAutomationClient client = DemoProcess.ConnectAnswering(process, port, output);
 
             using (JsonDocument hello = ProtocolHarness.Json(client.Send("""{"id":"hello","cmd":"hello"}""")))
             {

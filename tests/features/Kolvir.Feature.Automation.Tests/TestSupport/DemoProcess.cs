@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 
 namespace Kolvir.Feature.Automation.Tests;
 
@@ -27,6 +28,16 @@ internal static class DemoProcess
 {
     /// <summary>How long <c>dotnet run</c> and the demo's startup are given to open the port.</summary>
     private static readonly TimeSpan StartupDeadline = TimeSpan.FromMinutes(4);
+
+    /// <summary>
+    /// How long the sample is given to answer one request once its socket is up.
+    /// </summary>
+    /// <remarks>
+    /// Generous against a cold runner and short against the workflow's five-minute hang timeout, so a
+    /// server that answers nothing is reported as a failure with its own log rather than killed by the
+    /// test runner as a hang. The sample answers in well under a second on an idle machine.
+    /// </remarks>
+    private static readonly TimeSpan AnsweringDeadline = TimeSpan.FromSeconds(90);
 
     /// <summary>The sample's project file, or null when the repository root is not above the binaries.</summary>
     public static string? FindProject()
@@ -153,6 +164,88 @@ internal static class DemoProcess
         throw new TimeoutException(
             $"Nothing accepted a connection on 127.0.0.1:{port} within {StartupDeadline}."
             + $"{Environment.NewLine}{Text(output)}");
+    }
+
+    /// <summary>
+    /// Waits until the sample answers anything at all, which is what says the harness is up.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The socket is up before the window tree is, and on a cold runner the process may still be
+    /// building the sample's sixty-page UI, decoding its images and initialising fonts when the client
+    /// connects. Every command a script drives is answered on the connection's own thread, so the wait
+    /// is not for the UI - it is for the process itself to be scheduled and warm enough to read a line.
+    /// A first request that arrives at the worst possible moment is a fact about the runner, not about
+    /// the server, and a test that calls it a server failure is a test that fails for the machine.
+    /// </para>
+    /// <para>
+    /// <c>ping</c> is the probe because it needs nothing from the application: no window, no UI thread,
+    /// no accessors. Once it is answered, a later request that times out is a statement about the
+    /// server, which is what the rest of the test asserts.
+    /// </para>
+    /// <para>
+    /// This uses a connection of its own and the caller throws it away, because a probe that had to be
+    /// retried leaves a reply in flight and the real test's first read would take it.
+    /// </para>
+    /// </remarks>
+    public static void WaitUntilAnswering(RawAutomationClient probe, Process process, StringBuilder output)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        ArgumentNullException.ThrowIfNull(process);
+        ArgumentNullException.ThrowIfNull(output);
+
+        DateTime deadline = DateTime.UtcNow + AnsweringDeadline;
+        string last = "no attempt was made";
+
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                using JsonDocument reply = ProtocolHarness.Json(probe.Send("""{"id":"ready","cmd":"ping"}"""));
+
+                if (reply.RootElement.TryGetProperty("result", out JsonElement result)
+                    && result.TryGetProperty("pong", out _))
+                {
+                    return;
+                }
+
+                last = "the sample answered something that is not a pong";
+            }
+            catch (Exception ex) when (ex is TimeoutException or IOException)
+            {
+                last = ex.Message;
+            }
+
+            if (process.HasExited)
+            {
+                throw new InvalidOperationException(
+                    $"The demo exited with code {process.ExitCode} before it answered a request. "
+                    + $"The last attempt said: {last}{Environment.NewLine}{Text(output)}");
+            }
+
+            Thread.Sleep(250);
+        }
+
+        throw new TimeoutException(
+            $"The sample listened and accepted a connection, but answered nothing within {AnsweringDeadline}. "
+            + $"The last attempt said: {last}{Environment.NewLine}{Text(output)}");
+    }
+
+    /// <summary>
+    /// Connects to the sample, waits until it answers, and returns a connection for the test itself.
+    /// </summary>
+    /// <remarks>
+    /// Two connections on purpose: the wait retries, and a retried request leaves its reply in flight,
+    /// so the connection the test then uses is one that has never had an unanswered request on it.
+    /// </remarks>
+    public static RawAutomationClient ConnectAnswering(Process process, int port, StringBuilder output)
+    {
+        using (RawAutomationClient probe = Connect(process, port, output))
+        {
+            WaitUntilAnswering(probe, process, output);
+        }
+
+        return Connect(process, port, output);
     }
 
     /// <summary>Kills the process if it is still running, and waits for it.</summary>
