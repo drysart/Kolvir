@@ -102,8 +102,9 @@ public sealed class AutomationOptions
     /// </summary>
     /// <remarks>
     /// <see cref="AutomationInputMode.Virtual"/> by default, so a script never needs a visible
-    /// window. Nothing in this layer acts on it: the input and screenshot layer reads it, and may let
-    /// a client switch it for one session.
+    /// window. The window layer reads it as the default for <c>window.action</c>, and refuses a
+    /// session whose mode is <see cref="AutomationInputMode.Native"/> rather than performing the
+    /// virtual action: a native window action is the platform's, and it arrives with the input layer.
     /// </remarks>
     public AutomationInputMode DefaultMode { get; set; } = AutomationInputMode.Virtual;
 

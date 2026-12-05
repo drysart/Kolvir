@@ -1,8 +1,8 @@
 # The automation plan
 
-Status: **layer 1 of 4 built.** The transport, the protocol and the process-wide commands exist.
-Layers 2 to 4 - windows, the control tree, input and screenshots - do not, and nothing in this
-document should be read as describing them as if they did.
+Status: **layer 2 of 4 built.** The transport, the protocol, the process-wide commands and the window
+commands exist. Layers 3 and 4 - the control tree, input and screenshots - do not, and nothing in
+this document should be read as describing them as if they did.
 
 This is the plan: why the feature exists, what it decided, and how it is being built in layers. The
 wire format itself - framing, envelope, error codes, the command catalog - is
@@ -52,7 +52,30 @@ Built and tested in this tree:
 The sample application opts in from its command line: `KolvirDemoApp --automation 4711`, with
 `--automation-token`, `--automation-bind`, `--automation-allow-remote` and `--automation-mode`
 beside it. Without the switch the sample behaves exactly as it did before the package was
-referenced: nothing is attached, no socket is bound, no frame handler is installed.
+referenced: nothing is attached, no socket is bound, no frame handler is installed. `--automation`
+alone drives the windowed sample; `--automation-headless PORT` drives it on the headless backend,
+which is how the window layer is proved in CI on a machine with no desktop.
+
+## Layer 2, what is actually there
+
+Built and tested in this tree, on top of layer 1:
+
+- `window.list`, `window.get`, `window.subwindows`, `window.menu` and `window.action`, registered in
+  the same command table, so `hello` advertises them without a second list.
+- A server-owned window registry: `w1`, `w2`, … assigned on first sighting, stable for the life of
+  the process, never reused. Every window command addresses a window by that id or by its title.
+- Subwindows as the public surface actually offers them: owned windows (nested as they are owned)
+  and the host's overlay layer - which is where popups, menu drop-downs and tooltips all live -
+  plus a statement of which menu bar the window shows and who draws it. No invented taxonomy.
+- Window actions in `virtual` mode only, through `Window.State`, `Location`, `ClientSize`, `Title`,
+  `Activate()` and `Close()`. A request for `native` is answered `mode_not_supported`.
+- `KolvirDemoApp --automation-headless PORT [--owned]` - the sample on
+  `Kolvir.Backend.Headless`, with a pump instead of a one-shot drain, so there is a real application
+  with real windows to drive on a machine with no display.
+- `HeadlessDemoAutomationTests` - the end-to-end session against that sample, which carries no
+  `Platform` category and therefore runs on all three CI legs. This is the fix for the gap layer 1
+  left: its end-to-end test is `Platform.Win32`, so before this layer nothing in CI drove a real
+  application at all.
 
 ## Decisions
 
@@ -193,8 +216,39 @@ Five things are part of the decision rather than details of it:
   place for one with no loop only if the calling thread is the one that owns the UI. An application
   with no loop has nothing whose clock has paused anyway.
 
+The forced frame is proven by behaviour rather than by a screenshot: a `sync` against a window
+that cannot paint answers `forced: true` inside a timeout too short to have waited for one, a window
+that has never had a size is refused with `no_render_size`, the rendered bitmap is the remembered
+size rather than zero pixels, and a change made between two forced renders changes the pixels. What
+those tests cannot cover is a *real* minimised Win32 window, because a headless window can never be
+shown and a shown one needs a desktop; the end-to-end demo test covers the other half - a visible
+window answering with no `forced` field at all.
+
+The tick half needs an application that is really running: a loop on a thread of its own, a socket,
+and a window that is shown and minimised. That harness exists because the tick is dispatched through
+the same marshal the render is, and the manager refuses a tick from any thread but the UI's - so a
+test on an application with no loop would never exercise the path that runs in production. The
+animation is driven by a `TimeProvider` the test advances by hand, which makes "the tick advanced it
+by 1500 ms" an assertion about the feature rather than about how long the machine took, and the same
+suite asserts the three edges: a forced settle with no frame manager still renders, every tick arrives
+on the UI thread, and a *visible* window is still left to paint and still times out when it does not.
+
 `wait` arrives in layer 3, when there is a predicate worth waiting on - a control property reaching a
 value, a window appearing.
+
+**Amended by layer 2, for the window actions.** "Every mutating command above this layer returns the
+frame it settled at" does not survive a minimise, a deactivate or a close: those windows paint no
+further frame, so waiting for one would turn a successful action into `sync_timeout`. `window.action`
+therefore reports the state it observed the moment it finished and leaves the frame to the caller's
+own `sync`, which is the primitive this decision exists to provide. Layer 3's property writes have no
+such problem - the window stays on screen and paints - and they keep the rule as written.
+
+**The forced settle does not reverse that amendment, and it is worth saying why.** It makes `sync`
+succeed against a window that will not paint, so the sequence the amendment recommends - action, then
+`sync` - now completes instead of timing out, and a caller that wants a picture of a minimised window
+gets one. What it does not do is make the action itself wait: the action still answers with the state
+it observed, because a wait there would still be a wait for a frame nobody promised, and because
+`sync` already reports `painted` and `forced` so the caller can tell which of the two it received.
 
 ### D5. Capabilities are derived, not aspirational
 
@@ -224,6 +278,20 @@ Handles are per connection and deliberately not durable. A handle that outlived 
 a dangling reference with a friendly name, and the failure would arrive much later than the mistake.
 
 *Settled; implemented in layer 3.*
+
+**Amended by layer 2, for windows.** Windows needed item 4 before layer 3 existed, and the contact was
+worth having: the scheme holds, and the layer rejected the addressing item 3 describes for them. A
+window's index in `Application.Windows` is not an identity - opening a window shifts every index
+after it - so a window id is a registry handle: `w1`, `w2`, … assigned on first sighting, kept while
+the window is open, and never reused, so a closed window's id fails rather than resolving to whatever
+window took its place. That is D6's item 4 with one rule added by contact: **a retired handle is
+never handed out again**, because "the id you held now means a different window" is worse than "the
+id you held is gone". Titles are accepted as a convenience beside the id and are refused when two
+windows share one - the application's titles are the application's, and guessing is the failure mode
+a UI test can least afford.
+
+The same rule is what layer 3 should adopt for control handles, and its item 1 - `Control.Id`, the
+application's own intent - remains the one a script should prefer when the application assigned one.
 
 ### D7. No reflection anywhere. Accessors are source-generated.
 
@@ -324,7 +392,7 @@ added.
 | Layer | Contents | State |
 |---|---|---|
 | 1 | Transport, protocol, process-wide information (`hello`, `app`, `ping`, `sync`, `auth`), and the tick-then-render that makes `sync` work against a window nothing will paint | **Built** |
-| 2 | Windows: enumeration, description, subwindows, the menu bar, window actions | Not started |
+| 2 | Windows: enumeration, description, subwindows, the menu bar, window actions | **Built** |
 | 3 | The control tree: addressing, generated property access, events, `wait`, the source generator | Not started |
 | 4 | Input and screenshots, in both `virtual` and `native` modes | Not started |
 
@@ -343,32 +411,50 @@ Three kinds of evidence, because each covers what the others cannot:
 1. **Protocol unit tests.** Framing as bytes - two objects on one line, a line split across reads, a
    blank line, an oversized line, CRLF - and the envelope and every error code as JSON. These are
    fast, deterministic, and need no display.
-2. **A transport test over a real loopback socket**, and **an end-to-end test** that spawns the
-   sample with `--automation` on a free port and round-trips `hello` → `app` → `sync`. Neither can be
-   faked: the first proves several clients, a split request and a stop with a connection open; the
-   second proves the feature works in an application with a window and a real message loop. The
-   end-to-end test is Windows-only, because it opens a real window, and the CI matrix filters its
-   category out deliberately.
+2. **A transport test over a real loopback socket**, and **end-to-end tests** that spawn the sample
+   on a free port. Neither can be faked: the first proves several clients, a split request and a stop
+   with a connection open; the second proves the feature works in an application with a window and a
+   real message loop.
+   - The windowed one (`--automation`, `hello` → `app` → `sync`) is Windows-only, because it opens a
+     real window, and the CI matrix filters its category out deliberately.
+   - **The headless one (`--automation-headless`, every window command) is not, and that is layer 2's
+     answer to a real gap**: with only the windowed test, a green matrix said nothing at all about a
+     real application on any leg, and the feature's only evidence against one was a manual run. The
+     sample runs on `Kolvir.Backend.Headless` there, so Linux, macOS and Windows all drive it.
 3. **A real `PublishAot=true` build** of a small sample with automation attached, exercised through
    the generated accessors, with its image-size delta reported against the same sample without the
    feature. This is layer 3's obligation, and it is the only evidence that counts for D8.
 
-The forced frame of D4 is proven by behaviour rather than by a screenshot: a `sync` against a window
-that cannot paint answers `forced: true` inside a timeout too short to have waited for one, a window
-that has never had a size is refused with `no_render_size`, the rendered bitmap is the remembered
-size rather than zero pixels, and a change made between two forced renders changes the pixels. What
-those tests cannot cover is a *real* minimised Win32 window, because a headless window can never be
-shown and a shown one needs a desktop; the end-to-end demo test covers the other half - a visible
-window answering with no `forced` field at all.
+### D13. Windows, as layer 2 built them
 
-The tick half needs an application that is really running: a loop on a thread of its own, a socket,
-and a window that is shown and minimised. That harness exists because the tick is dispatched through
-the same marshal the render is, and the manager refuses a tick from any thread but the UI's - so a
-test on an application with no loop would never exercise the path that runs in production. The
-animation is driven by a `TimeProvider` the test advances by hand, which makes "the tick advanced it
-by 1500 ms" an assertion about the feature rather than about how long the machine took, and the same
-suite asserts the three edges: a forced settle with no frame manager still renders, every tick arrives
-on the UI thread, and a *visible* window is still left to paint and still times out when it does not.
+Four decisions the wire in [AUTOMATION.md](AUTOMATION.md) now states, recorded here because they were
+made against the real API rather than in advance.
+
+**Ids are a registry, not a position.** `w1`, `w2`, … assigned on first sighting, kept for as long as
+the window is open, never reused. D6's amendment has the reasoning, and the rejected alternative is
+worth being explicit about: an index into `Application.Windows` is stable right up until another
+window opens, which is exactly when a script is least likely to be looking. A window that has answered
+`closed` is gone from the protocol's view at once, even while the application is still finishing a
+teardown it deferred to a loop turn - which is a rule the Windows CI leg found rather than one that was
+designed, and it is now asserted by closing a window from inside a paint.
+
+**Subwindows are what the public surface offers, and nothing more.** Owned windows (nested as they are
+owned, because a dialog owned by a dialog has to be expressible) and `UiHost.Overlays` - which is
+where popups, menu drop-downs and tooltips actually live - plus which menu bar the window shows and
+who draws it. A popup kind exists only behind `PopupSession`, which is internal; the layer reports
+overlays as overlay controls and says so rather than widening core to name a taxonomy.
+
+**The menu model is authoritative, not a view of it.** `Window.MenuBar`, falling back to
+`ApplicationOptions.MenuBar`, for every presentation mode: `MenuBarView` draws the same object, and
+macOS mirrors the active window's bar into the system bar. A view would be the wrong answer even
+where one exists, because a bar view knows what is open but not what the model contains.
+
+**Window actions are virtual-only, and a request for `native` is refused rather than performed.**
+`mode_not_supported` is the whole point of a per-request mode: a native minimise runs the window
+manager's animation and taskbar behaviour, a virtual one sets the model, and a script that asked for
+one and got the other would find out from a screenshot that does not match. `deactivate` goes
+further and is `unsupported_action`, because the API has no way to do it at all - activating the
+window that should take focus is what expresses it, and the reply says so.
 
 ## Non-goals
 
@@ -393,3 +479,13 @@ Named so that a reader knows these were decided against rather than forgotten.
   says per request; the input layer is where that gets tested against the mixed-mode reporting in D3.
 - **The exact shape of a generated descriptor for an indexed property or an event with a custom
   delegate.** Layer 3 decides it against the real control surface rather than in advance.
+- **Whether a window action should ever deactivate.** `deactivate` is answered `unsupported_action`
+  in layer 2 because the public API has no such call: focus is moved by activating the window that
+  should have it. Whether the library should grow a `Deactivate()` - or whether "activate the other
+  window" is the honest whole of it - is a question for the core API rather than for this feature,
+  and layer 4's native path is where a real answer would have to be checked against three
+  window managers.
+- **Whether the menu bar should be addressable by path.** `window.menu` reports an index path for
+  every item and the model behind it, but layer 2 does not invoke a menu item: the index is what the
+  item would be addressed by, and clicking it belongs to layer 4's input. Layer 3 should decide
+  whether a menu item is a control-like address or a command of its own.

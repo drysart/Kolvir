@@ -132,13 +132,15 @@ public sealed class ProtocolSessionTests
     {
         using var harness = ProtocolHarness.Create();
 
-        using JsonDocument document = ProtocolHarness.Json(harness.Send("""{"id":4,"cmd":"window.list"}"""));
+        // A command a later layer owns, so this stays a test of the unknown-command answer rather
+        // than of whichever layer has landed most recently.
+        using JsonDocument document = ProtocolHarness.Json(harness.Send("""{"id":4,"cmd":"control.tree"}"""));
 
         Assert.AreEqual(AutomationErrorCodes.UnknownCommand, ErrorCode(document));
         Assert.AreEqual(4, document.RootElement.GetProperty("id").GetInt32());
         StringAssert.Contains(
             document.RootElement.GetProperty("error").GetProperty("message").GetString(),
-            "window.list");
+            "control.tree");
     }
 
     [TestMethod]

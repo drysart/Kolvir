@@ -41,7 +41,7 @@
          the Control-level surface and reports property access as unavailable for that type.
          dev-docs/AUTOMATION.md records this posture. -->
     <IsAotCompatible>true</IsAotCompatible>
-    <Description>Application automation for Kolvir: an opt-in TCP socket speaking newline-delimited JSON that lets a script drive a running application - process and screen information, and a frame-synchronisation primitive the window, control and input layers build on.</Description>
+    <Description>Application automation for Kolvir: an opt-in TCP socket speaking newline-delimited JSON that lets a script drive a running application - process and screen information, a frame-synchronisation primitive, and the application's windows: enumeration, description, subwindows, the menu bar and window management actions.</Description>
   </PropertyGroup>
 
   <ItemGroup>
