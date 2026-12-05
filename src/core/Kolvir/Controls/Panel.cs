@@ -30,7 +30,7 @@ namespace Kolvir;
 /// or above it are clipped rather than scrolled to.
 /// </para>
 /// </remarks>
-public class Panel : Control, IScrollHost
+public class Panel : Control, IScrollHost, IHasScrollbarTheme
 {
     private const float ScrollEpsilon = 0.5f;
 
@@ -38,6 +38,11 @@ public class Panel : Control, IScrollHost
     private readonly List<DockedChild> _docked = [];
     private bool _layingOut;
     private float _scaleFactor = 1f;
+
+    // The theme assigned here, and what the ancestors answered for it. A panel owns bars, so it holds
+    // the state itself rather than the helper doing it: the helper's bars read it back through this
+    // control, which is what keeps the walk going up and never back down into the helper.
+    private ScrollbarThemeState _scrollbarTheme = ScrollbarThemeState.Inherited;
 
     /// <summary>A docked child, and where it sits in the declaration order.</summary>
     /// <remarks>
@@ -141,18 +146,58 @@ public class Panel : Control, IScrollHost
     }
 
     /// <summary>
-    /// The theme the panel's scrollbars paint with, or null for the built-in appearance. Defaults
-    /// to null.
+    /// The theme the panel's scrollbars paint with, or <see cref="PropertyValue.Inherited"/> to take
+    /// the nearest ancestor's. Defaults to <see cref="PropertyValue.Inherited"/>.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// It applies to a bar that already exists and to one the panel creates when its content starts
-    /// to overflow, so the appearance does not depend on whether the content happened to be
-    /// scrollable when the property was assigned.
+    /// to overflow, because a bar reads what its container paints with when it paints rather than
+    /// being handed a copy when it is made - so the appearance does not depend on whether the content
+    /// happened to be scrollable when the property was assigned.
+    /// </para>
+    /// <para>
+    /// An assignment here answers for every scrollbar below the panel as well, and
+    /// <see cref="EffectiveScrollbarTheme"/> is what this panel itself resolved.
+    /// </para>
     /// </remarks>
-    public ScrollbarTheme? ScrollbarTheme
+    public Union<ScrollbarTheme, InheritedValue> ScrollbarTheme
     {
-        get => _scroll.ScrollbarTheme;
-        set => _scroll.ScrollbarTheme = value;
+        get => _scrollbarTheme.Assigned;
+        set
+        {
+            if (_scrollbarTheme.Assigned.Equals(value))
+            {
+                return;
+            }
+
+            _scrollbarTheme.Assigned = value;
+            InvalidateAppearanceTree();
+        }
+    }
+
+    /// <summary>
+    /// The theme this panel's scrollbars paint with: its own, else the nearest ancestor's, else the
+    /// window's, else <see cref="Kolvir.ScrollbarTheme.Default"/>.
+    /// </summary>
+    /// <remarks>
+    /// What the parent chain answered is cached until an ancestor's assignment or a new parent drops
+    /// it, so a bar asking on every paint costs a field read.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// <see cref="Kolvir.ScrollbarTheme"/> was assigned <c>default</c>, so it holds no case.
+    /// </exception>
+    public ScrollbarTheme EffectiveScrollbarTheme => _scrollbarTheme.Resolve(this);
+
+    /// <summary>
+    /// A theme decides the bars' geometry too - <see cref="Kolvir.ScrollbarTheme.ShowArrows"/> moves the
+    /// track - so the bars are told the chain may have changed as well as this control's own cache
+    /// being dropped.
+    /// </summary>
+    protected override void OnAppearanceChanged()
+    {
+        _scrollbarTheme.Forget();
+        _scroll.RefreshThemes();
     }
 
     /// <summary>The horizontal scrollbar, or null until the panel first needs one.</summary>

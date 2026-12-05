@@ -13,7 +13,7 @@ namespace Kolvir;
 /// use this control directly only when you need a standalone slider. <see cref="Value"/> is
 /// always kept inside <see cref="Minimum"/> and <see cref="Maximum"/>.
 /// </remarks>
-public class ScrollBar : Control, ISelectionBarrier
+public class ScrollBar : Control, ISelectionBarrier, IHasScrollbarTheme
 {
     /// <summary>The thickness a scrollbar is given by default, in device independent pixels.</summary>
     public const float DefaultThickness = 16f;
@@ -34,7 +34,7 @@ public class ScrollBar : Control, ISelectionBarrier
     private float _value;
     private float _smallChange = 16f;
     private float _largeChange = 64f;
-    private ScrollbarTheme? _scrollbarTheme;
+    private Union<ScrollbarTheme, InheritedValue> _scrollbarTheme = PropertyValue.Inherited;
 
     private Part _hoverPart;
     private Part _pressedPart;
@@ -186,8 +186,9 @@ public class ScrollBar : Control, ISelectionBarrier
     }
 
     /// <summary>
-    /// The colours and arrow-button presence this bar paints with, or null for the built-in
-    /// appearance. Defaults to null.
+    /// The colours and arrow-button presence this bar paints with, or
+    /// <see cref="PropertyValue.Inherited"/> to take the nearest container's. Defaults to
+    /// <see cref="PropertyValue.Inherited"/>.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -208,13 +209,18 @@ public class ScrollBar : Control, ISelectionBarrier
     /// override the thumb alone. Setting <see cref="Kolvir.ScrollbarTheme.ShowArrows"/> to false
     /// removes the arrow buttons and gives their space to the track.
     /// </para>
+    /// <para>
+    /// A bar inside a scrolling container is given no theme of its own: it inherits the container's,
+    /// which is why one assignment on a container - or on the window above it - reaches every bar
+    /// under it.
+    /// </para>
     /// </remarks>
-    public ScrollbarTheme? ScrollbarTheme
+    public Union<ScrollbarTheme, InheritedValue> ScrollbarTheme
     {
         get => _scrollbarTheme;
         set
         {
-            if (_scrollbarTheme == value)
+            if (_scrollbarTheme.Equals(value))
             {
                 return;
             }
@@ -224,11 +230,36 @@ public class ScrollBar : Control, ISelectionBarrier
         }
     }
 
+    /// <summary>
+    /// The theme this bar paints with: its own, else the nearest ancestor's, else the window's, else
+    /// <see cref="Kolvir.ScrollbarTheme.Default"/>.
+    /// </summary>
+    /// <remarks>
+    /// It is read through on every paint rather than cached. The bar is parented to the container
+    /// that owns it but is not one of that container's children in the layout sense, so the
+    /// appearance invalidation that walks the control tree never reaches it; asking the container
+    /// each time is as cheap as holding a copy and cannot go stale.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// <see cref="Kolvir.ScrollbarTheme"/> was assigned <c>default</c>, so it holds no case.
+    /// </exception>
+    public ScrollbarTheme EffectiveScrollbarTheme
+    {
+        get
+        {
+            _scrollbarTheme.ThrowIfUnspecified();
+
+            return _scrollbarTheme.TryGetValue<ScrollbarTheme>(out var assigned)
+                ? assigned
+                : ScrollbarThemeState.AnswerFromAncestors(this);
+        }
+    }
+
     /// <summary>True when the whole range fits, so there is nothing to scroll.</summary>
     public bool IsScrollable => EffectiveEnabled && _maximum > _minimum;
 
     /// <summary>Whether the arrow buttons exist. The theme decides it; the built-in bar has them.</summary>
-    private bool ShowArrows => _scrollbarTheme?.ShowArrows ?? true;
+    private bool ShowArrows => EffectiveScrollbarTheme.ShowArrows;
 
     /// <summary>The rectangle the thumb is painted into, in control coordinates.</summary>
     public SKRect ThumbRect => _thumbRect;
@@ -506,6 +537,14 @@ public class ScrollBar : Control, ISelectionBarrier
         }
     }
 
+    /// <summary>
+    /// Re-reads the inherited theme and the geometry that depends on it, after an ancestor's
+    /// assignment. Called by the container that owns this bar: the bar is parented to it but is not
+    /// one of its children in the layout sense, so the tree walk that invalidates appearance never
+    /// reaches it.
+    /// </summary>
+    internal void RefreshTheme() => Refresh();
+
     private void Refresh()
     {
         UpdateGeometry();
@@ -629,7 +668,7 @@ public class ScrollBar : Control, ISelectionBarrier
 
     /// <summary>The one place a part and a state become a colour.</summary>
     private SKColor Resolve(ScrollbarPart part, ScrollbarState state) =>
-        (_scrollbarTheme ?? Kolvir.ScrollbarTheme.Default).Resolve(part, state);
+        EffectiveScrollbarTheme.Resolve(part, state);
 
     private void DrawButton(SKCanvas canvas, SKRect rect, Part part)
     {

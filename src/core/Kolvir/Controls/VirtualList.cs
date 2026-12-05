@@ -25,7 +25,7 @@ namespace Kolvir;
 /// with the host text selection that <see cref="Control.Selectable"/> opts into.
 /// </para>
 /// </remarks>
-public abstract class VirtualList : Control, IScrollHost
+public abstract class VirtualList : Control, IScrollHost, IHasScrollbarTheme
 {
     /// <summary>The gap between a row's edge and its text.</summary>
     protected const float TextInset = 8f;
@@ -36,6 +36,10 @@ public abstract class VirtualList : Control, IScrollHost
     private readonly ScrollBars _scroll;
     private readonly List<int> _selected = [];
     private readonly ReadOnlyCollection<int> _selectedView;
+
+    // The theme assigned here, and what the ancestors answered for it. The list owns the bars, so it
+    // holds the state and the helper's bars read it back through this control.
+    private ScrollbarThemeState _scrollbarTheme = ScrollbarThemeState.Inherited;
 
     private SelectionMode _selectionMode = SelectionMode.One;
     private string _emptyText = string.Empty;
@@ -112,7 +116,17 @@ public abstract class VirtualList : Control, IScrollHost
     protected override Union<SKColor, ThemeColor> DefaultBackColor => ThemeColor.InputBackground;
 
     /// <summary>Row height is a function of the font, so a font change means the rows are measured again.</summary>
-    protected override void OnAppearanceChanged() => _measureDirty = true;
+    /// <remarks>
+    /// A theme change lands here too. The rows do not depend on it, so they are measured again for
+    /// nothing, but the bars do have to be re-laid out, because
+    /// <see cref="Kolvir.ScrollbarTheme.ShowArrows"/> moves the track.
+    /// </remarks>
+    protected override void OnAppearanceChanged()
+    {
+        _measureDirty = true;
+        _scrollbarTheme.Forget();
+        _scroll.RefreshThemes();
+    }
 
     /// <summary>How many rows may be selected at once. Defaults to <see cref="SelectionMode.One"/>.</summary>
     public SelectionMode SelectionMode
@@ -243,18 +257,42 @@ public abstract class VirtualList : Control, IScrollHost
     }
 
     /// <summary>
-    /// The theme the list's scrollbars paint with, or null for the built-in appearance. Defaults
-    /// to null.
+    /// The theme the list's scrollbars paint with, or <see cref="PropertyValue.Inherited"/> to take
+    /// the nearest ancestor's. Defaults to <see cref="PropertyValue.Inherited"/>.
     /// </summary>
     /// <remarks>
     /// It applies to a bar that already exists and to one the list creates when its rows start to
-    /// overflow.
+    /// overflow, because a bar reads what its container paints with when it paints rather than being
+    /// handed a copy when it is made. An assignment here answers for every scrollbar below the list
+    /// as well, and <see cref="EffectiveScrollbarTheme"/> is what the list itself resolved.
     /// </remarks>
-    public ScrollbarTheme? ScrollbarTheme
+    public Union<ScrollbarTheme, InheritedValue> ScrollbarTheme
     {
-        get => _scroll.ScrollbarTheme;
-        set => _scroll.ScrollbarTheme = value;
+        get => _scrollbarTheme.Assigned;
+        set
+        {
+            if (_scrollbarTheme.Assigned.Equals(value))
+            {
+                return;
+            }
+
+            _scrollbarTheme.Assigned = value;
+            InvalidateAppearanceTree();
+        }
     }
+
+    /// <summary>
+    /// The theme this list's scrollbars paint with: its own, else the nearest ancestor's, else the
+    /// window's, else <see cref="Kolvir.ScrollbarTheme.Default"/>.
+    /// </summary>
+    /// <remarks>
+    /// What the parent chain answered is cached until an ancestor's assignment or a new parent drops
+    /// it, so a bar asking on every paint costs a field read.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// <see cref="Kolvir.ScrollbarTheme"/> was assigned <c>default</c>, so it holds no case.
+    /// </exception>
+    public ScrollbarTheme EffectiveScrollbarTheme => _scrollbarTheme.Resolve(this);
 
     /// <summary>The vertical scrollbar, or null until the control first needs one.</summary>
     public ScrollBar? VerticalScrollBar => _scroll.VerticalBar;

@@ -276,11 +276,11 @@ public sealed class ScrollbarThemeTests : HeadlessTestBase
 
         Assert.IsNotNull(panel.VerticalScrollBar, "the rows overflow, so the bar appears");
         var bar = panel.VerticalScrollBar!;
-        Assert.AreSame(first, bar.ScrollbarTheme, "a later bar is born with the panel's theme");
+        Assert.AreSame(first, bar.EffectiveScrollbarTheme, "a later bar paints with the panel's theme");
 
         panel.ScrollbarTheme = second;
 
-        Assert.AreSame(second, bar.ScrollbarTheme, "and an existing bar follows a reassignment");
+        Assert.AreSame(second, bar.EffectiveScrollbarTheme, "and an existing bar follows a reassignment");
     }
 
     [TestMethod]
@@ -307,12 +307,12 @@ public sealed class ScrollbarThemeTests : HeadlessTestBase
 
         Assert.IsNotNull(list.VerticalScrollBar, "a long list raises its bar");
         var bar = list.VerticalScrollBar!;
-        Assert.AreSame(first, bar.ScrollbarTheme);
+        Assert.AreSame(first, bar.EffectiveScrollbarTheme);
 
         var second = first with { TrackColor = SKColors.Lime };
         list.ScrollbarTheme = second;
 
-        Assert.AreSame(second, bar.ScrollbarTheme);
+        Assert.AreSame(second, bar.EffectiveScrollbarTheme);
     }
 
     [TestMethod]
@@ -334,12 +334,180 @@ public sealed class ScrollbarThemeTests : HeadlessTestBase
 
         Assert.IsNotNull(box.VerticalScrollBar, "a tall value raises the bar");
         var bar = box.VerticalScrollBar!;
-        Assert.AreSame(first, bar.ScrollbarTheme);
+        Assert.AreSame(first, bar.EffectiveScrollbarTheme);
 
         var second = first with { TrackColor = SKColors.Lime };
         box.ScrollbarTheme = second;
 
-        Assert.AreSame(second, bar.ScrollbarTheme);
+        Assert.AreSame(second, bar.EffectiveScrollbarTheme);
+    }
+
+    [TestMethod]
+    public void AnUnthemedWindowResolvesEveryBarToTheBuiltInAppearance()
+    {
+        var list = LongList();
+        using var scene = HeadlessScene.Create(list, 200f, 100f);
+        scene.Paint();
+
+        Assert.IsNotNull(list.VerticalScrollBar, "the rows overflow, so the bar appears");
+        Assert.AreSame(
+            ScrollbarTheme.Default,
+            scene.Window.EffectiveScrollbarTheme,
+            "a window that assigns no theme resolves to the built-in appearance");
+        Assert.AreSame(
+            ScrollbarTheme.Default,
+            list.EffectiveScrollbarTheme,
+            "and so does a control in it");
+        Assert.AreSame(
+            ScrollbarTheme.Default,
+            list.VerticalScrollBar!.EffectiveScrollbarTheme,
+            "a tree nobody themed paints exactly as it did before a theme could be inherited");
+    }
+
+    [TestMethod]
+    public void AWindowThemeReachesBarsBelowControlsThatDoNotImplementTheInterface()
+    {
+        var windowTheme = new ScrollbarTheme { TrackColor = SKColors.HotPink };
+        var list = LongList();
+
+        // A SplitContainer is a container that does not implement IHasScrollbarTheme, so the walk
+        // has to skip it rather than stop at it.
+        var split = new SplitContainer { Dock = DockStyle.Fill };
+        split.Panel1.Controls.Add(list);
+
+        using var scene = HeadlessScene.Create(split, 300f, 200f);
+        scene.Window.ScrollbarTheme = windowTheme;
+        scene.Paint();
+
+        Assert.IsNotNull(list.VerticalScrollBar, "the rows overflow, so the bar appears");
+        Assert.AreSame(
+            windowTheme,
+            list.VerticalScrollBar!.EffectiveScrollbarTheme,
+            "the assignment on the window reaches a bar several levels down");
+    }
+
+    [TestMethod]
+    public void ANearerImplementingAncestorWinsOverTheWindow()
+    {
+        var windowTheme = new ScrollbarTheme { TrackColor = SKColors.HotPink };
+        var panelTheme = new ScrollbarTheme { TrackColor = SKColors.Lime };
+        var list = LongList();
+        var panel = new Panel { Dock = DockStyle.Fill, ScrollbarTheme = panelTheme };
+        panel.Controls.Add(list);
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+        scene.Window.ScrollbarTheme = windowTheme;
+        scene.Paint();
+
+        Assert.IsNotNull(list.VerticalScrollBar, "the rows overflow, so the bar appears");
+        Assert.AreSame(panelTheme, list.EffectiveScrollbarTheme, "the nearer assignment answers");
+        Assert.AreSame(panelTheme, list.VerticalScrollBar!.EffectiveScrollbarTheme);
+    }
+
+    [TestMethod]
+    public void AControlsOwnThemeWinsOverTheWindowAndTheContainer()
+    {
+        var windowTheme = new ScrollbarTheme { TrackColor = SKColors.HotPink };
+        var panelTheme = new ScrollbarTheme { TrackColor = SKColors.Lime };
+        var ownTheme = new ScrollbarTheme { TrackColor = SKColors.Gold };
+        var list = LongList();
+        list.ScrollbarTheme = ownTheme;
+
+        var panel = new Panel { Dock = DockStyle.Fill, ScrollbarTheme = panelTheme };
+        panel.Controls.Add(list);
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+        scene.Window.ScrollbarTheme = windowTheme;
+        scene.Paint();
+
+        Assert.IsNotNull(list.VerticalScrollBar, "the rows overflow, so the bar appears");
+        Assert.AreSame(ownTheme, list.EffectiveScrollbarTheme);
+        Assert.AreSame(ownTheme, list.VerticalScrollBar!.EffectiveScrollbarTheme);
+    }
+
+    [TestMethod]
+    public void AssigningInheritedAgainRestoresTheInheritedTheme()
+    {
+        var windowTheme = new ScrollbarTheme { TrackColor = SKColors.HotPink };
+        var panelTheme = new ScrollbarTheme { TrackColor = SKColors.Lime };
+        var list = LongList();
+        var panel = new Panel { Dock = DockStyle.Fill, ScrollbarTheme = panelTheme };
+        panel.Controls.Add(list);
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+        scene.Window.ScrollbarTheme = windowTheme;
+        scene.Paint();
+
+        var bar = list.VerticalScrollBar!;
+        Assert.AreSame(panelTheme, bar.EffectiveScrollbarTheme);
+
+        panel.ScrollbarTheme = PropertyValue.Inherited;
+
+        Assert.AreSame(windowTheme, bar.EffectiveScrollbarTheme, "the panel follows the window again");
+    }
+
+    [TestMethod]
+    public void AnAssignmentOnAnAncestorAfterADescendantWasReadInvalidatesTheDescendant()
+    {
+        var theme = new ScrollbarTheme { TrackColor = SKColors.HotPink };
+        var list = LongList();
+        var panel = new Panel { Dock = DockStyle.Fill };
+        panel.Controls.Add(list);
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+        scene.Paint();
+
+        // The read is what fills the descendant's cache; the assignment below has to drop it.
+        Assert.AreSame(ScrollbarTheme.Default, list.EffectiveScrollbarTheme);
+
+        panel.ScrollbarTheme = theme;
+
+        Assert.AreSame(
+            theme,
+            list.EffectiveScrollbarTheme,
+            "the descendant's cached answer was dropped when the ancestor was assigned");
+        Assert.AreSame(theme, list.VerticalScrollBar!.EffectiveScrollbarTheme);
+    }
+
+    [TestMethod]
+    public void ABarThatAppearsLaterInheritsAWindowThemeAssignedBeforeItExisted()
+    {
+        var theme = new ScrollbarTheme { TrackColor = SKColors.HotPink };
+        var panel = new Panel { Dock = DockStyle.Fill, VerticalScroll = ScrollStyle.Automatic };
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+        scene.Window.ScrollbarTheme = theme;
+
+        Assert.IsNull(panel.VerticalScrollBar, "no overflow yet, so no bar exists to theme");
+
+        for (int i = 0; i < 20; i++)
+        {
+            panel.Controls.Add(new Button($"Row {i}")
+            {
+                AutoSize = false,
+                Bounds = new SKRect(0f, i * 30f, 120f, (i * 30f) + 24f),
+            });
+        }
+
+        scene.Paint();
+
+        Assert.IsNotNull(panel.VerticalScrollBar, "the rows overflow, so the bar appears");
+        Assert.AreSame(
+            theme,
+            panel.VerticalScrollBar!.EffectiveScrollbarTheme,
+            "a bar created after the assignment inherits it");
+    }
+
+    private static ListBox LongList()
+    {
+        var list = new ListBox { Dock = DockStyle.Fill, ItemHeight = 20f };
+
+        for (int i = 0; i < 100; i++)
+        {
+            list.Items.Add($"Row {i}");
+        }
+
+        return list;
     }
 
     private static ScrollBar HorizontalBar(float value) => new()

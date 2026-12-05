@@ -29,7 +29,6 @@ internal sealed class ScrollBars
     private ScrollStyle _horizontal = ScrollStyle.None;
     private ScrollStyle _vertical = ScrollStyle.None;
     private float _thickness = ScrollBar.DefaultThickness;
-    private ScrollbarTheme? _scrollbarTheme;
 
     private ScrollBar? _horizontalBar;
     private ScrollBar? _verticalBar;
@@ -118,27 +117,27 @@ internal sealed class ScrollBars
     }
 
     /// <summary>
-    /// The theme every bar this helper owns paints with, or null for the built-in appearance.
+    /// Re-reads the theme on both bars after an assignment above them, and re-lays out the geometry
+    /// the theme decides.
     /// </summary>
     /// <remarks>
-    /// A container exposes this, so the theme reaches the bars it creates when content starts to
-    /// overflow as well as the ones that already exist: an assignment applies to both, and a bar
-    /// created later is given the current theme as it is made.
+    /// <para>
+    /// The theme is not stored here, and it is not pushed into a bar when one is made. A bar reads
+    /// the nearest container's answer through its own parent, which is this helper's owner, so a bar
+    /// created later when the content starts to overflow paints like the ones that were already
+    /// there without anybody copying a value into it.
+    /// </para>
+    /// <para>
+    /// That is also why this method exists rather than the bars being reached by the ordinary
+    /// invalidation: they are parented to the owner but are not in its child collection - the
+    /// container positions them itself - so the walk <see cref="Control.InvalidateAppearanceTree"/>
+    /// makes never reaches them.
+    /// </para>
     /// </remarks>
-    public ScrollbarTheme? ScrollbarTheme
+    public void RefreshThemes()
     {
-        get => _scrollbarTheme;
-        set
-        {
-            if (_scrollbarTheme == value)
-            {
-                return;
-            }
-
-            _scrollbarTheme = value;
-            _verticalBar?.ScrollbarTheme = value;
-            _horizontalBar?.ScrollbarTheme = value;
-        }
+        _verticalBar?.RefreshTheme();
+        _horizontalBar?.RefreshTheme();
     }
 
     public ScrollBar? HorizontalBar => _horizontalBar;
@@ -691,7 +690,10 @@ internal sealed class ScrollBars
             };
 
             bar.AddScrollHandler(OnBarScrolled);
-            bar.ScrollbarTheme = _scrollbarTheme;
+
+            // No theme is copied in: the bar's parent is the container, and it reads the container's
+            // answer whenever it paints, so a bar born after the assignment is themed like one that
+            // was there before it.
             _owner.Own(bar);
         }
 

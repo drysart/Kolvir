@@ -4,8 +4,9 @@ using XDock = Kolvir.DockStyle;
 namespace Kolvir.Demo;
 
 /// <summary>
-/// The scrolling page: an automatic bar, an always bar, and the same automatic bar with
-/// <see cref="ScrollbarTheme"/> applied beside the default one.
+/// The scrolling page: an automatic bar, an always bar, a list that inherits its scrollbar theme
+/// from the container around it, and the same automatic bar with <see cref="ScrollbarTheme"/>
+/// applied beside the default one.
 /// </summary>
 internal sealed class ScrollingPage : DemoPage
 {
@@ -40,11 +41,12 @@ internal sealed class ScrollingPage : DemoPage
         var card = Card();
 
         card.Controls.Add(ScrollCaption(
-            "VerticalScroll = Automatic: default (left), themed (middle), and the same theme with no arrow buttons (right)"));
+            "VerticalScroll = Automatic: default (left), a theme inherited from its container (middle), and an assigned theme with no arrow buttons (right)"));
         card.Controls.Add(BuildThemeComparison());
         card.Controls.Add(ScrollCaption("HorizontalScroll = Always"));
         card.Controls.Add(BuildAlwaysScrollStrip());
-        card.Controls.Add(ScrollCaption("Standalone ScrollBar: default (top) and ScrollbarTheme applied (bottom)"));
+        card.Controls.Add(ScrollCaption(
+            "Standalone ScrollBar: PropertyValue.Inherited (top) and ScrollbarTheme applied (bottom)"));
         card.Controls.Add(BuildStandaloneBars());
 
         return card;
@@ -73,7 +75,7 @@ internal sealed class ScrollingPage : DemoPage
                 SmallChange = 5f,
                 LargeChange = 20f,
                 Margin = new Thickness(0f, i == 0 ? 0f : 6f, 0f, 0f),
-                ScrollbarTheme = i == 0 ? null : ThemedScrollbar,
+                ScrollbarTheme = i == 0 ? PropertyValue.Inherited : ThemedScrollbar,
             });
         }
 
@@ -83,7 +85,9 @@ internal sealed class ScrollingPage : DemoPage
     /// <summary>
     /// Three automatic lists side by side. Only children with <see cref="DockStyle.None"/> scroll,
     /// so each row is placed explicitly instead of being docked. The left list is the built-in
-    /// appearance; the other two share one theme, and the last one also removes the arrow buttons.
+    /// appearance; the middle one assigns nothing and inherits the theme from the panel around it,
+    /// which is the whole point of the inheritance; the last one assigns its own theme, which wins
+    /// over anything above it, and also removes the arrow buttons.
     /// </summary>
     private Panel BuildThemeComparison()
     {
@@ -105,16 +109,25 @@ internal sealed class ScrollingPage : DemoPage
             },
         };
 
-        AddCell(table, BuildAutoScrollList(null), 0);
-        AddCell(table, BuildAutoScrollList(ThemedScrollbar), 1);
+        // The middle cell holds the theme and the list below it inherits it: nothing is assigned to
+        // the list itself, and the bars inside it still paint with the theme.
+        var inherited = new Panel
+        {
+            Dock = XDock.Fill,
+            ScrollbarTheme = ThemedScrollbar,
+        };
+        inherited.Controls.Add(BuildAutoScrollList(PropertyValue.Inherited));
+
+        AddCell(table, BuildAutoScrollList(PropertyValue.Inherited), 0);
+        AddCell(table, inherited, 1);
         AddCell(table, BuildAutoScrollList(ThemedScrollbar with { ShowArrows = false }), 2);
 
         return table;
     }
 
     /// <summary>An <see cref="ScrollStyle.Automatic"/> panel with the rows that overflow it.</summary>
-    /// <param name="theme">The scrollbar theme, or null for the built-in appearance.</param>
-    private Panel BuildAutoScrollList(ScrollbarTheme? theme)
+    /// <param name="theme">The scrollbar theme, or <see cref="PropertyValue.Inherited"/> to take the nearest ancestor's.</param>
+    private Panel BuildAutoScrollList(Union<ScrollbarTheme, InheritedValue> theme)
     {
         var list = new SurfacePanel
         {
