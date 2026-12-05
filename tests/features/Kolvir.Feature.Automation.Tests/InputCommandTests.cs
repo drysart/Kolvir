@@ -46,6 +46,34 @@ public sealed class InputCommandTests
     }
 
     [TestMethod]
+    public void AnInputOnAWindowThePlatformWillNotPaintSettlesWithARenderedFrame()
+    {
+        using var harness = ProtocolHarness.Create();
+        TestWindow.Open(harness, "Quiet", new Panel());
+
+        // A window this harness opens is not in the application's own window list, so it is exactly the
+        // case the shared settle exists for: nothing here can paint, and FrameSync renders the tree
+        // rather than spending the timeout reporting that a key which really was delivered did not
+        // finish. `forced` is how a client tells that render from a frame the compositor drew.
+        using JsonDocument reply = ProtocolHarness.Json(
+            harness.Send(
+                """{"id":1,"cmd":"input","action":"keyDown","window":"w1","key":"Escape","timeoutMs":150}"""));
+
+        JsonElement result = reply.RootElement.GetProperty("result");
+
+        Assert.IsFalse(result.GetProperty("handled").GetBoolean(), "nothing consumed the key");
+        Assert.IsTrue(result.GetProperty("settled").GetBoolean(), "an input settles either way");
+        Assert.IsTrue(result.GetProperty("painted").GetBoolean());
+        Assert.IsTrue(
+            result.GetProperty("forced").GetBoolean(),
+            "the frame came from a render rather than a paint, and the reply says so");
+
+        // The genuine timeout is the one case the forced path leaves alone: a window that could have
+        // painted and did not still answers `settled:false`. That needs a window in the application's
+        // list, which is where layer 3's settle tests live.
+    }
+
+    [TestMethod]
     public void AClickOnADisabledButtonDoesNotRunItsHandlerAndLeavesTheFocusAlone()
     {
         using var harness = ProtocolHarness.Create();

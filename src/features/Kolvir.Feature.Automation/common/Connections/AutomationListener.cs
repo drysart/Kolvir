@@ -39,6 +39,7 @@ internal sealed class AutomationListener
     private readonly ControlAccessorSet? _accessors;
     private readonly Application _application;
     private readonly FrameClock _frames;
+    private readonly ForcedRenderer _renderer;
     private readonly Func<IReadOnlyList<Screen>> _screens;
     private readonly Action<string> _log;
     private readonly ConcurrentDictionary<AutomationConnection, byte> _connections = new();
@@ -62,6 +63,7 @@ internal sealed class AutomationListener
         ControlAccessorSet? accessors,
         Application application,
         FrameClock frames,
+        ForcedRenderer renderer,
         Func<IReadOnlyList<Screen>> screens,
         Action<string> log)
     {
@@ -73,6 +75,7 @@ internal sealed class AutomationListener
         ArgumentNullException.ThrowIfNull(modes);
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(frames);
+        ArgumentNullException.ThrowIfNull(renderer);
         ArgumentNullException.ThrowIfNull(screens);
         ArgumentNullException.ThrowIfNull(log);
 
@@ -85,6 +88,7 @@ internal sealed class AutomationListener
         _accessors = accessors;
         _application = application;
         _frames = frames;
+        _renderer = renderer;
         _screens = screens;
         _log = log;
     }
@@ -260,7 +264,11 @@ internal sealed class AutomationListener
             var outbox = new AutomationOutbox();
             var events = _accessors is null ? null : new ControlEventHub(_controls, _frames, outbox);
 
-            var context = new CommandContext(_application, _options, _frames, _registry, _windows, _screens, _controls, _modes)
+            // Layer 1's argument order, with each layer's own addition appended: the renderer is layer
+            // 1's, the window registry layer 2's, the control registry layer 3's, and the mixed-mode
+            // ledger this layer's.
+            var context = new CommandContext(
+                _application, _options, _frames, _renderer, _registry, _windows, _screens, _controls, _modes)
             {
                 Stopping = _stopping.Token,
                 Accessors = _accessors,

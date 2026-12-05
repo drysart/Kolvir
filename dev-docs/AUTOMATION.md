@@ -185,7 +185,7 @@ which section 7 describes.
 `{"attached":true,"types":N}` when the application passed the generated accessor set to
 `UseAutomation`: `N` is the number of control types the generated set has a descriptor table for,
 `Control` itself included. When the application passed none it is
-`{"attached":false,"types":0,"reason":"…"}`, and every property and event command answers
+`{"attached":false,"types":0,"reason":"â€¦"}`, and every property and event command answers
 `no_accessors` naming the same reason. A script that ignores this field will mistake a missing
 accessor set for a missing member.
 
@@ -231,10 +231,10 @@ it has. This is the one command that touches the operating system on the server'
 |---|---|
 | `processId` | The process's id. |
 | `name` | The application's name. |
-| `privateBytes` | `Process.PrivateMemorySize64`: what the process has committed. The number a task manager shows. |
+| `privateBytes` | `Process.PrivateMemorySize64`: what the process has committed. The number a task manager shows. `null` where the platform does not report it â€” macOS answers zero, which is reported as `null` rather than as a measurement. |
 | `workingSetBytes` | `Process.WorkingSet64`: what is resident. The number that moves when a surface is uploaded to the GPU. |
-| `managedHeapBytes` | `GC.GetTotalMemory(false)`: what the .NET heap is holding, before a collection. |
-| `threadCount` | The process's threads. |
+| `managedHeapBytes` | `GC.GetTotalMemory(false)`: what the .NET heap is holding, before a collection. Always a number: it comes from the runtime, not from the operating system. |
+| `threadCount` | The process's threads, or `null` where the platform will not enumerate them. |
 | `uptimeMs` | How long the process has been up. |
 | `runtime` | The framework description, from `RuntimeInformation`. |
 | `os` | The operating system description, from `RuntimeInformation`. |
@@ -247,11 +247,18 @@ repository's measurements depend on knowing which is which: private bytes is wha
 working set is what is resident, and the managed heap is the third, different, number. A client that
 reports "memory" without saying which of them it used is reporting nothing.
 
+**A figure the platform does not report is `null`, never zero.** macOS answers `0` for
+`Process.PrivateMemorySize64`, and "0 private bytes" is a false statement about a process holding
+megabytes; the `0` is read as "no figure" and sent as `null`. `managedHeapBytes` is the exception
+that is always a number, because it comes from the runtime rather than from the operating system. A
+client that needs a figure should therefore check for `null` rather than assuming a number, and one
+that averages a series should skip the nulls rather than dragging the average down with zeros.
+
 A screen's `bounds` and `workingArea` are in logical pixels, `scaleFactor` is logical-to-physical,
 `dpi` is `96 * scaleFactor`, and `refreshRate` is in Hz or `null` when the backend cannot say.
 
 The screen list is live while the application's loop is running: it is read from the backend, on the
-UI thread, when the command arrives — which also means an `app` request answers once the UI thread is
+UI thread, when the command arrives â€” which also means an `app` request answers once the UI thread is
 free, so a command issued while the application is inside a native modal dialog waits for it.
 Before the loop starts (a client may connect during startup) the list is the snapshot taken when the
 feature was attached, which is why a connection made very early can see the displays before the
@@ -289,16 +296,22 @@ Blocks until the application has painted one more frame, and reports the frame c
 |---|---|
 | `frame` | The frame counter's value when the frame that woke the wait finished painting. |
 
-Optional request field: `timeoutMs`, a whole number of milliseconds, zero or greater. It defaults to
-the application's configured sync timeout (5 seconds) and is capped at 30,000 ms whatever it says.
+Optional request fields:
 
-Failure: `sync_timeout` when no frame arrived in time. This is an error code rather than a hung
+| Field | Meaning |
+|---|---|
+| `timeoutMs` | A whole number of milliseconds, zero or greater. It defaults to the application's configured sync timeout (5 seconds) and is capped at 30,000 ms whatever it says. |
+| `force` | True to render whether or not a window could have painted. Defaults to false. It is not needed to make a minimised window work - that is what `sync` does on its own - but a client that wants a frame from a *visible* window without waiting for the application to paint one asks for it this way. |
+
+Failure: `sync_timeout` when no frame arrived in time, and `no_render_size` when a frame was asked
+for explicitly and no window has a size to render at. Both are error codes rather than a hung
 connection, by design: a script that waits forever has to be killed, and one that gets an error can
 report which step was slow.
 
 **What it means.** The counter is advanced by the application's own windows as they paint, through
 `UiHost.AddFramePaintedHandler`, so it counts frames the application really drew rather than time
-that passed. `sync` first asks the UI thread to repaint every open window and then waits, which is
+that passed - and, as below, by a frame this feature renders for a window nothing will paint. `sync`
+first asks the UI thread to repaint every open window and then waits, which is
 what makes it usable against an application that has gone idle: a script that changed something and
 an application that has nothing to do look the same from the socket, and without that request the
 wait would be for a frame nothing was going to produce.
@@ -306,9 +319,61 @@ wait would be for a frame nothing was going to produce.
 Because the repaint request is queued rather than waited for, a `sync` cannot deadlock against the
 UI thread it is waiting on. Several clients may wait at once and are woken by the same frame.
 
-A window that is not being painted - minimised, on a display the compositor is not presenting - does
-not produce frames, and `sync` against such a window reports `sync_timeout`. That is information
-rather than a defect.
+#### A window the platform will not paint is ticked and rendered instead
+
+A minimised, hidden or otherwise unpaintable window gets no paint at all, and a platform whose frame
+clock stops with it - Win32's stops on `IsIconic` and on a cloaked window - produces no frame either.
+Waiting there would spend the whole timeout to report that a write which succeeded had not finished,
+which is the worst of both answers.
+
+So when no window is in a state where the platform would paint it, `sync` **runs the application's
+frame handlers once and then renders the tree itself**, through the same public `UiHost` entry points
+a backend uses, into a bitmap the feature owns. The answer says so:
+
+```json
+{"id":4,"result":{"frame":7,"painted":true,"forced":true}}
+```
+
+| Field | Meaning |
+|---|---|
+| `painted` | The frame was painted, whether by the application or by the feature. |
+| `forced` | The feature rendered it, because nothing was going to. A client that needs to know whether the run was really on screen reads this; its **absence** means the application painted its own frame. |
+
+**The two halves do different things, and the order matters.**
+
+| Half | What it does |
+|---|---|
+| The tick | Runs each window's registered frame handlers once, out of band, through `IFrameRequestManager.ForceTick`. Handlers measure the gap themselves with a `TimeProvider`, so the animation advances by **the real time that has passed**. After a pause that is one large jump, which is correct: one forced tick is *not* one frame interval, and squeezing it into one would leave the animation out of step with the clock that drives it. |
+| The render | Paints the tree as it now is, at the window's last non-empty client size. It shows where the tick moved the animation to; it does not move anything itself. |
+
+The tick comes first because that is the only order that is useful: rendered first, the frame would
+show the state the pause left behind. An application whose windows have **no** frame manager - core
+registers none, the headless backend registers none, and a backend may decline - skips the tick and
+still renders, because having no animation to advance is not a failure.
+
+- **The size is the window's last non-empty client size.** A minimised Win32 window can report no
+  client size at all, and rendering at zero pixels produces a blank image that looks like a defect in
+  the application rather than in the request. The feature remembers the last size the window had and
+  renders at that. A window that has never had a size is not rendered, and a request that forced one
+  is answered `no_render_size` instead of an empty picture.
+- **A visible window that does not paint is still `sync_timeout`.** It means something is wrong, and
+  keeping that distinct from "the platform was never going to paint this" is the value of having two
+  paths.
+- **An application with no window at all waits**, because a window may yet be created.
+
+#### What a forced settle is not
+
+- **It is not presented.** The pixels go into a bitmap the feature owns and are never given to the
+  platform: nothing appears on a display and nothing reaches the compositor.
+- **It is not a virtual clock.** The tick advances by real elapsed time; it does not make time
+  pass at a rate you choose. Deterministic frame intervals with no real time need a settable time
+  source in the application, which is a different feature.
+- **It does not un-gate the frame clock.** A minimised window's clock stays paused; the tick asks the
+  platform for nothing and cannot make the next real frame deliver twice.
+- **It does pass through the application's own paint path.** `UiHost.Paint` is the one entry point a
+  backend uses, and it counts the frame and raises the host's frame-painted handlers from any canvas,
+  this one included. A forced frame therefore does advance `frame` and does reach handlers watching
+  for one. Only the present is absent.
 
 ### 5.5 `auth`
 
@@ -336,7 +401,7 @@ Every window command takes the window it acts on in one of two ways, and never b
 
 | Request field | Meaning |
 |---|---|
-| `window` | A window id, as `window.list` reports it - `"w1"`, `"w2"`, … |
+| `window` | A window id, as `window.list` reports it - `"w1"`, `"w2"`, â€¦ |
 | `windowTitle` | The window's title, matched ordinally and exactly as the application wrote it. |
 
 ```json
@@ -348,7 +413,7 @@ Every window command takes the window it acts on in one of two ways, and never b
 application's window list is not an identity: opening a window shifts every index after it, so a
 script that read `"w1"` before a dialog appeared would silently be talking about a different window.
 Instead the first time any command mentions a window that window is given the next number - `w1`,
-`w2`, … - which it keeps for as long as it is open. Two properties follow, and a client may rely on
+`w2`, â€¦ - which it keeps for as long as it is open. Two properties follow, and a client may rely on
 both:
 
 - **An id survives other windows.** A window that opens later gets a new id; nobody else's changes.
@@ -458,7 +523,7 @@ window.
 | `captionButtons` | `platform` when the platform draws the window's caption buttons, `none` when the application does. |
 | `chromeCapabilities` | What the backend says it can honour: `borderless`, `captionButtons`, `windowColors`. Read before asking for chrome; a backend that cannot honour it refuses. |
 | `hostClientSize` | The size the control tree was laid out at. Normally the same as `clientSize`; different while a resize is deferred to the next loop turn. |
-| `focused`, `hovered` | The control with focus and the control under the pointer, each as `{"id":…,"name":…,"type":…}`, or `null`. **A name and a type, not a description**: layer 3 owns the control surface. |
+| `focused`, `hovered` | The control with focus and the control under the pointer, each as `{"id":â€¦,"name":â€¦,"type":â€¦}`, or `null`. **A name and a type, not a description**: layer 3 owns the control surface. |
 | `overlayCount` | How many controls are painted above the tree. `window.subwindows` lists them. |
 | `desync` | Which input modes this window's interactions have arrived in: `modes` is `["virtual"]`, `["native"]` or both, and `mixed` is true when it is both. Section 7 has the rule. |
 | `menu` | The menu bar's live state, or `null` when the window shows no bar. `presentation` is `kolvir` (the library draws it) or `native` (the platform does); `owner` is `window`, `application` or `none`; `open` and `openIndex` say whether a drop-down is showing, and are `null` when the bar is the platform's - an application cannot ask AppKit which menu is down, and reporting "closed" would be inventing an answer. |
@@ -599,7 +664,7 @@ properties and methods - `Window.State`, `Location`, `ClientSize`, `Title`, `Act
 The reply reports what the window looked like once the action had been applied, so a test asserts the
 change from the same line that made it; `closed` says whether the window is still open, and a close
 that a closing handler cancelled answers `false`. A closed window reports only
-`{"window":…,"action":"close","closed":true}` - there is nothing left to describe - and from that
+`{"window":â€¦,"action":"close","closed":true}` - there is nothing left to describe - and from that
 answer on it is gone: not in a listing, not anyone's child, and its id answers `unknown_window`.
 
 **`mode_not_supported` is the rule that keeps the two modes honest, and layer 4 did not give window
@@ -627,8 +692,12 @@ past the window's own surface into a backend would not be the virtual action it 
 settled at does not survive a minimise, a close or a deactivate: those windows paint nothing further,
 so waiting would turn a successful action into `sync_timeout`. The action reports the state it
 observed the moment it finished, and the script's own `sync` is what waits for the change to reach
-the screen - which is also why `sync` against a minimised window timing out is information rather
-than a defect.
+the screen. That `sync` (section 5.4) now succeeds against a window the platform will not paint, by
+ticking and then rendering it, and says which happened in `painted` and `forced` - so the sequence a
+script should write, action and then `sync`, gets it a picture of a minimised window rather than a
+timeout. What does not change is the action itself: it still does not wait, because it would still be
+waiting for a frame nobody promised, and the caller is better served by a frame that tells it exactly
+what it got.
 
 ### 5.12 Addressing a control
 
@@ -636,7 +705,7 @@ Every control command takes the control it acts on in one of two ways, and never
 
 | Request field | Meaning |
 |---|---|
-| `control` | A control id, as `tree` reports it - `"c1"`, `"c2"`, … |
+| `control` | A control id, as `tree` reports it - `"c1"`, `"c2"`, â€¦ |
 | `controlName` | The control's `Name`, matched ordinally and exactly as the application wrote it. A request that names a control this way must also say where to look: `window` or `windowTitle`. |
 
 ```json
@@ -645,7 +714,7 @@ Every control command takes the control it acts on in one of two ways, and never
 ```
 
 The rules are the window layer's, for the same reasons. **An id is assigned by the server and never
-derived from a position**: it is `c1`, `c2`, … in the order controls are first sighted, it is kept
+derived from a position**: it is `c1`, `c2`, â€¦ in the order controls are first sighted, it is kept
 for as long as the control is alive, and it is never handed to another one - so an id a script holds
 can never quietly come to mean a different control. Ids are per server, so a transcript from one
 connection is meaningful in another, and they outlive no process.
@@ -790,11 +859,14 @@ The descriptor table for one control, its current values, and a write.
 | `names` | Optional, on `get`: the properties to read. Absent means every property - with one defect in this layer worth knowing about, recorded in `AUTOMATION-PLAN.md`'s Open section: a control with no maximum size holds `PositiveInfinity` in `MaximumSize`, which JSON cannot carry, so an unqualified `get` answers `internal_error`. Name the properties you want. |
 | `frame` | On `set`: the frame the change settled at. |
 
-**`set` writes on the UI thread and then waits for a frame.** D4's rule survives here for the reason it
-does not survive `window.action`: a window that is written to stays on screen and paints, so waiting
-for that frame is the difference between reading the model and reading the screen. A write that no
-frame follows answers `sync_timeout` - the write happened, and the reply says the screen never caught
-up.
+**`set` writes on the UI thread and then settles, exactly as `sync` does.** D4's rule survives here for
+the reason it does not survive `window.action`: a window that is written to stays on screen and paints,
+so settling is the difference between reading the model and reading the screen. It goes through the
+same settle `sync` uses, which means the forced path as well: a window the platform will not paint - a
+minimised one, say - is rendered rather than waited for, and the reply then carries `painted` and
+`forced` beside `frame`, so a script can tell a frame the application drew from one this feature
+rendered. A window that *could* paint and does not is still `sync_timeout`, with the write already
+done. Section 5.4 has the whole of that decision.
 
 **`list` and `get` work on a control that is not in a tree; `set` does not.** The control exists and
 its properties are its own, so reading it is honest. Writing it is not, because the write's contract is
@@ -809,11 +881,11 @@ wire:
 | `number` | a JSON number, or `null` for a non-finite float | a JSON number |
 | `string` | a string, or `null` | a string, or `null` |
 | `enum` | the member's name, or a number when no member holds the value | the member's name, or a number |
-| `color` (`SKColor`) | `{"r":…,"g":…,"b":…,"a":…}` | the same object with `a` optional, or `"#RRGGBB"` / `"#AARRGGBB"` |
-| `size` (`SKSize`) | `{"width":…,"height":…}` | the same |
-| `point` (`SKPoint`) | `{"x":…,"y":…}` | the same |
-| `rect` (`SKRect`) | `{"x":…,"y":…,"width":…,"height":…}` | the same |
-| `union` | `{"case":"SKColor","value":{…}}`; the payload-less arm reports `"value":null` | the same, or the bare string `"inherit"` when the union has an `InheritedValue` case |
+| `color` (`SKColor`) | `{"r":â€¦,"g":â€¦,"b":â€¦,"a":â€¦}` | the same object with `a` optional, or `"#RRGGBB"` / `"#AARRGGBB"` |
+| `size` (`SKSize`) | `{"width":â€¦,"height":â€¦}` | the same |
+| `point` (`SKPoint`) | `{"x":â€¦,"y":â€¦}` | the same |
+| `rect` (`SKRect`) | `{"x":â€¦,"y":â€¦,"width":â€¦,"height":â€¦}` | the same |
+| `union` | `{"case":"SKColor","value":{â€¦}}`; the payload-less arm reports `"value":null` | the same, or the bare string `"inherit"` when the union has an `InheritedValue` case |
 | `unsupported` | `{"$unsupported":"TypeName"}` | refused with `unsupported_value` |
 
 **`$unsupported` is a fact, not a failure.** A property whose declared type has no generated
@@ -854,6 +926,10 @@ change settled at.
 host to take focus from and nothing that paints the frame the reply reports, so it answers
 `control_detached` (5.12) rather than pretending either worked.
 
+**Both settle the same way as a property write does**, including the forced path: a focus change on a
+window the platform will not paint returns a rendered frame with `painted` and `forced` beside it,
+rather than a timeout that would say the application was slow when it was not.
+
 ### 5.16 `events.subscribe` and `events.unsubscribe`
 
 Make a control's events arrive on this connection, and stop one.
@@ -882,7 +958,7 @@ refuses to make. The id can.
 * **A client id that is already live on this connection is refused with `duplicate_subscription`**,
   never silently substituted. Replacing the existing subscription would cancel one the client still
   believes it holds, and the symptom would be events that stop arriving for no stated reason.
-* **A server-generated id is `s1`, `s2`, …** from a counter that only goes up, and the generator steps
+* **A server-generated id is `s1`, `s2`, â€¦** from a counter that only goes up, and the generator steps
   past any id a client happens to have chosen - so the two namespaces cannot meet, and a generated id
   is never handed out twice.
 * **Unsubscribing an id that is not live is `unknown_subscription`**, not a success. A client that has
@@ -890,7 +966,7 @@ refuses to make. The id can.
   notification below, whose whole value is that the server's state and the message agree.
 
 The accepted event names are the ones `control.props list` reports for that control - the
-`Add…Handler` pairs the generator found on its type - and a name that is not one is answered
+`Addâ€¦Handler` pairs the generator found on its type - and a name that is not one is answered
 `unknown_event` with the list it could have asked for.
 
 A notification for an event is one line, with no `id`:
@@ -1071,6 +1147,7 @@ Pointer, keyboard and text, in either mode, addressed to a control or to a windo
 | `key` | For `keyDown` and `keyUp`: the key, by its own name. |
 | `handled` | For `keyDown`, `wheel` and `contextMenu`: the host's own answer to "did anything consume it". Absent for the actions that have no such answer. |
 | `frame`, `settled` | The frame count the input settled at, and whether that frame arrived. |
+| `painted`, `forced` | Present together only when the frame came from a render rather than a paint, in the same shape `sync` uses. A client that cannot tell them apart cannot tell a run that happened on screen from one that did not. |
 | `desync` | Section 7's mixed-mode report for this window, which the input has just contributed to. |
 
 **A click is a move, a press and a release, in both modes.** That is what a person's click is. A press
@@ -1087,12 +1164,21 @@ report an insertion it cannot see - a script that means one particular field cli
 `control.props` reads `IsFocused` and `Text` back. A `text` that reached an application with no focus
 is a legitimate no-op and not an error.
 
-**This command waits for a frame, and a missing frame is an answer.** D4's rule is that a command
-that causes a repaint returns the frame it settled at, and `click` followed by `shot` must not race -
-so the wait happens before the reply. But an input that nothing handles paints nothing, and answering
-`sync_timeout` would make a script believe its key never arrived, so the wait gives up and the reply
-says `settled:false` with the frame count it saw. That is the difference from `control.props set`,
-where the repaint is the whole point of the write.
+**This command waits for a frame, through the same settle as `sync` and `control.props set`.** D4's
+rule is that a command that causes a repaint returns the frame it settled at, and `click` followed by
+`shot` must not race - so the wait happens before the reply, and it is `FrameSync`'s rather than this
+command's, so "the frame it settled at" means one thing everywhere. That includes the forced path: an
+input aimed at a window the platform will not paint - minimised, or a window created outside the
+application's own list - gets a rendered frame, reported with `painted` and `forced`, instead of
+waiting out a timeout for a paint that was never coming. It asks for `force: false` on purpose: a
+visible window really does paint its own response to an input, and a render there would report a tree
+the compositor is about to draw rather than the frame that was presented.
+
+**A genuine missing frame is still an answer.** An input that nothing handles paints nothing, and
+answering `sync_timeout` would make a script believe its key never arrived, so the wait gives up and
+the reply says `settled:false` with the frame count it saw. That can only happen for a window that
+could have painted and did not, which is the case `sync` also refuses to soften - and it is the
+difference from `control.props set`, where the repaint is the whole point of the write.
 
 **Addressed to a window, a point is window-client; addressed to a control, it is that control's.** A
 control's own coordinates are usually what a script has - a text selection is from column 2 to column
@@ -1200,7 +1286,8 @@ the human-readable half and may. A client switches on the code.
 | `not_authenticated` | A token is configured and this connection has not presented it. |
 | `authentication_failed` | `auth` carried the wrong token, or none. |
 | `invalid_request` | The request is a well-formed object but its `cmd` or an argument is unusable. |
-| `sync_timeout` | No frame was painted within the timeout `sync` asked for. |
+| `sync_timeout` | No frame was painted within the timeout `sync` asked for. A window that is visible and still did not paint is this, and it means something is wrong. |
+| `no_render_size` | A forced frame was asked for and no window has a client size to render at. A forced frame uses the last non-empty size a window had; a window that has never been shown at one has nothing to render. |
 | `unsupported_protocol` | `hello` asked for a protocol version this build does not speak. |
 | `unknown_window` | A window command named a window that is not open: an id that was never issued, an id whose window has closed, or a title nothing has. |
 | `ambiguous_window` | A request named two or more open windows by one title. Ids are what to use instead. |
@@ -1411,6 +1498,11 @@ table, and `hello` lists them.
 - **Choosing a region or a scale for a shot.** A shot is the whole of what it names, at the density
   the mode paints in. `maxBytes` and a cropped region were the alternatives to the continuation in
   section 5.19 and were not needed once a large result could span lines.
+- **A tick on its own** - a `sync` against a window nothing will paint runs the application's frame
+  handlers once and then renders (section 5.4), so an animation does advance with no window on screen,
+  and the frame that comes back shows it. What does not exist is a request that ticks *without*
+  rendering, or one that chooses the tick's advancement: v1 forces one tick of real elapsed time and
+  paints the result.
 
 **The capability list is still the authority.** A client that asks rather than assumes works against
 any build of this package, whatever it was cut down to.
@@ -1452,14 +1544,14 @@ only the `Control` floor is generated.
 | Build | Image |
 |---|---|
 | Fixture, `KOLVIR_AUTOMATION_OFF` - no automation attached | 8,435 KiB |
-| Automation attached, accessors generated for the `Control` floor only | 9,460 KiB |
-| Automation attached, accessors generated for all 38 control types | 9,943 KiB |
+| Automation attached, accessors generated for the `Control` floor only | 9,504 KiB |
+| Automation attached, accessors generated for all 38 control types | 9,986 KiB |
 
-**Attaching automation costs about 1,508 KiB on this application, of which the generated accessors
-are about 483 KiB.** The remainder is the protocol, the listener, the JSON in both directions and
-the snapshot machinery. The accessor figure is the root cost of covering 38 types' public surface -
-it is what D8 accepted, and it is what `KolvirAutomationTypes` exists to buy back for an application
-that would rather not pay it.
+**Attaching automation costs about 1,552 KiB on this application, of which the generated accessors
+are about 483 KiB.** The remainder is the protocol, the listener, the JSON in both directions, the
+snapshot machinery and the settle - the forced render and the tick that layer 2 and layer 3 share. The
+accessor figure is the root cost of covering 38 types' public surface: it is what D8 accepted, and it
+is what `KolvirAutomationTypes` exists to buy back for an application that would rather not pay it.
 
 This is one application's measurement, not a law: an application with more control types pays more,
 and one that references fewer pays less. It is reported here so the tradeoff is a number a reader can
@@ -1660,13 +1752,29 @@ own objects proves nothing about an application:
   it took. It carries no `Platform` category, so it runs on Linux, macOS and Windows alike: the
   sample is on `Kolvir.Backend.Headless`, which needs no display.
 - **`DemoAutomationSessionTests`** spawns the sample as a windowed application - `--automation PORT`
-  - and round-trips `hello` → `app` → `sync` against a real window. It is Windows-only and carries
+  - and round-trips `hello` â†’ `app` â†’ `sync` against a real window. It is Windows-only and carries
   `Platform.Win32`, because it opens a real window; the CI matrix filters that category out, which is
   deliberate. It is the check to run on a desktop after touching the Win32 backend, not the check CI
   relies on. Since layer 4 it also drives `--automation-mode native`: a `PrintWindow` capture of the
   window with a real assertion on it, a native pointer move, a virtual one, and the mixed-mode report
   that follows - so the Windows half has an end-to-end test that is not CI's, and the suite says so
   rather than pretending otherwise.
+
+The forced frame of section 5.4 is covered by behaviour rather than by a screenshot: a `sync` against
+a window that cannot paint answers `forced: true` inside a timeout too short to have waited for one,
+a window that has never had a size is refused with `no_render_size`, the bitmap is the remembered
+size rather than zero pixels, and a change made between two forced renders changes the pixels. A
+real minimised Win32 window is the one case no portable test can build - a headless window is never
+shown - so the end-to-end session covers the other half, a visible window answering with no `forced`
+field at all.
+
+The tick half is covered against an application that is really running - a loop on a thread of its
+own, a socket, and a window that is shown and minimised - because the tick is dispatched through the
+same marshal the render is, and the manager refuses a tick from any other thread. The animation is
+driven by a `TimeProvider` the test advances by hand, so "the tick advanced it by 1500 ms" is an
+assertion about the feature rather than about the machine, and the same suite asserts that a forced
+settle with no frame manager still renders and that a *visible* window is still left to paint and
+still times out when it does not.
 
 The input and screenshot cases are ordinary tests over a headless application, and they assert what
 the application did rather than what the host was called with: a click is proved by the button's own

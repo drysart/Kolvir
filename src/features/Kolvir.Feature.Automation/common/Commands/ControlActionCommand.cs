@@ -64,13 +64,21 @@ internal static class ControlActionCommand
                 return control.IsFocused;
             });
 
-        long frame = FrameSync.Settle(context, FrameSync.Timeout(context, request));
+        long frame = FrameSync.Settle(context, FrameSync.Timeout(context, request), force: false, out bool forced);
 
         result.WriteStartObject();
         result.WriteString("control", id);
         result.WriteString("action", action);
         result.WriteBoolean("focused", focused);
         result.WriteNumber("frame", frame);
+
+        // Same rule as a property write: say when the frame was rendered instead of painted.
+        if (forced)
+        {
+            result.WriteBoolean("painted", true);
+            result.WriteBoolean("forced", true);
+        }
+
         result.WriteEndObject();
     }
 

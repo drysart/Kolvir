@@ -10,8 +10,9 @@ namespace Kolvir.Tests;
 /// </summary>
 /// <remarks>
 /// The spinner is the second control after the marquee progress bar whose value is time, so the
-/// timer is driven by hand (<see cref="TestApplicationBackend"/>): nothing sleeps and the assertion
-/// is about when the control starts and stops its own clock, not about how long a test waited.
+/// timer is driven by hand (<see cref="TestApplicationBackend"/>) and the sweep's gaps come from a
+/// clock the test owns (<see cref="TestClock"/>): nothing sleeps, and an assertion about the floor
+/// is about the gap the test chose rather than about how long a sleep the runner produced.
 /// </remarks>
 [TestClass]
 [TestCategory("Headless")]
@@ -307,7 +308,8 @@ public sealed class BusyOverlayTests : HeadlessTestBase
     public void FramesAdvanceTheSpinnerAndAPaintBetweenThemDoesNot()
     {
         var windows = new FrameWindows();
-        var spinner = new BusyIndicator { Dock = DockStyle.Fill };
+        var clock = new TestClock();
+        var spinner = new BusyIndicator { Dock = DockStyle.Fill, Clock = clock };
 
         using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-frames"));
         var frames = windows.Provide(scene.Window);
@@ -321,7 +323,8 @@ public sealed class BusyOverlayTests : HeadlessTestBase
 
             for (var i = 0; i < 3; i++)
             {
-                Thread.Sleep(20);
+                // One display's time, so each frame is a real gap rather than an instant.
+                clock.Advance(TimeSpan.FromMilliseconds(16));
                 frames.Dispatch();
 
                 Assert.IsTrue(scene.Host.IsUpdatePending, $"frame {i + 1} turned the ring and asked for a repaint");
@@ -335,13 +338,57 @@ public sealed class BusyOverlayTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void AForcedTickTurnsTheSpinnerByTheTimeThatPassedAndTheNextAddsToIt()
+    {
+        var windows = new FrameWindows();
+        var clock = new TestClock();
+        var spinner = new BusyIndicator { Dock = DockStyle.Fill, Clock = clock };
+
+        using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-forced-tick"));
+        var frames = windows.Provide(scene.Window);
+
+        scene.RunWhileShown(() =>
+        {
+            // The spinner takes its frame request from the paint, and the fake never fires on its
+            // own: the facility is attached and silent, which is what a window whose clock has
+            // paused looks like from here.
+            scene.Paint();
+            scene.Paint();
+
+            Assert.AreEqual(1, frames.Registrations, "the on-screen spinner took one frame request");
+            Assert.AreEqual(0f, spinner.SweepPhase, 0f);
+
+            clock.Advance(TimeSpan.FromMilliseconds(500));
+            frames.ForceTick();
+
+            Assert.AreEqual(0.45f, spinner.SweepPhase, 1e-4f, "half a second of a turn that takes 1.11 s");
+
+            scene.Paint();
+
+            clock.Advance(TimeSpan.FromMilliseconds(300));
+            frames.ForceTick();
+
+            Assert.AreEqual(
+                0.72f,
+                spinner.SweepPhase,
+                1e-4f,
+                "the second tick adds 0.27 to what was there rather than replacing it");
+
+            scene.Paint();
+            Assert.AreEqual(1, frames.Registrations, "and neither forced tick disturbed the frame request");
+        });
+    }
+
+    [TestMethod]
     public void AFrameSpeedIsAFloorOnHowOftenTheSpinnerAdvances()
     {
         var windows = new FrameWindows();
+        var clock = new TestClock();
         var spinner = new BusyIndicator
         {
             Dock = DockStyle.Fill,
             AnimationSpeed = TimeSpan.FromMilliseconds(120),
+            Clock = clock,
         };
 
         using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-frames"));
@@ -349,30 +396,27 @@ public sealed class BusyOverlayTests : HeadlessTestBase
 
         scene.RunWhileShown(() =>
         {
+            // The clock is stamped when the spinner starts, and every gap below is the test's: this
+            // asserts the floor exactly instead of hoping a sleep landed under it.
             scene.Paint();
             scene.Paint();
 
-            // The clock is stamped when the spinner starts, so the first frame would measure the
-            // test's own setup rather than a gap the test chose. Take one frame after the floor has
-            // certainly passed: it advances, and that advance moves the stamp, so everything below
-            // starts from here. The margin is half the floor, which is what keeps the first gap
-            // below it however slowly the runner dispatches.
-            Thread.Sleep(150);
+            clock.Advance(TimeSpan.FromMilliseconds(130));
             frames.Dispatch();
-            Assert.IsTrue(
-                scene.Host.IsUpdatePending,
-                "a frame past the floor advances and moves the clock's stamp");
+            Assert.IsTrue(scene.Host.IsUpdatePending, "a frame past the floor advances and moves the clock's stamp");
             scene.Paint();
 
-            Thread.Sleep(20);
+            clock.Advance(TimeSpan.FromMilliseconds(20));
             frames.Dispatch();
             Assert.IsFalse(scene.Host.IsUpdatePending, "20 ms is below the 120 ms floor");
 
-            Thread.Sleep(130);
+            clock.Advance(TimeSpan.FromMilliseconds(120));
             frames.Dispatch();
             Assert.IsTrue(
                 scene.Host.IsUpdatePending,
-                "150 ms is past the floor only because the frame that was held kept its time");
+                "and the held frame's time was not lost: 140 ms has passed since the last advance");
+
+            scene.Paint();
         });
     }
 

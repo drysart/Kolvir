@@ -68,6 +68,12 @@ internal sealed class FakeFrameRequestManager : IFrameRequestManager, IDisposabl
     }
 
     /// <summary>
+    /// Dispatches a forced tick, exactly as a backend's manager does: the same registration walk, the
+    /// same UI-thread rule and the same refusal to nest, with the facility left attached and idle.
+    /// </summary>
+    public void ForceTick() => _handlers.ForceDispatch();
+
+    /// <summary>
     /// Closes the manager the way a window's scope does: every token goes stale and the facility is
     /// released.
     /// </summary>

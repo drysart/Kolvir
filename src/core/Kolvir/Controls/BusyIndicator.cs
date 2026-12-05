@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using SkiaSharp;
 
 namespace Kolvir;
@@ -46,7 +45,8 @@ public class BusyIndicator : Control
     private float _phase;
     private TimeSpan? _frameInterval;
     private TimeSpan _interval = FallbackFrameInterval;
-    private long _timestamp;
+    private TimeProvider _clock = TimeProvider.System;
+    private long? _timestamp;
     private Timer? _timer;
     private FrameRequest _sweepRequest;
     private Window? _sweepWindow;
@@ -283,7 +283,7 @@ public class BusyIndicator : Control
             // Stamped here rather than on the first frame, so the time between the start and the
             // frame that follows it is part of the turn. The handler runs on the UI thread, and the
             // manager defers a registration made during a paint to the next frame.
-            _timestamp = Stopwatch.GetTimestamp();
+            _timestamp = _clock.GetTimestamp();
             _sweepRequest = manager.AddFrameRequestedHandler(OnSweepFrame);
             return;
         }
@@ -300,7 +300,7 @@ public class BusyIndicator : Control
             _timer.Interval = _interval;
         }
 
-        _timestamp = 0;
+        _timestamp = null;
         _timer.Start();
     }
 
@@ -354,8 +354,8 @@ public class BusyIndicator : Control
 
         // Advanced by the time that actually passed rather than by the interval that was asked for,
         // so the turn takes the same time however the platform's timer behaves.
-        long now = Stopwatch.GetTimestamp();
-        TimeSpan elapsed = _timestamp == 0 ? _interval : Stopwatch.GetElapsedTime(_timestamp, now);
+        long now = _clock.GetTimestamp();
+        TimeSpan elapsed = _timestamp is { } stamp ? _clock.GetElapsedTime(stamp, now) : _interval;
         _timestamp = now;
 
         AdvanceSweep(elapsed);
@@ -391,17 +391,17 @@ public class BusyIndicator : Control
             return;
         }
 
-        long now = Stopwatch.GetTimestamp();
+        long now = _clock.GetTimestamp();
 
         // Unstamped only if a frame arrived before the start's own stamp landed; measuring from the
         // epoch instead would jump the turn by however long the process has been running.
-        if (_timestamp == 0)
+        if (_timestamp is not { } stamp)
         {
             _timestamp = now;
             return;
         }
 
-        TimeSpan elapsed = Stopwatch.GetElapsedTime(_timestamp, now);
+        TimeSpan elapsed = _clock.GetElapsedTime(stamp, now);
 
         if (_frameInterval is { } speed && elapsed < speed)
         {
@@ -412,8 +412,29 @@ public class BusyIndicator : Control
         AdvanceSweep(elapsed);
     }
 
+    /// <summary>
+    /// The clock the sweep measures its gaps with. Defaults to <see cref="TimeProvider.System"/>.
+    /// </summary>
+    /// <remarks>
+    /// A seam rather than API. The floor is a question about a gap, and a test that sleeps for the
+    /// short side of one can only promise the gap is at least what it asked for - never that it is
+    /// under the floor - so it would assert a premise the primitive cannot provide. Replacing the
+    /// clock makes the gap the test chose. Assigning null restores the system clock.
+    /// </remarks>
+    internal TimeProvider Clock
+    {
+        get => _clock;
+        set => _clock = value ?? TimeProvider.System;
+    }
+
     /// <summary>Whether the spinner holds a frame request. A test seam for the one-clock invariant.</summary>
     internal bool HasFrameRequest => _sweepRequest.IsPending;
+
+    /// <summary>
+    /// How far through a turn the sweep is, as a fraction. A test seam, so a test can assert what a
+    /// frame advanced by rather than only that something asked for a repaint.
+    /// </summary>
+    internal float SweepPhase => _phase;
 
     /// <summary>Whether the fallback timer is running. A test seam for the one-clock invariant.</summary>
     internal bool HasRunningTimer => _timer is { Enabled: true };

@@ -200,7 +200,7 @@ internal static class ControlPropsCommand
                 }
             });
 
-        long frame = FrameSync.Settle(context, FrameSync.Timeout(context, request));
+        long frame = FrameSync.Settle(context, FrameSync.Timeout(context, request), force: false, out bool forced);
 
         byte[] settled = UiThread.Read(
             context.Application,
@@ -212,6 +212,16 @@ internal static class ControlPropsCommand
         result.WritePropertyName("value");
         result.WriteRawValue(settled);
         result.WriteNumber("frame", frame);
+
+        // A write to a window the platform will not paint is rendered rather than waited for, and the
+        // reply says which happened: a client that cannot tell a real frame from a rendered one cannot
+        // tell a change that reached the screen from one that did not.
+        if (forced)
+        {
+            result.WriteBoolean("painted", true);
+            result.WriteBoolean("forced", true);
+        }
+
         result.WriteEndObject();
     }
 

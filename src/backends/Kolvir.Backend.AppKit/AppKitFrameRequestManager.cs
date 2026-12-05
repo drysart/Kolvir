@@ -106,6 +106,14 @@ internal sealed class AppKitFrameRequestManager : IFrameRequestManager, IDisposa
         }
     }
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// The display link, its <see cref="CADisplayLink.Paused"/> state and its observers are all left
+    /// alone: a paused link stays paused, and a running one still calls <see cref="OnFrame"/> on its
+    /// own schedule. This is one dispatch on the main thread, which the caller has to be on.
+    /// </remarks>
+    public void ForceTick() => _handlers.ForceDispatch();
+
     /// <summary>
     /// Creates the display link and adds it to the main run loop, if there is a view to attach it
     /// to. A registration that arrives before the native window exists leaves this to

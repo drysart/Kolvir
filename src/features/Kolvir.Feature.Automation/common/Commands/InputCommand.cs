@@ -110,17 +110,27 @@ internal static class InputCommand
 
         long frame;
         bool settled;
+        bool forced = false;
 
         try
         {
-            frame = FrameSync.Settle(context, FrameSync.Timeout(context, request));
+            // The settle is FrameSync's, not this command's, so "the frame it settled at" means one thing
+            // for input, for a property write and for `sync` - including the forced path, which renders a
+            // window the platform will not paint instead of waiting out a timeout. That is what makes a
+            // click on a minimised window settle rather than hang.
+            //
+            // `force: false` on purpose: a visible window paints its own response to an input, and asking
+            // for a render there would report a tree the compositor is about to draw anyway rather than
+            // the frame that was actually presented.
+            frame = FrameSync.Settle(context, FrameSync.Timeout(context, request), force: false, out forced);
             settled = true;
         }
         catch (AutomationCommandException ex) when (ex.Code == AutomationErrorCodes.SyncTimeout)
         {
             // The input was delivered and the screen never followed. That is an observation rather
             // than a failure of the input: a key nothing handles paints nothing, and reporting
-            // sync_timeout would make a script believe its input did not arrive.
+            // sync_timeout would make a script believe its input did not arrive. A window that could
+            // not paint at all never reaches this, because FrameSync renders it above.
             frame = context.Frames.Count;
             settled = false;
         }
@@ -189,6 +199,16 @@ internal static class InputCommand
 
         result.WriteNumber("frame", frame);
         result.WriteBoolean("settled", settled);
+
+        // A forced settle is a render rather than a paint, and a client that cannot tell the two apart
+        // cannot tell a run that happened on screen from one that did not. The same two fields `sync`
+        // and `control.props set` report, so one shape covers all three.
+        if (forced)
+        {
+            result.WriteBoolean("painted", true);
+            result.WriteBoolean("forced", true);
+        }
+
         desync.Write(result, "desync");
         result.WriteEndObject();
     }

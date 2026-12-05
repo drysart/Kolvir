@@ -26,6 +26,13 @@ namespace Kolvir;
 /// a handler that invalidates is therefore asking for the frame that is about to be drawn. Every
 /// member is UI-thread only.
 /// </para>
+/// <para>
+/// <see cref="ForceTick"/> is the one way to dispatch the handlers when the display is not: it runs
+/// them once, on the calling thread, without asking the platform for a frame. It is what lets an
+/// application whose window is minimised or occluded - and an automated test with no display at all -
+/// advance an animation, and it is deliberately not a way to un-gate the clock. An application that
+/// never calls it behaves exactly as it did before it existed.
+/// </para>
 /// </remarks>
 public interface IFrameRequestManager
 {
@@ -46,6 +53,49 @@ public interface IFrameRequestManager
     /// throw. Removal is idempotent.
     /// </remarks>
     void RemoveFrameRequestedHandler(FrameRequest request);
+
+    /// <summary>
+    /// Runs every registered handler once, now, on the calling thread, without asking the platform
+    /// for a frame.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// For the application whose frame facility has paused: a minimised or occluded window is
+    /// delivered no frames, so anything driven by frames stops advancing even though the clock keeps
+    /// running. A caller that renders the current state, forces a tick and renders again - an
+    /// automated test, or an automation layer with no visible window - gets the animation's next
+    /// state from one call. A manager with nothing registered does nothing rather than failing.
+    /// </para>
+    /// <para>
+    /// This is not an un-gating and not a second clock. The backend's facility keeps its gating
+    /// policy, its pending state and its one-frame-in-flight bookkeeping: a forced tick asks the
+    /// platform for nothing, does not disturb a frame already queued, and cannot make the next real
+    /// frame deliver twice. A forced tick and a real tick each deliver exactly once.
+    /// </para>
+    /// <para>
+    /// <b>The advancement is real time, and a jump is the correct answer.</b> A handler measures the
+    /// gap itself with a <see cref="TimeProvider"/> - that is why it is given nothing to count -
+    /// so a forced tick five minutes after the last one advances the animation by five minutes and
+    /// the state becomes consistent with the clock. That reads as a jump, and it is intended: one
+    /// forced tick is not one frame interval, and treating the jump as a defect would put the
+    /// animation back out of step with the time that actually passed. This does <em>not</em> advance
+    /// a virtual clock. Deterministic frame intervals with no real elapsed time need a settable time
+    /// source plumbed through the animation path, which is a separate feature and not a half-built
+    /// part of this one.
+    /// </para>
+    /// <para>
+    /// The handlers run on the calling thread, so the caller must own the UI thread, where they are
+    /// documented to run and where a handler may touch controls. A call from any other thread throws
+    /// instead of dispatching handlers on a thread that cannot paint: marshal first with
+    /// <see cref="Application.Invoke"/> or <see cref="Application.BeginInvoke"/> and call this from
+    /// the work that runs there. A call from inside a handler throws too, because the dispatch that
+    /// is already in progress is the tick this one would repeat.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// The calling thread is not the application's UI thread, or a dispatch is already in progress.
+    /// </exception>
+    void ForceTick();
 }
 
 /// <summary>One registration with an <see cref="IFrameRequestManager"/>.</summary>
@@ -146,6 +196,13 @@ internal sealed class FrameRequestRegistration
 /// running for that frame, and running them again inside it would advance every registration
 /// twice for one thing the display showed once.
 /// </para>
+/// <para>
+/// <see cref="ForceDispatch"/> is the same walk for a tick the caller asked for rather than one the
+/// display announced, and it refuses the two cases a real frame coalesces instead: a call from
+/// another thread, and a call from inside a dispatch. A coalesced real frame is right - two
+/// announcements of one displayed frame are one frame - while a caller who asks twice, or from the
+/// wrong thread, has made a mistake that silently doing nothing would hide.
+/// </para>
 /// </remarks>
 internal sealed class FrameRequestHandlers
 {
@@ -235,6 +292,73 @@ internal sealed class FrameRequestHandlers
             return;
         }
 
+        DispatchGuarded();
+    }
+
+    /// <summary>
+    /// Runs every live handler once, now, on the calling thread - a tick the caller asked for rather
+    /// than one the display announced.
+    /// </summary>
+    /// <remarks>
+    /// Nothing about the platform is touched: no frame is queued, no pending flag is set, no
+    /// callback is asked for, so a real frame already in flight is still delivered and the next
+    /// composition pass still happens. Both refusals are caller mistakes with no safe default - a
+    /// thread that cannot run the handlers, and a dispatch that would run them twice - and each
+    /// names the rule rather than doing something plausible.
+    /// </remarks>
+    internal void ForceDispatch()
+    {
+        VerifyUiThread();
+
+        if (_dispatching)
+        {
+            throw new InvalidOperationException(
+                "IFrameRequestManager.ForceTick was called from inside a frame dispatch. The handlers for "
+                + "that dispatch are already running, so a forced tick does not nest: the next tick is the "
+                + "one the display delivers, or another call made once this one returns.");
+        }
+
+        if (Count == 0)
+        {
+            return;
+        }
+
+        DispatchGuarded();
+    }
+
+    /// <summary>
+    /// Refuses a forced tick from a thread that could not run the handlers. The UI thread is the one
+    /// <see cref="Application.CheckAccess"/> names, which is the definition every other thread check
+    /// in the library uses; with no application in the process there is no UI thread to own - a
+    /// window scope built by hand has no loop - and saying so is clearer than trusting the caller.
+    /// </summary>
+    private static void VerifyUiThread()
+    {
+        const string rule =
+            "IFrameRequestManager.ForceTick runs the window's frame handlers on the calling thread, and they "
+            + "are documented to run on the UI thread, where a handler may touch controls. ";
+
+        if (Application.Current is not { } application)
+        {
+            throw new InvalidOperationException(
+                rule + "This process has no application, so no thread is its UI thread. A forced tick needs the "
+                + "application that owns the window's scope.");
+        }
+
+        if (application.CheckAccess())
+        {
+            return;
+        }
+
+        throw new InvalidOperationException(
+            rule + "The calling thread is not the UI thread. Marshal to it first - Application.Invoke, or "
+            + "Application.BeginInvoke and then the work that runs there - and force the tick from the UI "
+            + "thread itself.");
+    }
+
+    /// <summary>The walk both entry points share, with the dispatch guard set for its duration.</summary>
+    private void DispatchGuarded()
+    {
         _dispatching = true;
 
         try
