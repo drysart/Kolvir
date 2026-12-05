@@ -311,4 +311,146 @@ public sealed class FrameRequestTests : HeadlessTestBase
 
         Assert.AreEqual(1, calls, "a nested loop does not advance every registration twice");
     }
+
+    [TestMethod]
+    public void AForcedTickRunsEveryHandlerOnceInRegistrationOrder()
+    {
+        using var application = new Application(new HeadlessApplicationBackend());
+        using var manager = new FakeFrameRequestManager();
+        var order = new List<int>();
+
+        manager.AddFrameRequestedHandler(() => order.Add(1));
+        manager.AddFrameRequestedHandler(() => order.Add(2));
+
+        manager.ForceTick();
+
+        CollectionAssert.AreEqual(new[] { 1, 2 }, order.ToArray(), "one call is one dispatch of each handler");
+        Assert.AreEqual(0, manager.Frames, "and it is not a frame the display announced");
+
+        manager.ForceTick();
+
+        CollectionAssert.AreEqual(
+            new[] { 1, 2, 1, 2 },
+            order.ToArray(),
+            "a second call is a second tick rather than a repeat of the first");
+        Assert.AreEqual(0, manager.Frames);
+    }
+
+    [TestMethod]
+    public void AForcedTickFromInsideADispatchThrowsRatherThanRecursing()
+    {
+        using var application = new Application(new HeadlessApplicationBackend());
+        using var manager = new FakeFrameRequestManager();
+        int calls = 0;
+        Exception? thrown = null;
+
+        manager.AddFrameRequestedHandler(() =>
+        {
+            calls++;
+
+            try
+            {
+                manager.ForceTick();
+            }
+            catch (Exception ex)
+            {
+                thrown = ex;
+            }
+        });
+
+        manager.ForceTick();
+
+        Assert.AreEqual(1, calls, "the dispatch already running is not entered a second time");
+        Assert.IsNotNull(thrown, "a forced tick does not nest");
+        Assert.IsInstanceOfType<InvalidOperationException>(thrown);
+        StringAssert.Contains(thrown.Message, "does not nest");
+    }
+
+    [TestMethod]
+    public void AForcedTickOffTheUiThreadThrowsAndRunsNothing()
+    {
+        using var application = new Application(new HeadlessApplicationBackend());
+        using var manager = new FakeFrameRequestManager();
+        int calls = 0;
+        Exception? thrown = null;
+
+        manager.AddFrameRequestedHandler(() => calls++);
+
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                manager.ForceTick();
+            }
+            catch (Exception ex)
+            {
+                thrown = ex;
+            }
+        });
+
+        thread.Start();
+
+        Assert.IsTrue(thread.Join(TimeSpan.FromSeconds(10)), "the foreign thread returned");
+        Assert.AreEqual(0, calls, "no handler ran on a thread that cannot paint");
+        Assert.IsNotNull(thrown);
+        Assert.IsInstanceOfType<InvalidOperationException>(thrown);
+        StringAssert.Contains(thrown.Message, "UI thread", "the message names the rule it broke");
+    }
+
+    [TestMethod]
+    public void AForcedTickWithNoApplicationThrowsRatherThanTrustingTheCaller()
+    {
+        using var manager = new FakeFrameRequestManager();
+        Exception? thrown = null;
+
+        try
+        {
+            manager.ForceTick();
+        }
+        catch (Exception ex)
+        {
+            thrown = ex;
+        }
+
+        Assert.IsNotNull(thrown, "with no application there is no UI thread to own");
+        Assert.IsInstanceOfType<InvalidOperationException>(thrown);
+        StringAssert.Contains(thrown.Message, "no application");
+    }
+
+    [TestMethod]
+    public void AForcedTickWithNoHandlersDoesNothing()
+    {
+        using var application = new Application(new HeadlessApplicationBackend());
+        using var manager = new FakeFrameRequestManager();
+
+        manager.ForceTick();
+
+        Assert.AreEqual(0, manager.Registrations);
+        Assert.AreEqual(0, manager.Attaches, "a forced tick attaches no facility of its own");
+        Assert.AreEqual(0, manager.Frames);
+    }
+
+    [TestMethod]
+    public void AForcedTickAndARealTickEachDeliverOnceWhicheverComesFirst()
+    {
+        using var application = new Application(new HeadlessApplicationBackend());
+        using var manager = new FakeFrameRequestManager();
+        int calls = 0;
+
+        manager.AddFrameRequestedHandler(() => calls++);
+
+        manager.ForceTick();
+        manager.Dispatch();
+
+        Assert.AreEqual(2, calls, "a forced tick followed by a frame is two ticks, not one and not three");
+
+        manager.Dispatch();
+        manager.ForceTick();
+
+        Assert.AreEqual(4, calls, "and a frame followed by a forced tick is two more: neither replaces the other");
+        Assert.AreEqual(2, manager.Frames, "the display's own frames are still the only frames counted");
+        Assert.AreEqual(1, manager.Registrations, "and both went through one registration");
+        Assert.IsTrue(manager.IsAttached, "the facility was left attached by the forced ticks");
+        Assert.AreEqual(1, manager.Attaches);
+    }
 }

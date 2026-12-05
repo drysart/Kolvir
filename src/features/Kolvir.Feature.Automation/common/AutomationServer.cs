@@ -36,6 +36,7 @@ public sealed class AutomationServer : IDisposable
     private readonly CommandRegistry _registry;
     private readonly WindowRegistry _windows = new();
     private readonly FrameClock _frames = new();
+    private readonly ForcedRenderer _renderer;
     private readonly object _gate = new();
     private readonly List<IDisposable> _hooks = [];
     private readonly Dictionary<Window, IDisposable> _frameTokens = [];
@@ -49,6 +50,7 @@ public sealed class AutomationServer : IDisposable
         _options = options;
         _log = log;
         _registry = CommandRegistry.CreateDefault();
+        _renderer = new ForcedRenderer(application);
     }
 
     /// <summary>
@@ -96,6 +98,11 @@ public sealed class AutomationServer : IDisposable
     internal FrameClock Frames => _frames;
 
     /// <summary>
+    /// The forced render that answers a <c>sync</c> against a window the platform will not paint.
+    /// </summary>
+    internal ForcedRenderer Renderer => _renderer;
+
+    /// <summary>
     /// Stops listening, ends the open connections and releases everything the server subscribed.
     /// </summary>
     /// <remarks>
@@ -130,6 +137,7 @@ public sealed class AutomationServer : IDisposable
             _windows,
             _application,
             _frames,
+            _renderer,
             () => _screens,
             _log);
 
@@ -196,6 +204,10 @@ public sealed class AutomationServer : IDisposable
 
             _frameTokens[window] = window.Host.AddFramePaintedHandler(_ => _frames.RecordFrame());
         }
+
+        // The renderer remembers the window's size alongside the frame count, and has to be told
+        // about the window before it can be asked to render it.
+        _renderer.Observe(window);
     }
 
     private void Release(Window window)
@@ -211,6 +223,7 @@ public sealed class AutomationServer : IDisposable
         // kept it would be driving whatever window came next.
         _windows.Forget(window);
         token?.Dispose();
+        _renderer.Release(window);
     }
 
     private void ReleaseSubscriptions()
@@ -248,6 +261,15 @@ public sealed class AutomationServer : IDisposable
             {
                 _log($"automation: a frame handler could not be released: {ex.Message}");
             }
+        }
+
+        try
+        {
+            _renderer.ReleaseAll();
+        }
+        catch (Exception ex)
+        {
+            _log($"automation: a size handler could not be released: {ex.Message}");
         }
     }
 }

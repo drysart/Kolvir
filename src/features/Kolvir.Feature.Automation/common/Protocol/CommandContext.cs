@@ -45,6 +45,7 @@ internal sealed class CommandContext
         Application application,
         AutomationOptions options,
         FrameClock frames,
+        ForcedRenderer renderer,
         CommandRegistry registry,
         WindowRegistry windows,
         Func<IReadOnlyList<Screen>> screens)
@@ -52,6 +53,7 @@ internal sealed class CommandContext
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(frames);
+        ArgumentNullException.ThrowIfNull(renderer);
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(windows);
         ArgumentNullException.ThrowIfNull(screens);
@@ -59,6 +61,7 @@ internal sealed class CommandContext
         Application = application;
         Options = options;
         Frames = frames;
+        Renderer = renderer;
         Registry = registry;
         Windows = windows;
         Screens = screens;
@@ -72,6 +75,12 @@ internal sealed class CommandContext
 
     /// <summary>The process-wide frame clock <c>sync</c> waits on.</summary>
     public FrameClock Frames { get; }
+
+    /// <summary>
+    /// The forced render that answers a window the platform will not paint, and that
+    /// <c>sync</c>'s <c>force</c> asks for directly.
+    /// </summary>
+    public ForcedRenderer Renderer { get; }
 
     /// <summary>The command table, which is what <c>hello</c> reports as its capabilities.</summary>
     public CommandRegistry Registry { get; }

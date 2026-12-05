@@ -197,10 +197,10 @@ it has. This is the one command that touches the operating system on the server'
 |---|---|
 | `processId` | The process's id. |
 | `name` | The application's name. |
-| `privateBytes` | `Process.PrivateMemorySize64`: what the process has committed. The number a task manager shows. |
+| `privateBytes` | `Process.PrivateMemorySize64`: what the process has committed. The number a task manager shows. `null` where the platform does not report it — macOS answers zero, which is reported as `null` rather than as a measurement. |
 | `workingSetBytes` | `Process.WorkingSet64`: what is resident. The number that moves when a surface is uploaded to the GPU. |
-| `managedHeapBytes` | `GC.GetTotalMemory(false)`: what the .NET heap is holding, before a collection. |
-| `threadCount` | The process's threads. |
+| `managedHeapBytes` | `GC.GetTotalMemory(false)`: what the .NET heap is holding, before a collection. Always a number: it comes from the runtime, not from the operating system. |
+| `threadCount` | The process's threads, or `null` where the platform will not enumerate them. |
 | `uptimeMs` | How long the process has been up. |
 | `runtime` | The framework description, from `RuntimeInformation`. |
 | `os` | The operating system description, from `RuntimeInformation`. |
@@ -212,6 +212,13 @@ it has. This is the one command that touches the operating system on the server'
 repository's measurements depend on knowing which is which: private bytes is what was committed,
 working set is what is resident, and the managed heap is the third, different, number. A client that
 reports "memory" without saying which of them it used is reporting nothing.
+
+**A figure the platform does not report is `null`, never zero.** macOS answers `0` for
+`Process.PrivateMemorySize64`, and "0 private bytes" is a false statement about a process holding
+megabytes; the `0` is read as "no figure" and sent as `null`. `managedHeapBytes` is the exception
+that is always a number, because it comes from the runtime rather than from the operating system. A
+client that needs a figure should therefore check for `null` rather than assuming a number, and one
+that averages a series should skip the nulls rather than dragging the average down with zeros.
 
 A screen's `bounds` and `workingArea` are in logical pixels, `scaleFactor` is logical-to-physical,
 `dpi` is `96 * scaleFactor`, and `refreshRate` is in Hz or `null` when the backend cannot say.
@@ -255,16 +262,22 @@ Blocks until the application has painted one more frame, and reports the frame c
 |---|---|
 | `frame` | The frame counter's value when the frame that woke the wait finished painting. |
 
-Optional request field: `timeoutMs`, a whole number of milliseconds, zero or greater. It defaults to
-the application's configured sync timeout (5 seconds) and is capped at 30,000 ms whatever it says.
+Optional request fields:
 
-Failure: `sync_timeout` when no frame arrived in time. This is an error code rather than a hung
+| Field | Meaning |
+|---|---|
+| `timeoutMs` | A whole number of milliseconds, zero or greater. It defaults to the application's configured sync timeout (5 seconds) and is capped at 30,000 ms whatever it says. |
+| `force` | True to render whether or not a window could have painted. Defaults to false. It is not needed to make a minimised window work - that is what `sync` does on its own - but a client that wants a frame from a *visible* window without waiting for the application to paint one asks for it this way. |
+
+Failure: `sync_timeout` when no frame arrived in time, and `no_render_size` when a frame was asked
+for explicitly and no window has a size to render at. Both are error codes rather than a hung
 connection, by design: a script that waits forever has to be killed, and one that gets an error can
 report which step was slow.
 
 **What it means.** The counter is advanced by the application's own windows as they paint, through
 `UiHost.AddFramePaintedHandler`, so it counts frames the application really drew rather than time
-that passed. `sync` first asks the UI thread to repaint every open window and then waits, which is
+that passed - and, as below, by a frame this feature renders for a window nothing will paint. `sync`
+first asks the UI thread to repaint every open window and then waits, which is
 what makes it usable against an application that has gone idle: a script that changed something and
 an application that has nothing to do look the same from the socket, and without that request the
 wait would be for a frame nothing was going to produce.
@@ -272,9 +285,61 @@ wait would be for a frame nothing was going to produce.
 Because the repaint request is queued rather than waited for, a `sync` cannot deadlock against the
 UI thread it is waiting on. Several clients may wait at once and are woken by the same frame.
 
-A window that is not being painted - minimised, on a display the compositor is not presenting - does
-not produce frames, and `sync` against such a window reports `sync_timeout`. That is information
-rather than a defect.
+#### A window the platform will not paint is ticked and rendered instead
+
+A minimised, hidden or otherwise unpaintable window gets no paint at all, and a platform whose frame
+clock stops with it - Win32's stops on `IsIconic` and on a cloaked window - produces no frame either.
+Waiting there would spend the whole timeout to report that a write which succeeded had not finished,
+which is the worst of both answers.
+
+So when no window is in a state where the platform would paint it, `sync` **runs the application's
+frame handlers once and then renders the tree itself**, through the same public `UiHost` entry points
+a backend uses, into a bitmap the feature owns. The answer says so:
+
+```json
+{"id":4,"result":{"frame":7,"painted":true,"forced":true}}
+```
+
+| Field | Meaning |
+|---|---|
+| `painted` | The frame was painted, whether by the application or by the feature. |
+| `forced` | The feature rendered it, because nothing was going to. A client that needs to know whether the run was really on screen reads this; its **absence** means the application painted its own frame. |
+
+**The two halves do different things, and the order matters.**
+
+| Half | What it does |
+|---|---|
+| The tick | Runs each window's registered frame handlers once, out of band, through `IFrameRequestManager.ForceTick`. Handlers measure the gap themselves with a `TimeProvider`, so the animation advances by **the real time that has passed**. After a pause that is one large jump, which is correct: one forced tick is *not* one frame interval, and squeezing it into one would leave the animation out of step with the clock that drives it. |
+| The render | Paints the tree as it now is, at the window's last non-empty client size. It shows where the tick moved the animation to; it does not move anything itself. |
+
+The tick comes first because that is the only order that is useful: rendered first, the frame would
+show the state the pause left behind. An application whose windows have **no** frame manager - core
+registers none, the headless backend registers none, and a backend may decline - skips the tick and
+still renders, because having no animation to advance is not a failure.
+
+- **The size is the window's last non-empty client size.** A minimised Win32 window can report no
+  client size at all, and rendering at zero pixels produces a blank image that looks like a defect in
+  the application rather than in the request. The feature remembers the last size the window had and
+  renders at that. A window that has never had a size is not rendered, and a request that forced one
+  is answered `no_render_size` instead of an empty picture.
+- **A visible window that does not paint is still `sync_timeout`.** It means something is wrong, and
+  keeping that distinct from "the platform was never going to paint this" is the value of having two
+  paths.
+- **An application with no window at all waits**, because a window may yet be created.
+
+#### What a forced settle is not
+
+- **It is not presented.** The pixels go into a bitmap the feature owns and are never given to the
+  platform: nothing appears on a display and nothing reaches the compositor.
+- **It is not a virtual clock.** The tick advances by real elapsed time; it does not make time
+  pass at a rate you choose. Deterministic frame intervals with no real time need a settable time
+  source in the application, which is a different feature.
+- **It does not un-gate the frame clock.** A minimised window's clock stays paused; the tick asks the
+  platform for nothing and cannot make the next real frame deliver twice.
+- **It does pass through the application's own paint path.** `UiHost.Paint` is the one entry point a
+  backend uses, and it counts the frame and raises the host's frame-painted handlers from any canvas,
+  this one included. A forced frame therefore does advance `frame` and does reach handlers watching
+  for one. Only the present is absent.
 
 ### 5.5 `auth`
 
@@ -585,8 +650,12 @@ past the window's own surface into a backend would not be the virtual action it 
 settled at does not survive a minimise, a close or a deactivate: those windows paint nothing further,
 so waiting would turn a successful action into `sync_timeout`. The action reports the state it
 observed the moment it finished, and the script's own `sync` is what waits for the change to reach
-the screen - which is also why `sync` against a minimised window timing out is information rather
-than a defect.
+the screen. That `sync` (section 5.4) now succeeds against a window the platform will not paint, by
+ticking and then rendering it, and says which happened in `painted` and `forced` - so the sequence a
+script should write, action and then `sync`, gets it a picture of a minimised window rather than a
+timeout. What does not change is the action itself: it still does not wait, because it would still be
+waiting for a frame nobody promised, and the caller is better served by a frame that tells it exactly
+what it got.
 
 ## 6. Error codes
 
@@ -602,7 +671,8 @@ the human-readable half and may. A client switches on the code.
 | `not_authenticated` | A token is configured and this connection has not presented it. |
 | `authentication_failed` | `auth` carried the wrong token, or none. |
 | `invalid_request` | The request is a well-formed object but its `cmd` or an argument is unusable. |
-| `sync_timeout` | No frame was painted within the timeout `sync` asked for. |
+| `sync_timeout` | No frame was painted within the timeout `sync` asked for. A window that is visible and still did not paint is this, and it means something is wrong. |
+| `no_render_size` | A forced frame was asked for and no window has a client size to render at. A forced frame uses the last non-empty size a window had; a window that has never been shown at one has nothing to render. |
 | `unsupported_protocol` | `hello` asked for a protocol version this build does not speak. |
 | `unknown_window` | A window command named a window that is not open: an id that was never issued, an id whose window has closed, or a title nothing has. |
 | `ambiguous_window` | A request named two or more open windows by one title. Ids are what to use instead. |
@@ -723,6 +793,11 @@ Named here so that a reader knows the difference between "not yet" and "not plan
 - **Screenshots** - both modes.
 - **Native window actions** - `window.action` is virtual-only, so a request for `native` is refused
   rather than performed. Layer 4 adds the platform path.
+- **A tick on its own** - a `sync` against a window nothing will paint runs the application's frame
+  handlers once and then renders (section 5.4), so an animation does advance with no window on screen,
+  and the frame that comes back shows it. What does not exist is a request that ticks *without*
+  rendering, or one that chooses the tick's advancement: v1 forces one tick of real elapsed time and
+  paints the result.
 
 None of these are in the dispatch table, so none of them is in `hello`'s `capabilities`, and this
 build answers each with `unknown_command` and a message pointing at `hello`. That is the designed
@@ -755,15 +830,15 @@ The feature is trim- and AOT-clean, and `IsAotCompatible` is `true` on the packa
 
 ## 11. A session, on the wire
 
-Captured from `KolvirDemoApp --automation-headless 4783 --owned` on Windows, raw socket, one line per
+Captured from `KolvirDemoApp --automation-headless 49472 --owned` on Windows, raw socket, one line per
 message: the sample's whole window tree on the headless backend, with no display anywhere, driven
 through every window command this layer has. The server's own console output is at the end.
 
 ```
 > {"id":1,"cmd":"hello"}
-< {"id":1,"result":{"protocol":1,"server":"Kolvir.Feature.Automation","application":"Kolvir","processId":27376,"defaultMode":"virtual","authenticationRequired":false,"authenticated":true,"capabilities":["app","auth","hello","ping","sync","window.action","window.get","window.list","window.menu","window.subwindows"]}}
+< {"id":1,"result":{"protocol":1,"server":"Kolvir.Feature.Automation","application":"Kolvir","processId":7808,"defaultMode":"virtual","authenticationRequired":false,"authenticated":true,"capabilities":["app","auth","hello","ping","sync","window.action","window.get","window.list","window.menu","window.subwindows"]}}
 > {"id":2,"cmd":"app"}
-< {"id":2,"result":{"processId":27376,"name":"Kolvir","privateBytes":36249600,"workingSetBytes":83292160,"managedHeapBytes":15036984,"threadCount":14,"uptimeMs":6050.1693,"runtime":".NET 10.0.14","os":"Microsoft Windows 10.0.26300","backend":"Kolvir.Demo.App.PumpingHeadlessBackend","defaultMode":"virtual","screens":[{"bounds":{"x":0,"y":0,"width":1920,"height":1080},"workingArea":{"x":0,"y":0,"width":1920,"height":1080},"scaleFactor":1,"dpi":96,"isPrimary":true,"refreshRate":null}]}}
+< {"id":2,"result":{"processId":7808,"name":"Kolvir","privateBytes":35786752,"workingSetBytes":81432576,"managedHeapBytes":15016656,"threadCount":14,"uptimeMs":548.6478,"runtime":".NET 10.0.14","os":"Microsoft Windows 10.0.26300","backend":"Kolvir.Demo.App.PumpingHeadlessBackend","defaultMode":"virtual","screens":[{"bounds":{"x":0,"y":0,"width":1920,"height":1080},"workingArea":{"x":0,"y":0,"width":1920,"height":1080},"scaleFactor":1,"dpi":96,"isPrimary":true,"refreshRate":null}]}}
 > {"id":3,"cmd":"sync","timeoutMs":10000}
 < {"id":3,"result":{"frame":3}}
 > {"id":4,"cmd":"window.list"}
@@ -772,45 +847,62 @@ through every window command this layer has. The server's own console output is 
 < {"id":5,"result":{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96,"chrome":"system","captionButtons":"none","chromeCapabilities":{"borderless":false,"captionButtons":false,"windowColors":false},"hostClientSize":{"width":440,"height":170},"focused":null,"hovered":null,"overlayCount":0,"menu":null}}
 > {"id":6,"cmd":"window.subwindows","window":"w1"}
 < {"id":6,"result":{"window":"w1","overlays":[],"ownedWindows":[{"id":"w2","title":"Owned Window","shown":true,"overlayCount":0,"children":[]}],"menuBarPresentation":"kolvir","menuBarOwner":"window"}}
-> {"id":7,"cmd":"window.action","window":"w2","action":"set_title","title":"Renamed by a script"}
-< {"id":7,"result":{"window":"w2","action":"set_title","closed":false,"state":"normal","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":0,"y":0}}}
-> {"id":8,"cmd":"sync","timeoutMs":10000}
-< {"id":8,"result":{"frame":5}}
-> {"id":9,"cmd":"window.action","window":"w2","action":"move","x":120,"y":64}
-< {"id":9,"result":{"window":"w2","action":"move","closed":false,"state":"normal","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":120,"y":64}}}
-> {"id":10,"cmd":"window.action","window":"w2","action":"minimize","mode":"native"}
-< {"id":10,"error":{"code":"mode_not_supported","message":"`window.action` performs \"minimize\" in virtual mode only. Native window actions arrive in layer 4, and answering a virtual one here would give the script a different meaning than the one it asked for. Send \"mode\":\"virtual\" to accept the model-level action."}}
-> {"id":11,"cmd":"window.action","window":"w2","action":"deactivate"}
-< {"id":11,"error":{"code":"unsupported_action","message":"No public API deactivates a window: focus is moved by activating the window that should have it, so `activate` on that window is the action that expresses this. The gap is recorded rather than worked around, because a command that reached past the window's own surface into a backend would not be the virtual mode it claims to be."}}
-> {"id":12,"cmd":"window.get","window":"w9"}
-< {"id":12,"error":{"code":"unknown_window","message":"No open window has the id \"w9\". An id is issued by `window.list` and stops working when that window closes."}}
-> {"id":13,"cmd":"window.action","window":"w2","action":"close"}
-< {"id":13,"result":{"window":"w2","action":"close","closed":true}}
-> {"id":14,"cmd":"window.get","window":"w2"}
-< {"id":14,"error":{"code":"unknown_window","message":"No open window has the id \"w2\". An id is issued by `window.list` and stops working when that window closes."}}
-> {"id":15,"cmd":"ping"}
-< {"id":15,"result":{"pong":true}}
+> {"id":7,"cmd":"window.menu","window":"w1"}
+< {"id":7,"result":{"window":"w1","menuBar":{"presentation":"kolvir","owner":"window","menus":[{"path":"0","text":"&View","displayText":"View","mnemonic":"V","items":[{"path":"0.0","text":"&Theme","displayText":"Theme","enabled":true,"checked":false,"default":false,"separator":false,"submenu":true,"control":false,"shortcut":null,"items":[{"path":"0.0.0","text":"&Appearance","displayText":"Appearance","enabled":true,"checked":false,"default":false,"separator":false,"submenu":true,"control":false,"shortcut":null,"items":[{"path":"0.0.0.0","text":"&Dark Mode","displayText":"Dark Mode","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":"Ctrl+D","items":[]},{"path":"0.0.0.1","text":"&Light Mode","displayText":"Light Mode","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":"Ctrl+L","items":[]}]},{"path":"0.0.1","text":"","displayText":"","enabled":true,"checked":false,"default":false,"separator":true,"submenu":false,"control":false,"shortcut":null,"items":[]},{"path":"0.0.2","text":"&Reset colours","displayText":"Reset colours","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":null,"items":[]}]}]},{"path":"1","text":"&Window","displayText":"Window","mnemonic":"W","items":[{"path":"1.0","text":"&Topmost","displayText":"Topmost","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":"Ctrl+T","items":[]},{"path":"1.1","text":"&Owned Window","displayText":"Owned Window","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":"Ctrl+N","items":[]},{"path":"1.2","text":"","displayText":"","enabled":true,"checked":false,"default":false,"separator":true,"submenu":false,"control":false,"shortcut":null,"items":[]},{"path":"1.3","text":"&State","displayText":"State","enabled":true,"checked":false,"default":false,"separator":false,"submenu":true,"control":false,"shortcut":null,"items":[{"path":"1.3.0","text":"&Normal","displayText":"Normal","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":null,"items":[]},{"path":"1.3.1","text":"&Maximized","displayText":"Maximized","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":null,"items":[]},{"path":"1.3.2","text":"&Minimized","displayText":"Minimized","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":null,"items":[]}]}]}]}}}
+> {"id":8,"cmd":"window.action","window":"w2","action":"set_title","title":"Renamed by a script"}
+< {"id":8,"result":{"window":"w2","action":"set_title","closed":false,"state":"normal","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":0,"y":0}}}
+> {"id":9,"cmd":"sync","timeoutMs":10000}
+< {"id":9,"result":{"frame":5}}
+> {"id":10,"cmd":"window.action","window":"w2","action":"move","x":120,"y":64}
+< {"id":10,"result":{"window":"w2","action":"move","closed":false,"state":"normal","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":120,"y":64}}}
+> {"id":11,"cmd":"window.action","window":"w2","action":"minimize"}
+< {"id":11,"result":{"window":"w2","action":"minimize","closed":false,"state":"minimized","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":120,"y":64}}}
+> {"id":12,"cmd":"sync","timeoutMs":10000,"force":true}
+< {"id":12,"result":{"frame":8,"painted":true,"forced":true}}
+> {"id":13,"cmd":"window.action","window":"w2","action":"restore"}
+< {"id":13,"result":{"window":"w2","action":"restore","closed":false,"state":"normal","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":120,"y":64}}}
+> {"id":14,"cmd":"window.action","window":"w2","action":"minimize","mode":"native"}
+< {"id":14,"error":{"code":"mode_not_supported","message":"`window.action` performs \"minimize\" in virtual mode only. Native window actions arrive in layer 4, and answering a virtual one here would give the script a different meaning than the one it asked for. Send \"mode\":\"virtual\" to accept the model-level action."}}
+> {"id":15,"cmd":"window.action","window":"w2","action":"deactivate"}
+< {"id":15,"error":{"code":"unsupported_action","message":"No public API deactivates a window: focus is moved by activating the window that should have it, so `activate` on that window is the action that expresses this. The gap is recorded rather than worked around, because a command that reached past the window's own surface into a backend would not be the virtual mode it claims to be."}}
+> {"id":16,"cmd":"window.get","window":"w9"}
+< {"id":16,"error":{"code":"unknown_window","message":"No open window has the id \"w9\". An id is issued by `window.list` and stops working when that window closes."}}
+> {"id":17,"cmd":"window.action","window":"w2","action":"close"}
+< {"id":17,"result":{"window":"w2","action":"close","closed":true}}
+> {"id":18,"cmd":"window.get","window":"w2"}
+< {"id":18,"error":{"code":"unknown_window","message":"No open window has the id \"w2\". An id is issued by `window.list` and stops working when that window closes."}}
+> {"id":19,"cmd":"ping"}
+< {"id":19,"result":{"pong":true}}
 ```
 
 ```
-automation: listening on 127.0.0.1:4783 (default mode virtual, authentication off)
-automation: client connected 127.0.0.1:52307
-automation: client disconnected 127.0.0.1:52307
+automation: listening on 127.0.0.1:49472 (default mode virtual, authentication off)
+automation: client connected 127.0.0.1:49473
+automation: client disconnected 127.0.0.1:49473
 ```
 
 Worth reading twice. `capabilities` is the dispatch table, so the window commands are there because
 they are registered rather than because this document says so. `window.list` names two windows, one
-owned by the other, both `shown` - a message loop really ran. `sync` settles on frame 3, and on frame
-5 after `set_title`, so the change and the frame that shows it are two separate facts a script can
-wait between. `minimize` asked for `native` is refused rather than performed, `deactivate` is refused
-because the public API has no such call, and the id of the window the script closed stops resolving
-straight away. The connection answers `ping` at the end: a refused request is an answer, never a
-disconnection.
+owned by the other, both `shown` - a message loop really ran. `window.get` on the owned one reports
+`ownerId: "w1"` and no menu of its own, and `window.subwindows` on `w1` reports that same window
+nested under it, one level down, beside the bar's presentation and who draws it. `window.menu` is
+the sample's whole bar as a tree - text, mnemonic, display text, shortcut, separator, nesting -
+because a script that wants to reach "Dark Mode" needs the path to it, not a description of it.
+
+`sync` settles on frame 3, and on frame 5 after `set_title`, so the change and the frame that shows
+it are two separate facts a script can wait between. `minimize` answers with `state: "minimized"` at
+once - an action does not wait for a frame a minimised window is never going to paint - and the
+`sync` after it answers `{"frame":8,"painted":true,"forced":true}`: the forced settle of section 5.4,
+ticked and then rendered, which is why the sequence a script is told to write costs it no timeout.
+`minimize` asked for `native` is refused rather than performed, `deactivate` is refused because the
+public API has no such call, `w9` is an id this connection never issued, and the id of the window
+the script closed stops resolving straight away. The connection answers `ping` at the end: a refused
+request is an answer, never a disconnection.
 
 `--automation-headless` is the sample's scriptable mode with no display: the same window tree, the
 same menu bar and the same pages, on `Kolvir.Backend.Headless`, with a loop that pumps instead of
 returning on its first frame. The pixels go nowhere, so the same run works on a CI runner with no
-desktop at all - which is what section 12's second end-to-end test uses.
+desktop at all - which is what section 12's headless end-to-end test uses.
 
 ## 12. Running the tests
 
@@ -834,3 +926,19 @@ own objects proves nothing about an application:
   `Platform.Win32`, because it opens a real window; the CI matrix filters that category out, which is
   deliberate. It is the check to run on a desktop after touching the Win32 backend, not the check CI
   relies on.
+
+The forced frame of section 5.4 is covered by behaviour rather than by a screenshot: a `sync` against
+a window that cannot paint answers `forced: true` inside a timeout too short to have waited for one,
+a window that has never had a size is refused with `no_render_size`, the bitmap is the remembered
+size rather than zero pixels, and a change made between two forced renders changes the pixels. A
+real minimised Win32 window is the one case no portable test can build - a headless window is never
+shown - so the end-to-end session covers the other half, a visible window answering with no `forced`
+field at all.
+
+The tick half is covered against an application that is really running - a loop on a thread of its
+own, a socket, and a window that is shown and minimised - because the tick is dispatched through the
+same marshal the render is, and the manager refuses a tick from any other thread. The animation is
+driven by a `TimeProvider` the test advances by hand, so "the tick advanced it by 1500 ms" is an
+assertion about the feature rather than about the machine, and the same suite asserts that a forced
+settle with no frame manager still renders and that a *visible* window is still left to paint and
+still times out when it does not.

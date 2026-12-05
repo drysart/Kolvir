@@ -98,9 +98,14 @@ public sealed class DemoAutomationSessionTests
 
             using (JsonDocument sync = ProtocolHarness.Json(client.Send("""{"id":3,"cmd":"sync","timeoutMs":20000}""")))
             {
+                JsonElement result = sync.RootElement.GetProperty("result");
+
                 Assert.IsTrue(
-                    sync.RootElement.GetProperty("result").GetProperty("frame").GetInt64() >= 1,
+                    result.GetProperty("frame").GetInt64() >= 1,
                     "sync settles on a frame the demo really painted");
+                Assert.IsFalse(
+                    result.TryGetProperty("forced", out _),
+                    "a visible window paints for itself, so this was not a forced frame and must not claim one");
             }
         }
         catch (Exception ex)

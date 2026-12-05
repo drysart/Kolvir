@@ -108,6 +108,17 @@ internal sealed class Win32FrameRequestManager : IFrameRequestManager, IDisposab
     /// </summary>
     private bool CanDeliver => _handlers.Count > 0 && _gate.IsOpen;
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// The frame thread, its subscription and <see cref="Win32FrameDelivery"/>'s pending flag are all
+    /// left exactly as they were: a forced tick runs the handlers on this thread and the next
+    /// <c>DwmFlush</c> still queues its frame, still finds the flag down, and still delivers once. A
+    /// frame that was already queued when this was called is delivered when the UI thread reaches
+    /// it, so the pair is two ticks rather than one repeated - and a handler that measures elapsed
+    /// time advances by the gap between them.
+    /// </remarks>
+    public void ForceTick() => _handlers.ForceDispatch();
+
     /// <summary>
     /// Joins the application's frame thread, if this is the first handler. A registration made
     /// before the window exists still attaches here: the thread needs no handle, and the gate refuses
