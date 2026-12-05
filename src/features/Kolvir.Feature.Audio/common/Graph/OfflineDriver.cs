@@ -112,7 +112,9 @@ internal sealed class OfflineDriver : IAudioDriver
 
             for (int frame = 0; frame < frames; frame++)
             {
-                int source = ((offsetFrames + frame) * channels) + channel;
+                // The block holds two quanta, so the second quantum's frames start one quantum in
+                // rather than at frame one. Reading it as `frame 1` silently shifts half the output.
+                int source = ((offsetFrames * AudioGraphConstants.FramesPerQuantum) + frame) * channels + channel;
                 destination[first + frame] = block[source];
             }
         }
