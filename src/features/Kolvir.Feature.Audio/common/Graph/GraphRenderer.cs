@@ -28,6 +28,18 @@ internal sealed class NodeEntry(AudioNodeCore node)
     public bool Failed { get; set; }
 }
 
+/// <summary>A node whose processing can finish, and whose handler must run after the render walk.</summary>
+/// <remarks>
+/// The renderer raises these once the quantum has been walked, because a handler is application code
+/// and the render region is the one place it must not run: the allocation guard measures that region,
+/// and a handler that posted to the UI thread would fail it for a reason that is not a bug.
+/// </remarks>
+internal interface IEndedNotifier
+{
+    /// <summary>Delivers the end to whatever is listening, on the render thread but outside the walk.</summary>
+    void RaiseEnded();
+}
+
 /// <summary>
 /// The renderer: one quantum of one graph, with one order and one set of planes.
 /// </summary>
@@ -63,6 +75,8 @@ internal sealed unsafe class GraphRenderer
     private int _quantaRendered;
     private long _faultCount;
     private string? _lastFault;
+    private readonly IEndedNotifier?[] _ended = new IEndedNotifier?[64];
+    private int _endedCount;
 
     /// <summary>Builds the renderer and the block its destination writes into.</summary>
     /// <param name="context">The context being rendered.</param>
@@ -81,6 +95,9 @@ internal sealed unsafe class GraphRenderer
 
     /// <summary>The queue the UI thread adds edges and work to.</summary>
     public CommandRing Commands => _commands;
+
+    /// <summary>How many nodes the renderer is currently walking, which is how a test sees a retirement land.</summary>
+    public int NodeCount => _entryCount;
 
     /// <summary>How many commands the UI thread has had to drop, which is always zero in a healthy application.</summary>
     public long DroppedCommands => _commands.DroppedCount;
@@ -128,6 +145,45 @@ internal sealed unsafe class GraphRenderer
 
         Interlocked.Exchange(ref _framesRendered, _framesRendered + AudioGraphConstants.FramesPerQuantum);
         _quantaRendered++;
+
+        FlushEnded();
+    }
+
+    /// <summary>Remembers a node that finished this quantum, to be told after the walk.</summary>
+    /// <param name="node">The node whose handler has to run.</param>
+    public void MarkEnded(IEndedNotifier node)
+    {
+        if (_endedCount < _ended.Length)
+        {
+            _ended[_endedCount++] = node;
+        }
+    }
+
+    /// <summary>Runs the handlers of everything that finished, outside the allocation guard.</summary>
+    private void FlushEnded()
+    {
+        if (_endedCount == 0)
+        {
+            return;
+        }
+
+        int count = _endedCount;
+        _endedCount = 0;
+
+        for (int i = 0; i < count; i++)
+        {
+            var node = _ended[i];
+            _ended[i] = null;
+
+            try
+            {
+                node?.RaiseEnded();
+            }
+            catch (Exception exception)
+            {
+                ReportFault($"A handler for a finished source threw: {exception.Message}");
+            }
+        }
     }
 
     /// <summary>Releases the block and every node's planes, once nothing will read them again.</summary>

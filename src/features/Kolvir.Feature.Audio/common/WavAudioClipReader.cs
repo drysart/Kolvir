@@ -14,10 +14,10 @@ namespace Kolvir.Feature.Audio;
 /// formats arrive later, as their own single-file decoders, and they decode into the same clip.
 /// </para>
 /// <para>
-/// <b>Everything it accepts becomes 16-bit signed PCM.</b> 8-, 24- and 32-bit integers and 32-bit
-/// floats are converted on the way in; the platform halves then have one format to open a stream
-/// with. A file it cannot read throws rather than loading as silence, which is the difference between
-/// a mistake an application can see and one it cannot.
+/// <b>Everything it accepts becomes planar float in [-1, 1].</b> 8-, 16-, 24- and 32-bit integers are
+/// scaled on the way in and 32-bit floats pass through unclamped, which is the format the graph
+/// renders and the sinks hand to a device. A file it cannot read throws rather than loading as
+/// silence, which is the difference between a mistake an application can see and one it cannot.
 /// </para>
 /// <para>
 /// The whole stream is read into memory: a clip is a sound effect, and the alternative - seeking a
@@ -152,7 +152,7 @@ internal static class WavAudioClipReader
         }
     }
 
-    /// <summary>Turns the samples into the 16-bit interleaved form the platform halves want.</summary>
+    /// <summary>Turns the samples into the float planes a clip is.</summary>
     private static AudioClip Build(
         AudioEngine engine,
         ushort format,
@@ -180,31 +180,35 @@ internal static class WavAudioClipReader
         int bytesPerSample = bitsPerSample / 8;
         int frameBytes = bytesPerSample * channels;
         int frames = payload.Length / frameBytes;
-        var samples = new byte[frames * channels * 2];
 
-        for (int frame = 0; frame < frames; frame++)
+        if (frames == 0)
         {
-            for (int channel = 0; channel < channels; channel++)
+            throw new InvalidDataException("The stream has no audio frames.");
+        }
+
+        var buffer = new AudioBuffer(channels, frames, sampleRate);
+
+        for (int channel = 0; channel < channels; channel++)
+        {
+            var plane = buffer.GetChannelData(channel);
+
+            for (int frame = 0; frame < frames; frame++)
             {
                 var source = payload.Slice((frame * frameBytes) + (channel * bytesPerSample), bytesPerSample);
-                short value = format == FormatFloat ? FromFloat(source) : FromInteger(source, bitsPerSample);
-                int target = ((frame * channels) + channel) * 2;
-                samples[target] = (byte)(value & 0xFF);
-                samples[target + 1] = (byte)((value >> 8) & 0xFF);
+                plane[frame] = format == FormatFloat ? FromFloat(source) : FromInteger(source, bitsPerSample);
             }
         }
 
-        return new AudioClip(engine, samples, sampleRate, channels);
+        return new AudioClip(engine, buffer, sampleRate, channels);
     }
-
-    /// <summary>Converts an integer sample of 8, 16, 24 or 32 bits to 16 bits.</summary>
-    private static short FromInteger(ReadOnlySpan<byte> source, int bitsPerSample) => bitsPerSample switch
+    /// <summary>Converts an integer sample of 8, 16, 24 or 32 bits to a float in [-1, 1].</summary>
+    private static float FromInteger(ReadOnlySpan<byte> source, int bitsPerSample) => bitsPerSample switch
     {
         // 8-bit WAV is unsigned, with 128 as silence, and every other width is signed.
-        8 => (short)((source[0] - 128) << 8),
-        16 => (short)(source[0] | (source[1] << 8)),
-        24 => (short)(SignExtend24(source) >> 8),
-        _ => (short)(BinaryPrimitives.ReadInt32LittleEndian(source) >> 16),
+        8 => (source[0] - 128) / 128f,
+        16 => BinaryPrimitives.ReadInt16LittleEndian(source) / 32768f,
+        24 => SignExtend24(source) / 8388608f,
+        _ => BinaryPrimitives.ReadInt32LittleEndian(source) / 2147483648f,
     };
 
     /// <summary>The 24-bit sample as a signed 32-bit value, sign bit and all.</summary>
@@ -215,19 +219,13 @@ internal static class WavAudioClipReader
         return (value & 0x800000) == 0 ? value : value | unchecked((int)0xFF000000);
     }
 
-    /// <summary>Converts a 32-bit float sample, which is nominally between -1 and 1, to 16 bits.</summary>
-    private static short FromFloat(ReadOnlySpan<byte> source)
+    /// <summary>Reads a 32-bit float sample, which is already in the graph's own format.</summary>
+    private static float FromFloat(ReadOnlySpan<byte> source)
     {
         var value = BinaryPrimitives.ReadSingleLittleEndian(source);
 
-        if (float.IsNaN(value))
-        {
-            return 0;
-        }
-
-        return (short)Math.Clamp(value * 32767f, short.MinValue, short.MaxValue);
+        return float.IsFinite(value) ? value : 0f;
     }
-
     private static bool Matches(byte[] data, int offset, string tag) =>
         data.AsSpan(offset, 4).SequenceEqual(System.Text.Encoding.ASCII.GetBytes(tag));
 }

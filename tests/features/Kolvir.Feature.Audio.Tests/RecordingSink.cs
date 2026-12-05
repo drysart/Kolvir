@@ -6,41 +6,60 @@ namespace Kolvir.Feature.Audio.Tests;
 /// A sink that keeps every block it is given, so a test can assert on the samples a graph produced.
 /// </summary>
 /// <remarks>
-/// It always has room, so the realtime path under test never suspends: the driver's fast path is
-/// taken every time and no asynchronous machinery is involved in a test at all. That is what makes
-/// these tests deterministic without a clock, a thread or a wait.
+/// It always has room unless a test says otherwise, so the realtime path under test never suspends:
+/// the driver's fast path is taken every time and no asynchronous machinery is involved in a test at
+/// all. That is what makes these tests deterministic without a clock, a thread or a wait.
 /// </remarks>
 internal sealed class RecordingSink : IPlatformSink
 {
     private readonly List<byte[]> _blocks = [];
+    private int _remaining;
 
     /// <summary>Why no stream could be opened, which a test sets to exercise the failure path.</summary>
-    public string? Failure { get; init; }
+    public string? Failure { get; set; }
 
     /// <summary>A measured latency, when a test wants the context to report one.</summary>
     public TimeSpan? OutputLatency { get; init; }
 
+    /// <summary>The rate the context opened this sink at.</summary>
+    public int Rate { get; init; }
+
+    /// <summary>How many channels the context opened this sink at.</summary>
+    public int Channels { get; init; }
+
     /// <summary>Every block written, in order.</summary>
     public IReadOnlyList<byte[]> Blocks => _blocks;
 
+    /// <summary>How many blocks have been written.</summary>
+    public int BlockCount => _blocks.Count;
+
     /// <summary>True once <see cref="Start"/> has been called.</summary>
     public bool Started { get; private set; }
+
+    /// <summary>Makes the sink report a failed stream after this many more blocks, as a dead device does.</summary>
+    /// <param name="blocks">How many blocks it still accepts.</param>
+    public void FailAfter(int blocks) => _remaining = blocks + 1;
 
     public void Start() => Started = true;
 
     public bool TryWrite(ReadOnlyMemory<byte> block)
     {
+        if (_remaining > 0 && --_remaining == 0)
+        {
+            Failure = "the device went away";
+            return false;
+        }
+
         _blocks.Add(block.ToArray());
         return true;
     }
 
-    public ValueTask WriteAsync(ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
-    {
-        TryWrite(block);
-        return ValueTask.CompletedTask;
-    }
+    public ValueTask WriteAsync(ReadOnlyMemory<byte> block, CancellationToken cancellationToken) =>
+        new(TryWrite(block) ? Task.CompletedTask : Task.FromException(new InvalidOperationException("no room")));
 
-    public void Stop() => Started = false;
+    public void Stop()
+    {
+    }
 
     public void Dispose()
     {
@@ -66,6 +85,22 @@ internal sealed class RecordingSink : IPlatformSink
         }
 
         return MemoryMarshal.Cast<byte, float>(bytes).ToArray();
+    }
+
+    /// <summary>One channel of everything written, de-interleaved.</summary>
+    /// <param name="channel">The channel to take.</param>
+    public float[] Channel(int channel)
+    {
+        var interleaved = Floats();
+        int channels = Math.Max(1, Channels);
+        var samples = new float[interleaved.Length / channels];
+
+        for (int frame = 0; frame < samples.Length; frame++)
+        {
+            samples[frame] = interleaved[(frame * channels) + channel];
+        }
+
+        return samples;
     }
 }
 
@@ -94,7 +129,7 @@ internal static class TestGraph
     /// <param name="channels">How many channels the output has.</param>
     public static (AudioContext Context, RecordingSink Sink) Realtime(int sampleRate = 48_000, int channels = 1)
     {
-        var sink = new RecordingSink();
+        var sink = new RecordingSink { Rate = sampleRate, Channels = channels };
         var context = new AudioContext(
             new AudioContextOptions { SampleRate = sampleRate, ChannelCount = channels },
             created => new RealtimeDriver(created, manual: true, () => sink));
@@ -107,4 +142,16 @@ internal static class TestGraph
     /// <param name="blocks">How many blocks.</param>
     public static void Pump(AudioContext context, int blocks) =>
         ((RealtimeDriver)context.Driver).Pump(blocks);
+
+    /// <summary>Renders enough two-quantum blocks to cover a duration at the context's rate.</summary>
+    /// <param name="context">The context to pump.</param>
+    /// <param name="duration">How much audio to render.</param>
+    public static void PumpFor(AudioContext context, TimeSpan duration)
+    {
+        int frames = (int)Math.Ceiling(duration.TotalSeconds * context.SampleRate);
+        int blocks = (frames + (AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum) - 1) /
+            (AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum);
+
+        Pump(context, blocks);
+    }
 }

@@ -30,6 +30,7 @@ public class AudioContext : IDisposable, IAsyncDisposable
     private readonly List<AudioNodeCore> _nodes = [];
     private readonly IAudioDriver _driver;
     private int _state = (int)AudioContextState.Suspended;
+    private string? _sinkFailure;
     private bool _disposed;
 
     /// <summary>
@@ -112,6 +113,30 @@ public class AudioContext : IDisposable, IAsyncDisposable
 
     /// <summary>What the renderer is doing, which every node in this context renders through.</summary>
     internal GraphRenderer Renderer { get; }
+
+    /// <summary>How many nodes the renderer still walks, which is how a test sees a voice release its own.</summary>
+    internal int ActiveNodes => Renderer.NodeCount;
+
+    /// <summary>
+    /// Raised on the render thread when the output stream fails, which is what makes a voice lost.
+    /// </summary>
+    /// <remarks>
+    /// The context itself keeps rendering: <see cref="CurrentTime"/> must not freeze, because an
+    /// application that sequences sounds off it would hang, and a sound that would have finished
+    /// still finishes. Only the audio goes away.
+    /// </remarks>
+    internal event Action? SinkLost;
+
+    /// <summary>Records that the output stream failed and tells everything that cares.</summary>
+    /// <param name="reason">Why it failed, for <see cref="Path"/>.</param>
+    internal void ReportSinkLost(string reason)
+    {
+        Volatile.Write(ref _sinkFailure, reason);
+        SinkLost?.Invoke();
+    }
+
+    /// <summary>Why the output stream failed, or null while it is healthy.</summary>
+    internal string? SinkFailure => Volatile.Read(ref _sinkFailure);
 
     /// <summary>How the context is driven, for the offline context that has to start a render.</summary>
     internal IAudioDriver Driver => _driver;

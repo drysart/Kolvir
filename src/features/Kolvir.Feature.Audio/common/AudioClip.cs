@@ -12,11 +12,10 @@ namespace Kolvir.Feature.Audio;
 /// control that is drawing it is.
 /// </para>
 /// <para>
-/// <b>Everything is 16-bit signed PCM, interleaved.</b> The WAV reader converts 8-, 24- and 32-bit
-/// integer samples and 32-bit float samples to that one format as it loads, so the platform halves
-/// have one format to open a stream with and no conversion to agree on. It is also what a UI sound
-/// needs: a beep does not benefit from more resolution, and 16-bit is the one format every platform
-/// accepts without a resampler in the path.
+/// <b>Everything is float32, non-interleaved planes.</b> The WAV reader converts 8-, 16-, 24- and
+/// 32-bit integer samples and 32-bit float samples to that one format as it loads, so nothing between
+/// the file and the mixer quantises - a 24-bit or float WAV keeps its resolution all the way into the
+/// graph, and the platform halves receive float because the graph produces float.
 /// </para>
 /// <para>
 /// Playing is fire and forget - <see cref="Play"/> keeps no handle - while <see cref="Start"/>
@@ -26,12 +25,11 @@ namespace Kolvir.Feature.Audio;
 public sealed class AudioClip
 {
     private readonly AudioEngine _engine;
-    private readonly byte[] _samples;
 
-    internal AudioClip(AudioEngine engine, byte[] samples, int sampleRate, int channels)
+    internal AudioClip(AudioEngine engine, AudioBuffer buffer, int sampleRate, int channels)
     {
         _engine = engine;
-        _samples = samples;
+        Buffer = buffer;
         SampleRate = sampleRate;
         Channels = channels;
     }
@@ -48,13 +46,11 @@ public sealed class AudioClip
     /// <summary>How many channels the clip has: 1 for mono, 2 for stereo, more for a surround file.</summary>
     public int Channels { get; }
 
-    /// <summary>
-    /// The decoded audio: 16-bit signed samples, interleaved by channel, little-endian.
-    /// </summary>
-    internal ReadOnlyMemory<byte> Samples => _samples;
+    /// <summary>The decoded audio: one float plane per channel, in native memory.</summary>
+    internal AudioBuffer Buffer { get; }
 
     /// <summary>How many sample frames the clip holds, which is one sample per channel.</summary>
-    internal int Frames => Channels <= 0 ? 0 : _samples.Length / (Channels * 2);
+    internal int Frames => Buffer.Length;
 
     /// <summary>
     /// Plays the clip once and keeps no handle on it, which is what a UI sound usually wants.
@@ -77,7 +73,7 @@ public sealed class AudioClip
     /// <param name="loop">Whether to repeat the clip until the voice is stopped.</param>
     /// <param name="volume">The volume, between 0 and 1. Values outside that range are clamped.</param>
     /// <returns>
-    /// The voice, which the caller disposes to release the stream. Disposing a voice that is still
+    /// The voice, which the caller disposes to release its nodes. Disposing a voice that is still
     /// playing stops it.
     /// </returns>
     /// <remarks>

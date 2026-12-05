@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 namespace Kolvir.Feature.Audio;
 
 /// <summary>
-/// The Linux half: sinks through PulseAudio, one <c>pa_simple</c> stream per voice.
+/// The Linux half: sinks through PulseAudio, and one continuous <c>pa_stream</c> per context.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -13,10 +13,11 @@ namespace Kolvir.Feature.Audio;
 /// says so and the engine falls back to the silent device.
 /// </para>
 /// <para>
-/// Nothing here uses the asynchronous API for playback. Enumeration needs it because the simple API
-/// cannot list anything, and a single-threaded pump over a main loop is enough for a question asked
-/// once. A voice needs no such thing: <c>pa_simple_write</c> blocks until the server wants more, which
-/// is precisely the pacing a stream of audio wants, so each voice is one thread.
+/// <b>The stream is asynchronous and this thread drives the loop.</b> A sink has to answer "is there
+/// room" without blocking, and <c>pa_simple_write</c> is precisely the call that answers it by
+/// blocking - so playback moved to <c>pa_stream</c>, whose writable size is a question that can be
+/// asked. The main loop is pumped by the calling thread between blocks, which is why the feature has
+/// one audio thread rather than one per stream.
 /// </para>
 /// </remarks>
 internal sealed class PulseAudioPlatform : IPlatformAudio
@@ -26,7 +27,7 @@ internal sealed class PulseAudioPlatform : IPlatformAudio
     // Rooted for the life of the process: libpulse keeps this pointer for as long as an operation runs.
     private readonly PulseNative.SinkInfoCallback _sinkInfo;
 
-    private readonly List<(string Name, string Description)> _sinks = [];
+    private readonly List<(string Name, string Description, int Rate)> _sinks = [];
     private string? _defaultSink;
 
     public PulseAudioPlatform() => _sinkInfo = OnSinkInfo;
@@ -88,20 +89,9 @@ internal sealed class PulseAudioPlatform : IPlatformAudio
             {
                 var devices = new List<PlatformDevice>(_sinks.Count);
 
-                for (int i = 0; i < _sinks.Count; i++)
+                foreach (var sink in _sinks)
                 {
-                    var sink = _sinks[i];
-                    devices.Add(new PlatformDevice(
-                        sink.Name,
-                        string.IsNullOrWhiteSpace(sink.Description) ? sink.Name : sink.Description,
-                        IsDefault: sink.Name == _defaultSink));
-                }
-
-                // A server that answers with no sink at all leaves every device non-default, which
-                // would strand an application with no default; the first sink is the reasonable answer.
-                if (devices.Count > 0 && !devices.Exists(device => device.IsDefault))
-                {
-                    devices[0] = devices[0] with { IsDefault = true };
+                    devices.Add(new PlatformDevice(sink.Name, sink.Description, sink.Name == _defaultSink));
                 }
 
                 return devices;
@@ -120,8 +110,27 @@ internal sealed class PulseAudioPlatform : IPlatformAudio
     }
 
     /// <inheritdoc/>
-    public IPlatformVoice Open(PlatformDevice device, AudioClip clip, float volume, bool loop) =>
-        new PulseVoice(device, clip, volume, loop);
+    public int PreferredSampleRate(PlatformDevice device)
+    {
+        lock (_gate)
+        {
+            foreach (var sink in _sinks)
+            {
+                if (sink.Name == device.Id && sink.Rate >= 3_000 && sink.Rate <= 384_000)
+                {
+                    return sink.Rate;
+                }
+            }
+        }
+
+        return 44_100;
+    }
+
+    /// <inheritdoc/>
+    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels) =>
+        PulseNative.IsAvailable
+            ? new PulseSink(device, sampleRate, channels)
+            : new FailedSink("libpulse is not installed");
 
     /// <summary>Turns one callback into a sink, or notes the end of the list.</summary>
     private void OnSinkInfo(IntPtr context, IntPtr info, int eol, IntPtr userData)
@@ -149,7 +158,7 @@ internal sealed class PulseAudioPlatform : IPlatformAudio
                 return;
             }
 
-            _sinks.Add((name, PulseNative.String(sink.description)));
+            _sinks.Add((name, PulseNative.String(sink.description), (int)sink.spec.rate));
         }
     }
 
@@ -200,139 +209,202 @@ internal sealed class PulseAudioPlatform : IPlatformAudio
 }
 
 /// <summary>
-/// One clip playing on one sink: a thread that writes blocks and lets the server pace it.
+/// One continuous stream: a <c>pa_stream</c> carrying float blocks, with the main loop driven by
+/// whoever asks it a question.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <c>pa_simple_write</c> blocks until the server has room, so the thread needs no timer and the audio
-/// is paced by the sink rather than by a sleep - which is what makes a long clip stay in step on a
-/// loaded machine. The cost is a thread per voice, which is the trade every platform in this feature
-/// makes: a UI sound is short, and there are never many at once.
+/// <b>Nothing here blocks waiting for the server.</b> <see cref="TryWrite"/> asks the stream how much
+/// it will take and answers false when the answer is "not this block"; the engine's driver takes the
+/// slow path only when it has to, and that path pumps the loop with a bounded timeout so a close can
+/// be honoured in a few milliseconds rather than after a server that has stopped answering.
 /// </para>
 /// <para>
-/// <b>Volume is applied here</b>, because the simple API has none: each block is scaled as it is copied
-/// out of the clip, so a volume change is heard at the next block boundary rather than needing the
-/// stream to be reopened.
+/// The window is small: this is the only half where a mistake is both easy to make and inaudible in
+/// CI, because a build machine has no sound server to be wrong against.
 /// </para>
 /// </remarks>
-internal sealed class PulseVoice : IPlatformVoice
+internal sealed class PulseSink : IPlatformSink
 {
-    /// <summary>How much audio one write carries: 20 ms, the usual granularity for a UI sound.</summary>
-    private static readonly TimeSpan BlockDuration = TimeSpan.FromMilliseconds(20);
+    /// <summary>How long one pump waits for the server before the caller gets to look at its token.</summary>
+    private const int PollMicroseconds = 5_000;
 
-    private readonly AudioClip _clip;
-    private readonly bool _loops;
-    private readonly ManualResetEventSlim _resumed = new(true);
-    private readonly Thread _thread;
     private readonly object _gate = new();
 
-    private float _volume;
-    private bool _started;
-    private bool _stopped;
+    private IntPtr _mainloop;
+    private IntPtr _context;
+    private IntPtr _stream;
+    private string? _failure;
     private bool _disposed;
-    private IntPtr _handle;
 
-    public PulseVoice(PlatformDevice device, AudioClip clip, float volume, bool loop)
+    /// <summary>Connects a context and opens a playback stream on the device.</summary>
+    /// <param name="device">The sink to play on, by name.</param>
+    /// <param name="sampleRate">The rate the blocks arrive at.</param>
+    /// <param name="channels">How many interleaved channels each frame has.</param>
+    public PulseSink(PlatformDevice device, int sampleRate, int channels)
     {
-        Device = device;
-        _clip = clip;
-        _volume = volume;
-        _loops = loop;
+        _mainloop = PulseNative.Context.pa_mainloop_new();
+
+        if (_mainloop == IntPtr.Zero)
+        {
+            Volatile.Write(ref _failure, "pa_mainloop_new failed.");
+            return;
+        }
+
+        _context = PulseNative.Context.pa_context_new(
+            PulseNative.Context.pa_mainloop_get_api(_mainloop), "kolvir-audio");
+
+        if (_context == IntPtr.Zero ||
+            PulseNative.Context.pa_context_connect(_context, null, 0, IntPtr.Zero) != 0)
+        {
+            Volatile.Write(ref _failure, "pa_context_connect failed.");
+            Release();
+            return;
+        }
+
+        if (!PumpUntilReady(_context))
+        {
+            Volatile.Write(ref _failure, "the sound server did not answer.");
+            Release();
+            return;
+        }
 
         var spec = new PulseNative.SampleSpec
         {
-            format = PulseNative.SampleS16Le,
-            rate = (uint)clip.SampleRate,
-            channels = (byte)Math.Clamp(clip.Channels, 1, 32),
+            format = PulseNative.SampleFloat32Le,
+            rate = (uint)sampleRate,
+            channels = (byte)Math.Clamp(channels, 1, 32),
         };
 
-        // The stream is aimed at the sink by name, which is the one thing the simple API can still do
-        // that the asynchronous one would otherwise be needed for.
-        _handle = PulseNative.Simple.pa_simple_new(
-            server: null,
-            name: "kolvir-audio",
-            direction: PulseNative.StreamPlayback,
-            device: device.Id,
-            streamName: "Kolvir audio",
-            ref spec,
-            channelMap: IntPtr.Zero,
-            bufferAttr: IntPtr.Zero,
-            out int error);
+        _stream = PulseNative.Stream.pa_stream_new(_context, "Kolvir audio", ref spec, IntPtr.Zero);
 
-        if (_handle == IntPtr.Zero)
+        if (_stream == IntPtr.Zero)
         {
-            // No stream is a voice that is already over, reported as a lost device rather than thrown:
-            // a sink that went away between enumeration and playback is not an application's bug.
-            Failure = $"pa_simple_new failed ({error})";
+            Volatile.Write(ref _failure, "pa_stream_new failed.");
+            Release();
+            return;
         }
 
-        _thread = new Thread(Write) { IsBackground = true, Name = "Kolvir audio" };
+        // Aimed at the sink by name, which is the one thing the simple API could still do that the
+        // asynchronous one would otherwise be needed for.
+        if (PulseNative.Stream.pa_stream_connect_playback(
+                _stream, device.Id, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero) != 0)
+        {
+            Volatile.Write(ref _failure, "pa_stream_connect_playback failed.");
+            Release();
+            return;
+        }
+
+        if (!PumpUntilStreamReady())
+        {
+            Volatile.Write(ref _failure, "the stream never became ready.");
+            Release();
+        }
     }
 
     /// <inheritdoc/>
-    public event Action<bool>? Ended;
+    public string? Failure => Volatile.Read(ref _failure);
 
-    /// <summary>The device this voice was opened on.</summary>
-    public PlatformDevice Device { get; }
+    /// <inheritdoc/>
+    public TimeSpan? OutputLatency
+    {
+        get
+        {
+            if (_stream == IntPtr.Zero)
+            {
+                return null;
+            }
 
-    /// <summary>Why no stream could be opened, or null when there is one.</summary>
-    public string? Failure { get; }
+            Pump(0);
+
+            return PulseNative.Stream.pa_stream_get_latency(_stream, out long microseconds, out int negative) == 0 &&
+                negative == 0 &&
+                microseconds >= 0
+                ? TimeSpan.FromMicroseconds(microseconds)
+                : null;
+        }
+    }
 
     /// <inheritdoc/>
     public void Start()
     {
-        lock (_gate)
+        if (_disposed)
         {
-            if (_started || _disposed)
-            {
-                return;
-            }
-
-            _started = true;
-        }
-
-        if (_handle == IntPtr.Zero)
-        {
-            Ended?.Invoke(true);
             return;
         }
 
-        _thread.Start();
+        Pump(0);
     }
 
     /// <inheritdoc/>
-    public void Pause() => _resumed.Reset();
+    public bool TryWrite(ReadOnlyMemory<byte> block)
+    {
+        var stream = _stream;
+
+        if (stream == IntPtr.Zero || Failure is not null)
+        {
+            return false;
+        }
+
+        Pump(0);
+
+        if (PulseNative.Stream.pa_stream_get_state(stream) != PulseNative.StreamReady)
+        {
+            return false;
+        }
+
+        int bytes = block.Length;
+
+        if ((long)PulseNative.Stream.pa_stream_writable_size(stream) < bytes)
+        {
+            return false;
+        }
+
+        return Write(stream, block);
+    }
 
     /// <inheritdoc/>
-    public void Resume() => _resumed.Set();
+    /// <remarks>
+    /// The wait happens here rather than in a continuation, because this sink's pacing is the main
+    /// loop and the main loop belongs to the caller: parking a thread and expecting the server to
+    /// wake it would be a second thread driving one loop. The pump that waits has a bounded timeout,
+    /// so a cancellation is honoured within a few milliseconds.
+    /// </remarks>
+    public ValueTask WriteAsync(ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
+    {
+        while (!TryWrite(block))
+        {
+            if (Failure is not null || _disposed)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            Pump(PollMicroseconds);
+        }
+
+        return ValueTask.CompletedTask;
+    }
 
     /// <inheritdoc/>
     public void Stop()
     {
-        lock (_gate)
-        {
-            if (_stopped)
-            {
-                return;
-            }
+        var stream = _stream;
 
-            _stopped = true;
+        if (stream == IntPtr.Zero)
+        {
+            return;
         }
 
-        // Nothing here touches the stream. `pa_simple` is not thread-safe and the writer is very
-        // likely inside a write, so stopping is a flag the writer sees at its next block boundary -
-        // and that boundary is only 20 ms away.
-        _resumed.Set();
+        // Corking rather than disconnecting: a stop is a pause on this platform, and the stream is
+        // what a resume would need again.
+        PulseNative.Stream.pa_stream_cork(stream, 1, IntPtr.Zero, IntPtr.Zero);
+        Pump(0);
     }
-
-    /// <inheritdoc/>
-    public void SetVolume(float volume) => Volatile.Write(ref _volume, volume);
 
     /// <inheritdoc/>
     public void Dispose()
     {
-        bool started;
-
         lock (_gate)
         {
             if (_disposed)
@@ -341,130 +413,130 @@ internal sealed class PulseVoice : IPlatformVoice
             }
 
             _disposed = true;
-            _stopped = true;
-            started = _started;
         }
 
-        _resumed.Set();
-
-        if (started)
-        {
-            // The writer owns the stream: it is the one blocked in a write, so it is the one that frees
-            // the handle, on its way out. Waiting for it is what makes the free safe.
-            _thread.Join(TimeSpan.FromSeconds(2));
-        }
-        else
-        {
-            // Never started, so nothing is writing and there is nobody else to free it.
-            ReleaseHandle();
-        }
+        Release();
     }
 
-    /// <summary>The writing thread: copy a block, scale it, hand it over, repeat.</summary>
-    private void Write()
+    /// <summary>
+    /// Waits for room by driving the main loop, with a bounded wait so that cancellation is honoured
+    /// rather than parked behind a server that has stopped answering.
+    /// </summary>
+    private bool WaitForRoom(ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
     {
-        try
+        while (!TryWrite(block))
         {
-            var samples = _clip.Samples.Span;
-            int block = Math.Max(
-                2,
-                (int)(_clip.SampleRate * Math.Clamp(_clip.Channels, 1, 32) * 2 * BlockDuration.TotalSeconds) & ~1);
-
-            var buffer = new byte[Math.Min(block, Math.Max(samples.Length, 2))];
-            int offset = 0;
-
-            while (true)
+            if (Failure is not null || _disposed)
             {
-                _resumed.Wait();
-
-                lock (_gate)
-                {
-                    if (_stopped || _disposed)
-                    {
-                        return;
-                    }
-                }
-
-                if (samples.Length == 0)
-                {
-                    Ended?.Invoke(false);
-                    return;
-                }
-
-                int count = Math.Min(buffer.Length, samples.Length - offset);
-                Scale(samples.Slice(offset, count), buffer.AsSpan(0, count), Volatile.Read(ref _volume));
-
-                if (PulseNative.Simple.pa_simple_write(_handle, count == buffer.Length ? buffer : buffer[..count], (nuint)count, out _) != 0)
-                {
-                    // A failed write is the server or the sink going away, not a clip reaching its end.
-                    Ended?.Invoke(true);
-                    return;
-                }
-
-                offset += count;
-
-                if (offset < samples.Length)
-                {
-                    continue;
-                }
-
-                if (!_loops)
-                {
-                    Ended?.Invoke(false);
-                    return;
-                }
-
-                offset = 0;
-            }
-        }
-        finally
-        {
-            // The writer is the only thread that may touch the stream, so the flush that makes a stop
-            // immediate and the free that ends the stream both happen here, once, on the way out.
-            var handle = _handle;
-
-            if (handle != IntPtr.Zero)
-            {
-                // Dropping what is still buffered is what makes a stop audible now rather than after
-                // the server's queue drains, and it is harmless when the clip simply ended.
-                PulseNative.Simple.pa_simple_flush(handle, out _);
+                return false;
             }
 
-            ReleaseHandle();
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // The loop is ours, so waiting is a pump with a timeout rather than a block: the server
+            // draining its buffer is what will make this quantum fit, and asking again is cheap.
+            Pump(PollMicroseconds);
         }
+
+        return true;
     }
 
-    /// <summary>Scales 16-bit samples by <paramref name="volume"/> as they are copied into a block.</summary>
-    private static void Scale(ReadOnlySpan<byte> source, Span<byte> destination, float volume)
+    private unsafe bool Write(IntPtr stream, ReadOnlyMemory<byte> block)
     {
-        if (volume >= 1f)
+        using var handle = block.Pin();
+
+        // A null free callback asks libpulse to copy the block, which it must: the memory belongs to
+        // the graph and is overwritten by the next quantum.
+        if (PulseNative.Stream.pa_stream_write(
+                stream, (IntPtr)handle.Pointer, (nuint)block.Length, IntPtr.Zero, 0, PulseNative.SeekRelative) != 0)
         {
-            source.CopyTo(destination);
+            Volatile.Write(ref _failure, "pa_stream_write failed.");
+            return false;
+        }
+
+        return true;
+    }
+
+    private void Pump(int timeoutMicroseconds)
+    {
+        if (_mainloop == IntPtr.Zero)
+        {
             return;
         }
 
-        for (int i = 0; i + 1 < source.Length; i += 2)
+        if (PulseNative.Context.pa_mainloop_prepare(_mainloop, timeoutMicroseconds) < 0 ||
+            PulseNative.Context.pa_mainloop_poll(_mainloop) < 0)
         {
-            short sample = (short)(source[i] | (source[i + 1] << 8));
-            short scaled = (short)Math.Clamp(sample * volume, short.MinValue, short.MaxValue);
-            destination[i] = (byte)(scaled & 0xFF);
-            destination[i + 1] = (byte)((scaled >> 8) & 0xFF);
+            return;
         }
+
+        PulseNative.Context.pa_mainloop_dispatch(_mainloop);
     }
 
-    private void ReleaseHandle()
+    private bool PumpUntilReady(IntPtr context)
     {
-        IntPtr handle;
-
-        lock (_gate)
+        for (int i = 0; i < 500; i++)
         {
-            handle = _handle;
-            _handle = IntPtr.Zero;
+            int state = PulseNative.Context.pa_context_get_state(context);
+
+            if (state == PulseNative.ContextReady)
+            {
+                return true;
+            }
+
+            Pump(PollMicroseconds);
         }
 
-        if (handle != IntPtr.Zero)
+        return PulseNative.Context.pa_context_get_state(context) == PulseNative.ContextReady;
+    }
+
+    private bool PumpUntilStreamReady()
+    {
+        for (int i = 0; i < 500; i++)
         {
-            PulseNative.Simple.pa_simple_free(handle);
+            int state = PulseNative.Stream.pa_stream_get_state(_stream);
+
+            if (state == PulseNative.StreamReady)
+            {
+                return true;
+            }
+
+            if (state > PulseNative.StreamReady && i > 10)
+            {
+                return false;
+            }
+
+            Pump(PollMicroseconds);
+        }
+
+        return PulseNative.Stream.pa_stream_get_state(_stream) == PulseNative.StreamReady;
+    }
+
+    private void Release()
+    {
+        var stream = _stream;
+        var context = _context;
+        var mainloop = _mainloop;
+
+        _stream = IntPtr.Zero;
+        _context = IntPtr.Zero;
+        _mainloop = IntPtr.Zero;
+
+        if (stream != IntPtr.Zero)
+        {
+            PulseNative.Stream.pa_stream_disconnect(stream);
+            PulseNative.Stream.pa_stream_unref(stream);
+        }
+
+        if (context != IntPtr.Zero)
+        {
+            PulseNative.Context.pa_context_disconnect(context);
+            PulseNative.Context.pa_context_unref(context);
+        }
+
+        if (mainloop != IntPtr.Zero)
+        {
+            PulseNative.Context.pa_mainloop_free(mainloop);
         }
     }
 }

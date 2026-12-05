@@ -4,61 +4,35 @@ using Kolvir.Backend.Headless;
 namespace Kolvir.Feature.Audio.Tests;
 
 /// <summary>
-/// A timer the test fires by hand.
+/// A timer that a test would notice, because nothing is supposed to ask for one any more.
 /// </summary>
 /// <remarks>
-/// The null device's timeline is the one part of this feature that is genuinely time-based: a voice
-/// on the silent device has no other way to know its clip ran out. A test that waited for a real timer
-/// would be a slow test about the scheduler, so the test owns the wait instead and asserts on the
-/// interval the timeline asked for.
+/// The null device used to keep its deadlines with a re-armed timer, and this backend existed to fire
+/// it by hand. The port replaced that with a real render thread's clock, so a timer here means
+/// something went back to counting time instead of rendering it - which the exception says.
 /// </remarks>
-internal sealed class ManualTimerBackend : ITimerBackend
+internal sealed class InertTimerBackend : ITimerBackend
 {
-    private Action? _tick;
+    public void Start(TimeSpan interval) =>
+        throw new InvalidOperationException(
+            "nothing in the audio feature schedules a timer any more: a silent device renders like any other");
 
-    /// <summary>The last interval the timeline asked for.</summary>
-    public TimeSpan Interval { get; private set; }
-
-    /// <summary>True between <see cref="Start"/> and <see cref="Stop"/>.</summary>
-    public bool IsRunning { get; private set; }
-
-    /// <summary>Binds the callback a new timeline timer wants and hands this backend back.</summary>
-    public ITimerBackend Attach(Action tick)
+    public void Stop()
     {
-        _tick = tick;
-        return this;
     }
 
-    public void Start(TimeSpan interval)
+    public void Dispose()
     {
-        Interval = interval;
-        IsRunning = true;
     }
-
-    public void Stop() => IsRunning = false;
-
-    /// <summary>Runs one interval's worth of the callback, if the timeline has it running.</summary>
-    public void Fire()
-    {
-        if (IsRunning)
-        {
-            _tick?.Invoke();
-        }
-    }
-
-    public void Dispose() => IsRunning = false;
 }
 
 /// <summary>
-/// The headless application backend with one difference: every timer it hands out is a
-/// <see cref="ManualTimerBackend"/>. Everything else is the headless backend's own behaviour.
+/// The headless application backend with one difference: a timer request is a failure.
+/// Everything else is the headless backend's own behaviour.
 /// </summary>
 internal sealed class TestApplicationBackend : IApplicationBackend
 {
     private readonly HeadlessApplicationBackend _inner = new();
-
-    /// <summary>The timer the feature was given. Every request returns it, so a test drives one.</summary>
-    public ManualTimerBackend Timer { get; } = new();
 
     /// <summary>Runs the work the feature queued for the UI thread.</summary>
     public void Drain() => _inner.DrainPending();
@@ -85,7 +59,7 @@ internal sealed class TestApplicationBackend : IApplicationBackend
 
     public IWindowBackend CreateWindow(Window window) => _inner.CreateWindow(window);
 
-    public ITimerBackend CreateTimer(Action tick) => Timer.Attach(tick);
+    public ITimerBackend CreateTimer(Action tick) => new InertTimerBackend();
 
     public void RegisterServices(IServiceCollection services) => _inner.RegisterServices(services);
 

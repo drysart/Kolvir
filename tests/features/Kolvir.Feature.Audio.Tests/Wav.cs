@@ -13,6 +13,21 @@ internal static class Wav
     public static byte[] Pcm(short[] samples, int sampleRate = 8000, int channels = 1, int bitsPerSample = 16) =>
         Build(samples.Length * (bitsPerSample / 8), sampleRate, channels, bitsPerSample, formatTag: 1, samples);
 
+    /// <summary>A 32-bit floating point file, which is the format the graph renders in.</summary>
+    public static byte[] Flats(float[] samples, int sampleRate = 8000, int channels = 1) =>
+        Build(
+            samples.Length * 4,
+            sampleRate,
+            channels,
+            32,
+            formatTag: 3,
+            sampleWriter: stream =>
+            {
+                foreach (var sample in samples)
+                {
+                    stream.Write(sample);
+                }
+            });
     /// <summary>A file whose format chunk is the extensible form wrapping a plain PCM tag.</summary>
     public static byte[] Extensible(short[] samples, int sampleRate = 8000, int channels = 1) =>
         Build(
@@ -170,7 +185,7 @@ internal static class Wav
         writer.Write(length - 8);
     }
 
-    /// <summary>The sample at <paramref name="index"/> of a decoded clip, as the 16-bit value it became.</summary>
-    public static short SampleAt(AudioClip clip, int index) =>
-        BinaryPrimitives.ReadInt16LittleEndian(clip.Samples.Span[(index * 2)..]);
+    /// <summary>The sample at <paramref name="index"/> of a decoded clip, as a float in its own plane.</summary>
+    public static float SampleAt(AudioClip clip, int index, int channel = 0) =>
+        clip.Buffer.GetChannelData(channel)[index];
 }

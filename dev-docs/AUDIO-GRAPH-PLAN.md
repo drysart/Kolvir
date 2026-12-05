@@ -1624,6 +1624,34 @@ the feature already did. Four things are worth knowing before stage 1 starts:
 - **`ParameterDescriptors` did not ship** (D9): it is the worklet's declaration and arrives with
   `AudioWorkletNode`.
 
+**What stage 1 landed as, and the four places this document was optimistic.** The port is in: the
+`AudioBufferSourceNode`, one sink per platform, `Voice` over the graph, and `IPlatformVoice` and
+`NullTimeline` deleted. Four corrections to what was written above, each because the code found the
+question the document did not ask:
+
+- **The driver suspends by blocking its own thread on the sink's task, not by awaiting it.** The shape
+  in D3 and D4 is the one that shipped - `if (!sink.TryWrite(block)) await sink.WriteAsync(...)` - but
+  the continuation is kept on the audio thread by *being* that thread: the render loop calls
+  `GetAwaiter().GetResult()` on the incomplete `ValueTask`. That is the custom awaiter's effect
+  without the awaiter, and it is sound here for the same reason the awaiter would be: no continuation
+  runs anywhere but where it started. The literal `await` arrives with the shared scheduler, where the
+  driver becomes a pump over the union of the contexts' signals - the call site, not the contract.
+- **`Voice.Resume` needs `CancelScheduledValues`, which D9's ordering rule made necessary rather than
+  optional.** A pause schedules a ramp that ends five milliseconds later; resuming inside that window
+  without cancelling it schedules an event before the last one, which the timeline refuses - correctly,
+  and by design. The voice therefore cancels from `now` before it ramps back up. The refusal is right;
+  what the plan missed is that a facade built on `AudioParam` would hit it in its second call.
+- **`AudioBufferSourceNode.Ended` is an ordinary C# event, raised on the render thread after the
+  quantum that ended the source.** D17's "nothing calls the application on the audio thread" is kept by
+  the consumer instead: `Voice` posts its handlers through `Application.BeginInvoke`. The event is
+  public because `Voice` needed it there, so its contract is written down in `AUDIO-GRAPH.md` - a
+  handler that was not marshalled runs on the audio thread, and the way to get out is the same one
+  every node has.
+- **The null sink had to become paced.** "Renders into the null sink and is silent" (stage 0's note)
+  is only true of a sink that accepts blocks at the rate a device would; an unpaced one lets the loop
+  render as fast as the CPU allows, which turns a null device into a busy loop and makes the context's
+  clock meaningless. It now waits one block per write when the context is realtime and never when it
+  is a test's, which is what D8 assumed and had not said.
 ## Risks
 
 Ordered by how likely each is to sink the work rather than by how alarming it sounds.

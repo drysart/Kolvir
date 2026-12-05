@@ -26,16 +26,22 @@ internal sealed class NullSink : IPlatformSink
     private readonly int _sampleRate;
     private long _startTimestamp;
     private long _frames;
+    private readonly bool _paced;
     private bool _pacing;
     private bool _started;
 
     /// <summary>Builds a sink that paces itself and discards.</summary>
     /// <param name="sampleRate">The rate the blocks are at, in Hz.</param>
     /// <param name="channels">How many channels each frame has.</param>
-    public NullSink(int sampleRate, int channels)
+    /// <param name="paced">
+    /// Whether it spends each block's time. A context driven by hand - a test, or a render that is
+    /// being stepped - has no device to pace against, and waiting would only make it slow.
+    /// </param>
+    public NullSink(int sampleRate, int channels, bool paced = true)
     {
         _sampleRate = sampleRate;
         _bytesPerFrame = Math.Max(1, channels * sizeof(float));
+        _paced = paced;
     }
 
     /// <inheritdoc/>
@@ -72,7 +78,7 @@ internal sealed class NullSink : IPlatformSink
 
     private void Pace()
     {
-        if (!_started)
+        if (!_started || !_paced)
         {
             return;
         }

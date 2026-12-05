@@ -39,6 +39,8 @@ internal sealed class RealtimeDriver : IAudioDriver
     private volatile bool _closing;
     private bool _closed;
     private bool _sinkStarted;
+    private bool _reported;
+    private string? _reason;
 
     /// <summary>Builds a driver for one context.</summary>
     /// <param name="context">The context whose renderer it drives.</param>
@@ -58,7 +60,7 @@ internal sealed class RealtimeDriver : IAudioDriver
     }
 
     /// <inheritdoc/>
-    public string Path => _sink?.Failure ?? "null sink";
+    public string Path => _sink?.Failure ?? _reason ?? "null sink";
 
     /// <inheritdoc/>
     public TimeSpan BaseLatency =>
@@ -198,14 +200,33 @@ internal sealed class RealtimeDriver : IAudioDriver
 
         var sink = _sink;
 
-        if (sink is not null && sink.TryWrite(_context.Renderer.OutputBlock))
+        if (sink is null)
         {
             return;
         }
 
-        // The async path is the rare one: it is entered only when the device has no room, and the
-        // driver's own pump is what brings the graph back to this thread afterwards.
-        sink?.WriteAsync(_context.Renderer.OutputBlock, CancellationToken.None).GetAwaiter().GetResult();
+        if (sink.TryWrite(_context.Renderer.OutputBlock))
+        {
+            return;
+        }
+
+        if (sink.Failure is { } reason)
+        {
+            // A stream that failed mid-run is replaced by silence rather than by a stopped context:
+            // the graph keeps its clock, everything keeps its timing, and only the sound is gone.
+            FallBackToSilence(reason);
+            return;
+        }
+
+        // The async path is the rare one: it is entered only when the device has no room.
+        try
+        {
+            sink.WriteAsync(_context.Renderer.OutputBlock, CancellationToken.None).GetAwaiter().GetResult();
+        }
+        catch (Exception error)
+        {
+            FallBackToSilence(error.Message);
+        }
     }
 
     /// <summary>Renders a number of blocks, for a test that owns the pump.</summary>
@@ -261,13 +282,56 @@ internal sealed class RealtimeDriver : IAudioDriver
         }
 
         var sink = _sinkFactory();
+
+        if (sink.Failure is { } reason)
+        {
+            // A device that could not be opened is the null sink, not a stopped context: the graph
+            // behaves identically on a machine with no sound, and Path says why.
+            sink.Dispose();
+            FallBackToSilence(reason);
+            return;
+        }
+
         _sink = sink;
 
-        if (sink.Failure is null && !_sinkStarted)
+        if (!_sinkStarted)
         {
             sink.Start();
             _sinkStarted = true;
         }
+    }
+
+    /// <summary>Replaces a failed stream with the silent one, and reports it once.</summary>
+    private void FallBackToSilence(string reason)
+    {
+        var failed = _sink;
+
+        // Kept after the failed sink has gone, so that Path still says why the machine is silent.
+        _reason = reason;
+        _sink = new NullSink(_context.SampleRate, _context.ChannelCount, paced: !_manual);
+
+        if (!_sinkStarted)
+        {
+            _sink.Start();
+            _sinkStarted = true;
+        }
+
+        try
+        {
+            failed?.Dispose();
+        }
+        catch (Exception)
+        {
+            // A stream that has already gone is not a condition a fallback should propagate.
+        }
+
+        if (_reported)
+        {
+            return;
+        }
+
+        _reported = true;
+        _context.ReportSinkLost(reason);
     }
 
     private void DisposeSink()
