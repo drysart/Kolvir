@@ -120,6 +120,12 @@ var clip = audio.Load(stream);                             // AudioClip: duratio
 clip.Play();                                               // default device, fire and forget
 clip.Play(volume: 0.4f);
 
+// A format with no header has nothing to recognise, so the caller declares it.
+var pcm = audio.Load(File.OpenRead("voice-memo.raw"), new RawPcmOptions
+{
+    SampleRate = 16_000, Channels = 1, Encoding = RawPcmEncoding.Int16,
+});
+
 using var voice = clip.Start(device: device, loop: true);
 voice.Volume = 0.6f;
 voice.Pause();
@@ -153,7 +159,10 @@ The rules, each one already the rule somewhere else in the library:
   the moment of the call.
 - **Decoding is validation.** `Load` throws on a stream it cannot read, on every machine, whether or
   not there is anything to play it through. A machine with no audio must not be a machine where bad
-  files go unnoticed.
+  files go unnoticed. The failure is an `AudioFormatException`, which names the provider that claimed
+  the bytes and could not read them - or says that no registered provider claimed them at all, which
+  is the different bug report. Formats come from a list the application composed: `AddAudio()`
+  registers the two this package ships, and a format package registers its own.
 - **`audio.Path` is the diagnostic**, in the same form as `GraphicsPath`: `XAudio2`, `CoreAudio`,
   `PulseAudio`, or the reason it bound to nothing - `audio (libpulse is not installed)`,
   `audio (no platform)`. One line, because when a machine makes no noise the first question is what
@@ -206,14 +215,17 @@ Stated in the feature's own terms, the way the badge feature states its own:
 
 ```
 ../src/features/Kolvir.Feature.Audio/
-    common/     the processing graph, IAudioEngine, AudioDeviceInfo, AudioClip, Voice, WAV decoding
+    common/     the processing graph, IAudioEngine, AudioDeviceInfo, AudioClip, Voice, the format seam,
+                and the WAV and raw PCM providers
     windows/    MMDevice enumeration, one XAudio2 mastering voice per device
     macos/      CoreAudio enumeration, one AudioQueue per device
     linux/      libpulse enumeration, one pa_stream per device
 ```
 
 `common/` holds everything that is not a platform call, including the whole processing graph, the null
-sink and the WAV decoder, because all three are ordinary code. The platform folders hold
+sink and the format seam - the providers included, because all three are ordinary code. A compressed
+format is a package of its own rather than a file here, because its dependency is the reason it
+exists. The platform folders hold
 `IPlatformAudio`: enumerate, and open one `IPlatformSink` for one device - an open stream at a rate
 and a channel count that takes interleaved float blocks. That is a smaller interface than the one it
 replaces, and every behaviour a voice has - looping, volume, pause, position, the end of a clip - is
@@ -225,7 +237,7 @@ Three shapes inside the seam are worth naming, because they decide the platform 
   output, so a device has a stream and a voice is two nodes in it. Nothing loops natively any more: a
   loop is a `AudioBufferSourceNode` reading its own buffer again, which costs nothing and behaves the
   same on all three platforms.
-- **Clips are float32 planes.** The WAV reader scales 8-, 16-, 24- and 32-bit integers and passes
+- **Clips are float32 planes.** The providers scale 8-, 16-, 24- and 32-bit integers and pass
   32-bit floats through, and the sinks take interleaved float, so between the decoder and the device
   nothing is converted - and a clip is a `Span<float>` per channel rather than a byte buffer.
 - **The graph is pulled, not pushed.** A render thread asks the graph for a fixed quantum of 128

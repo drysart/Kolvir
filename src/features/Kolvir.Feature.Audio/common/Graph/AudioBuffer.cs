@@ -30,13 +30,24 @@ public sealed class AudioBuffer : IDisposable
     private readonly int _sampleRate;
 
     /// <summary>
-    /// Allocates a silent buffer. Contexts hand these out through
-    /// <see cref="AudioContext.CreateBuffer"/>, which is the shape the specification uses.
+    /// Allocates a silent buffer.
     /// </summary>
     /// <param name="numberOfChannels">How many channels, at least one.</param>
     /// <param name="length">How many frames, at least one.</param>
     /// <param name="sampleRate">The rate the samples are at, in Hz.</param>
-    internal unsafe AudioBuffer(int numberOfChannels, int length, int sampleRate)
+    /// <remarks>
+    /// <para>
+    /// Public because a decoder in another assembly has to allocate the one buffer type the graph
+    /// reads: an audio format is a package of its own, and the alternative was a factory method that
+    /// would exist only for packages to call. A context still hands its own buffers out through
+    /// <see cref="AudioContext.CreateBuffer"/>, which is the shape the specification uses.
+    /// </para>
+    /// <para>
+    /// Nothing about the safety story changes: the memory is native memory, allocated
+    /// once, and it is still the caller's job not to free a buffer a node is reading.
+    /// </para>
+    /// </remarks>
+    public unsafe AudioBuffer(int numberOfChannels, int length, int sampleRate)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(numberOfChannels, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(length, 1);

@@ -3,7 +3,7 @@ using Kolvir.Feature.Audio;
 namespace Kolvir.Feature.Audio.Tests;
 
 /// <summary>
-/// What the WAV reader accepts, what it converts on the way in, and what it refuses.
+/// What the WAV provider accepts, what it converts on the way in, and what it refuses.
 /// </summary>
 /// <remarks>
 /// The conversion to float is the contract the graph relies on: it renders in planar float at the
@@ -12,7 +12,7 @@ namespace Kolvir.Feature.Audio.Tests;
 /// device" must not become "no idea whether this file was any good".
 /// </remarks>
 [TestClass]
-public sealed class WavAudioClipReaderTests
+public sealed class WavAudioFormatProviderTests
 {
     private AudioEngine _engine = null!;
 
@@ -116,20 +116,34 @@ public sealed class WavAudioClipReaderTests
     public void ACompressedFormatIsRefused()
     {
         // 0x55 is MP3 inside a WAV container, which is exactly the sort of file a caller will hand a
-        // "WAV reader" and expect to work.
-        Assert.ThrowsExactly<NotSupportedException>(() => _engine.Load(new MemoryStream(Wav.WithFormatTag(0x55))));
+        // "WAV reader" and expect to work. The reader's own refusal is the inner exception: the load
+        // reports one type and still says which parser made the call.
+        var error = Assert.ThrowsExactly<AudioFormatException>(
+            () => _engine.Load(new MemoryStream(Wav.WithFormatTag(0x55))));
+
+        Assert.AreEqual("WAV", error.ProviderName);
+        Assert.IsInstanceOfType<NotSupportedException>(error.InnerException);
     }
 
     [TestMethod]
     public void SomethingThatIsNotRiffIsRefused()
     {
-        Assert.ThrowsExactly<InvalidDataException>(() => _engine.Load(new MemoryStream(Wav.NotRiff())));
+        // Nobody claims the bytes at all, so there is no provider to name - which is the different
+        // bug report from "the WAV decoder refused this file".
+        var error = Assert.ThrowsExactly<AudioFormatException>(
+            () => _engine.Load(new MemoryStream(Wav.NotRiff())));
+
+        Assert.AreEqual(string.Empty, error.ProviderName);
     }
 
     [TestMethod]
     public void AFileWithNoFormatChunkIsRefused()
     {
-        Assert.ThrowsExactly<InvalidDataException>(() => _engine.Load(new MemoryStream(Wav.DataBeforeFormat())));
+        var error = Assert.ThrowsExactly<AudioFormatException>(
+            () => _engine.Load(new MemoryStream(Wav.DataBeforeFormat())));
+
+        Assert.AreEqual("WAV", error.ProviderName);
+        Assert.IsInstanceOfType<InvalidDataException>(error.InnerException);
     }
 
     [TestMethod]

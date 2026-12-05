@@ -50,6 +50,28 @@ internal static class Wav
     /// <summary>Raw bytes with no WAVE header at all.</summary>
     public static byte[] NotRiff() => Encoding.ASCII.GetBytes("this is not a sound file, it is a sentence.");
 
+    /// <summary>
+    /// The header of a file whose writer did not know its length: a <c>data</c> chunk of -1 bytes,
+    /// which is what a capture in progress declares. The samples follow it, and a stream built over
+    /// this header may never end.
+    /// </summary>
+    public static byte[] StreamingHeader(int sampleRate = 8000, int channels = 1, int bitsPerSample = 16)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+
+        writer.Write(Encoding.ASCII.GetBytes("RIFF"));
+        writer.Write(0);
+        writer.Write(Encoding.ASCII.GetBytes("WAVE"));
+
+        WriteChunk(writer, "fmt ", 16, inner => WriteFormat(inner, sampleRate, channels, bitsPerSample, 1, extensible: false));
+
+        writer.Write(Encoding.ASCII.GetBytes("data"));
+        writer.Write(-1);
+
+        return stream.ToArray();
+    }
+
     /// <summary>A file whose data chunk arrives before its format chunk.</summary>
     public static byte[] DataBeforeFormat()
     {

@@ -82,19 +82,35 @@ public interface IAudioEngine
     bool HasContext(AudioDeviceInfo? device = null);
 
     /// <summary>
-    /// Decodes a WAV stream into a clip the application can play as often as it likes.
+    /// Decodes a stream into a clip the application can play as often as it likes.
     /// </summary>
-    /// <param name="stream">The stream to read, which is not disposed.</param>
+    /// <param name="stream">
+    /// The stream to read from its beginning, which is not disposed and whose seekability is its own
+    /// business: a stream that cannot seek is read once, forwards, and decodes identically.
+    /// </param>
+    /// <param name="options">
+    /// What the caller knows that the bytes do not say - a headerless capture's rate, channel count and
+    /// sample encoding - or null to recognise the format from the start of the stream.
+    /// </param>
     /// <returns>The decoded clip.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> is null.</exception>
-    /// <exception cref="InvalidDataException">The stream is not a WAV file, or is truncated.</exception>
-    /// <exception cref="NotSupportedException">The WAV file holds a format this version cannot decode.</exception>
+    /// <exception cref="AudioFormatException">
+    /// No registered provider recognised the stream or the declared format; the provider that claimed
+    /// it could not decode it; or the decoded audio was too large for a clip.
+    /// </exception>
     /// <remarks>
+    /// <para>
     /// <b>Decoding is validation.</b> Loading throws on a stream it cannot read, on every machine,
     /// whether or not there is anything to play it through: a machine with no audio must not be a
     /// machine where bad files go unnoticed.
+    /// </para>
+    /// <para>
+    /// <b>What can be read is the provider list</b>, which <c>AddAudio()</c> composed: this package's
+    /// WAV and raw PCM providers, plus whatever a format package registered. There is no built-in
+    /// decoder behind the list, so a format nobody registered is an error that says so.
+    /// </para>
     /// </remarks>
-    AudioClip Load(Stream stream);
+    AudioClip Load(Stream stream, IAudioFormatOptions? options = null);
 }
 
 /// <summary>
@@ -105,6 +121,7 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
 {
     private readonly IPlatformAudio? _platform;
     private readonly bool _manual;
+    private readonly AudioClipFactory _factory;
     private readonly List<AudioDeviceInfo> _devices = [];
     private readonly Dictionary<string, AudioContext> _contexts = [];
 
@@ -116,14 +133,23 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
     /// into on a platform whose half is missing, in which case every device is the null device.
     /// </summary>
     /// <param name="platform">The platform half, or null for a machine with no audio at all.</param>
+    /// <param name="providers">
+    /// The formats this engine's factory knows, or null for the two this package ships. The container
+    /// passes what was registered, so a format package's provider arrives here without this class
+    /// naming it; the default exists for a test that builds an engine without one.
+    /// </param>
     /// <param name="manual">
     /// True to drive every context by hand rather than on its own thread, which is how a test renders
     /// a voice deterministically. Nothing else changes: same graph, same sink, same blocks.
     /// </param>
-    internal AudioEngine(IPlatformAudio? platform, bool manual = false)
+    internal AudioEngine(
+        IPlatformAudio? platform,
+        IEnumerable<IAudioFormatProvider>? providers = null,
+        bool manual = false)
     {
         _platform = platform;
         _manual = manual;
+        _factory = new AudioClipFactory(this, providers ?? AudioClipFactory.BuiltInProviders);
         _nullDevice = AudioDeviceInfo.Null(string.Empty);
         Refresh();
     }
@@ -167,12 +193,15 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
     }
 
     /// <inheritdoc/>
-    public AudioClip Load(Stream stream)
+    public AudioClip Load(Stream stream, IAudioFormatOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        return WavAudioClipReader.Read(this, stream);
+        return _factory.Load(stream, options);
     }
+
+    /// <summary>The factory this engine loads clips through, which holds the registered formats.</summary>
+    internal AudioClipFactory Factory => _factory;
 
     /// <inheritdoc/>
     public bool HasContext(AudioDeviceInfo? device = null)
