@@ -206,8 +206,10 @@ Three things keep the run deterministic, and a test that breaks one of them is a
 than a flake to retry:
 
 - **Time is driven, not waited for.** `UndoClock.Current` is a `TimeProvider`, and
-  `HeadlessScene`-based tests install a clock that only moves when the test calls `Advance`. There
-  is no `Thread.Sleep` in the suite and no assertion that depends on wall-clock time.
+  `HeadlessScene`-based tests install a clock that only moves when the test calls `Advance`. A
+  control that measures a gap - the spinner and the marquee bar behind their frame floors - takes a
+  `TimeProvider` too, which a test replaces so the gap is the one it chose. There is no
+  `Thread.Sleep` in the suite and no assertion that depends on wall-clock time.
 - **The font is pinned.** `TestFont` loads the demo application's embedded IBM Plex Sans from
   `../src/demo/Kolvir.Demo.App/Fonts`, so a measured width, a wrap point or a caret position is the same
   number on every platform. Tests that assert a metric pin it; tests that assert the default
@@ -259,7 +261,9 @@ deliberate one: everything it runs by default is headless - the protocol as byte
 transport over a loopback socket - but it also holds one end-to-end test that spawns the sample with
 `--automation` on a free port and drives it over a real socket. That test carries `Platform.Win32`
 because it opens a real window, so the workflow's filter skips it on every leg; run the project
-unfiltered on a Windows desktop to exercise it. The wire format it asserts is
+unfiltered on a Windows desktop to exercise it. Nothing in the suite waits for a fixed period: a
+condition that only another thread can produce is polled against a deadline and fails with its own
+message, and the only frame a test waits for is one it paints itself. The wire format it asserts is
 [`AUTOMATION.md`](AUTOMATION.md), and the four layers it is the first of are
 [`AUTOMATION-PLAN.md`](AUTOMATION-PLAN.md).
 

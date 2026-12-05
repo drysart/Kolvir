@@ -58,6 +58,18 @@ internal sealed class Win32FrameClock : IDisposable
     }
 
     /// <summary>
+    /// The loop's thread while one is running, and null once the loop has been stopped. A test seam
+    /// for the join on the last release.
+    /// </summary>
+    /// <remarks>
+    /// It is assigned before the thread is started, so a caller that reads it after a subscription
+    /// has the thread that subscription created - and one that reads it after the release finds the
+    /// thread stopped. A joined thread is not alive, which is a fact a test can assert rather than a
+    /// wait count sampled over a window.
+    /// </remarks>
+    internal Thread? FrameThread => Volatile.Read(ref _thread);
+
+    /// <summary>
     /// Adds <paramref name="frame"/> and starts the application's frame thread if this is the first
     /// subscription.
     /// </summary>

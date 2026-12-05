@@ -763,6 +763,23 @@ implements the interface and lets a test deliver a frame on demand buys:
   what a modal dialog's nested loop would otherwise cause;
 - every handler and every member running on the calling thread.
 
+**A control's floor is measured against a clock the test owns.** A speed the application sets on
+`BusyIndicator.AnimationSpeed` or `ProgressBar.MarqueeAnimationSpeed` is a floor on how often the
+control advances, and a test that sleeps for the short side of one cannot promise it stayed under
+the floor: `Thread.Sleep` guarantees at least the time asked for and never an upper bound, so on a
+contended runner the floor elapses and the test - correctly - reports that time passed. Both controls
+therefore read an internal `TimeProvider`, defaulting to `TimeProvider.System` so nothing changes for
+an application, and the tests hand in a clock they advance by hand: a 20 ms gap is then 20 ms, and
+the assertion is about the floor rather than about the runner's scheduling. The seam is per control
+rather than a process-wide static like `UndoClock`, because a suite that runs two controls on two
+clocks would otherwise share one - and because the public API does not have to grow for it.
+
+The same reasoning does not reach the Win32 frame clock's thread lifetime, which is asserted on the
+thread itself instead: the clock exposes its loop thread to its own test assembly, and a joined
+thread is not alive. The one measurement in that file that stays wall-clock is the thousand-cycle
+test's processor-time comparison, which is a rate over an interval of the process's own CPU time and
+has no clock to inject.
+
 **In `tests/features/Kolvir.Feature.Animations.Tests`, through the existing harness.** The
 `ManualFrameSource` tests must not need changing - that they do not is the proof that §6's fallback is
 the same clock as before. New:
@@ -788,8 +805,9 @@ line of code:
 - `Win32FrameClockTests` - no subscription means no thread (`Waits` stays zero); the first
   subscription starts it; two subscriptions share one thread and one frame reaches each; the last
   release stops the loop before it returns; two hundred add/remove cycles leave nothing spinning;
-  and a registration after the last release starts the thread again. The claim is measured as "the
-  fake's wait count stops growing", which is what a joined thread looks like from outside.
+  and a registration after the last release starts the thread again. The join is asserted on the
+  thread itself - the clock hands its loop thread to the test, and a joined thread is not alive -
+  so the check is a fact rather than a sample of a wait count.
 - `Win32FrameDeliveryTests` - the frame thread is not held for a frame it has just queued (asserted
   directly: the call returns and the queued frame still runs its handlers once); a second frame while
   one is in flight is dropped; a delivered frame lets the next one through; a frame that could not be
