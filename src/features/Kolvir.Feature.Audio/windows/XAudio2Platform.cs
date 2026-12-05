@@ -71,7 +71,7 @@ internal sealed class XAudio2Voice : IPlatformVoice
     private IXAudio2? _engine;
     private IXAudio2MasteringVoice? _mastering;
     private IXAudio2SourceVoice? _voice;
-    private AudioBuffer? _buffer;
+    private Vortice.XAudio2.AudioBuffer? _buffer;
     private float _volume;
     private bool _stopped;
 
@@ -180,7 +180,7 @@ internal sealed class XAudio2Voice : IPlatformVoice
         IXAudio2SourceVoice? voice;
         IXAudio2MasteringVoice? mastering;
         IXAudio2? engine;
-        AudioBuffer? buffer;
+        Vortice.XAudio2.AudioBuffer? buffer;
 
         lock (_gate)
         {
@@ -234,8 +234,9 @@ internal sealed class XAudio2Voice : IPlatformVoice
 
         // One buffer for the whole clip, owned until this voice is disposed: XAudio2 reads it from its
         // own thread, and handing it a managed array it might later collect is how a sound becomes a
-        // click or a crash.
-        _buffer = new AudioBuffer(_clip.Samples.ToArray())
+        // click or a crash. The type is qualified because this feature now has an AudioBuffer of its
+        // own - the graph's, in native memory - and this is XAudio2's.
+        _buffer = new Vortice.XAudio2.AudioBuffer(_clip.Samples.ToArray())
         {
             LoopCount = _loops ? LoopInfinite : 0,
         };

@@ -1,0 +1,157 @@
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace Kolvir.Feature.Audio.Tests;
+
+/// <summary>
+/// The parameter timeline: the eight things a scheduled automation event can do, and the two
+/// cancellations that are easy to get wrong.
+/// </summary>
+/// <remarks>
+/// Every case is asserted as a value at a time rather than by rendering, because the timeline is one
+/// pure function of one list - the same function the renderer calls - so a test that renders would be
+/// measuring the arithmetic twice. The one place where the rendered audio matters is
+/// <see cref="GraphTests"/>, which asserts a ramp frame by frame.
+/// </remarks>
+[TestClass]
+public sealed class AudioParamTests
+{
+    private AudioContext _context = null!;
+    private GainNode _node = null!;
+
+    [TestInitialize]
+    public void Setup()
+    {
+        _context = new AudioContext();
+        _node = new GainNode(_context);
+    }
+
+    [TestCleanup]
+    public void Cleanup() => _context.Dispose();
+
+    private AudioParam Param => _node.Gain;
+
+    [TestMethod]
+    public void WithNoEventsTheValueIsTheDefaultEverywhere()
+    {
+        Assert.AreEqual(1f, Param.EvaluateAt(0));
+        Assert.AreEqual(1f, Param.EvaluateAt(4.25));
+    }
+
+    [TestMethod]
+    public void SetValueAtTimeStepsAtItsTimeAndHolds()
+    {
+        Param.SetValueAtTime(0f, 1.0);
+
+        Assert.AreEqual(1f, Param.EvaluateAt(0.999), 1e-6f, "before the event the previous value is in force");
+        Assert.AreEqual(0f, Param.EvaluateAt(1.0), 1e-6f, "at the event the new value applies");
+        Assert.AreEqual(0f, Param.EvaluateAt(9.0), 1e-6f, "and it holds until the next event");
+    }
+
+    [TestMethod]
+    public void LinearRampInterpolatesFromThePreviousEventToItsOwnTime()
+    {
+        Param.SetValueAtTime(0f, 0.0);
+        Param.LinearRampToValueAtTime(1f, 1.0);
+
+        Assert.AreEqual(0.25f, Param.EvaluateAt(0.25), 1e-6f);
+        Assert.AreEqual(0.5f, Param.EvaluateAt(0.5), 1e-6f);
+        Assert.AreEqual(1f, Param.EvaluateAt(1.0), 1e-6f);
+        Assert.AreEqual(1f, Param.EvaluateAt(2.0), 1e-6f, "a finished ramp holds");
+    }
+
+    [TestMethod]
+    public void ExponentialRampIsGeometric()
+    {
+        Param.SetValueAtTime(1f, 0.0);
+        Param.ExponentialRampToValueAtTime(4f, 1.0);
+
+        Assert.AreEqual(2f, Param.EvaluateAt(0.5), 1e-5f, "half way through a 1 to 4 ramp is 2");
+        Assert.AreEqual(4f, Param.EvaluateAt(1.0), 1e-5f);
+    }
+
+    [TestMethod]
+    public void ExponentialRampThroughZeroIsRefusedAtTheCall()
+    {
+        Param.SetValueAtTime(0f, 0.0);
+
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => Param.ExponentialRampToValueAtTime(1f, 1.0));
+    }
+
+    [TestMethod]
+    public void SetTargetApproachesAndNeverArrives()
+    {
+        Param.SetValueAtTime(1f, 0.0);
+        Param.SetTargetAtTime(0f, 0.0, 0.1);
+
+        Assert.AreEqual(Math.Exp(-1), Param.EvaluateAt(0.1), 1e-5f, "one time constant covers about 63 %");
+        Assert.AreEqual(Math.Exp(-5), Param.EvaluateAt(0.5), 1e-5f);
+        Assert.IsTrue(Param.EvaluateAt(10.0) > 0f, "it approaches the target and never reaches it");
+    }
+
+    [TestMethod]
+    public void SetTargetWithNoTimeConstantIsRefused()
+    {
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => Param.SetTargetAtTime(0f, 0.0, 0.0));
+    }
+
+    [TestMethod]
+    public void SetValueCurveInterpolatesAcrossItsWindowAndHoldsItsLastSample()
+    {
+        Param.SetValueAtTime(0f, 0.0);
+        Param.SetValueCurveAtTime([0f, 1f], 1.0, 1.0);
+
+        Assert.AreEqual(0f, Param.EvaluateAt(1.0), 1e-6f, "the curve starts at its first sample");
+        Assert.AreEqual(0.5f, Param.EvaluateAt(1.5), 1e-6f);
+        Assert.AreEqual(1f, Param.EvaluateAt(2.0), 1e-6f);
+        Assert.AreEqual(1f, Param.EvaluateAt(3.0), 1e-6f, "and holds its last sample afterwards");
+    }
+
+    [TestMethod]
+    public void AnEventInsideACurveWindowIsRefused()
+    {
+        Param.SetValueCurveAtTime([0f, 1f], 1.0, 1.0);
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => Param.SetValueAtTime(0.5f, 1.5));
+    }
+
+    [TestMethod]
+    public void CancelScheduledValuesDropsTheEventsAfterItAndFallsBackToTheSegmentInForce()
+    {
+        Param.SetValueAtTime(0f, 0.0);
+        Param.LinearRampToValueAtTime(1f, 1.0);
+        Param.CancelScheduledValues(0.5);
+
+        Assert.AreEqual(0f, Param.EvaluateAt(0.75), 1e-6f, "with the ramp cancelled the value is the ramp's start");
+    }
+
+    [TestMethod]
+    public void CancelAndHoldFreezesTheValueTheRampHadReached()
+    {
+        Param.SetValueAtTime(0f, 0.0);
+        Param.LinearRampToValueAtTime(1f, 1.0);
+        Param.CancelAndHoldAtTime(0.5);
+
+        Assert.AreEqual(0.5f, Param.EvaluateAt(0.5), 1e-6f);
+        Assert.AreEqual(0.5f, Param.EvaluateAt(0.75), 1e-6f, "a hold is a hold: the value stays where it was caught");
+        Assert.AreEqual(0.5f, Param.EvaluateAt(2.0), 1e-6f);
+    }
+
+    [TestMethod]
+    public void AssigningTheValueDoesNotCancelARampScheduledForTheFuture()
+    {
+        Param.SetValueAtTime(0f, 0.0);
+        Param.LinearRampToValueAtTime(1f, 1.0);
+        Param.Value = 0.5f;
+
+        Assert.AreEqual(0.75f, Param.EvaluateAt(0.5), 1e-6f, "the ramp survives, from its new start");
+        Assert.AreEqual(1f, Param.EvaluateAt(1.0), 1e-6f);
+    }
+
+    [TestMethod]
+    public void AnExplicitEventEarlierThanTheLastOneIsRefused()
+    {
+        Param.SetValueAtTime(0f, 1.0);
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => Param.SetValueAtTime(1f, 0.5));
+    }
+}

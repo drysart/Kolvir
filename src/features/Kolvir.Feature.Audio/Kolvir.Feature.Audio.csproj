@@ -17,6 +17,12 @@
          in publishes the same way whether it did or not. -->
     <IsAotCompatible>true</IsAotCompatible>
     <Description>Audio for Kolvir: UI sounds on the default or a chosen output device, with a silent device that is always present and the per-platform implementation.</Description>
+    <!-- The processing graph keeps its planes in native memory rather than on the managed heap, so
+         that a garbage collection triggered by an application's allocation cannot move the buffers
+         the render thread is reading (AUDIO-GRAPH-PLAN.md risk 7). `NativeMemory` is a pointer API,
+         so the feature needs `unsafe`; nothing in the public surface exposes a pointer, and the
+         spans a node sees are ordinary `Span<float>`. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

@@ -1,0 +1,246 @@
+namespace Kolvir.Feature.Audio;
+
+/// <summary>
+/// A graph of nodes rendering into one output: the object that owns the clocks, the thread and the
+/// device.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A context starts suspended and costs almost nothing: no thread, no stream, no graph. Its render
+/// thread is created by the first resume and lives from then on, and its sink lives only as long as
+/// the running state - so pausing and resuming never pays for either, and an application that never
+/// plays a sound never pays for anything.
+/// </para>
+/// <para>
+/// <b><see cref="CurrentTime"/> is frames rendered, not wall-clock time.</b> It is exact,
+/// monotonic, and the same in a realtime context and an offline one; it does not advance while the
+/// context is suspended, and it does not jump when the render thread is late. That is what makes
+/// every scheduled time in the API mean the same thing on every machine.
+/// </para>
+/// <para>
+/// The three transitions return a <see cref="Task"/> and never fault for an environmental reason:
+/// a device that is gone is reported through <see cref="Path"/> and a null sink, not thrown at a
+/// caller who may not be awaiting. They are idempotent, and a close always wins over a resume, so a
+/// close during a resume cannot leave a context rendering behind it.
+/// </para>
+/// </remarks>
+public class AudioContext : IDisposable, IAsyncDisposable
+{
+    private readonly object _gate = new();
+    private readonly List<AudioNodeCore> _nodes = [];
+    private readonly IAudioDriver _driver;
+    private int _state = (int)AudioContextState.Suspended;
+    private bool _disposed;
+
+    /// <summary>
+    /// Creates a suspended context at a rate and channel count of its own.
+    /// </summary>
+    /// <param name="options">The rate and channel count, or null for the defaults.</param>
+    /// <remarks>
+    /// Nothing is opened and no thread is created, so this is cheap enough to call while building a
+    /// window. Until the platform halves land, a context created here renders into the null sink:
+    /// the graph, the clock and every node behave exactly as they will on a device, and the sound
+    /// arrives when the sinks do.
+    /// </remarks>
+    public AudioContext(AudioContextOptions? options = null)
+        : this(options ?? new AudioContextOptions(), static context => new RealtimeDriver(context))
+    {
+    }
+
+    /// <summary>Creates a context with the driver it should render through.</summary>
+    /// <param name="options">The rate and channel count.</param>
+    /// <param name="driverFactory">How to obtain the driver, given the context it drives.</param>
+    internal AudioContext(AudioContextOptions options, Func<AudioContext, IAudioDriver> driverFactory)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.SampleRate, 3_000);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.SampleRate, 384_000);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.ChannelCount, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, AudioGraphConstants.MaxChannelsPerPort);
+
+        SampleRate = options.SampleRate;
+        ChannelCount = options.ChannelCount;
+        Renderer = new GraphRenderer(this, SampleRate, ChannelCount);
+        Destination = new AudioDestinationNode(this, ChannelCount);
+        _driver = driverFactory(this);
+    }
+
+    /// <summary>The rate every node computes at, in Hz.</summary>
+    public int SampleRate { get; }
+
+    /// <summary>How many channels the context's output has.</summary>
+    public int ChannelCount { get; }
+
+    /// <summary>
+    /// Frames rendered, divided by the rate: exact, monotonic, and frozen while suspended.
+    /// </summary>
+    public double CurrentTime => (double)Renderer.FramesRendered / SampleRate;
+
+    /// <summary>What the context is doing.</summary>
+    public AudioContextState State => (AudioContextState)Volatile.Read(ref _state);
+
+    /// <summary>
+    /// How long between a sample being rendered and it being heard, as far as the context can say.
+    /// </summary>
+    /// <remarks>
+    /// The prefill plus one quantum for a realtime context, and zero for an offline one. It is the
+    /// number the graph itself can honestly give, which is one block and one quantum.
+    /// </remarks>
+    public TimeSpan BaseLatency => _driver.BaseLatency;
+
+    /// <summary>
+    /// The delay to what is actually on the speaker, measured where the platform can and estimated
+    /// where it cannot.
+    /// </summary>
+    public AudioLatency OutputLatency => _driver.OutputLatency;
+
+    /// <summary>The one line that says what this context renders into.</summary>
+    public string Path => _driver.Path;
+
+    /// <summary>The context's output, which is where a graph that makes a sound has to end.</summary>
+    public AudioDestinationNode Destination { get; }
+
+    /// <summary>
+    /// How many commands the UI thread has had to drop because the render thread was behind.
+    /// </summary>
+    /// <remarks>
+    /// Always zero in a healthy application. It is public because a dropped topology command is a
+    /// missing edge and a dropped work command is work that never happened, and a graph that is
+    /// quietly not what it was asked to be is the hardest kind of bug to see.
+    /// </remarks>
+    public long DroppedCommands => Renderer.DroppedCommands;
+
+    /// <summary>What the renderer is doing, which every node in this context renders through.</summary>
+    internal GraphRenderer Renderer { get; }
+
+    /// <summary>How the context is driven, for the offline context that has to start a render.</summary>
+    internal IAudioDriver Driver => _driver;
+
+    /// <summary>
+    /// Creates a silent buffer at any rate, which is the specification's way to make one.
+    /// </summary>
+    /// <param name="numberOfChannels">How many channels, at least one.</param>
+    /// <param name="length">How many frames, at least one.</param>
+    /// <param name="sampleRate">The rate the samples are at, in Hz.</param>
+    /// <returns>The buffer, which the caller disposes.</returns>
+    public AudioBuffer CreateBuffer(int numberOfChannels, int length, int sampleRate) =>
+        new(numberOfChannels, length, sampleRate);
+
+    /// <summary>
+    /// Starts rendering, and completes when the context is actually running.
+    /// </summary>
+    /// <returns>A task that completes when the context is running, or immediately when it already is.</returns>
+    /// <remarks>
+    /// A caller that cares can bound it - <c>await context.ResumeAsync().WaitAsync(timeout)</c> -
+    /// and a caller that does not can drop it on the floor. That choice is the reason this returns
+    /// a task at all: the work of opening a device happens off the caller's thread, so a device that
+    /// stalls is a stall somewhere else.
+    /// </remarks>
+    public Task ResumeAsync()
+    {
+        if (State == AudioContextState.Closed)
+        {
+            // Idempotent rather than throwing: a resume that arrives after a close is a teardown
+            // racing itself, and the contract for these three is that they never fault.
+            return Task.CompletedTask;
+        }
+
+        ThrowIfDisposed();
+        return _driver.ResumeAsync(this);
+    }
+
+    /// <summary>Stops rendering, leaving <see cref="CurrentTime"/> where the last quantum ended.</summary>
+    /// <returns>A task that completes when rendering has stopped.</returns>
+    public Task SuspendAsync()
+    {
+        if (State == AudioContextState.Closed)
+        {
+            return Task.CompletedTask;
+        }
+
+        ThrowIfDisposed();
+        return _driver.SuspendAsync(this);
+    }
+
+    /// <summary>
+    /// Ends rendering for good: the thread is joined, the device is released and the graph is
+    /// disposed.
+    /// </summary>
+    /// <returns>A task that completes once nothing can render again.</returns>
+    /// <remarks>
+    /// Idempotent, and it wins over a resume in flight, so a close racing a resume cannot leave a
+    /// context rendering behind it. After it completes no node renders again.
+    /// </remarks>
+    public async Task CloseAsync()
+    {
+        lock (_gate)
+        {
+            if (State == AudioContextState.Closed)
+            {
+                return;
+            }
+        }
+
+        await _driver.CloseAsync(this).ConfigureAwait(false);
+
+        lock (_gate)
+        {
+            if (State == AudioContextState.Closed)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _state, (int)AudioContextState.Closed);
+
+            foreach (var node in _nodes)
+            {
+                node.Release();
+            }
+
+            _nodes.Clear();
+            Renderer.Release();
+        }
+    }
+
+    /// <summary>Closes the context and waits for it, which is for a process shutting down.</summary>
+    public void Dispose()
+    {
+        DisposeAsync().AsTask().GetAwaiter().GetResult();
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>Closes the context, which a caller can await.</summary>
+    /// <returns>A task that completes once the context is closed.</returns>
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        await CloseAsync().ConfigureAwait(false);
+        _driver.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>Moves the context's state, which only the driver does.</summary>
+    /// <param name="state">The state it is now in.</param>
+    internal void TransitionTo(AudioContextState state)
+    {
+        if (State != AudioContextState.Closed)
+        {
+            Volatile.Write(ref _state, (int)state);
+        }
+    }
+
+    /// <summary>Remembers a node so that closing the context can release it.</summary>
+    /// <param name="node">The node that was just created.</param>
+    internal void Track(AudioNodeCore node) => _nodes.Add(node);
+
+    /// <summary>Refuses to work on a closed context, which is a programmer's error rather than a device condition.</summary>
+    internal void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(State == AudioContextState.Closed, this);
+    }
+}

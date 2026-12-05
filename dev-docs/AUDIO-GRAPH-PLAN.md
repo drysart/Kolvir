@@ -552,8 +552,13 @@ What that costs, quantified as far as it goes:
   Against that, an application with ten simultaneous UI sounds goes from ten native threads and
   ten mastering voices to one of each, so the port is cheaper overall for any application that
   plays more than one sound.
-- **Memory.** The plane pool is allocated once per context: 128 floats times the channel count
-  times (slots plus inputs) - about 128 KB for 64 slots and four channels. Nothing per quantum.
+- **Memory.** Each node allocates its own planes once, when it is created: 128 floats times sixteen
+  channels times its input and output ports, whether they are used or not - about 16 KB for a
+  two-port node. Nothing per quantum, and nothing per context beyond the block. **Corrected during
+  stage 0**: the plan first said one pool per context sized and never resized; a per-node arena is
+  the same promise (allocated once, never grown) without a cap on how many nodes a graph may have,
+  and without a slot table to keep consistent. What it costs is the worst-case channel count per
+  port, which is 16 and unlikely to be reached.
 - **Deliberately not done:** closing an idle context's sink after a timeout. It would trade the
   click-to-beep latency of an open for not holding a device, and nobody has the number that
   would justify picking a timeout. `Open`.
@@ -732,6 +737,10 @@ public abstract class AudioProcessor : IDisposable
 }
 ```
 
+`ParameterDescriptors` is the shape a processor declares its parameters in, and it arrives with
+`AudioWorkletNode` in stage 5: stage 0's three nodes build their parameters themselves, so there is
+no descriptor for the renderer to read yet and the member does not exist until it has a caller.
+
 Two types rather than one, because `IAudioNode` is what an application names when it wires
 things up and `Connect` needs nothing else, while `AudioProcessor` is what actually runs - and
 it must be public, because `AudioWorkletNode`'s processing is the user's code (D17). A built-in
@@ -757,7 +766,9 @@ from getting one of these wrong:
 - Fan-out is safe because consumers only read; the plane lives until the end of the quantum. A
   node that wants to accumulate uses the summing the renderer already did, which is why
   `GainNode` never has to know about fan-in.
-- Planes come from a pool sized once at context construction and never resized.
+- Planes come from an arena the node owns, allocated when the node is created and never resized.
+  **Corrected during stage 0**: this was one pool per context, which needs a cap on nodes; a
+  per-node arena keeps the same "allocated once, nothing per quantum" property and has no cap.
 
 `TailTime` is how long a node keeps producing sound after its input goes silent: zero for
 `GainNode`, the decay for a biquad, the delay for a `DelayNode`, the impulse length for a
@@ -917,9 +928,13 @@ deriving - they are `sqrt(0.5)` where a source is attenuated by 3 dB as it is fo
 channels:
 
 ```
-1 -> N       every channel is the mono signal
-2 -> 1       m = 0.5 * (L + R)
+1 -> 2       L = R = the mono signal
+1 -> 4       L = R = the mono signal; SL = SR = 0
+1 -> 6       C = the mono signal; L, R, SL, SR, LFE = 0
 2 -> 4       L, R pass; SL = SR = 0
+2 -> 6       L, R pass; C, SL, SR, LFE = 0
+4 -> 6       L, R, SL, SR pass; C, LFE = 0
+2 -> 1       m = 0.5 * (L + R)
 4 -> 2       L = 0.5 * (L + SL),  R = 0.5 * (R + SR)
 4 -> 1       m = 0.25 * (L + R + SL + SR)
 5.1 -> 2     L = L + sqrt(0.5) * (C + SL),  R = R + sqrt(0.5) * (C + SR),  LFE dropped
@@ -1232,7 +1247,11 @@ node that *hangs* cannot be contained, and D17 says so rather than implying othe
 **Programmer errors throw**, and each is named where it is decided: an out-of-range port or a
 cycle without a delay (D12), an out-of-order or overflowing automation event or an undefined
 exponential ramp (D11), a worklet func that returns null (D17), a disposed node (D10), a
-connection between two contexts (D12). This is not in tension with "nothing throws for the
+connection between two contexts (D12). **Corrected during stage 0:** the out-of-order refusal applies
+to events an application *schedules*, and not to an assignment to `AudioParam.Value`, which inserts
+at the current time and is therefore earlier than anything scheduled for the future. D11 requires
+that assignment to change where a pending ramp starts rather than be refused, so the two rules only
+agree if the assignment is allowed to land in the middle of the list - which it is. This is not in tension with "nothing throws for the
 absence of audio": that rule is about machines and devices, and these are all mistakes a throwing
 call site debugs in seconds. `AUDIO.md`'s existing precedent is `Load` throwing on a bad stream
 everywhere.
@@ -1589,6 +1608,21 @@ stage, then the test code; they are estimates from the shape of the work and sho
 
 Stage 1 is the one that changes behaviour on all three platforms at once, in a place no test can
 hear: it is the large-bang of this plan, and the reason `Risks` puts the native sinks first.
+
+**What stage 0 landed as.** The renderer, the three nodes, the parameter subsystem, the command ring
+and the driver seam are in, with fifty-four tests in the feature's suite and no change to anything
+the feature already did. Four things are worth knowing before stage 1 starts:
+
+- **A context renders into the null sink.** `IAudioEngine.GetContext` is stage 1 and there is no
+  platform sink yet, so `new AudioContext()` produces a graph that behaves perfectly and is silent.
+  That is the documented null-device path rather than a placeholder, and stage 1 replaces the sink
+  factory and nothing else.
+- **`AudioQuantum` is pointer tables rather than spans of spans.** A span cannot hold a span, so the
+  quantum carries per-port plane pointers and channel counts and hands out a `Span<float>` per
+  access. That is also what keeps it expressible as an unmanaged ABI (risk 7).
+- **The plane pool became a per-node arena** (D9, D7), for the reason recorded there.
+- **`ParameterDescriptors` did not ship** (D9): it is the worklet's declaration and arrives with
+  `AudioWorkletNode`.
 
 ## Risks
 

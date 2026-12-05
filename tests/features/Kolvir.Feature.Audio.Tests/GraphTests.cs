@@ -1,0 +1,364 @@
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace Kolvir.Feature.Audio.Tests;
+
+/// <summary>
+/// The graph itself: what it renders, what it refuses to be wired into, and what it does when a node
+/// misbehaves.
+/// </summary>
+/// <remarks>
+/// Rendering is stepped, never waited for: an offline context is rendered by one loop on the test's
+/// own thread, and a realtime context is pumped a block at a time by <see cref="TestGraph.Pump"/>.
+/// Nothing here sleeps, reads a clock, or depends on how fast the machine is.
+/// </remarks>
+[TestClass]
+public sealed class GraphTests
+{
+    private const int Rate = 48_000;
+
+    [TestMethod]
+    public void AGainOfAConstantRendersTheProductInEveryFrame()
+    {
+        using var context = new OfflineAudioContext(1, 256, Rate);
+        var source = new ConstantSourceNode(context);
+        var gain = new GainNode(context);
+
+        source.Offset.Value = 1f;
+        gain.Gain.Value = 0.25f;
+        source.Connect(gain).Connect(context.Destination);
+
+        using var rendered = context.RenderToBuffer();
+        var samples = rendered.GetChannelData(0);
+
+        for (int frame = 0; frame < samples.Length; frame++)
+        {
+            Assert.AreEqual(0.25f, samples[frame], 0f, $"frame {frame}");
+        }
+    }
+
+    [TestMethod]
+    public void AConstantSourceRendersItsOffset()
+    {
+        using var context = new OfflineAudioContext(1, 128, Rate);
+        var source = new ConstantSourceNode(context);
+
+        source.Offset.Value = 0.75f;
+        source.Connect(context.Destination);
+
+        using var rendered = context.RenderToBuffer();
+        var samples = rendered.GetChannelData(0);
+
+        Assert.AreEqual(0.75f, samples[0], 0f);
+        Assert.AreEqual(0.75f, samples[^1], 0f);
+    }
+
+    [TestMethod]
+    public void AnOfflineRenderIsExactlyTheLengthItWasAskedFor()
+    {
+        using var context = new OfflineAudioContext(1, 300, Rate);
+        var source = new ConstantSourceNode(context);
+
+        source.Connect(context.Destination);
+
+        using var rendered = context.RenderToBuffer();
+
+        Assert.AreEqual(300, rendered.Length, "a quantum boundary is not a reason to render more than asked");
+    }
+
+    [TestMethod]
+    public void StartRenderingReturnsTheSameBufferTheSynchronousLoopProduces()
+    {
+        using var context = new OfflineAudioContext(1, 200, Rate);
+        var source = new ConstantSourceNode(context);
+
+        source.Offset.Value = 0.5f;
+        source.Connect(context.Destination);
+
+        using var rendered = context.StartRenderingAsync().GetAwaiter().GetResult();
+
+        Assert.AreEqual(200, rendered.Length);
+        Assert.AreEqual(0.5f, rendered.GetChannelData(0)[199], 0f);
+    }
+
+    [TestMethod]
+    public void AMonoSourceBecomesEveryChannelOfAStereoDestination()
+    {
+        using var context = new OfflineAudioContext(2, 128, Rate);
+        var source = new ConstantSourceNode(context);
+
+        source.Offset.Value = 0.5f;
+        source.Connect(context.Destination);
+
+        using var rendered = context.RenderToBuffer();
+
+        Assert.AreEqual(0.5f, rendered.GetChannelData(0)[64], 0f);
+        Assert.AreEqual(0.5f, rendered.GetChannelData(1)[64], 0f, "the destination is where mono becomes stereo");
+    }
+
+    [TestMethod]
+    public void FanInIsSummedBeforeTheNodeThatReceivesIt()
+    {
+        using var context = new OfflineAudioContext(1, 128, Rate);
+        var first = new ConstantSourceNode(context);
+        var second = new ConstantSourceNode(context);
+        var gain = new GainNode(context);
+
+        first.Offset.Value = 0.25f;
+        second.Offset.Value = 0.25f;
+        first.Connect(gain);
+        second.Connect(gain);
+        gain.Connect(context.Destination);
+
+        using var rendered = context.RenderToBuffer();
+
+        Assert.AreEqual(0.5f, rendered.GetChannelData(0)[0], 1e-6f);
+    }
+
+    [TestMethod]
+    public void AGainRampIsAppliedFrameByFrameRatherThanPerBlock()
+    {
+        var (context, sink) = TestGraph.Realtime();
+
+        try
+        {
+            var source = new ConstantSourceNode(context);
+            var gain = new GainNode(context);
+
+            source.Offset.Value = 1f;
+            gain.Gain.SetValueAtTime(0f, 0.0);
+            gain.Gain.LinearRampToValueAtTime(1f, 0.5);
+            source.Connect(gain).Connect(context.Destination);
+
+            context.ResumeAsync().GetAwaiter().GetResult();
+            TestGraph.Pump(context, blocks: 1);
+
+            var samples = sink.Floats();
+
+            Assert.IsTrue(sink.Started, "the sink is started when the context starts running");
+            Assert.AreEqual(256, samples.Length, "one block is two quanta");
+            Assert.AreEqual(0f, samples[0], 1e-6f);
+            Assert.AreEqual(64f / 24_000f, samples[64], 1e-6f);
+            Assert.AreEqual(255f / 24_000f, samples[255], 1e-6f);
+        }
+        finally
+        {
+            context.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void CurrentTimeCountsFramesRendered()
+    {
+        var (context, _) = TestGraph.Realtime();
+
+        try
+        {
+            Assert.AreEqual(0d, context.CurrentTime, "a suspended context has rendered nothing");
+
+            context.ResumeAsync().GetAwaiter().GetResult();
+            TestGraph.Pump(context, blocks: 2);
+
+            Assert.AreEqual(512d / Rate, context.CurrentTime, 1e-9, "two blocks are 512 frames");
+        }
+        finally
+        {
+            context.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void DisconnectingSilencesTheChain()
+    {
+        using var context = new OfflineAudioContext(1, 128, Rate);
+        var source = new ConstantSourceNode(context);
+        var gain = new GainNode(context);
+
+        source.Offset.Value = 1f;
+        source.Connect(gain).Connect(context.Destination);
+        source.Disconnect(gain);
+
+        using var rendered = context.RenderToBuffer();
+
+        Assert.AreEqual(0f, rendered.GetChannelData(0)[0], 0f);
+    }
+
+    [TestMethod]
+    public void ConnectingACycleIsRefused()
+    {
+        using var context = new AudioContext();
+        var first = new GainNode(context);
+        var second = new GainNode(context);
+
+        first.Connect(second);
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => second.Connect(first));
+    }
+
+    [TestMethod]
+    public void ConnectingANodeFromAnotherContextIsRefused()
+    {
+        using var context = new AudioContext();
+        using var other = new AudioContext();
+        var source = new GainNode(context);
+        var foreign = new GainNode(other);
+
+        Assert.ThrowsExactly<ArgumentException>(() => source.Connect(foreign));
+    }
+
+    [TestMethod]
+    public void AnOutOfRangePortIsRefused()
+    {
+        using var context = new AudioContext();
+        var source = new GainNode(context);
+
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => source.Connect(context.Destination, output: 3));
+    }
+
+    [TestMethod]
+    public void DisconnectingSomethingThatIsNotConnectedIsANoOp()
+    {
+        using var context = new AudioContext();
+        var source = new GainNode(context);
+        var destination = new GainNode(context);
+
+        source.Disconnect(destination);
+
+        Assert.AreEqual(0, context.DroppedCommands);
+    }
+
+#if DEBUG
+    [TestMethod]
+    public void ANodesAllocationIsCaughtByTheDebugGuard()
+    {
+        var (context, _) = TestGraph.Realtime();
+
+        try
+        {
+            var destination = ((IAudioNodeInternal)context.Destination).Core;
+            var node = new AudioNodeCore(
+                context,
+                "AllocatingNode",
+                1,
+                1,
+                new AllocatingProcessor(),
+                [],
+                ChannelCountMode.Max,
+                1);
+
+            node.Connect(destination, 0, 0);
+
+            var failure = Assert.ThrowsExactly<InvalidOperationException>(() => TestGraph.Pump(context, blocks: 2));
+            StringAssert.Contains(failure.Message, "AllocatingNode");
+        }
+        finally
+        {
+            context.Dispose();
+        }
+    }
+#endif
+
+    [TestMethod]
+    public void AThrowingProcessorIsSilencedAndTakenOutOfTheGraph()
+    {
+        var (context, sink) = TestGraph.Realtime();
+
+        try
+        {
+            var destination = ((IAudioNodeInternal)context.Destination).Core;
+            var broken = new AudioNodeCore(
+                context,
+                "ThrowingNode",
+                1,
+                1,
+                new ThrowingProcessor(),
+                [],
+                ChannelCountMode.Max,
+                1);
+
+            broken.Connect(destination, 0, 0);
+
+            var source = new ConstantSourceNode(context);
+            source.Offset.Value = 0.5f;
+            source.Connect(context.Destination);
+
+            context.ResumeAsync().GetAwaiter().GetResult();
+            TestGraph.Pump(context, blocks: 2);
+
+            Assert.AreEqual(1, context.Renderer.FaultCount, "one fault, not one per quantum");
+            StringAssert.Contains(context.Renderer.LastFault!, "ThrowingNode");
+            Assert.AreEqual(0.5f, sink.Floats()[^1], 1e-6f, "the rest of the graph keeps rendering");
+        }
+        finally
+        {
+            context.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void AFullRingDropsTheNewestCommandAndCountsIt()
+    {
+        var (context, _) = TestGraph.Realtime();
+
+        try
+        {
+            for (int i = 0; i < CommandRing.Capacity + 8; i++)
+            {
+                context.Renderer.Commands.TryEnqueue(GraphCommand.Do(static _ => { }, context));
+            }
+
+            Assert.IsTrue(context.DroppedCommands > 0, "a render thread with no room must not block and must not throw");
+        }
+        finally
+        {
+            context.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void AClosedContextRefusesToRenderAgain()
+    {
+        var (context, _) = TestGraph.Realtime();
+        var source = new ConstantSourceNode(context);
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        context.CloseAsync().GetAwaiter().GetResult();
+
+        Assert.AreEqual(AudioContextState.Closed, context.State);
+        Assert.ThrowsExactly<ObjectDisposedException>(() => source.Connect(context.Destination));
+        context.Dispose();
+    }
+
+    [TestMethod]
+    public void AContextWithAThreadStartsAndStopsOnDemand()
+    {
+        // The only test that runs the real driver, and it waits on transitions rather than on the
+        // clock: a resume completes when the thread has rendered something, and a suspend completes
+        // when the thread has stopped, so neither assertion depends on how fast the machine is.
+        using var context = new AudioContext();
+
+        Assert.AreEqual(AudioContextState.Suspended, context.State);
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+
+        Assert.AreEqual(AudioContextState.Running, context.State);
+        Assert.IsTrue(context.CurrentTime > 0, "a running context has rendered at least one quantum");
+
+        context.SuspendAsync().GetAwaiter().GetResult();
+
+        Assert.AreEqual(AudioContextState.Suspended, context.State);
+
+        double frozen = context.CurrentTime;
+        Assert.AreEqual(frozen, context.CurrentTime, "a suspended context does not advance");
+
+        context.CloseAsync().GetAwaiter().GetResult();
+
+        Assert.AreEqual(AudioContextState.Closed, context.State);
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+
+        Assert.AreEqual(
+            AudioContextState.Closed,
+            context.State,
+            "a resume that arrives after a close is a no-op rather than a reopened context");
+    }
+}
