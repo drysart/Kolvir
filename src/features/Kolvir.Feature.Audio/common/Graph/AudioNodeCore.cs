@@ -12,6 +12,18 @@ internal readonly struct OutgoingEdge(AudioNodeCore destination, int output, int
     public int Input { get; } = input;
 }
 
+/// <summary>
+/// A processor whose node supplies the latency that makes a cycle renderable.
+/// </summary>
+/// <remarks>
+/// Implemented by <see cref="DelayNode"/>'s processor and nothing else. It is a marker rather than a
+/// method because the connection check only has to know that the delay exists in the loop, not how
+/// long it is: the render order guarantees one quantum whatever the node is set to.
+/// </remarks>
+internal interface ICycleBreaker
+{
+}
+
 /// <summary>A node that is built on <see cref="AudioNodeCore"/>, which is every node in the feature.</summary>
 internal interface IAudioNodeInternal
 {
@@ -219,11 +231,12 @@ internal sealed unsafe class AudioNodeCore : IDisposable
                 $"A {destination._name} has {destination.InputCount} input(s).");
         }
 
-        if (Reaches(destination, this, []))
+        if (ReachesWithoutALatency(destination, this, breakerSeen: false, []))
         {
             throw new InvalidOperationException(
-                $"Connecting a {_name} to a {destination._name} would make a cycle, and nothing in this " +
-                "graph supplies the latency that would make a cycle renderable.");
+                $"Connecting a {_name} to a {destination._name} would make a cycle, and nothing in it " +
+                "supplies the latency that would make a cycle renderable. A cycle is legal only " +
+                "through a DelayNode, which reads what it wrote a quantum earlier.");
         }
 
         _outgoing.Add(new OutgoingEdge(destination, output, input));
@@ -296,16 +309,25 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         NativeAudioMemory.Free(ref _inputChannelCounts);
         NativeAudioMemory.Free(ref _outputChannelCounts);
     }
-
-    /// <summary>True when some path of edges leads from one node to another.</summary>
+    /// <summary>
+    /// True when some path of edges leads from one node back to another <em>without</em> passing a
+    /// node that supplies latency, which is what makes a cycle unrenderable.
+    /// </summary>
     /// <param name="from">Where the walk starts.</param>
     /// <param name="target">What it is looking for.</param>
+    /// <param name="breakerSeen">Whether the path walked so far has passed a delay.</param>
     /// <param name="visited">The nodes already walked, so that a cycle in the existing graph terminates.</param>
-    private static bool Reaches(AudioNodeCore from, AudioNodeCore target, HashSet<AudioNodeCore> visited)
+    private static bool ReachesWithoutALatency(
+        AudioNodeCore from,
+        AudioNodeCore target,
+        bool breakerSeen,
+        HashSet<AudioNodeCore> visited)
     {
+        bool breaks = breakerSeen || from.Processor is ICycleBreaker;
+
         if (ReferenceEquals(from, target))
         {
-            return true;
+            return !breaks;
         }
 
         if (!visited.Add(from))
@@ -315,7 +337,7 @@ internal sealed unsafe class AudioNodeCore : IDisposable
 
         foreach (var edge in from._outgoing)
         {
-            if (Reaches(edge.Destination, target, visited))
+            if (ReachesWithoutALatency(edge.Destination, target, breaks, visited))
             {
                 return true;
             }

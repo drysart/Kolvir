@@ -365,7 +365,7 @@ internal sealed unsafe class GraphRenderer
     }
 
     /// <summary>Records a fault without letting anything escape the render thread.</summary>
-    private void ReportFault(string message)
+    public void ReportFault(string message)
     {
         try
         {

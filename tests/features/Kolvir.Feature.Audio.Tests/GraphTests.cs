@@ -21,6 +21,7 @@ public sealed class GraphTests
     {
         using var context = new OfflineAudioContext(1, 256, Rate);
         var source = new ConstantSourceNode(context);
+        source.Start();
         var gain = new GainNode(context);
 
         source.Offset.Value = 1f;
@@ -41,6 +42,7 @@ public sealed class GraphTests
     {
         using var context = new OfflineAudioContext(1, 128, Rate);
         var source = new ConstantSourceNode(context);
+        source.Start();
 
         source.Offset.Value = 0.75f;
         source.Connect(context.Destination);
@@ -57,6 +59,7 @@ public sealed class GraphTests
     {
         using var context = new OfflineAudioContext(1, 300, Rate);
         var source = new ConstantSourceNode(context);
+        source.Start();
 
         source.Connect(context.Destination);
 
@@ -70,6 +73,7 @@ public sealed class GraphTests
     {
         using var context = new OfflineAudioContext(1, 200, Rate);
         var source = new ConstantSourceNode(context);
+        source.Start();
 
         source.Offset.Value = 0.5f;
         source.Connect(context.Destination);
@@ -85,6 +89,7 @@ public sealed class GraphTests
     {
         using var context = new OfflineAudioContext(2, 128, Rate);
         var source = new ConstantSourceNode(context);
+        source.Start();
 
         source.Offset.Value = 0.5f;
         source.Connect(context.Destination);
@@ -100,7 +105,9 @@ public sealed class GraphTests
     {
         using var context = new OfflineAudioContext(1, 128, Rate);
         var first = new ConstantSourceNode(context);
+        first.Start();
         var second = new ConstantSourceNode(context);
+        second.Start();
         var gain = new GainNode(context);
 
         first.Offset.Value = 0.25f;
@@ -122,6 +129,7 @@ public sealed class GraphTests
         try
         {
             var source = new ConstantSourceNode(context);
+            source.Start();
             var gain = new GainNode(context);
 
             source.Offset.Value = 1f;
@@ -171,6 +179,7 @@ public sealed class GraphTests
     {
         using var context = new OfflineAudioContext(1, 128, Rate);
         var source = new ConstantSourceNode(context);
+        source.Start();
         var gain = new GainNode(context);
 
         source.Offset.Value = 1f;
@@ -278,6 +287,7 @@ public sealed class GraphTests
             broken.Connect(destination, 0, 0);
 
             var source = new ConstantSourceNode(context);
+            source.Start();
             source.Offset.Value = 0.5f;
             source.Connect(context.Destination);
 
@@ -319,6 +329,7 @@ public sealed class GraphTests
     {
         var (context, _) = TestGraph.Realtime();
         var source = new ConstantSourceNode(context);
+        source.Start();
 
         context.ResumeAsync().GetAwaiter().GetResult();
         context.CloseAsync().GetAwaiter().GetResult();

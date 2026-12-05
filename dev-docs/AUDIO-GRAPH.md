@@ -30,10 +30,11 @@ Two differences from the browser are deliberate and are not spelling:
 ```csharp
 using var context = new AudioContext();                    // 44.1 kHz, stereo by default
 
-var oscillatorless = new ConstantSourceNode(context) { Offset = { Value = 0.25f } };
+var seed = new ConstantSourceNode(context) { Offset = { Value = 0.25f } };
+seed.Start();
 var gain = new GainNode(context) { Gain = { Value = 0.5f } };
 
-oscillatorless.Connect(gain).Connect(context.Destination);
+seed.Connect(gain).Connect(context.Destination);
 gain.Gain.LinearRampToValueAtTime(0f, context.CurrentTime + 0.5);
 
 await context.ResumeAsync();
@@ -118,8 +119,13 @@ stereo is the same arithmetic here as in a browser.
 |---|---|
 | `AudioDestinationNode` | The end of the graph and the source of the device's block. |
 | `GainNode` | One a-rate `AudioParam` multiplying its input: volume, fades, and the envelope of a `Voice`. |
-| `ConstantSourceNode` | A constant offset with an a-rate `AudioParam`, so a parameter can be driven by a signal. It has no `Start`/`Stop` schedule yet: a constant that never changes covers what the port needed. |
+| `ConstantSourceNode` | A constant offset with an a-rate `AudioParam`, so a parameter can be driven by a signal. `Start(when)` and `Stop(when)` are scheduled like any other source's, and it is the fixture every DSP test is built on. |
 | `AudioBufferSourceNode` | Plays an `AudioBuffer` once or in a loop, with `PlaybackRate` and `Detune` as a-rate parameters and `Start(when, offset, duration)` / `Stop(when)` scheduling. Raises `Ended`. |
+| `OscillatorNode` and `PeriodicWave` | Sine, square, sawtooth, triangle or a custom wave, from band-limited tables. `Frequency` and `Detune` are a-rate. |
+| `DelayNode` | A delay line whose maximum length is fixed at construction; the only node that can make a cycle legal. |
+| `BiquadFilterNode` | Eight responses from the specification's coefficients. `GetFrequencyResponse` reads the filter out on the caller's thread. |
+| `IIRFilterNode` | Up to twenty taps each way; an unstable filter is silenced and reported instead of spreading NaN. |
+| `WaveShaperNode` | A transfer curve, interpolated. `Oversample` is `None` only, and the other two throw. |
 
 `AudioBufferSourceNode` is the whole of clip playback: `Voice` is one of these and a `GainNode`, which
 is why `playbackRate` is the pitch control and `loop` is the same loop the clip API has.
@@ -188,11 +194,10 @@ parameter with no events is a constant and costs nothing per frame.
 The plan stages these, and each one is a node or a member whose absence is a work item rather than a
 stub:
 
-- **The rest of the node inventory**: `DelayNode`, `BiquadFilterNode`, `IIRFilterNode`, `WaveShaperNode`,
-  `ConvolverNode`, `DynamicsCompressorNode`, `StereoPannerNode`, `ChannelSplitterNode`,
-  `ChannelMergerNode`, `AnalyserNode`, `OscillatorNode` and `PeriodicWave`, and `AudioWorkletNode`
-  with its `AudioProcessor` hosting rules. The `AudioProcessor` contract above is what they are built
-  on, and the naming rule is what they are named by.
+- **The rest of the node inventory**: `ConvolverNode`, `DynamicsCompressorNode`, `StereoPannerNode`,
+  `ChannelSplitterNode`, `ChannelMergerNode`, `AnalyserNode`, and `AudioWorkletNode` with its
+  `AudioProcessor` hosting rules. The `AudioProcessor` contract above is what they are built on, and
+  the naming rule is what they are named by.
 - **`PannerNode` with HRTF**, which is a research-grade lift rather than a member, and
   `MediaElementAudioSourceNode` and `MediaStreamAudioSourceNode`, which have no analogue here: there
   is no media element and no capture device.
