@@ -62,6 +62,24 @@ internal static class DemoProcess
         return null;
     }
 
+    /// <summary>The repository root above <paramref name="project"/>, which is where a profile run starts.</summary>
+    private static string RepositoryRoot(string project)
+    {
+        DirectoryInfo? directory = new DirectoryInfo(Path.GetDirectoryName(project)!);
+
+        while (directory is not null)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Kolvir.slnx")))
+            {
+                return directory.FullName;
+            }
+
+            directory = directory.Parent;
+        }
+
+        return Path.GetDirectoryName(project)!;
+    }
+
     /// <summary>A port nothing is listening on, so the demo can be told which one to bind.</summary>
     public static int FreePort()
     {
@@ -79,12 +97,19 @@ internal static class DemoProcess
     }
 
     /// <summary>
-    /// Starts the sample with <paramref name="arguments"/>, collecting what it writes.
+    /// Builds the sample, which macOS needs before the launch profile can find its app bundle.
     /// </summary>
     /// <param name="project">The path <see cref="FindProject"/> returned.</param>
-    /// <param name="output">Receives its standard output and error, for a failure message.</param>
-    /// <param name="arguments">What follows the <c>--</c> on the demo's own command line.</param>
-    public static Process Start(string project, StringBuilder output, params string[] arguments)
+    /// <param name="output">Receives what the build wrote.</param>
+    /// <returns>True when the build succeeded.</returns>
+    /// <remarks>
+    /// <c>dotnet run</c> builds a project, but a launch profile's <c>executablePath</c> is resolved when
+    /// the application starts - so on macOS, where the runnable thing is an <c>.app</c> bundle the
+    /// <c>net10.0-macos</c> target produces, the profile can point at a bundle that does not exist yet and
+    /// the process dies with "No such file or directory". <c>MACOS-TESTRUN.md</c> puts the build first for
+    /// that reason, and so does this.
+    /// </remarks>
+    public static bool Build(string project, StringBuilder output)
     {
         ArgumentException.ThrowIfNullOrEmpty(project);
         ArgumentNullException.ThrowIfNull(output);
@@ -97,9 +122,95 @@ internal static class DemoProcess
             WorkingDirectory = Path.GetDirectoryName(project)!,
         };
 
+        start.ArgumentList.Add("build");
+        start.ArgumentList.Add(project);
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add("Debug");
+
+        var process = new Process { StartInfo = start };
+
+        process.OutputDataReceived += (_, e) => Append(output, e.Data);
+        process.ErrorDataReceived += (_, e) => Append(output, e.Data);
+
+        process.Start();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+        process.WaitForExit(180_000);
+
+        return process.HasExited && process.ExitCode == 0;
+    }
+
+    /// <summary>
+    /// Starts the sample with <paramref name="arguments"/>, collecting what it writes.
+    /// </summary>
+    /// <param name="project">The path <see cref="FindProject"/> returned.</param>
+    /// <param name="output">Receives its standard output and error, for a failure message.</param>
+    /// <param name="arguments">What follows the <c>--</c> on the demo's own command line.</param>
+    public static Process Start(string project, StringBuilder output, params string[] arguments) =>
+        Begin(project, output, launchProfile: null, arguments);
+
+    /// <summary>
+    /// Starts the sample under a launch profile, which macOS needs to run the windowed sample at all.
+    /// </summary>
+    /// <param name="project">The path <see cref="FindProject"/> returned.</param>
+    /// <param name="output">Receives its standard output and error, for a failure message.</param>
+    /// <param name="launchProfile">
+    /// The profile to add as <c>--launch-profile</c>. On macOS a plain <c>dotnet run</c> resolves to a
+    /// managed exec and exits having drawn nothing, so the windowed tests name the <c>mac</c> profile,
+    /// whose <c>executablePath</c> is the app bundle's binary - <c>dev-docs/MACOS-TESTRUN.md</c> has the
+    /// details.
+    /// </param>
+    /// <param name="arguments">What follows the <c>--</c> on the demo's own command line.</param>
+    /// <remarks>
+    /// A separate name rather than a fourth parameter with a default, because two <c>params</c> overloads
+    /// differ only by precedence: a call written as <c>Start(project, output, "--automation", port)</c>
+    /// binds to the profile one and passes the first argument as a profile name. That is not a
+    /// hypothetical - it is how this method's first version broke every headless test in the suite, with
+    /// "a launch profile named '--automation-headless' doesn't exist" arriving four minutes later as a
+    /// connection timeout.
+    /// </remarks>
+    public static Process StartWithProfile(
+        string project,
+        StringBuilder output,
+        string launchProfile,
+        params string[] arguments) =>
+        Begin(project, output, launchProfile, arguments);
+
+    private static Process Begin(
+        string project,
+        StringBuilder output,
+        string? launchProfile,
+        string[] arguments)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(project);
+        ArgumentNullException.ThrowIfNull(output);
+
+        var start = new ProcessStartInfo("dotnet")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+
+            // A launch profile's executablePath is resolved against the directory `dotnet run` starts in,
+            // and the profile's path carries the `src/demo/` segment - so a profile run has to start at
+            // the repository root, where that path means what it says. Everything else starts in the
+            // project directory, which is where the sample's own relative paths expect to be.
+            // dev-docs/MACOS-TESTRUN.md states the same rule for a person at a shell.
+            WorkingDirectory = launchProfile is null
+                ? Path.GetDirectoryName(project)!
+                : RepositoryRoot(project),
+        };
+
         start.ArgumentList.Add("run");
         start.ArgumentList.Add("--project");
         start.ArgumentList.Add(project);
+
+        if (launchProfile is not null)
+        {
+            start.ArgumentList.Add("--launch-profile");
+            start.ArgumentList.Add(launchProfile);
+        }
+
         start.ArgumentList.Add("--");
 
         foreach (string argument in arguments)

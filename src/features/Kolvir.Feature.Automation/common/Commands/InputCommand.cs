@@ -87,8 +87,10 @@ internal static class InputCommand
         AutomationInputMode mode = InputModes.Read(context, request);
 
         // Refused before anything is touched, and before the window is even resolved: a request this
-        // build cannot perform has no business reaching a window at all.
+        // build cannot perform has no business reaching a window at all. Two refusals, in that order:
+        // "this platform has no native path" first, then "it has one and this process may not use it".
         InputModes.Require(mode, Name);
+        InputModes.RequireFacility(mode, Name, PlatformInput.Current.Availability.Input, "input");
 
         Window window = Resolve(context, request, out Control? control, out string? controlId);
 

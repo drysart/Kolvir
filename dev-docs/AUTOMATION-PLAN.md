@@ -1,9 +1,9 @@
 # The automation plan
 
-Status: **all four layers built.** The transport, the protocol, the process-wide commands, the window
-commands, the control tree, the generated property and event accessors, `wait`, input in both modes
-and screenshots in both modes exist. There is no layer left to land, and nothing in this document is
-a promise about one.
+Status: **all five layers built.** The transport, the protocol, the process-wide commands, the window
+commands, the control tree, the generated property and event accessors, `wait`, input in both modes and
+screenshots in both modes exist - with `native` on Windows and on macOS. There is no layer left to land,
+and nothing in this document is a promise about one.
 
 This is the plan: why the feature exists, what it decided, and how it is being built in layers. The
 wire format itself - framing, envelope, error codes, the command catalog - is
@@ -148,6 +148,36 @@ Built and tested in this tree, on top of layer 3:
   continuation path, and a native capture with a native pointer move against the real windowed sample
   at 200% scaling.
 
+## Layer 5, what is actually there
+
+Built and tested in a scratch checkout on a Mac, on top of layer 4:
+
+- **The macOS half of `native`, which layer 4 refused.** `macos/MacPlatformInput` implements
+  `IPlatformInput` over CoreGraphics: `CGEventCreateMouseEvent` with the moved/down/up/dragged types,
+  `CGEventCreateScrollWheelEvent` in pixel units, `CGEventCreateKeyboardEvent` with a `CGKeyCode` and
+  `kCGEventFlagsChanged` events for the modifiers, and `CGEventKeyboardSetUnicodeString` for text - all
+  posted at `kCGHIDEventTap`, so the platform's own queue, focus chain and hotkey handling see them.
+  Linux still answers `mode_not_supported`, and the Windows half is untouched.
+- **Two permissions, probed and reported per half.** Accessibility for input and Screen Recording for a
+  capture, both of which fail silently. `hello`'s `modes` block grew `native.input` and
+  `native.screenshots`, each with its own availability and a sentence naming the System Settings pane -
+  so a client decides before it asks instead of discovering a black PNG. The policy lives in
+  `common/Input/MacNativePolicy` and is asserted under all four permission combinations, with a fifth
+  state for a probe that did not answer at all.
+- **Coordinates as arithmetic rather than as a comment.** `common/Input/MacCoordinateSpace` holds the
+  three systems - the protocol's logical client pixels, AppKit's bottom-left-up space, CoreGraphics'
+  top-left-down global display points - and every conversion between them, and the suite asserts a 2x
+  display, a non-integral scale, a display not at the origin and the flip between the two vertical
+  conventions.
+- **A capture by CoreGraphics window number, via ScreenCaptureKit.** The window number comes from
+  `CGWindowListCopyWindowInfo` because there is no public seam to the `NSWindow`; the image comes from
+  `SCScreenshotManager` because `CGWindowListCreateImage` was measured returning all-zero bytes for the
+  owning process's own window. The reply is layer 4's, unchanged: the same PNG, `width`, `height`,
+  `scaleFactor` and continuation chunking, cropped to the client area.
+- Tests: the coordinate arithmetic, the five permission states, the two refusal codes and their
+  sentences, and - on a Mac, under `Platform.AppKit`, which CI filters out - an end-to-end run against
+  the windowed sample.
+
 
 Decisions are settled unless they say otherwise. A decision marked *open* is one this plan does not
 claim yet, and the layer that must settle it says so where it appears.
@@ -218,11 +248,20 @@ debugging a screenshot that looks wrong for no reason.
 **Built in layer 4, and three things about it changed on contact.**
 
 **The modes are not symmetric across platforms, and the protocol says so rather than pretending.**
-`virtual` is everywhere, because it is the host's own dispatch. `native` is Windows in this build:
-`SendInput` for the pointer, the keys and the text, `PrintWindow` with `PW_RENDERFULLCONTENT` for the
-capture. Linux and macOS answer `mode_not_supported` naming the platform, and they do **not** fall
-back to virtual - which is the whole point of the mode field. `hello`'s `modes` block is how a client
-learns that before it writes the request that fails on it.
+`virtual` is everywhere, because it is the host's own dispatch. `native` is Windows and macOS:
+`SendInput` and `PrintWindow` on one, `CGEventPost` and ScreenCaptureKit on the other. Linux answers
+`mode_not_supported` naming the platform and does **not** fall back to virtual - which is the whole
+point of the mode field. `hello`'s `modes` block is how a client learns that before it writes the
+request that fails on it.
+
+**Layer 5 split that one answer in two, because macOS does.** `native` on macOS is gated by two TCC
+permissions, and they are not the same permission: Accessibility lets a synthesized event reach the
+input queue, Screen Recording lets a capture read a window. A person can hold one and not the other, so
+`hello` reports `native.input` and `native.screenshots` separately and keeps `native.available` as "both",
+and the refusal follows: *this platform has no native path* is still `mode_not_supported`, while *this
+process may not use the path it has* is `native_unavailable` with the pane to open. That distinction is
+the difference between a client that gives up on a platform and one that tells a person which checkbox
+to tick.
 
 **The window part of D3 above was wrong, and layer 4 is what settled it.** The decision listed
 `WM_SYSCOMMAND` beside `SendInput` as a native facility, and layer 2 read that as "layer 4 will give
@@ -621,7 +660,7 @@ will read it.
 
 ### D11. Layers
 
-Four layers, each its own pull request with its own tests, each leaving `hello` truthful about what it
+Five layers, each its own pull request with its own tests, each leaving `hello` truthful about what it
 added.
 
 | Layer | Contents | State |
@@ -630,19 +669,23 @@ added.
 | 2 | Windows: enumeration, description, subwindows, the menu bar, window actions | **Built** |
 | 3 | The control tree: addressing, generated property access, events, `wait`, the source generator | **Built** |
 | 4 | Input and screenshots, in both `virtual` and `native` modes | **Built** |
+| 5 | `native` on macOS: CoreGraphics input, ScreenCaptureKit capture, two permissions reported per half | **Built** |
 
-**All four are built, and the plan is complete.** Layer 4 was the last one: `input`, `shot`, the mode
-machinery above them, the platform halves in `windows/`, `macos/` and `linux/`, and the `modes` block
-`hello` reports. What is *not* built is a native input path outside Windows, and that is a platform
-boundary stated in `AUTOMATION.md` section 7 rather than a layer still owed - `virtual` works
-everywhere, and `native` answers `mode_not_supported` naming the platform.
+**All five are built.** Layer 4 landed the commands, the mode machinery and the first platform half;
+layer 5 is the second, and it was a layer rather than a translation because macOS gates the two halves
+with two permissions that fail silently, measures a window in three coordinate systems and offers no
+public seam to the window it is asked to photograph. What is *not* built is a native input path on Linux,
+which is a platform boundary stated in `AUTOMATION.md` section 7 rather than a layer still owed -
+`virtual` works everywhere, and `native` answers `mode_not_supported` naming the platform.
 
 The split is not only about review size. Each layer landed with the platform work it needed and the
 tests that could prove it, and each is independently useful: layer 2 alone answers "what windows does
-this application have", which is worth having before any property can be read.
+this application have", which is worth having before any property can be read. Layer 5 is the exception
+that proves the rule: it adds no command, no reply field and no protocol version, and its whole subject
+is what one platform does behind a command that already existed.
 
 The one requirement the ordering imposes on this layer is already met: capabilities come from the
-command table and the protocol has a version, so layers 2 to 4 added registrations rather than
+command table and the protocol has a version, so layers 2 to 5 added registrations rather than
 rewriting the transport. Layer 4 added two, and `hello` lists eighteen commands without anyone editing
 a second list.
 
@@ -677,6 +720,92 @@ the colour that control paints, and a control shot by its dimensions being the c
 the window's. The large-payload path is **driven with a real 1920 by 1080 image over a real socket**,
 not asserted from a constant - and the image is noise, because a flat 1080p window compresses to tens
 of kilobytes and would leave the chunking code untested while the suite reported green.
+
+**What layer 5 actually ran on a Mac**, in place of the CI a stacked PR does not get by default - its
+base is not `develop`, so `tests.yml` does not trigger on it, though layer 5 dispatched it by hand and
+section D12's closing note has that run. The host was `macvm` (`ssh macvm`), macOS **27.2** on
+`arm64`, .NET 10.0.403, Xcode 27.2, with a logged-in desktop session, a **2x** Retina display, and both
+permissions granted (`AXIsProcessTrusted` = 1, `CGPreflightScreenCaptureAccess` = 1, measured by a probe
+binary before anything else ran). The checkout on that host is the user's and was left alone: the work was
+built and run in a scratch clone of a `git bundle` of this branch.
+
+- **The macOS inner build**: `dotnet build -c Release src/features/Kolvir.Feature.Automation` on the Mac
+  produces both the `net10.0` and the `net10.0-macos` assembly with **0 warnings and 0 errors**, as does
+  `dotnet build -c Debug src/demo/Kolvir.Demo.App`, which compiles the macOS half inside the whole
+  solution. That is the compile this Windows VM cannot do, and it is where three real defects surfaced
+  that no portable build could have: `DllImport` resolving entry points by the C# method's name (macOS
+  symbols are case-sensitive, so `CgEventPost` is not `CGEventPost`), a block ABI mistake in the
+  ScreenCaptureKit path, and `kCGImageAlphaPremultipliedFirst` being 2 rather than 1 - which swapped red
+  and blue in every capture until it was seen.
+- **The whole gesture set, natively, against the windowed sample** (`--automation 4711`): a `move`, a
+  `click`, a `keyDown`, a `wheel`, a `text` and a `doubleClick` each answered with a frame that advanced,
+  and each reported its `screen` point as the client point plus the client origin, doubled by the
+  display's 2x scale - client (40, 40) of a window at (108, 30) with a 32-point title bar became global
+  (148, 102) points and reported (296, 204) pixels. **The typing was proved rather than assumed**: after
+  three native `text` requests the sample's own search box reported `"value":"nativnativnative"`, so the
+  characters went through the platform's queue into the focused control.
+- **A native capture of the real window**: 2560 by 1592 pixels for a 1280 by 796 client area at
+  `scaleFactor` 2, delivered as two continuation lines, reassembled with `sha256` matching, and - decoded
+  and looked at - the window's own content in the right colours and the right orientation, with the title
+  bar cropped away exactly as the Windows half crops it.
+- **The states this layer exists to make legible**: a minimised window answers `native_unavailable`
+  naming the state; a window moved 4000 points off the left edge is clamped to the display and captures
+  normally; `hello` reports both halves available with `"reason":null`.
+
+**What the deprecated call did when it was measured, because that decided the design.** It is not merely
+deprecated on this SDK: `CGWindow.h` marks `CGWindowListCreateImage` `obsoleted in macOS 15.0` and a C
+file that calls it does not compile, while the framework still exports it and the call still returns an
+image. That image is **all zeros for the process that owns the window** - measured three ways on the same
+window at the same moment, with a second process and `screencapture` both getting content from the same
+rectangles - so the deprecated path cannot photograph a window whose content the application presents
+itself. `SCScreenshotManager` returns 2560 by 1656 with 99.98% of its bytes non-zero for the same window
+in the same process. The layer therefore uses ScreenCaptureKit, and `AUTOMATION.md` section 5.19 carries
+the table.
+
+**What could not be run there**: nothing about the Windows half, because that half is not in this layer's
+diff and the Mac cannot run it; and the permission-refusal paths against a real TCC denial, because
+revoking Screen Recording on the only Mac available would have left the host unusable for the run that
+proves the working path. Those are covered by injecting the probe value instead - five states, in a unit
+test that runs on every CI leg - which is exact for the policy and says nothing about TCC itself. A CI
+runner cannot close that gap either: it has no logged-in session to grant anything to.
+
+**Layer 5 re-verified after the base branch moved, because a green run from before a merge says nothing
+about the merged tree.** Layer 4 pushed six commits into the base (the shared settle, the subscription
+redesign, the headless pump), so the whole session was repeated against the merge `719b97d`:
+
+- **The settle landed in the middle of the input path and the layer already used it.** `input` settles
+  through `FrameSync` in `InputCommand`, so a native input against a **minimised** window answers
+  `settled:true` with `painted:true` and `forced:true` rather than timing out - measured, on the merged
+  tree, three times out of three runs. No second wait existed to remove.
+- **A native capture did *not*, and that was a defect the merge exposed.** With a faster `window.get`, the
+  first capture of a freshly launched window started arriving before the window had presented a frame, and
+  answered "not in ScreenCaptureKit's shareable list". `ShotCommand`'s native path now settles through the
+  same `FrameSync` first, `force: false`, with its `sync_timeout` swallowed; measured, the first capture
+  after launch went from refused at 480 ms to 2560 by 1592 at 815 ms.
+- **Two more interop defects surfaced under repetition, both now fixed and measured.** The captured image
+  was drawn after the filter and content that keep its surface alive had been released - an intermittent
+  `SIGSEGV` inside `CGContextDrawImage`; and the hand-built block's literal and descriptor were freed while
+  `_Block_copy`'s copy still pointed at the descriptor - a crash a second later on an unrelated thread,
+  about one run in three. Both are gone: **6 of 6 runs** of "launch, capture, minimise, restore, ask the
+  window" survived, and `MacNativeSessionTests` passed **3 of 3** with **no new crash reports** (33 before,
+  33 after).
+- **The numbers on the merged tree**: `dotnet build -c Release src/features/Kolvir.Feature.Automation`
+  gives both inner builds with 0 warnings; the automation suite on the Mac is **160 passed, 0 failed, 2
+  skipped** (the two Windows-only session tests); the full gesture set, both captures and the minimised
+  states were driven by hand over the socket three times, clean.
+
+**The matrix was dispatched on this branch, because a stacked PR gets no run of its own.** `gh workflow
+run tests.yml --ref feature/automation-macos-native`, which is what `tests.yml` asks for when a branch has
+no pull request against `develop`. All three legs are green: the automation feature's suite reports 146
+passed and none skipped on every leg, the AppKit backend builds and its tests run on macOS, and the
+`Platform.AppKit` session test is filtered out there as designed. One macOS leg failed first on
+`Kolvir.Tests`' `AFrameSpeedIsAFloorOnHowOftenTheSpinnerAdvances` - a timing assertion in the core busy
+overlay, a 20 ms observation against a 120 ms floor on a loaded runner - and passed on a re-run of that
+job; nothing in this layer's diff is in `Kolvir.Tests`. **What the macOS leg does not compile is this
+feature's `net10.0-macos` build**: the job builds the AppKit backend for that framework, but nothing there
+builds the sample, whose NativeAOT publish is skipped on macOS, so the macOS half's compile evidence is the
+build on `macvm` above rather than CI.
+
 
 **What layer 4 actually ran**, in place of the CI this stacked PR does not get - its base is not
 `develop`, so `tests.yml` does not trigger on it:

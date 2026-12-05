@@ -397,6 +397,19 @@ jobs:
             --results-directory "$RUNNER_TEMP/test-results" \
             --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
 
+      # The platform compile this matrix was missing. The Windows job builds every feature's
+      # net10.0-windows build as a side effect of publishing the demo; this job had no equivalent, because
+      # a test project targets net10.0 and resolves each feature's net10.0 build only - so the macos inner
+      # builds, the ones that no other leg can compile at all, were unchecked here, and the AppKit
+      # backend's own suite is the one thing that pulled net10.0-macos in. Building the demo compiles the
+      # backend and every feature's net10.0-macos build with it, which is what a person gets from
+      # `dotnet build Kolvir.slnx` on a Mac. It opens no window and grants nothing, so it stays on this
+      # side of the Platform.AppKit line: it is a compile, not a run.
+      - name: Compile the demo for macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: dotnet build src/demo/Kolvir.Demo.App/Kolvir.Demo.App.csproj --nologo 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+
       # The badge feature's Windows half: the overlay icon is drawn with Skia and handed to the
       # shell as a GDI icon, so its geometry is asserted pixel by pixel and cannot be checked from
       # the portable suite. Windows only, like the backend suite above - and on Windows the feature

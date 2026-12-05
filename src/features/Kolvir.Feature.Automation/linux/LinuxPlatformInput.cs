@@ -36,6 +36,15 @@ internal sealed class LinuxPlatformInput : IPlatformInput
 
     public string Mechanism => "none";
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// The two halves fail for one reason on Linux - there is no path to permit - so both answer with
+    /// the same sentence. It is <see cref="Supported"/> being false that makes this
+    /// <c>mode_not_supported</c> rather than <c>native_unavailable</c>; this property exists so the
+    /// <c>modes</c> block can be written from one type on every platform.
+    /// </remarks>
+    public NativeAvailability Availability => NativeAvailability.Both(Supported, UnsupportedReason);
+
     public NativeScreenPoint MovePointer(Window window, SkiaSharp.SKPoint client) => throw Refused();
 
     public void Button(MouseButtons button, bool down) => throw Refused();
