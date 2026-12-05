@@ -39,6 +39,12 @@ internal static class DemoProcess
     /// </remarks>
     private static readonly TimeSpan AnsweringDeadline = TimeSpan.FromSeconds(90);
 
+    /// <summary>How long the socket is given to appear after the process the test holds has gone.</summary>
+    private static readonly TimeSpan ExitGrace = TimeSpan.FromSeconds(15);
+
+    /// <summary>How long each attempt waits before the next connect.</summary>
+    private static readonly TimeSpan RetryInterval = TimeSpan.FromMilliseconds(250);
+
     /// <summary>The sample's project file, or null when the repository root is not above the binaries.</summary>
     public static string? FindProject()
     {
@@ -242,10 +248,15 @@ internal static class DemoProcess
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(output);
 
-        DateTime deadline = DateTime.UtcNow + StartupDeadline;
-        DateTime? exitedAt = null;
+        using var startupSource = new CancellationTokenSource(StartupDeadline);
+        using var graceSource = new CancellationTokenSource();
+        bool graceStarted = false;
 
-        while (DateTime.UtcNow < deadline)
+        // Both deadlines are the sources' own: startupSource bounds the wait for the socket and
+        // graceSource starts the moment the process is first seen to have gone. The pause between
+        // attempts is a wait on startupSource's handle, so a slow runner waits longer rather than
+        // failing (dev-docs/TESTING-RUNBOOK.md, "Deterministic tests").
+        while (!startupSource.IsCancellationRequested)
         {
             try
             {
@@ -258,9 +269,12 @@ internal static class DemoProcess
 
             if (process.HasExited)
             {
-                exitedAt ??= DateTime.UtcNow;
-
-                if (DateTime.UtcNow - exitedAt > TimeSpan.FromSeconds(15))
+                if (!graceStarted)
+                {
+                    graceStarted = true;
+                    graceSource.CancelAfter(ExitGrace);
+                }
+                else if (graceSource.IsCancellationRequested)
                 {
                     throw new InvalidOperationException(
                         $"The demo exited with code {process.ExitCode} and nothing was listening on "
@@ -269,7 +283,7 @@ internal static class DemoProcess
                 }
             }
 
-            Thread.Sleep(250);
+            startupSource.Token.WaitHandle.WaitOne(RetryInterval);
         }
 
         throw new TimeoutException(
@@ -305,10 +319,12 @@ internal static class DemoProcess
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(output);
 
-        DateTime deadline = DateTime.UtcNow + AnsweringDeadline;
+        using var timeoutSource = new CancellationTokenSource(AnsweringDeadline);
         string last = "no attempt was made";
 
-        while (DateTime.UtcNow < deadline)
+        // The pause between attempts is a wait on the deadline's own handle, so this is a bounded
+        // retry whose bound is a hang guard rather than a threshold.
+        while (!timeoutSource.IsCancellationRequested)
         {
             try
             {
@@ -334,7 +350,7 @@ internal static class DemoProcess
                     + $"The last attempt said: {last}{Environment.NewLine}{Text(output)}");
             }
 
-            Thread.Sleep(250);
+            timeoutSource.Token.WaitHandle.WaitOne(RetryInterval);
         }
 
         throw new TimeoutException(
@@ -418,6 +434,8 @@ internal static class DemoProcess
         // a different one when the client closed immediately after it, and the raw lines look alike.
         lock (output)
         {
+            // wall-clock-exempt: this only stamps a line of the sample's own output for a human
+            // reading a failure - nothing asserts on the value, and real times are the diagnosis.
             output.Append(DateTime.UtcNow.ToString("HH:mm:ss.fff")).Append(' ').AppendLine(line);
         }
     }
