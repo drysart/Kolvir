@@ -73,6 +73,8 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     /// <param name="parameters">The node's parameters, in the order it exposes them.</param>
     /// <param name="channelCountMode">How it decides its input channel count.</param>
     /// <param name="channelCount">The channel count it asks for, within the port cap.</param>
+    /// <param name="fixedInputChannels">Per-port input counts the node insists on, or null.</param>
+    /// <param name="fixedOutputChannels">Per-port output counts the node insists on, or null.</param>
     public AudioNodeCore(
         AudioContext context,
         string name,
@@ -81,7 +83,9 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         AudioProcessor processor,
         AudioParam[] parameters,
         ChannelCountMode channelCountMode,
-        int channelCount)
+        int channelCount,
+        int[]? fixedInputChannels = null,
+        int[]? fixedOutputChannels = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(inputCount, 0);
         ArgumentOutOfRangeException.ThrowIfLessThan(outputCount, 0);
@@ -96,6 +100,8 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         Parameters = parameters;
         ChannelCountMode = channelCountMode;
         _channelCount = channelCount;
+        FixedInputChannels = fixedInputChannels;
+        FixedOutputChannels = fixedOutputChannels;
 
         const int Frames = AudioGraphConstants.FramesPerQuantum;
         const int Max = AudioGraphConstants.MaxChannelsPerPort;
@@ -151,6 +157,20 @@ internal sealed unsafe class AudioNodeCore : IDisposable
 
     /// <summary>The node's parameters, in the order it exposes them.</summary>
     public AudioParam[] Parameters { get; }
+
+    /// <summary>
+    /// Per-port channel counts the node insists on, whatever the mode says, or null for the usual rule.
+    /// </summary>
+    /// <remarks>
+    /// A splitter's input is as wide as its output count and each of its outputs is mono; a merger
+    /// takes mono inputs and produces one N-channel output; a stereo panner is stereo whatever arrives.
+    /// The specification fixes all three by name, and honouring <see cref="ChannelCountMode"/> there
+    /// would make the port count ambiguous rather than flexible.
+    /// </remarks>
+    public int[]? FixedInputChannels { get; }
+
+    /// <summary>Per-port output channel counts the node insists on, or null for the usual rule.</summary>
+    public int[]? FixedOutputChannels { get; }
 
     /// <summary>How the node decides how many channels its input has.</summary>
     public ChannelCountMode ChannelCountMode { get; set; }

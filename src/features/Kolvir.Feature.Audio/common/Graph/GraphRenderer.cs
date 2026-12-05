@@ -235,12 +235,11 @@ internal sealed unsafe class GraphRenderer
             }
         }
 
-        int outputChannels = OutputChannels(entry);
-
         for (int port = 0; port < node.OutputCount; port++)
         {
-            node.OutputChannelCounts[port] = outputChannels;
-            ChannelMixer.Clear(node.OutputPlaneBase(port), outputChannels, AudioGraphConstants.FramesPerQuantum);
+            int channels = OutputChannels(entry, port);
+            node.OutputChannelCounts[port] = channels;
+            ChannelMixer.Clear(node.OutputPlaneBase(port), channels, AudioGraphConstants.FramesPerQuantum);
         }
 
         for (int i = 0; i < node.Parameters.Length; i++)
@@ -299,6 +298,11 @@ internal sealed unsafe class GraphRenderer
     {
         var node = entry.Node;
 
+        if (node.FixedInputChannels is { } fixedInputs && port < fixedInputs.Length)
+        {
+            return Math.Clamp(fixedInputs[port], 1, AudioGraphConstants.MaxChannelsPerPort);
+        }
+
         if (node.ChannelCountMode == ChannelCountMode.Explicit)
         {
             return node.ChannelCount;
@@ -334,13 +338,18 @@ internal sealed unsafe class GraphRenderer
     }
 
     /// <summary>How many channels a node's outputs have.</summary>
-    private static int OutputChannels(NodeEntry entry)
+    private static int OutputChannels(NodeEntry entry, int port)
     {
         var node = entry.Node;
 
         if (node.OutputCount == 0)
         {
             return 0;
+        }
+
+        if (node.FixedOutputChannels is { } fixedOutputs && port < fixedOutputs.Length)
+        {
+            return Math.Clamp(fixedOutputs[port], 1, AudioGraphConstants.MaxChannelsPerPort);
         }
 
         // A source node produces mono until something else is asked for, and everything else takes

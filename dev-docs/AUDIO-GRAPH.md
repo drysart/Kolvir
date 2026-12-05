@@ -126,6 +126,9 @@ stereo is the same arithmetic here as in a browser.
 | `BiquadFilterNode` | Eight responses from the specification's coefficients. `GetFrequencyResponse` reads the filter out on the caller's thread. |
 | `IIRFilterNode` | Up to twenty taps each way; an unstable filter is silenced and reported instead of spreading NaN. |
 | `WaveShaperNode` | A transfer curve, interpolated. `Oversample` is `None` only, and the other two throw. |
+| `StereoPannerNode` | Equal-power panning, with the specification's two laws: one for a mono input, one for a stereo one. |
+| `ChannelSplitterNode` / `ChannelMergerNode` | The routing pair. Both ignore `ChannelCountMode` and `ChannelCount`, because their width is their port count. |
+| `DynamicsCompressorNode` | Threshold, knee, ratio, attack and release, with `Reduction` readable. The one node whose sound is ours rather than the specification's. |
 
 `AudioBufferSourceNode` is the whole of clip playback: `Voice` is one of these and a `GainNode`, which
 is why `playbackRate` is the pitch control and `loop` is the same loop the clip API has.
@@ -194,9 +197,8 @@ parameter with no events is a constant and costs nothing per frame.
 The plan stages these, and each one is a node or a member whose absence is a work item rather than a
 stub:
 
-- **The rest of the node inventory**: `ConvolverNode`, `DynamicsCompressorNode`, `StereoPannerNode`,
-  `ChannelSplitterNode`, `ChannelMergerNode`, `AnalyserNode`, and `AudioWorkletNode` with its
-  `AudioProcessor` hosting rules. The `AudioProcessor` contract above is what they are built on, and
+- **The rest of the node inventory**: `ConvolverNode`, `AnalyserNode`, and `AudioWorkletNode` with
+  its `AudioProcessor` hosting rules. The `AudioProcessor` contract above is what they are built on, and
   the naming rule is what they are named by.
 - **`PannerNode` with HRTF**, which is a research-grade lift rather than a member, and
   `MediaElementAudioSourceNode` and `MediaStreamAudioSourceNode`, which have no analogue here: there
