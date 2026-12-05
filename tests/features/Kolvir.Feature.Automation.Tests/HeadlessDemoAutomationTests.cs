@@ -329,10 +329,12 @@ public sealed class HeadlessDemoAutomationTests
     /// </remarks>
     private static JsonElement WaitForWindows(RawAutomationClient client, int count)
     {
-        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(60);
+        using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         string last = "(no answer)";
 
-        for (int attempt = 0; DateTime.UtcNow < deadline; attempt++)
+        // The pause between listings is a wait on the deadline's own handle: the listing holding the
+        // windows is the condition, and the deadline is a hang guard rather than a threshold.
+        for (int attempt = 0; !timeoutSource.IsCancellationRequested; attempt++)
         {
             string? response = client.Send($$"""{"id":{{attempt}},"cmd":"window.list"}""");
             last = response ?? "(the connection closed)";
@@ -350,7 +352,7 @@ public sealed class HeadlessDemoAutomationTests
                 return result.GetProperty("windows").Clone();
             }
 
-            Thread.Sleep(100);
+            timeoutSource.Token.WaitHandle.WaitOne(100);
         }
 
         Assert.Fail($"The sample never listed {count} windows. The last answer was:{Environment.NewLine}{last}");

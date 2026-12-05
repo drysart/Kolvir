@@ -323,9 +323,11 @@ public sealed class DemoAutomationSessionTests
     /// </remarks>
     private static string WaitForAWindow(RawAutomationClient client)
     {
-        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(30));
 
-        while (DateTime.UtcNow < deadline)
+        // The pause between listings is a wait on the deadline's own handle: the listing is the
+        // condition, and the deadline is a hang guard rather than a threshold.
+        while (!timeoutSource.IsCancellationRequested)
         {
             using JsonDocument listing = ProtocolHarness.Json(client.Send("""{"id":"list","cmd":"window.list"}"""));
 
@@ -335,7 +337,7 @@ public sealed class DemoAutomationSessionTests
                 return result.GetProperty("windows")[0].GetProperty("id").GetString()!;
             }
 
-            Thread.Sleep(100);
+            timeoutSource.Token.WaitHandle.WaitOne(100);
         }
 
         throw new TimeoutException("The demo never showed a window.");

@@ -10,18 +10,24 @@ namespace Kolvir.Feature.Automation.Tests;
 /// </remarks>
 internal static class Eventually
 {
+    /// <summary>How long each poll waits between two looks at the condition.</summary>
+    private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(20);
+
     public static void True(Func<bool> condition, string message, TimeSpan? timeout = null)
     {
-        DateTime deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(5));
+        // The deadline is the cancellation source's and the pause between polls is a wait on that
+        // source's handle, so the timeout is a hang guard rather than a threshold: a slow runner
+        // makes this wait longer and changes nothing about the answer.
+        using var timeoutSource = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(5));
 
-        while (DateTime.UtcNow < deadline)
+        while (!timeoutSource.IsCancellationRequested)
         {
             if (condition())
             {
                 return;
             }
 
-            Thread.Sleep(20);
+            timeoutSource.Token.WaitHandle.WaitOne(PollInterval);
         }
 
         Assert.Fail(message);

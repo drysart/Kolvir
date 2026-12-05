@@ -99,10 +99,13 @@ internal sealed class RawAutomationClient : IDisposable
     /// </summary>
     public static RawAutomationClient ConnectWithRetry(int port, TimeSpan timeout)
     {
-        DateTime deadline = DateTime.UtcNow + timeout;
+        // The deadline is the cancellation source's, and the pause between attempts is a wait on that
+        // source's handle: the timeout is a hang guard, not a threshold, so a slow runner makes this
+        // wait longer without changing whether it succeeds (dev-docs/TESTING-RUNBOOK.md).
+        using var timeoutSource = new CancellationTokenSource(timeout);
         Exception? last = null;
 
-        while (DateTime.UtcNow < deadline)
+        while (!timeoutSource.IsCancellationRequested)
         {
             try
             {
@@ -111,7 +114,7 @@ internal sealed class RawAutomationClient : IDisposable
             catch (SocketException ex)
             {
                 last = ex;
-                Thread.Sleep(100);
+                timeoutSource.Token.WaitHandle.WaitOne(100);
             }
         }
 

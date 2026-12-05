@@ -70,6 +70,12 @@ internal sealed class ProtocolHarness : IDisposable
     /// <summary>This connection's subscriptions, or null when there are no accessors.</summary>
     public ControlEventHub? Events { get; }
 
+    /// <summary>How long a test waits for a command it sent to answer before calling it stuck.</summary>
+    public static TimeSpan CommandDeadline { get; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>How long a frame-recording loop waits for the answer before it records another frame.</summary>
+    private static readonly TimeSpan FramePollInterval = TimeSpan.FromMilliseconds(2);
+
     public CommandContext Context { get; }
 
     public AutomationSession Session { get; }
@@ -118,16 +124,40 @@ internal sealed class ProtocolHarness : IDisposable
     public string SendWithFrame(string request)
     {
         Task<string?> sending = Task.Run(() => Send(request));
-        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
 
-        while (!sending.IsCompleted && DateTime.UtcNow < deadline)
+        Assert.IsTrue(
+            RecordFramesUntilCompleted(sending, Frames.RecordFrame, CommandDeadline),
+            "the command did not answer");
+
+        return sending.Result ?? throw new IOException("the command answered nothing");
+    }
+
+    /// <summary>
+    /// Records a frame at a time until <paramref name="command"/> completes, and answers whether it did.
+    /// </summary>
+    /// <remarks>
+    /// The wait is on the command's own completion - the handle its continuation sets - so the loop
+    /// wakes the moment the answer is in rather than sleeping for a guessed span, and the deadline is
+    /// a hang guard rather than a threshold: a slow runner waits longer instead of failing
+    /// (dev-docs/TESTING-RUNBOOK.md, "Deterministic tests").
+    /// </remarks>
+    public static bool RecordFramesUntilCompleted(Task command, Action recordFrame, TimeSpan deadline)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(recordFrame);
+
+        // The task's own handle, which is signalled when it completes however it completed - running
+        // out of frames to record is a pause, never a busy spin.
+        WaitHandle answered = ((IAsyncResult)command).AsyncWaitHandle;
+        using var timeoutSource = new CancellationTokenSource(deadline);
+
+        while (!command.IsCompleted && !timeoutSource.IsCancellationRequested)
         {
-            Frames.RecordFrame();
-            Thread.Sleep(2);
+            recordFrame();
+            answered.WaitOne(FramePollInterval);
         }
 
-        Assert.IsTrue(sending.IsCompleted, "the command did not answer");
-        return sending.Result ?? throw new IOException("the command answered nothing");
+        return command.IsCompleted;
     }
 
     /// <summary>
