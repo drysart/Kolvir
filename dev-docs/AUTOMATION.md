@@ -1322,6 +1322,27 @@ unchanged: the same PNG, the same `width`, `height`, `scaleFactor` and continuat
 the client area the same way. What changed is that it is asynchronous, so the capture blocks on the
 completion with a bounded wait and answers `native_unavailable` naming the timeout rather than hanging.
 
+**Three things that were wrong on the way there, each with the measurement that found it.** They are
+worth stating because each one is a plain-looking line of interop that fails as something else entirely.
+
+- **A native capture settles first, through the same `FrameSync` that `input` and `sync` use.**
+  ScreenCaptureKit lists only windows the window server has seen drawn, so a capture issued after
+  `window.list` has reported a window - which is before it has presented anything - said the window was
+  "not in the shareable list", which is also what a hidden window looks like. Measured on a freshly
+  launched sample: refused at 480 ms, and the identical request behind a `sync` returned 2560 by 1592 at
+  815 ms. The settle is `force: false`, so a capture still shows what the compositor drew rather than
+  what the feature painted, and its `sync_timeout` is swallowed: Windows can photograph a window nothing
+  painted, and macOS has its own sentence for one it cannot.
+- **The image is drawn while the filter and content that own its bytes are alive.** A `CGImage` from
+  ScreenCaptureKit reads through a surface those two keep alive; drawing it after they were released is a
+  use-after-free, and it presented as an intermittent `SIGSEGV` inside `CGContextDrawImage` - about one
+  capture in three on a paravirtual display - rather than as an error anyone could read.
+- **A hand-built block's literal and descriptor are never freed.** `_Block_copy` duplicates the literal
+  but keeps a *pointer* to the descriptor, so freeing either leaves a live copy pointing at freed memory.
+  The symptom was a crash afterwards, on a thread that had nothing to do with the capture - CoreGraphics
+  in one report, LaunchServices in the next - roughly one run in three, and it went away completely
+  (0 crashes in 6 runs, and no new crash reports) when the memory was left alone, at 96 bytes a capture.
+
 **ScreenCaptureKit needs the window number, and there is no public seam to the `NSWindow` that owns it.**
 The backend keeps its `NSWindow` `internal`, with `InternalsVisibleTo` for its own tests, and neither
 `Window` nor `IWindowBackend` exposes a native handle - deliberately, because a handle is exactly the

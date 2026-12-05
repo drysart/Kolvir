@@ -769,6 +769,31 @@ proves the working path. Those are covered by injecting the probe value instead 
 test that runs on every CI leg - which is exact for the policy and says nothing about TCC itself. A CI
 runner cannot close that gap either: it has no logged-in session to grant anything to.
 
+**Layer 5 re-verified after the base branch moved, because a green run from before a merge says nothing
+about the merged tree.** Layer 4 pushed six commits into the base (the shared settle, the subscription
+redesign, the headless pump), so the whole session was repeated against the merge `719b97d`:
+
+- **The settle landed in the middle of the input path and the layer already used it.** `input` settles
+  through `FrameSync` in `InputCommand`, so a native input against a **minimised** window answers
+  `settled:true` with `painted:true` and `forced:true` rather than timing out - measured, on the merged
+  tree, three times out of three runs. No second wait existed to remove.
+- **A native capture did *not*, and that was a defect the merge exposed.** With a faster `window.get`, the
+  first capture of a freshly launched window started arriving before the window had presented a frame, and
+  answered "not in ScreenCaptureKit's shareable list". `ShotCommand`'s native path now settles through the
+  same `FrameSync` first, `force: false`, with its `sync_timeout` swallowed; measured, the first capture
+  after launch went from refused at 480 ms to 2560 by 1592 at 815 ms.
+- **Two more interop defects surfaced under repetition, both now fixed and measured.** The captured image
+  was drawn after the filter and content that keep its surface alive had been released - an intermittent
+  `SIGSEGV` inside `CGContextDrawImage`; and the hand-built block's literal and descriptor were freed while
+  `_Block_copy`'s copy still pointed at the descriptor - a crash a second later on an unrelated thread,
+  about one run in three. Both are gone: **6 of 6 runs** of "launch, capture, minimise, restore, ask the
+  window" survived, and `MacNativeSessionTests` passed **3 of 3** with **no new crash reports** (33 before,
+  33 after).
+- **The numbers on the merged tree**: `dotnet build -c Release src/features/Kolvir.Feature.Automation`
+  gives both inner builds with 0 warnings; the automation suite on the Mac is **160 passed, 0 failed, 2
+  skipped** (the two Windows-only session tests); the full gesture set, both captures and the minimised
+  states were driven by hand over the socket three times, clean.
+
 **The matrix was dispatched on this branch, because a stacked PR gets no run of its own.** `gh workflow
 run tests.yml --ref feature/automation-macos-native`, which is what `tests.yml` asks for when a branch has
 no pull request against `develop`. All three legs are green: the automation feature's suite reports 146

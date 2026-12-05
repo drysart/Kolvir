@@ -67,7 +67,7 @@ internal static class ShotCommand
         Window window = Resolve(context, request, out Control? control, out string? controlId);
 
         Capture capture = mode == AutomationInputMode.Native
-            ? CaptureNative(context, window, control)
+            ? CaptureNative(context, window, control, request)
             : CaptureVirtual(context, window, control);
 
         using SKBitmap bitmap = capture.Bitmap;
@@ -197,8 +197,40 @@ internal static class ShotCommand
     }
 
     /// <summary>Captures the window as the compositor shows it, in physical pixels.</summary>
-    private static Capture CaptureNative(CommandContext context, Window window, Control? control)
+    /// <remarks>
+    /// <para>
+    /// <b>A native capture settles first, through the same <see cref="FrameSync"/> that <c>input</c> and
+    /// <c>sync</c> use, and on macOS that is not politeness.</b> ScreenCaptureKit lists only windows the
+    /// window server has seen drawn, so a capture issued against a window that exists but has not
+    /// presented a frame yet answers "not in the shareable list" - measured on a freshly launched sample
+    /// on macOS 27.2, the request was refused at 480 ms and the identical request straight after a
+    /// <c>sync</c> returned 2560 by 1592 at 815 ms. A virtual capture needs none of this: it paints the
+    /// tree itself, and that paint is the frame.
+    /// </para>
+    /// <para>
+    /// <b>It does not force a render.</b> <c>sync force:true</c> exists for a window nothing will paint;
+    /// a native capture is asking what the compositor shows, so a picture the force painted rather than
+    /// the application presenting is the wrong answer to that question. And a settle that finds no frame
+    /// is not a failed capture either, so its <c>sync_timeout</c> is swallowed and the capture
+    /// attempted: Windows can photograph a window nothing painted, and macOS answers with its own
+    /// sentence about why it cannot.
+    /// </para>
+    /// </remarks>
+    private static Capture CaptureNative(
+        CommandContext context,
+        Window window,
+        Control? control,
+        JsonElement request)
     {
+        try
+        {
+            FrameSync.Settle(context, FrameSync.Timeout(context, request), force: false, out _);
+        }
+        catch (AutomationCommandException ex) when (ex.Code == AutomationErrorCodes.SyncTimeout)
+        {
+            // Attempted anyway; the capture has its own answer for a window that cannot be photographed.
+        }
+
         return UiThread.Read(
             context.Application,
             () =>

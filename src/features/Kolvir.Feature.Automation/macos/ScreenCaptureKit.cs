@@ -72,19 +72,27 @@ internal static class ScreenCaptureKit
     /// <param name="windowNumber">The CoreGraphics window number.</param>
     /// <param name="width">The output width in pixels.</param>
     /// <param name="height">The output height in pixels.</param>
-    /// <param name="image">The <c>CGImage</c>, which the caller releases, or zero on failure.</param>
+    /// <param name="context">The bitmap context the image was drawn into, which the caller releases.</param>
+    /// <param name="pixels">That context's rows, <paramref name="width"/> by four bytes each.</param>
     /// <param name="failure">Why it failed, when it did.</param>
     /// <param name="detail">The platform's own words when it gave any, for a message.</param>
-    /// <returns>True when <paramref name="image"/> holds a picture.</returns>
+    /// <returns>True when <paramref name="pixels"/> holds a picture.</returns>
+    /// <remarks>
+    /// The pixels are this build's own copy by the time this returns: the capture is drawn while the
+    /// filter and content that keep its surface alive are still held, which is the only place that can be
+    /// done safely.
+    /// </remarks>
     internal static bool TryCapture(
         uint windowNumber,
         int width,
         int height,
-        out IntPtr image,
+        out IntPtr context,
+        out IntPtr pixels,
         out Failure failure,
         out string? detail)
     {
-        image = IntPtr.Zero;
+        context = IntPtr.Zero;
+        pixels = IntPtr.Zero;
         detail = null;
 
         IntPtr shareableClass = Objc.GetClass("SCShareableContent");
@@ -154,7 +162,35 @@ internal static class ScreenCaptureKit
                     Objc.SendVoidNuint(configuration, Objc.Selector("setWidth:"), (nuint)width);
                     Objc.SendVoidNuint(configuration, Objc.Selector("setHeight:"), (nuint)height);
 
-                    return TryScreenshot(screenshotClass, filter, configuration, out image, out failure, out detail);
+                    if (!TryScreenshot(screenshotClass, filter, configuration, out IntPtr image, out failure, out detail))
+                    {
+                        return false;
+                    }
+
+                    // Drawn here, with the filter and the content still alive, and not by the caller:
+                    // the image's bytes live in a surface those two keep alive, so drawing it after they
+                    // have been released is a use-after-free. It showed up as an intermittent
+                    // SIGSEGV inside CGContextDrawImage on a paravirtual macOS display, roughly one
+                    // capture in three, and never in the process that had just drawn the window.
+                    try
+                    {
+                        context = MacNativeMethods.CreateBitmapContext(width, height, out pixels);
+
+                        if (context == IntPtr.Zero || pixels == IntPtr.Zero)
+                        {
+                            failure = Failure.CaptureFailed;
+                            detail = $"CoreGraphics would not make a {width} by {height} bitmap";
+                            return false;
+                        }
+
+                        MacNativeMethods.DrawImage(context, image, width, height);
+
+                        return true;
+                    }
+                    finally
+                    {
+                        MacNativeMethods.ReleaseImage(image);
+                    }
                 }
                 finally
                 {
@@ -218,6 +254,13 @@ internal static class ScreenCaptureKit
     }
 
     /// <summary>The <c>SCWindow</c> whose window number is <paramref name="windowNumber"/>, or zero.</summary>
+    /// <remarks>
+    /// One look, no retry. A window that has just been created or restored is not in this list until the
+    /// window server has seen a frame from it, and the thing that produces that frame is the settle in
+    /// <c>ShotCommand</c> - not a loop here, which would hold the UI thread that has to paint it. Measured
+    /// on macOS 27.2: a first capture without the settle was refused at 480 ms, and the same request
+    /// behind it returned 2560 by 1592 at 815 ms.
+    /// </remarks>
     private static IntPtr FindWindow(IntPtr content, uint windowNumber)
     {
         IntPtr windows = Objc.SendPtr(content, Objc.Selector("windows"));
@@ -351,16 +394,30 @@ internal static class ScreenCaptureKit
             return new Block(literal, descriptor, invoke);
         }
 
-        public void Dispose()
-        {
-            Marshal.FreeHGlobal(_literal);
-            Marshal.FreeHGlobal(_descriptor);
-
-            // NOT releasing _invoke: the runtime's copy of the block still points at the same function
-            // pointer, and the framework may still hold it. The delegate is rooted by its closure for the
-            // life of the process, which is the safe side of that.
-            GC.KeepAlive(_invoke);
-        }
+        /// <summary>
+        /// Keeps the block's memory, rather than freeing it, and says why.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <b>The framework's copy of a block points back at this literal's descriptor.</b>
+        /// <c>_Block_copy</c> duplicates the literal into memory the runtime owns, but the descriptor - the
+        /// struct that says how big the literal is and which helpers it has - is a pointer, not a copy, so
+        /// freeing it here leaves a live copy pointing into freed memory. Nothing observable happens at the
+        /// free; what happens is a segfault some other time, on whatever thread touches the corrupted heap
+        /// next, which is exactly what this build hit: an intermittent crash in code that had just been
+        /// through a capture, with the faulting frame in CoreGraphics in one run and in LaunchServices in
+        /// the next.
+        /// </para>
+        /// <para>
+        /// So the literal and its descriptor are one allocation each, once per capture, and they stay.
+        /// Ninety-six bytes per capture is a leak this build accepts rather than a corruption it cannot
+        /// reproduce on demand - and the alternative, refcounting blocks whose copy semantics are the
+        /// platform's business, is a bug waiting for a customer instead of a leak waiting for a profiler.
+        /// The delegate is kept alive for the same reason: the copy calls the function pointer this literal
+        /// carries.
+        /// </para>
+        /// </remarks>
+        public void Dispose() => GC.KeepAlive(_invoke);
 
         /// <summary>The block's invocation: the block, then the two arguments.</summary>
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]

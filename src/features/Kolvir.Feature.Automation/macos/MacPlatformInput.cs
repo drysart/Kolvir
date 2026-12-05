@@ -283,7 +283,8 @@ internal sealed class MacPlatformInput : IPlatformInput
             entry.Number,
             width,
             height,
-            out IntPtr image,
+            out IntPtr context,
+            out IntPtr pixels,
             out ScreenCaptureKit.Failure failure,
             out string? detail))
         {
@@ -292,11 +293,16 @@ internal sealed class MacPlatformInput : IPlatformInput
 
         try
         {
-            return Read(image, entry, window) ?? throw Refused(window, entry, ScreenCaptureKit.Failure.CaptureFailed, "and the image it produced is all zero bytes");
+            return Read(context, pixels, width, height, entry, window)
+                ?? throw Refused(
+                    window,
+                    entry,
+                    ScreenCaptureKit.Failure.CaptureFailed,
+                    "and the image it produced is all zero bytes");
         }
         finally
         {
-            MacNativeMethods.ReleaseImage(image);
+            MacNativeMethods.ReleaseContext(context);
         }
     }
 
@@ -341,11 +347,26 @@ internal sealed class MacPlatformInput : IPlatformInput
     }
 
     /// <summary>Turns a captured image into the client area's pixels, or null when it is empty.</summary>
-    private static SKBitmap? Read(IntPtr image, MacWindow entry, Window window)
+    /// <param name="context">The bitmap context the capture drew into, released by the caller.</param>
+    /// <param name="pixels">Its rows, four bytes each.</param>
+    /// <param name="width">Its width in pixels.</param>
+    /// <param name="height">Its height in pixels.</param>
+    /// <param name="entry">The window server's entry for the window, which the crop is measured from.</param>
+    /// <param name="window">The window, for the client size and for the refusal's arithmetic.</param>
+    /// <remarks>
+    /// The drawing has already happened - <see cref="ScreenCaptureKit.TryCapture"/> does it while the
+    /// capture's filter and content are alive, because the image's bytes live in a surface those two keep
+    /// alive and drawing after they were released is a use-after-free. What is left here is arithmetic
+    /// over a rectangle this build owns.
+    /// </remarks>
+    private static SKBitmap? Read(
+        IntPtr context,
+        IntPtr pixels,
+        int width,
+        int height,
+        MacWindow entry,
+        Window window)
     {
-        int width = MacNativeMethods.ImageWidth(image);
-        int height = MacNativeMethods.ImageHeight(image);
-
         MacCaptureCrop crop = MacCoordinateSpace.CropClientArea(entry.Bounds, window.ClientSize, width, height);
 
         if (!crop.FrameMatches || crop.Width <= 0 || crop.Height <= 0)
@@ -358,22 +379,7 @@ internal sealed class MacPlatformInput : IPlatformInput
                 + "usual reason; the same request again usually succeeds.");
         }
 
-        IntPtr context = MacNativeMethods.CreateBitmapContext(width, height, out IntPtr pixels);
-
-        if (context == IntPtr.Zero || pixels == IntPtr.Zero)
         {
-            throw new AutomationCommandException(
-                AutomationErrorCodes.NativeUnavailable,
-                $"CoreGraphics would not make a {width} by {height} bitmap to draw the capture into.");
-        }
-
-        try
-        {
-            // Drawing rather than reading the image's data provider, because a window whose backing
-            // store is an IOSurface gives the process that owns it a provider full of zeros - see
-            // MacNativeMethods.CreateBitmapContext for the measurement.
-            MacNativeMethods.DrawImage(context, image, width, height);
-
             var info = new SKImageInfo(crop.Width, crop.Height, SKColorType.Bgra8888, SKAlphaType.Opaque);
             var bitmap = new SKBitmap(info);
             IntPtr destination = bitmap.GetPixels();
@@ -403,10 +409,6 @@ internal sealed class MacPlatformInput : IPlatformInput
             }
 
             return bitmap;
-        }
-        finally
-        {
-            MacNativeMethods.ReleaseContext(context);
         }
     }
 
