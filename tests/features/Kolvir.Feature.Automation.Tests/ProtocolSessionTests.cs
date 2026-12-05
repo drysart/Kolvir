@@ -222,14 +222,40 @@ public sealed class ProtocolSessionTests
 
         Assert.AreEqual(Environment.ProcessId, result.GetProperty("processId").GetInt32());
         Assert.AreEqual("Automation Test", result.GetProperty("name").GetString());
-        Assert.IsTrue(result.GetProperty("privateBytes").GetInt64() > 0, "private bytes are reported");
-        Assert.IsTrue(result.GetProperty("workingSetBytes").GetInt64() > 0, "working set is reported");
-        Assert.IsTrue(result.GetProperty("managedHeapBytes").GetInt64() > 0, "the managed heap is reported");
-        Assert.IsTrue(result.GetProperty("threadCount").GetInt32() > 0);
+        Assert.IsTrue(result.GetProperty("managedHeapBytes").GetInt64() > 0, "the managed heap is always a number");
         Assert.IsTrue(result.GetProperty("uptimeMs").GetDouble() >= 0);
         Assert.IsFalse(string.IsNullOrWhiteSpace(result.GetProperty("runtime").GetString()));
         Assert.IsFalse(string.IsNullOrWhiteSpace(result.GetProperty("os").GetString()));
         StringAssert.Contains(result.GetProperty("backend").GetString(), "HeadlessApplicationBackend");
+
+        // The operating system's own figures are a number where the platform reports them and an
+        // explicit null where it does not - macOS answers zero for private bytes, and a zero is
+        // reported as null rather than passed on as a measurement - so what is asserted is that a
+        // reported figure is a real one and that the shape never changes.
+        foreach (string name in new[] { "privateBytes", "workingSetBytes", "threadCount" })
+        {
+            JsonElement figure = result.GetProperty(name);
+
+            if (figure.ValueKind == JsonValueKind.Null)
+            {
+                continue;
+            }
+
+            Assert.AreEqual(JsonValueKind.Number, figure.ValueKind, $"{name} is a number or an explicit null");
+            Assert.IsTrue(figure.GetInt64() > 0, $"{name} is only reported when it is a real figure");
+        }
+
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+        {
+            Assert.AreNotEqual(
+                JsonValueKind.Null,
+                result.GetProperty("privateBytes").ValueKind,
+                "Windows and Linux report private bytes; macOS is the platform without the figure");
+            Assert.AreNotEqual(
+                JsonValueKind.Null,
+                result.GetProperty("workingSetBytes").ValueKind,
+                "every platform this suite runs on reports the working set");
+        }
     }
 
     [TestMethod]

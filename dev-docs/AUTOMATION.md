@@ -192,10 +192,10 @@ it has. This is the one command that touches the operating system on the server'
 |---|---|
 | `processId` | The process's id. |
 | `name` | The application's name. |
-| `privateBytes` | `Process.PrivateMemorySize64`: what the process has committed. The number a task manager shows. |
+| `privateBytes` | `Process.PrivateMemorySize64`: what the process has committed. The number a task manager shows. `null` where the platform does not report it — macOS answers zero, which is reported as `null` rather than as a measurement. |
 | `workingSetBytes` | `Process.WorkingSet64`: what is resident. The number that moves when a surface is uploaded to the GPU. |
-| `managedHeapBytes` | `GC.GetTotalMemory(false)`: what the .NET heap is holding, before a collection. |
-| `threadCount` | The process's threads. |
+| `managedHeapBytes` | `GC.GetTotalMemory(false)`: what the .NET heap is holding, before a collection. Always a number: it comes from the runtime, not from the operating system. |
+| `threadCount` | The process's threads, or `null` where the platform will not enumerate them. |
 | `uptimeMs` | How long the process has been up. |
 | `runtime` | The framework description, from `RuntimeInformation`. |
 | `os` | The operating system description, from `RuntimeInformation`. |
@@ -207,6 +207,13 @@ it has. This is the one command that touches the operating system on the server'
 repository's measurements depend on knowing which is which: private bytes is what was committed,
 working set is what is resident, and the managed heap is the third, different, number. A client that
 reports "memory" without saying which of them it used is reporting nothing.
+
+**A figure the platform does not report is `null`, never zero.** macOS answers `0` for
+`Process.PrivateMemorySize64`, and "0 private bytes" is a false statement about a process holding
+megabytes; the `0` is read as "no figure" and sent as `null`. `managedHeapBytes` is the exception
+that is always a number, because it comes from the runtime rather than from the operating system. A
+client that needs a figure should therefore check for `null` rather than assuming a number, and one
+that averages a series should skip the nulls rather than dragging the average down with zeros.
 
 A screen's `bounds` and `workingArea` are in logical pixels, `scaleFactor` is logical-to-physical,
 `dpi` is `96 * scaleFactor`, and `refreshRate` is in Hz or `null` when the backend cannot say.
