@@ -210,9 +210,15 @@ public sealed class ControlCommandTests
     public void EveryValueFamilyHasAGeneratedConversion()
     {
         using ProtocolHarness harness = Create();
+
+        // A child rather than the window's own root: a settle renders, and a render lays out, which
+        // re-bounds the root to the client area. The rectangle assertions below are about what the
+        // write put there, so they belong on a control layout does not own.
+        var root = new Panel { Name = "root" };
         var panel = new Panel { Name = "values" };
-        Open("Values", panel);
-        string id = RootId(harness, "Values");
+        root.Controls.Add(panel);
+        Open("Values", root);
+        string id = ChildId(harness, "Values", "values");
 
         // A boolean.
         Set(harness, id, "AutoSize", "true");
@@ -241,6 +247,12 @@ public sealed class ControlCommandTests
         Set(harness, id, "BackColor", "\"inherit\"");
         Assert.IsTrue(panel.BackColor.TryGetValue<InheritedValue>(out _), "\"inherit\" selects the InheritedValue case");
 
+        // Geometry needs the control out of the layout's hands first: a settle now renders, a render
+        // lays out, and a docked or auto-sizing control has its bounds recomputed every time. What is
+        // asserted below is what the write put there, so the layout is told to leave it alone.
+        Set(harness, id, "AutoSize", "false");
+        Set(harness, id, "Dock", "\"None\"");
+
         // A size, a point and a rectangle. The rectangle comes first because assigning Bounds resets
         // Location, and then the point moves the rectangle without resizing it.
         Set(harness, id, "MinimumSize", """{"width":10,"height":20}""");
@@ -262,9 +274,9 @@ public sealed class ControlCommandTests
             harness.Send($$"""{"id":9,"cmd":"control.props","control":"{{id}}","action":"get","names":["AutoSize","Opacity","Dock","BackColor","MinimumSize","Location","Bounds","LineHeight"]}"""));
 
         JsonElement values = read.RootElement.GetProperty("result").GetProperty("values");
-        Assert.IsTrue(values.GetProperty("AutoSize").GetBoolean());
+        Assert.IsFalse(values.GetProperty("AutoSize").GetBoolean(), "the last boolean written, read back");
         Assert.AreEqual(0.25d, values.GetProperty("Opacity").GetDouble());
-        Assert.AreEqual("Top", values.GetProperty("Dock").GetString(), "an enum is written by name");
+        Assert.AreEqual("None", values.GetProperty("Dock").GetString(), "an enum is written by name");
         Assert.AreEqual("InheritedValue", values.GetProperty("BackColor").GetProperty("case").GetString());
         Assert.AreEqual(10d, values.GetProperty("MinimumSize").GetProperty("width").GetDouble());
         Assert.AreEqual(5d, values.GetProperty("Location").GetProperty("x").GetDouble());
@@ -339,21 +351,68 @@ public sealed class ControlCommandTests
     }
 
     [TestMethod]
-    public void ASetThatNoFrameFollowsAnswersSyncTimeout()
+    public void ASetAgainstAWindowThatCannotPaintSettlesWithARenderedFrame()
     {
         using ProtocolHarness harness = Create();
         var panel = new Panel { Name = "unpainted" };
         Open("Unpainted", panel);
 
-        // No frames are recorded, so the wait cannot succeed: the write happened, and the reply is the
-        // timeout rather than a hang.
-        using JsonDocument document = ProtocolHarness.Json(
-            harness.Send("""{"id":1,"cmd":"control.props","windowTitle":"Unpainted","controlName":"unpainted","action":"set","property":"Text","value":"written","timeoutMs":30}"""));
+        // Nothing here records a frame and a headless window can never be shown, so no frame is coming.
+        // The settle renders instead of waiting, which is what makes "write it, then read it" work
+        // against a minimised window - and the reply says it was rendered rather than painted.
+        JsonElement result = SetAndReadBack(harness, "Text", "\"written\"", timeoutMs: 2000);
 
-        Assert.AreEqual(
-            AutomationErrorCodes.SyncTimeout,
-            document.RootElement.GetProperty("error").GetProperty("code").GetString());
-        Assert.AreEqual("written", panel.Text, "the write itself succeeded; only the frame never arrived");
+        Assert.AreEqual("written", result.GetProperty("value").GetString());
+        Assert.IsTrue(result.GetProperty("forced").GetBoolean(), "the frame came from a render");
+        Assert.IsTrue(result.GetProperty("painted").GetBoolean());
+        Assert.AreEqual("written", panel.Text);
+    }
+
+    [TestMethod]
+    public void ASetAgainstAMinimisedWindowSettlesAndTheValueReadsBack()
+    {
+        // The case a script actually writes, on the shape it actually runs in: a real loop on its own
+        // thread, a real socket, a window that was shown and is now minimised so the platform will
+        // never paint it. The write has to come back settled rather than as a timeout, and the value
+        // has to be there afterwards.
+        var box = new TextBox { Name = "field" };
+        using RunningHarness harness = RunningHarness.Start(
+            () => new Window("Minimised", box),
+            accessors: ControlAccessors.All);
+
+        using RawAutomationClient client = harness.Connect();
+        _ = client.Send("""{"id":1,"cmd":"hello"}""");
+
+        string id;
+
+        using (JsonDocument tree = ProtocolHarness.Json(
+            client.Send("""{"id":2,"cmd":"tree","windowTitle":"Minimised","depth":1}""")))
+        {
+            id = tree.RootElement.GetProperty("result").GetProperty("root").GetProperty("id").GetString()!;
+        }
+
+        using (JsonDocument set = ProtocolHarness.Json(
+            client.Send($$"""{"id":3,"cmd":"control.props","control":"{{id}}","action":"set","property":"Text","value":"typed while minimised","timeoutMs":5000}""")))
+        {
+            JsonElement result = set.RootElement.GetProperty("result");
+
+            Assert.AreEqual("typed while minimised", result.GetProperty("value").GetString());
+            Assert.IsTrue(
+                result.GetProperty("forced").GetBoolean(),
+                "the window cannot paint, so the settle rendered rather than waiting");
+            Assert.IsTrue(result.GetProperty("frame").GetInt64() >= 0);
+        }
+
+        using (JsonDocument read = ProtocolHarness.Json(
+            client.Send($$"""{"id":4,"cmd":"control.props","control":"{{id}}","action":"get","names":["Text"]}""")))
+        {
+            Assert.AreEqual(
+                "typed while minimised",
+                read.RootElement.GetProperty("result").GetProperty("values").GetProperty("Text").GetString(),
+                "and the value reads back afterwards");
+        }
+
+        Assert.AreEqual("typed while minimised", box.Text);
     }
 
     [TestMethod]
@@ -1138,6 +1197,29 @@ public sealed class ControlCommandTests
         Assert.IsTrue(
             document.RootElement.TryGetProperty("result", out _),
             $"setting {property} failed: {response}");
+    }
+
+    /// <summary>Sets a property by name in a window and answers the reply's <c>result</c>.</summary>
+    private static JsonElement SetAndReadBack(
+        ProtocolHarness harness,
+        string property,
+        string json,
+        int timeoutMs,
+        string? controlId = null)
+    {
+        string target = controlId is null
+            ? """ "windowTitle":"Unpainted","controlName":"unpainted" """
+            : $$""" "control":"{{controlId}}" """;
+
+        string request =
+            $$"""{"id":1,"cmd":"control.props",{{target}},"action":"set","property":"{{property}}","value":{{json}},"timeoutMs":{{timeoutMs}}}""";
+
+        using JsonDocument document = ProtocolHarness.Json(harness.Send(request));
+        Assert.IsTrue(
+            document.RootElement.TryGetProperty("result", out JsonElement result),
+            $"setting {property} failed: {request}");
+
+        return result.Clone();
     }
 
     private static JsonElement? Find(JsonElement descriptors, string name)

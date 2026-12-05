@@ -19,6 +19,13 @@ namespace Kolvir.Feature.Automation;
 /// <c>managedHeapBytes</c> is the third, and the only one that says what the .NET heap is holding.
 /// </para>
 /// <para>
+/// A figure a platform does not report is <c>null</c>, never zero. macOS answers zero for
+/// <see cref="Process.PrivateMemorySize64"/>, and "0 private bytes" is a false statement about a
+/// process holding megabytes; null is the honest one, and a client that needs the figure can say it
+/// is unavailable instead of plotting a zero. The managed heap comes from the runtime rather than
+/// from the operating system, so it is always a number.
+/// </para>
+/// <para>
 /// Screens come from the backend, which means the read belongs to the UI thread. It is marshalled
 /// while the application is running; before its loop starts - or after it has returned - the
 /// snapshot taken at startup answers instead, because there is no UI thread left to ask.
@@ -37,10 +44,10 @@ internal static class AppCommand
         result.WriteStartObject();
         result.WriteNumber("processId", Environment.ProcessId);
         result.WriteString("name", ApplicationIdentity.Name(application));
-        result.WriteNumber("privateBytes", process.PrivateMemorySize64);
-        result.WriteNumber("workingSetBytes", process.WorkingSet64);
+        WriteFigure(result, "privateBytes", ReadFigure(() => process.PrivateMemorySize64));
+        WriteFigure(result, "workingSetBytes", ReadFigure(() => process.WorkingSet64));
         result.WriteNumber("managedHeapBytes", GC.GetTotalMemory(forceFullCollection: false));
-        result.WriteNumber("threadCount", process.Threads.Count);
+        WriteFigure(result, "threadCount", ReadFigure(() => process.Threads.Count));
         result.WriteNumber("uptimeMs", UptimeMilliseconds(process));
         result.WriteString("runtime", RuntimeInformation.FrameworkDescription);
         result.WriteString("os", RuntimeInformation.OSDescription);
@@ -51,6 +58,46 @@ internal static class AppCommand
 
         WriteScreens(result, ReadScreens(context));
         result.WriteEndObject();
+    }
+
+    /// <summary>
+    /// Reads one process figure, or null when this platform does not report it.
+    /// </summary>
+    /// <remarks>
+    /// Two things are treated as "does not report it". A member that throws - which several of
+    /// <see cref="Process"/>'s Unix paths do, for a figure their platform does not expose - and a
+    /// member that answers zero. The zero is the important case and it is not a defensive habit:
+    /// macOS answers <c>0</c> for <see cref="Process.PrivateMemorySize64"/>, and a client told "0
+    /// private bytes" would be told something false about a process that is holding megabytes. Null
+    /// says the figure is unavailable, which is the truth, and a client that needs it can say so
+    /// instead of plotting a line through zeros.
+    /// </remarks>
+    private static long? ReadFigure(Func<long> read)
+    {
+        ArgumentNullException.ThrowIfNull(read);
+
+        try
+        {
+            long value = read();
+            return value > 0 ? value : null;
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidOperationException or Win32Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Writes a figure, or an explicit null when the platform would not give one.</summary>
+    private static void WriteFigure(Utf8JsonWriter writer, string name, long? figure)
+    {
+        if (figure is { } value)
+        {
+            writer.WriteNumber(name, value);
+        }
+        else
+        {
+            writer.WriteNull(name);
+        }
     }
 
     /// <summary>

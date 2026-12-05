@@ -49,6 +49,17 @@ public static class AutomationErrorCodes
     /// <summary>No frame was painted within the timeout the request asked for.</summary>
     public const string SyncTimeout = "sync_timeout";
 
+    /// <summary>
+    /// A forced frame was asked for and no window had a client size to render at.
+    /// </summary>
+    /// <remarks>
+    /// A minimised win32 window can report no client size at all, and rendering at zero pixels would
+    /// hand back a blank image that looks like a defect in the application. The forced render
+    /// therefore uses the last non-empty size the window had, and this answer means there is none -
+    /// the window has never been shown at a size.
+    /// </remarks>
+    public const string NoRenderSize = "no_render_size";
+
     /// <summary>The client asked for a protocol version this build does not speak.</summary>
     public const string UnsupportedProtocol = "unsupported_protocol";
 
