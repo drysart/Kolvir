@@ -183,7 +183,8 @@ public sealed class HeadlessDemoAutomationTests
             // without a platform half it is `mode_not_supported`, and on Windows - where the package
             // does have one - it is `native_unavailable`, because the sample's window is on the
             // headless backend and has no native window to print. What must never happen is the
-            // virtual capture being answered to a native request.
+            // virtual capture being answered to a native request. The code is the assertion; the
+            // sentence is only required to say something, because no client dispatches on prose.
             using (JsonDocument native = ProtocolHarness.Json(
                 client.Send($$"""{"id":52,"cmd":"shot","window":"{{mainId}}","mode":"native"}""")))
             {
@@ -195,7 +196,13 @@ public sealed class HeadlessDemoAutomationTests
                     code,
                     "a native screenshot is refused on this build, and refused rather than approximated");
 
-                StringAssert.Contains(error.GetProperty("message").GetString(), "native");
+                Assert.IsFalse(
+                    string.IsNullOrWhiteSpace(error.GetProperty("message").GetString()),
+                    "and the refusal explains itself");
+
+                Assert.IsFalse(
+                    native.RootElement.TryGetProperty("result", out _),
+                    "a refused native request never carries the virtual capture in its place");
             }
 
             using (JsonDocument menu = ProtocolHarness.Json(
@@ -267,7 +274,10 @@ public sealed class HeadlessDemoAutomationTests
         }
         catch (Exception ex)
         {
-            Assert.Fail($"{ex.Message}{Environment.NewLine}demo output:{Environment.NewLine}{DemoProcess.Output(output)}");
+            Assert.Fail(
+                $"{ex.Message}{Environment.NewLine}"
+                + $"{DemoProcess.Describe(process)}{Environment.NewLine}"
+                + $"demo output:{Environment.NewLine}{DemoProcess.Output(output)}");
         }
         finally
         {

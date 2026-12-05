@@ -270,36 +270,46 @@ public sealed class InputCommandTests
     }
 
     [TestMethod]
-    public void AKeyThisBuildDoesNotKnowIsRefusedWithTheOnesItDoes()
+    public void AKeyThisBuildDoesNotKnowIsRefusedAndADocumentedOneIsNot()
     {
         using var harness = ProtocolHarness.Create();
         TestWindow.Open(harness, "BadKey", new Panel());
 
-        using JsonDocument reply = ProtocolHarness.Json(
+        using JsonDocument refused = ProtocolHarness.Json(
             harness.Send("""{"id":1,"cmd":"input","action":"keyDown","window":"w1","key":"F5"}"""));
 
-        JsonElement error = reply.RootElement.GetProperty("error");
+        Assert.AreEqual(
+            "invalid_request",
+            refused.RootElement.GetProperty("error").GetProperty("code").GetString(),
+            "a key outside the documented set is a typo, not a request to guess");
 
-        Assert.AreEqual("invalid_request", error.GetProperty("code").GetString());
-        StringAssert.Contains(error.GetProperty("message").GetString(), "PageDown", "the message lists what it does know");
+        // The other half of the contract: a key the format does document is accepted. Asserting the
+        // refusal's wording instead would say nothing about whether `PageDown` - the key a script
+        // actually writes - still works.
+        using JsonDocument accepted = ProtocolHarness.Json(
+            harness.Send("""{"id":2,"cmd":"input","action":"keyDown","window":"w1","key":"PageDown"}"""));
+
+        Assert.AreEqual(
+            "PageDown",
+            accepted.RootElement.GetProperty("result").GetProperty("key").GetString(),
+            "a documented key is dispatched and echoed by its own name");
     }
 
     [TestMethod]
-    public void NativeInputIsRefusedOnThisBuildAndNamesThePlatform()
+    public void NativeInputIsRefusedAndTheRefusalMatchesTheModesHelloPublishes()
     {
         using var harness = ProtocolHarness.Create();
         TestWindow.Open(harness, "Native", new Panel());
+
+        // The structured answer first: this is what a client reads to decide whether to ask at all,
+        // and the refusal below has to agree with it rather than carry its own opinion.
+        ModeReplies.Modes modes = ModeReplies.Read(harness);
 
         using JsonDocument reply = ProtocolHarness.Json(
             harness.Send(
                 """{"id":1,"cmd":"input","action":"click","window":"w1","x":10,"y":10,"mode":"native"}"""));
 
-        JsonElement error = reply.RootElement.GetProperty("error");
-        string message = error.GetProperty("message").GetString()!;
-
-        Assert.AreEqual("mode_not_supported", error.GetProperty("code").GetString());
-        StringAssert.Contains(message, "native", "the message names the mode it cannot perform");
-        StringAssert.Contains(message, "hello", "and says where the answer was published");
+        ModeReplies.AssertRefused(reply.RootElement.GetProperty("error"), modes);
     }
 
     [TestMethod]
@@ -307,29 +317,41 @@ public sealed class InputCommandTests
     {
         using var harness = ProtocolHarness.Create();
 
-        using JsonDocument reply = ProtocolHarness.Json(harness.Send("""{"id":1,"cmd":"hello"}"""));
-        JsonElement modes = reply.RootElement.GetProperty("result").GetProperty("modes");
+        ModeReplies.Modes modes = ModeReplies.Read(harness);
 
-        Assert.AreEqual("virtual", modes.GetProperty("default").GetString());
+        Assert.AreEqual("virtual", modes.Default);
+        Assert.IsTrue(
+            modes.Available.Contains("virtual"),
+            "virtual is the mode that works everywhere, which is why it is the default");
 
-        string[] available = [.. modes.GetProperty("available").EnumerateArray().Select(e => e.GetString()!)];
-
-        CollectionAssert.Contains(available, "virtual");
-
-        JsonElement native = modes.GetProperty("native");
         Assert.AreEqual(
             PlatformInput.Current.Supported,
-            native.GetProperty("available").GetBoolean(),
+            modes.Native,
             "the block reports what the platform half can really do, not what a document says");
 
-        if (PlatformInput.Current.Supported)
+        Assert.IsFalse(
+            string.IsNullOrWhiteSpace(modes.Platform),
+            "the platform is named in a field, so no client has to parse a sentence to learn it");
+
+        // One answer, two views of it. A client that reads `available` and a client that reads the
+        // `native` block must not be able to disagree about what this build can do.
+        Assert.AreEqual(
+            modes.Native,
+            modes.Available.Contains("native"),
+            "`available` says exactly what the `native` block says");
+
+        if (modes.Native)
         {
-            Assert.AreEqual(JsonValueKind.Null, native.GetProperty("reason").ValueKind);
+            Assert.IsNull(modes.Reason, "a mode that is available has nothing to explain");
+            Assert.IsFalse(
+                string.IsNullOrWhiteSpace(modes.Mechanism),
+                "and says what it uses to perform it");
         }
         else
         {
-            CollectionAssert.DoesNotContain(available, "native");
-            StringAssert.Contains(native.GetProperty("reason").GetString(), "native");
+            Assert.IsFalse(
+                string.IsNullOrWhiteSpace(modes.Reason),
+                "a mode that is not available says why, in the same reply - not on a request that fails");
         }
     }
 

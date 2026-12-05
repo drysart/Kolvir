@@ -1095,6 +1095,11 @@ internal static class Program
 
         var automation = new AutomationOptions(port);
 
+        // A scripted run is exactly the case the request trace exists for: when a client hangs, the
+        // captured output says which request dispatch reached last, and a run that logged nothing at
+        // all says the bytes never arrived. Every other launch of this sample prints nothing extra.
+        automation.LogRequests = true;
+
         if (ArgumentValue(args, "--automation-token") is { } token)
         {
             automation.Token = token;

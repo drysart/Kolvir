@@ -158,18 +158,17 @@ public sealed class ShotCommandTests
     }
 
     [TestMethod]
-    public void ANativeShotIsRefusedOnThisBuildAndNamesThePlatform()
+    public void ANativeShotIsRefusedAndTheRefusalMatchesTheModesHelloPublishes()
     {
         using var harness = ProtocolHarness.Create();
         TestWindow.Open(harness, "NativeShot", new Panel());
 
+        ModeReplies.Modes modes = ModeReplies.Read(harness);
+
         using JsonDocument reply = ProtocolHarness.Json(
             harness.Send("""{"id":1,"cmd":"shot","window":"w1","mode":"native"}"""));
 
-        JsonElement error = reply.RootElement.GetProperty("error");
-
-        Assert.AreEqual("mode_not_supported", error.GetProperty("code").GetString());
-        StringAssert.Contains(error.GetProperty("message").GetString(), "native");
+        ModeReplies.AssertRefused(reply.RootElement.GetProperty("error"), modes);
     }
 
     [TestMethod]

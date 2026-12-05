@@ -1231,6 +1231,7 @@ call site, and `hello`'s `accessors.types` over the wire.
 | `AllowRemote` | `false` | Binding anywhere else fails at startup unless this is set. |
 | `Token` | empty | No authentication. Set one, or do not bind beyond loopback. |
 | `DefaultMode` | `virtual` | The mode that works without a desktop. |
+| `LogRequests` | `false` | Traces each request as it reaches dispatch. Off because a busy client would drown the log; on for a scripted run, where the question is which request a hang reached. |
 
 **The loopback default is load-bearing for two independent reasons.**
 
@@ -1257,6 +1258,16 @@ sets it is expected to have a person in front of it.
 Every server logs its start (endpoint, default mode, whether a token is configured), every connection
 and disconnection with the client's remote endpoint, and its stop. A listener that accepts remote
 connections with no token also logs a warning that says so, once, at startup.
+
+A disconnection says which of the four ways it ended - the client closed, a read failed, writing an
+answer failed, or the server stopped it - because "connected, then nothing" has several causes and a
+log that only says "disconnected" leaves the reader with all of them.
+
+`LogRequests` adds two lines per request: the line as it reaches dispatch and again when its answer is
+written. It is off by default and belongs on in a scripted run, because the first question about a
+client that is connected and never answered is whether the request reached dispatch at all. With the
+trace on, the log either names the request that hung or shows nothing after `client connected` - and
+those two silences mean different things.
 
 ### Shutdown
 

@@ -273,7 +273,8 @@ internal sealed class AutomationListener
                 outbox,
                 events,
                 _log,
-                this.Remove);
+                this.Remove,
+                _options.LogRequests);
 
             _connections.TryAdd(connection, 0);
             _log($"automation: client connected {connection.Remote}");

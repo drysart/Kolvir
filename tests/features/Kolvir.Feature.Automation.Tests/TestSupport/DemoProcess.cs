@@ -183,9 +183,12 @@ internal static class DemoProcess
             return;
         }
 
+        // Timestamped, because the ordering of these lines is the diagnosis. "listening", "client
+        // connected" and no answer is one failure when the connect was a second before the timeout and
+        // a different one when the client closed immediately after it, and the raw lines look alike.
         lock (output)
         {
-            output.AppendLine(line);
+            output.Append(DateTime.UtcNow.ToString("HH:mm:ss.fff")).Append(' ').AppendLine(line);
         }
     }
 
@@ -199,4 +202,28 @@ internal static class DemoProcess
 
     /// <summary>Everything the sample wrote so far, for a failure message.</summary>
     public static string Output(StringBuilder output) => Text(output);
+
+    /// <summary>
+    /// What the sample's process is doing now: still running, or the code it exited with.
+    /// </summary>
+    /// <remarks>
+    /// A run whose socket answered nothing has two very different causes - the application is alive and
+    /// silent, or it exited while the client was connected - and the captured output says neither. This
+    /// is the line that does.
+    /// </remarks>
+    public static string Describe(Process process)
+    {
+        ArgumentNullException.ThrowIfNull(process);
+
+        try
+        {
+            return process.HasExited
+                ? $"the sample exited with code {process.ExitCode}"
+                : "the sample is still running";
+        }
+        catch (InvalidOperationException)
+        {
+            return "the sample's process is not attached";
+        }
+    }
 }
