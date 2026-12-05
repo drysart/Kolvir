@@ -70,10 +70,11 @@ src/
     Kolvir.Feature.Observables/ observable model state, as a separate package: all portable, and the
       common/                 one package that references nothing from Kolvir at all: values,
                               expressions, named dependencies, the collectors, the raise depth
-    Kolvir.Feature.Automation/ a scriptable application, as a separate package: layer 1 of a
-                              four-layer feature, the transport and the protocol
-      common/                 the socket, the NDJSON protocol, the command table and the commands
-      windows/ macos/ linux/  empty in layer 1: input synthesis and screenshots are per platform
+    Kolvir.Feature.Automation/ a scriptable application, as a separate package: layers 1 and 2 of a
+                              four-layer feature, the transport, the protocol and the window commands
+      common/                 the socket, the NDJSON protocol, the command table, and the process and
+                              window commands
+      windows/ macos/ linux/  empty so far: input synthesis and screenshots are per platform
   generators/
     Kolvir.Feature.VirtualDom.Generators/ the virtual DOM's build-time half: the source generator that
       turns a manifest into node classes, and the analyzer that ships inside the feature package
@@ -255,13 +256,14 @@ dotnet test tests/features/Kolvir.Feature.Automation.Tests/Kolvir.Feature.Automa
 All nine portable suites are what the `Tests` workflow dispatches, on all three platforms.
 
 `Kolvir.Feature.Automation.Tests` is the exception to "no test needs a desktop", and it is a
-deliberate one: everything it runs by default is headless - the protocol as bytes and JSON, and the
-transport over a loopback socket - but it also holds one end-to-end test that spawns the sample with
-`--automation` on a free port and drives it over a real socket. That test carries `Platform.Win32`
-because it opens a real window, so the workflow's filter skips it on every leg; run the project
-unfiltered on a Windows desktop to exercise it. The wire format it asserts is
-[`AUTOMATION.md`](AUTOMATION.md), and the four layers it is the first of are
-[`AUTOMATION-PLAN.md`](AUTOMATION-PLAN.md).
+deliberate one: everything it runs by default is headless - the protocol as bytes and JSON, the
+transport over a loopback socket, the window commands against real windows on the headless backend,
+and an end-to-end session that spawns the sample with `--automation-headless` and drives every window
+command it has. That last one runs on all three legs. The suite also holds one end-to-end test that
+spawns the sample windowed with `--automation`, which carries `Platform.Win32` because it opens a real
+window, so the workflow's filter skips it on every leg; run the project unfiltered on a Windows desktop
+to exercise it. The wire format it asserts is [`AUTOMATION.md`](AUTOMATION.md), and the four layers it
+is the second of are [`AUTOMATION-PLAN.md`](AUTOMATION-PLAN.md).
 
 The sample has one suite of its own, for the one part of it that is a pure function: the markup parser
 the rich-label page runs on every keystroke. The project links that source file rather than referencing

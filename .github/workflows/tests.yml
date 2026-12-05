@@ -189,10 +189,13 @@ jobs:
       # a frame the test paints itself - and the wire format is asserted as bytes and as JSON rather
       # than through the public surface.
       #
-      # The category filter matters more here than anywhere else in this workflow: the feature's
-      # end-to-end test spawns the sample application, which opens a real window, so it carries
-      # Platform.Win32 and this matrix skips it on every leg including Windows. Run the project
-      # unfiltered on a Windows desktop to exercise it.
+      # Two end-to-end tests spawn the sample. The one that runs the sample windowed carries
+      # Platform.Win32 - it opens a real window, and a hosted runner has no interactive desktop - so
+      # this matrix skips it on every leg including Windows. The one that matters here is
+      # HeadlessDemoAutomationTests: it drives the same sample on Kolvir.Backend.Headless through
+      # --automation-headless, so it runs on all three legs and a green matrix really does say the
+      # window commands work against a real application. Run the project unfiltered on a Windows
+      # desktop to exercise the windowed one as well.
       - name: Test the automation feature
         shell: bash
         run: |

@@ -30,12 +30,14 @@ internal delegate void CommandHandler(CommandContext context, JsonElement reques
 
 /// <summary>
 /// Everything a command is allowed to touch: the application, the options it was started with, the
-/// frame clock, the command table (so <c>hello</c> can report what exists) and this connection's own
-/// state.
+/// frame clock, the command table (so <c>hello</c> can report what exists), the window ids and this
+/// connection's own state.
 /// </summary>
 /// <remarks>
 /// One context per connection. That is where authentication state lives, and it is why two clients
-/// authenticating differently do not see each other's state.
+/// authenticating differently do not see each other's state. The window registry is the one thing
+/// here that is shared with the server rather than owned by the connection: an id has to mean the
+/// same window in every transcript, or it is not an id.
 /// </remarks>
 internal sealed class CommandContext
 {
@@ -44,18 +46,21 @@ internal sealed class CommandContext
         AutomationOptions options,
         FrameClock frames,
         CommandRegistry registry,
+        WindowRegistry windows,
         Func<IReadOnlyList<Screen>> screens)
     {
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(frames);
         ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(windows);
         ArgumentNullException.ThrowIfNull(screens);
 
         Application = application;
         Options = options;
         Frames = frames;
         Registry = registry;
+        Windows = windows;
         Screens = screens;
     }
 
@@ -70,6 +75,11 @@ internal sealed class CommandContext
 
     /// <summary>The command table, which is what <c>hello</c> reports as its capabilities.</summary>
     public CommandRegistry Registry { get; }
+
+    /// <summary>
+    /// The ids the window commands address windows by, shared by every connection this server serves.
+    /// </summary>
+    public WindowRegistry Windows { get; }
 
     /// <summary>
     /// The displays to report when the application is not running, and therefore cannot be asked.

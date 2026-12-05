@@ -104,6 +104,18 @@ internal static class Program
             return RenderSample(args);
         }
 
+        // A scriptable run of the sample on the headless backend: the whole window tree, a real
+        // Application and a real socket, with no display anywhere. It is what lets a machine with no
+        // desktop - which is every one of the CI runners - drive the automation feature's window
+        // commands against the sample itself rather than against a stand-in for it:
+        //   KolvirDemoApp --automation-headless 4711 [--owned]
+        // Like --render this is checked before anything touches a toolkit, because GTK4 ends the
+        // process when it finds no display and it does so too early to be caught.
+        if (Array.IndexOf(args, "--automation-headless") >= 0)
+        {
+            return AutomationHeadless(args);
+        }
+
         // The same chrome painted into both working surfaces through a real (headless) window, which is
         // what answers "does opting into HDR change a colour an application can paint today" without a
         // display:
@@ -938,23 +950,136 @@ internal static class Program
     }
 
     /// <summary>
+    /// Runs the sample on the headless backend with the automation socket attached, which is the one
+    /// way to drive the sample's own windows from a machine that has no desktop.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The window tree is the windowed run's: the same <see cref="DemoUi"/>, the same menu bar built
+    /// by the same method, the same design size and the same minimum. What changes is the backend -
+    /// <see cref="PumpingHeadlessBackend"/> rather than the platform's - and the services registered,
+    /// which are the ones <see cref="DemoUi.RenderToPng"/> registers for the same reason: a headless
+    /// session should not acquire a device (audio, drop targets) that a build machine may not have.
+    /// A page that reports a missing feature says so on screen, which is the honest answer.
+    /// </para>
+    /// <para>
+    /// <c>--owned</c> opens the sample's owned window as well, so a script meets the one relationship
+    /// between windows that the window layer has to express: a window shown on top of another, which
+    /// nests.
+    /// </para>
+    /// <para>
+    /// The process exits when the last window closes - a <c>window.action close</c> is enough - or
+    /// when <see cref="PumpingHeadlessBackend"/> gives up. A port that cannot be bound, or an address
+    /// the feature will not bind without being told to, is reported as one line and exit code 2, the
+    /// same as the windowed run.
+    /// </para>
+    /// </remarks>
+    private static int AutomationHeadless(string[] args)
+    {
+        AutomationOptions? automation;
+
+        try
+        {
+            automation = AutomationOptionsFrom(args);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            DiagnosticOutput.WriteLine($"automation: {ex.Message}");
+            return 2;
+        }
+
+        if (automation is null)
+        {
+            DiagnosticOutput.WriteLine(
+                "automation: --automation-headless carries the port, as in --automation-headless 4711.");
+            return 2;
+        }
+
+        // --dark / --light still force a palette. The desktop's own appearance is deliberately not
+        // read here: that needs a platform backend, and a headless run must be able to say it
+        // touched none.
+        if (ForcedDarkMode(args) is { } dark)
+        {
+            Theme.Palette = dark ? Palette.Dark : Palette.Light;
+        }
+
+        var backend = new PumpingHeadlessBackend();
+
+        using var application = new Application(backend, new ApplicationOptions
+        {
+            ApplicationName = "Kolvir",
+            MenuPresentation = MenuPresentationArgument(args),
+            ConfigureServices = services => services
+                .AddWoffFonts()
+                .AddAssetLoading()
+                .AddAssetLoaderFactory(new DemoAssetLoaderFactory()),
+        });
+
+        try
+        {
+            application.UseAutomation(automation);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            DiagnosticOutput.WriteLine($"automation: {ex.Message}");
+            return 2;
+        }
+
+        var demo = new DemoUi();
+        int page = PageArgument(args);
+        demo.SelectPage(page);
+
+        if (PageArgumentWarning(args, page) is { } pageWarning)
+        {
+            demo.SetStatus(pageWarning);
+        }
+
+        var window = new Window(WindowTitle, demo.Root)
+        {
+            ClientSize = DesignClientSize,
+            MinimumClientSize = DesignMinimumClientSize,
+        };
+
+        window.MenuBar = CreateMenuBar(window, demo);
+        application.MainWindow = window;
+        demo.AttachWindow(window);
+
+        window.Show();
+
+        if (Array.IndexOf(args, "--owned") >= 0)
+        {
+            demo.ShowOwnedWindow();
+        }
+
+        return application.Run();
+    }
+
+    /// <summary>
     /// The page <c>--page</c> names, or -1 when it names none: a page id such as <c>audio</c>, or a
     /// position in the navigation list such as <c>59</c>.
     /// </summary>
     private static int PageArgument(string[] args) => DemoUi.PageIndex(ArgumentValue(args, "--page"));
 
     /// <summary>
-    /// The automation listener <c>--automation PORT</c> asks for, or null when the switch is absent.
+    /// The automation listener <c>--automation PORT</c> - or <c>--automation-headless PORT</c> - asks
+    /// for, or null when neither switch is present.
     /// </summary>
     /// <remarks>
     /// <c>--automation-token</c>, <c>--automation-bind</c>, <c>--automation-allow-remote</c> and
     /// <c>--automation-mode</c> (<c>virtual</c> or <c>native</c>) are the rest of it; each is
-    /// optional, and leaving one out leaves the feature's own default in place. A value that does
-    /// not parse throws, and the caller turns that into one line and exit code 2.
+    /// optional, and leaving one out leaves the feature's own default in place. The two port
+    /// switches differ only in which backend the windowed and the headless run then use, so they
+    /// share one parser and one set of options. A value that does not parse throws, and the caller
+    /// turns that into one line and exit code 2.
     /// </remarks>
     private static AutomationOptions? AutomationOptionsFrom(string[] args)
     {
         int at = Array.IndexOf(args, "--automation");
+
+        if (at < 0)
+        {
+            at = Array.IndexOf(args, "--automation-headless");
+        }
 
         if (at < 0)
         {
@@ -963,7 +1088,8 @@ internal static class Program
 
         if (at + 1 >= args.Length || !int.TryParse(args[at + 1], out int port))
         {
-            throw new ArgumentException("--automation needs a TCP port, as in --automation 4711.");
+            throw new ArgumentException(
+                $"{args[at]} needs a TCP port, as in {args[at]} 4711.");
         }
 
         var automation = new AutomationOptions(port);

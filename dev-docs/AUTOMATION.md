@@ -1,6 +1,6 @@
 # The automation protocol, version 1
 
-Status: **layer 1 built.** This document is the specification a client is written against: the
+Status: **layers 1 and 2 built.** This document is the specification a client is written against: the
 framing, the envelope, the error codes, the commands that exist and how they behave. It describes
 the wire, and it changes only when the wire changes.
 
@@ -10,10 +10,10 @@ shape whenever a decision changes is a bad specification, and a plan that only l
 bad plan.
 
 **This document is not a changelog, and it does not describe what does not exist.** Everything in
-sections 3 to 7 is implemented in this build. Commands for windows, the control tree, control
-properties, events, input and screenshots are named in section 9 as *not yet* because they are not
-in version 1 - not because they are forgotten. When a later layer adds one, the command joins
-section 5 and `hello` starts listing it; nothing else in this document needs to move.
+sections 3 to 7 is implemented in this build. Commands for the control tree, control properties,
+events, input and screenshots are named in section 9 as *not yet* because they are not in version 1 -
+not because they are forgotten. When a later layer adds one, the command joins section 5 and `hello`
+starts listing it; nothing else in this document needs to move.
 
 `hello`'s `capabilities` list is the authority on what any given build supports. This document says
 what the protocol allows; the server says what it implements.
@@ -24,9 +24,10 @@ what the protocol allows; the server says what it implements.
 
 `Kolvir.Feature.Automation` makes a running application scriptable. An application that opts in
 opens a TCP socket at startup and speaks newline-delimited JSON on it; a client can then ask what
-the process is, wait for it to paint a frame, and - in layers above this one - enumerate windows,
-walk the control tree, read and write control properties, subscribe to events, drive input and take
-screenshots.
+the process is, wait for it to paint a frame, enumerate the application's windows and describe them,
+list what a window shows on top of itself, read its menu bar, and manage it - and, in the layers
+above this one, walk the control tree, read and write control properties, subscribe to events, drive
+input and take screenshots.
 
 The feature is a separate package and a deliberate opt-in: nothing in the core library and nothing
 in any backend references it, and an application that does not attach it carries none of it. Section
@@ -114,9 +115,13 @@ existing field, or the shape of an existing response, does.
 
 ## 5. Commands
 
-`hello` lists the commands a build implements, sorted. **This build implements exactly these five.**
+`hello` lists the commands a build implements, sorted. **This build implements exactly these ten.**
 The list is read from the dispatch table the commands are registered in, so a build cannot advertise
 a command it does not have, or have one it does not advertise.
+
+The five window commands - `window.list`, `window.get`, `window.subwindows`, `window.menu` and
+`window.action` - are in section 5.6 onwards, after the item that describes how any of them is
+addressed.
 
 ### 5.1 `hello`
 
@@ -135,7 +140,7 @@ The handshake. Everything a client needs to know before its first real request.
   "defaultMode":"virtual",
   "authenticationRequired":false,
   "authenticated":true,
-  "capabilities":["app","auth","hello","ping","sync"]
+  "capabilities":["app","auth","hello","ping","sync","window.action","window.get","window.list","window.menu","window.subwindows"]
 }}
 ```
 
@@ -291,6 +296,290 @@ this one**, and every other command is refused with `not_authenticated` until it
 - Once accepted, the connection is authenticated for as long as it lives. Authentication is per
   connection, not per process: a second client authenticates separately.
 
+### 5.6 Addressing a window
+
+Every window command takes the window it acts on in one of two ways, and never both:
+
+| Request field | Meaning |
+|---|---|
+| `window` | A window id, as `window.list` reports it - `"w1"`, `"w2"`, … |
+| `windowTitle` | The window's title, matched ordinally and exactly as the application wrote it. |
+
+```json
+{"id":6,"cmd":"window.get","window":"w1"}
+{"id":7,"cmd":"window.get","windowTitle":"Kolvir - Win32"}
+```
+
+**The id is assigned by the server and never derived from the window's position.** An index in the
+application's window list is not an identity: opening a window shifts every index after it, so a
+script that read `"w1"` before a dialog appeared would silently be talking about a different window.
+Instead the first time any command mentions a window that window is given the next number - `w1`,
+`w2`, … - which it keeps for as long as it is open. Two properties follow, and a client may rely on
+both:
+
+- **An id survives other windows.** A window that opens later gets a new id; nobody else's changes.
+- **An id is never handed to another window.** Once a window closes, its id stops resolving. A
+  request naming it is answered `unknown_window`, which is a fact the script can act on. A retired id
+  is never reused, so an id can never quietly come to mean something else.
+
+Ids are per connection **and** per server: a second client sees the same ids for the same windows,
+so a transcript from one connection is meaningful in another. Nothing is durable beyond the process,
+and nothing should be: a script that hard-codes an id is wrong the moment the application restarts.
+
+A title is the convenience for a script that has just opened a window it knows about. A title that
+names more than one window is answered `ambiguous_window` rather than resolved to the first: the
+application is allowed to give two windows the same title, and driving the wrong one silently is the
+worst failure a UI test can have.
+
+### 5.7 `window.list`
+
+Every top-level window the application has open - which is every window it registered by showing,
+including windows owned by another one.
+
+```json
+{"id":6,"cmd":"window.list"}
+```
+
+```json
+{"id":6,"result":{"windows":[
+  {"id":"w1","title":"Kolvir - Win32","state":"normal","shown":true,
+   "clientSize":{"width":1280,"height":820},
+   "location":{"x":0,"y":0},
+   "minimumClientSize":{"width":820,"height":716},
+   "maximumClientSize":null,
+   "resizable":true,"topMost":false,
+   "hasMenuBar":true,"ownsWindows":true,"ownerId":null,
+   "scaleFactor":1,"dpi":96},
+  {"id":"w2","title":"Owned Window","state":"normal","shown":true,
+   "clientSize":{"width":440,"height":170},
+   "location":{"x":0,"y":0},
+   "minimumClientSize":{"width":300,"height":130},
+   "maximumClientSize":null,
+   "resizable":true,"topMost":false,
+   "hasMenuBar":false,"ownsWindows":false,"ownerId":"w1",
+   "scaleFactor":1,"dpi":96}
+]}}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | The server-assigned id. See 5.6. |
+| `title` | The title bar text. |
+| `state` | `normal`, `minimized`, `maximized` or `fullscreen`. |
+| `shown` | True once the window is really on screen. False for one that is registered but has not been shown yet - a window shown before the loop starts, or a connection made during startup. |
+| `clientSize` | The client area, in logical pixels. |
+| `location` | The top-left corner, in logical screen coordinates. |
+| `minimumClientSize`, `maximumClientSize` | The drag limits, in logical pixels. `null` for a limit the backend does not impose - JSON has no infinity, and "no limit" is the fact being asked about. |
+| `resizable` | False for a fixed-size window. |
+| `topMost` | True for a window kept above the others. Best effort on GTK4, as `Window.TopMost` is. |
+| `hasMenuBar` | True when the window shows a menu bar - its own, or the application's. |
+| `ownsWindows` | True when at least one other open window is owned by this one. |
+| `ownerId` | The id of the window that owns this one, or `null`. |
+| `scaleFactor`, `dpi` | The window's display: logical-to-physical, and `96 * scaleFactor`. |
+
+The list is read on the UI thread, so an answer arrives once the loop is free - the same property
+`app`'s screen list has, and for the same reason.
+
+### 5.8 `window.get`
+
+One window in more detail: everything `window.list` reports, plus what only makes sense for a single
+window.
+
+```json
+{"id":7,"cmd":"window.get","window":"w1"}
+```
+
+```json
+{"id":7,"result":{
+  "id":"w1","title":"Kolvir - Win32","state":"normal","shown":true,
+  "clientSize":{"width":1280,"height":820},
+  "location":{"x":0,"y":0},
+  "minimumClientSize":{"width":820,"height":716},
+  "maximumClientSize":null,
+  "resizable":true,"topMost":false,
+  "hasMenuBar":true,"ownsWindows":true,"ownerId":null,
+  "scaleFactor":1,"dpi":96,
+  "chrome":"system",
+  "captionButtons":"none",
+  "chromeCapabilities":{"borderless":false,"captionButtons":false,"windowColors":false},
+  "hostClientSize":{"width":1280,"height":820},
+  "focused":null,
+  "hovered":null,
+  "overlayCount":0,
+  "menu":{"presentation":"kolvir","owner":"window","open":false,"openIndex":null}
+}}
+```
+
+| Field | Meaning |
+|---|---|
+| `chrome` | `system` (the platform draws the title bar and frame) or `borderless` (the application owns every visible pixel). |
+| `captionButtons` | `platform` when the platform draws the window's caption buttons, `none` when the application does. |
+| `chromeCapabilities` | What the backend says it can honour: `borderless`, `captionButtons`, `windowColors`. Read before asking for chrome; a backend that cannot honour it refuses. |
+| `hostClientSize` | The size the control tree was laid out at. Normally the same as `clientSize`; different while a resize is deferred to the next loop turn. |
+| `focused`, `hovered` | The control with focus and the control under the pointer, each as `{"id":…,"name":…,"type":…}`, or `null`. **A name and a type, not a description**: layer 3 owns the control surface. |
+| `overlayCount` | How many controls are painted above the tree. `window.subwindows` lists them. |
+| `menu` | The menu bar's live state, or `null` when the window shows no bar. `presentation` is `kolvir` (the library draws it) or `native` (the platform does); `owner` is `window`, `application` or `none`; `open` and `openIndex` say whether a drop-down is showing, and are `null` when the bar is the platform's - an application cannot ask AppKit which menu is down, and reporting "closed" would be inventing an answer. |
+
+There is deliberately no scroll state. A scroll position belongs to a control, and reading one from
+the window would mean asking a particular control - which is layer 3's surface, not this layer's.
+
+### 5.9 `window.subwindows`
+
+The things a window shows on top of itself. There are two, and the reply reports exactly those
+rather than a taxonomy the library does not have.
+
+```json
+{"id":8,"cmd":"window.subwindows","window":"w1"}
+```
+
+```json
+{"id":8,"result":{
+  "window":"w1",
+  "overlays":[{"index":0,"name":"Panel","id":"the-popup","type":"Kolvir.Panel",
+               "bounds":{"x":120,"y":64,"width":240,"height":160}}],
+  "ownedWindows":[{"id":"w2","title":"Dialog","shown":true,"overlayCount":0,
+                   "children":[{"id":"w3","title":"Nested","shown":true,"overlayCount":0,"children":[]}]}],
+  "menuBarPresentation":"kolvir",
+  "menuBarOwner":"window"
+}}
+```
+
+- **`ownedWindows`** are real windows of their own that this window shows on top of itself. They
+  nest: a dialog owned by a dialog appears under the first one's `children`, and the list is as deep
+  as the application's ownership chain. Each carries its id, title, whether it is shown, how many
+  overlays it has, and its own children. They are also in `window.list` - both questions are real and
+  a script should not have to walk one to answer the other.
+- **`overlays`** are the controls painted above the tree and hit tested before it. That is where a
+  popup lives when the platform gives it no window of its own, and a popup is what a menu drop-down,
+  a context menu and a tooltip bubble all are - so those three arrive here, as controls, with an
+  index, a name, an id, a type and bounds. **The public surface does not say which kind each one is**,
+  and this command does not invent the distinction: a client that needs the kind has to ask the
+  control, which is layer 3.
+- **The menu bar is not a subwindow.** It is either drawn inside the client area by the library (part
+  of the host rather than the overlay layer) or owned by the platform. It is reported as
+  `menuBarPresentation` and `menuBarOwner` so a script knows which, and `window.menu` reports its
+  contents.
+
+### 5.10 `window.menu`
+
+The window's menu bar as a tree.
+
+```json
+{"id":9,"cmd":"window.menu","window":"w1"}
+```
+
+```json
+{"id":9,"result":{
+  "window":"w1",
+  "menuBar":{
+    "presentation":"kolvir",
+    "owner":"window",
+    "menus":[
+      {"path":"0","text":"&View","displayText":"View","mnemonic":"V","items":[
+        {"path":"0.0","text":"&Theme","displayText":"Theme","enabled":true,"checked":false,
+         "default":false,"separator":false,"submenu":true,"control":false,"shortcut":null,
+         "items":[
+           {"path":"0.0.0","text":"&Appearance","displayText":"Appearance","enabled":true,
+            "checked":false,"default":false,"separator":false,"submenu":true,"control":false,
+            "shortcut":null,"items":[
+              {"path":"0.0.0.0","text":"&Dark Mode","displayText":"Dark Mode","enabled":true,
+               "checked":false,"default":false,"separator":false,"submenu":false,"control":false,
+               "shortcut":"Ctrl+D","items":[]}
+            ]}
+        ]}
+      ]}
+    ]
+  }
+}}
+```
+
+**Which bar is authoritative: the model, for every presentation mode.** The reply is built from
+`Window.MenuBar`, falling back to the application's own bar, because the presentations are built from
+it rather than the other way round - the library's own bar draws the same `MenuBar` object inside the
+window, and the macOS backend mirrors the active window's bar into the system bar AppKit owns. The
+reply names which of the two the window is showing in `owner` (`window` or `application`) and who
+draws it in `presentation` (`kolvir` or `native`), so a client reading a macOS transcript knows it is
+looking at the bar the system will show.
+
+| Field | Meaning |
+|---|---|
+| `bar.presentation` | `kolvir` or `native`: who draws the bar. The system bar on macOS is the platform's whatever was asked for. |
+| `bar.owner` | `window` when the window carries its own bar, `application` when it inherits the application's. |
+| `menus[].path` | The menu's index in the bar, as a string - `"0"`. |
+| `menus[].text` | The label as written, with `&` marking the mnemonic. |
+| `menus[].displayText` | The label as drawn, with the marker removed. |
+| `menus[].mnemonic` | The character the label marked, upper-cased, or `null`. |
+| `items[].path` | The item's index path: `"0"`, `"0.2"`, `"0.2.1"`. `MenuItem` has no id, so this is its address and the text beside it is what a script checks it against. |
+| `items[].enabled`, `checked`, `default` | Live state, read at the moment of the request. |
+| `items[].separator` | True for a divider. A separator is an item, so paths do not shift when one is present. |
+| `items[].submenu` | True when the item opens a submenu rather than running a command itself. |
+| `items[].control` | True for a row that hosts a control instead of a label. |
+| `items[].shortcut` | The accelerator hint a presentation draws, or `null`. |
+| `items[].items` | The submenu's items, always present - an empty array for a leaf. |
+
+`menuBar` is `null` for a window that shows no bar.
+
+### 5.11 `window.action`
+
+The window-management verbs. In this build they are **virtual**: they go through the window's own
+properties and methods - `Window.State`, `Location`, `ClientSize`, `Title`, `Activate()`,
+`Close()` - on the UI thread, so they work with no display, no pointer and no window manager.
+
+```json
+{"id":10,"cmd":"window.action","window":"w1","action":"minimize"}
+{"id":11,"cmd":"window.action","window":"w1","action":"move","x":120,"y":64}
+{"id":12,"cmd":"window.action","window":"w1","action":"resize","width":640,"height":480}
+{"id":13,"cmd":"window.action","window":"w1","action":"set_title","title":"Renamed by a script"}
+```
+
+| `action` | What it does | Request fields |
+|---|---|---|
+| `close` | Closes the window, running the application's closing handlers; one may cancel it. | - |
+| `minimize` | `Window.State = Minimized`. | - |
+| `maximize` | `Window.State = Maximized`. | - |
+| `restore` | `Window.State = Normal`. | - |
+| `activate` | Brings the window forward and gives it focus. | - |
+| `deactivate` | **Not performed by this build** - see below. | - |
+| `move` | Moves the window to a logical screen position. | `x`, `y` |
+| `resize` | Sets the client area, in logical pixels. Both must be greater than zero. | `width`, `height` |
+| `set_title` | Sets the title bar text. It may be empty. | `title` |
+
+```json
+{"id":10,"result":{
+  "window":"w1","action":"minimize","closed":false,"state":"minimized","shown":true,
+  "title":"Kolvir - Win32",
+  "clientSize":{"width":1280,"height":820},
+  "location":{"x":0,"y":0}
+}}
+```
+
+The reply reports what the window looked like once the action had been applied, so a test asserts the
+change from the same line that made it; `closed` says whether the window is still open, and a close
+that a closing handler cancelled answers `false`. A closed window reports only
+`{"window":…,"action":"close","closed":true}` - there is nothing left to describe.
+
+**`mode_not_supported` is the rule that keeps the two modes honest.** An optional `mode` field -
+`virtual` or `native` - says which semantics the request wants; omitted, it is the session's own
+default from `hello`. `native` actions are layer 4's and are not interchangeable: a native minimise
+goes through the window manager, so the platform's animation, its taskbar entry and its restore
+behaviour all run, while a virtual one only sets the model. A request for `native` is therefore
+answered `mode_not_supported` rather than quietly performed the virtual way - including when the
+session's default mode is `native` and the request says nothing. A script must never get a different
+meaning than the one it asked for, and it must not find out later from a screenshot that does not
+match.
+
+**`deactivate` answers `unsupported_action`.** The public API has no way to deactivate a window: focus
+is moved by activating the window that should have it, which is what `activate` on that window
+expresses. The gap is named in the reply rather than worked around, because a command that reached
+past the window's own surface into a backend would not be the virtual action it claims to be.
+
+**These commands do not wait for a frame.** D4's rule that a mutating command returns the frame it
+settled at does not survive a minimise, a close or a deactivate: those windows paint nothing further,
+so waiting would turn a successful action into `sync_timeout`. The action reports the state it
+observed the moment it finished, and the script's own `sync` is what waits for the change to reach
+the screen - which is also why `sync` against a minimised window timing out is information rather
+than a defect.
+
 ## 6. Error codes
 
 `error.code` is the machine-readable half of an error and never changes meaning; `error.message` is
@@ -307,6 +596,10 @@ the human-readable half and may. A client switches on the code.
 | `invalid_request` | The request is a well-formed object but its `cmd` or an argument is unusable. |
 | `sync_timeout` | No frame was painted within the timeout `sync` asked for. |
 | `unsupported_protocol` | `hello` asked for a protocol version this build does not speak. |
+| `unknown_window` | A window command named a window that is not open: an id that was never issued, an id whose window has closed, or a title nothing has. |
+| `ambiguous_window` | A request named two or more open windows by one title. Ids are what to use instead. |
+| `mode_not_supported` | The request named an input mode this layer does not perform for that command - `native` for `window.action`. Answered rather than approximated. |
+| `unsupported_action` | `window.action` named an action this build has no public way to perform. The message says what to do instead. |
 | `internal_error` | A command threw. The message names the command and the exception; the connection stays open. |
 
 ## 7. The two input modes
@@ -330,6 +623,11 @@ rather than leaving a script to discover the divergence from a screenshot.
 
 The mode is a property of the session, reported by `hello` and `app`, and the input layer may let a
 client switch it per request.
+
+**A command that performs an action rather than synthesizing input still states its mode**, and
+`window.action` is the first: it is virtual-only in this build, and it refuses `native` with
+`mode_not_supported` rather than performing the model-level action and letting the script believe
+something else happened. Section 5.11 has the reasoning.
 
 ## 8. Security posture and opt-in
 
@@ -410,13 +708,13 @@ logged, and the exit proceeds.
 
 Named here so that a reader knows the difference between "not yet" and "not planned".
 
-- **Windows** - enumeration, a description of a window, subwindows, the menu bar, and window
-  management actions.
 - **The control tree** - walking it, addressing controls, reading and writing control properties.
 - **Control events** - subscribing, and the notifications that would carry them (`event`/`data`).
 - **`wait`** - blocking on a predicate with a timeout, rather than on a frame.
 - **Input** - pointer, keyboard and text, in both modes.
 - **Screenshots** - both modes.
+- **Native window actions** - `window.action` is virtual-only, so a request for `native` is refused
+  rather than performed. Layer 4 adds the platform path.
 
 None of these are in the dispatch table, so none of them is in `hello`'s `capabilities`, and this
 build answers each with `unknown_command` and a message pointing at `hello`. That is the designed
@@ -449,34 +747,62 @@ The feature is trim- and AOT-clean, and `IsAotCompatible` is `true` on the packa
 
 ## 11. A session, on the wire
 
-Captured from `KolvirDemoApp --automation 4713` on Windows, raw socket, one line per message. The
-server's own console output is at the end.
+Captured from `KolvirDemoApp --automation-headless 4783 --owned` on Windows, raw socket, one line per
+message: the sample's whole window tree on the headless backend, with no display anywhere, driven
+through every window command this layer has. The server's own console output is at the end.
 
 ```
 > {"id":1,"cmd":"hello"}
-< {"id":1,"result":{"protocol":1,"server":"Kolvir.Feature.Automation","application":"Kolvir","processId":14376,"defaultMode":"virtual","authenticationRequired":false,"authenticated":true,"capabilities":["app","auth","hello","ping","sync"]}}
+< {"id":1,"result":{"protocol":1,"server":"Kolvir.Feature.Automation","application":"Kolvir","processId":27376,"defaultMode":"virtual","authenticationRequired":false,"authenticated":true,"capabilities":["app","auth","hello","ping","sync","window.action","window.get","window.list","window.menu","window.subwindows"]}}
 > {"id":2,"cmd":"app"}
-< {"id":2,"result":{"processId":14376,"name":"Kolvir","privateBytes":14479360,"workingSetBytes":48144384,"managedHeapBytes":1895584,"threadCount":17,"uptimeMs":1076.256,"runtime":".NET 10.0.14","os":"Microsoft Windows 10.0.26300","backend":"Kolvir.Backend.Win32.Win32ApplicationBackend","defaultMode":"virtual","screens":[{"bounds":{"x":0,"y":0,"width":1920,"height":1080},"workingArea":{"x":0,"y":0,"width":1920,"height":1032},"scaleFactor":2,"dpi":192,"isPrimary":true,"refreshRate":32}]}}
+< {"id":2,"result":{"processId":27376,"name":"Kolvir","privateBytes":36249600,"workingSetBytes":83292160,"managedHeapBytes":15036984,"threadCount":14,"uptimeMs":6050.1693,"runtime":".NET 10.0.14","os":"Microsoft Windows 10.0.26300","backend":"Kolvir.Demo.App.PumpingHeadlessBackend","defaultMode":"virtual","screens":[{"bounds":{"x":0,"y":0,"width":1920,"height":1080},"workingArea":{"x":0,"y":0,"width":1920,"height":1080},"scaleFactor":1,"dpi":96,"isPrimary":true,"refreshRate":null}]}}
 > {"id":3,"cmd":"sync","timeoutMs":10000}
-< {"id":3,"result":{"frame":1}}
-> {"id":4,"cmd":"ping"}
-< {"id":4,"result":{"pong":true}}
-> {"id":5,"cmd":"window.list"}
-< {"id":5,"error":{"code":"unknown_command","message":"No command named \"window.list\" is implemented by this build. Ask `hello` for the list."}}
-> {"id":6,"cmd":"ping"}
-< {"id":6,"result":{"pong":true}}
+< {"id":3,"result":{"frame":3}}
+> {"id":4,"cmd":"window.list"}
+< {"id":4,"result":{"windows":[{"id":"w1","title":"Kolvir - Win32","state":"normal","shown":true,"clientSize":{"width":1280,"height":820},"location":{"x":0,"y":0},"minimumClientSize":{"width":820,"height":716},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":true,"ownsWindows":true,"ownerId":null,"scaleFactor":1,"dpi":96},{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96}]}}
+> {"id":5,"cmd":"window.get","window":"w2"}
+< {"id":5,"result":{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96,"chrome":"system","captionButtons":"none","chromeCapabilities":{"borderless":false,"captionButtons":false,"windowColors":false},"hostClientSize":{"width":440,"height":170},"focused":null,"hovered":null,"overlayCount":0,"menu":null}}
+> {"id":6,"cmd":"window.subwindows","window":"w1"}
+< {"id":6,"result":{"window":"w1","overlays":[],"ownedWindows":[{"id":"w2","title":"Owned Window","shown":true,"overlayCount":0,"children":[]}],"menuBarPresentation":"kolvir","menuBarOwner":"window"}}
+> {"id":7,"cmd":"window.action","window":"w2","action":"set_title","title":"Renamed by a script"}
+< {"id":7,"result":{"window":"w2","action":"set_title","closed":false,"state":"normal","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":0,"y":0}}}
+> {"id":8,"cmd":"sync","timeoutMs":10000}
+< {"id":8,"result":{"frame":5}}
+> {"id":9,"cmd":"window.action","window":"w2","action":"move","x":120,"y":64}
+< {"id":9,"result":{"window":"w2","action":"move","closed":false,"state":"normal","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":120,"y":64}}}
+> {"id":10,"cmd":"window.action","window":"w2","action":"minimize","mode":"native"}
+< {"id":10,"error":{"code":"mode_not_supported","message":"`window.action` performs \"minimize\" in virtual mode only. Native window actions arrive in layer 4, and answering a virtual one here would give the script a different meaning than the one it asked for. Send \"mode\":\"virtual\" to accept the model-level action."}}
+> {"id":11,"cmd":"window.action","window":"w2","action":"deactivate"}
+< {"id":11,"error":{"code":"unsupported_action","message":"No public API deactivates a window: focus is moved by activating the window that should have it, so `activate` on that window is the action that expresses this. The gap is recorded rather than worked around, because a command that reached past the window's own surface into a backend would not be the virtual mode it claims to be."}}
+> {"id":12,"cmd":"window.get","window":"w9"}
+< {"id":12,"error":{"code":"unknown_window","message":"No open window has the id \"w9\". An id is issued by `window.list` and stops working when that window closes."}}
+> {"id":13,"cmd":"window.action","window":"w2","action":"close"}
+< {"id":13,"result":{"window":"w2","action":"close","closed":true}}
+> {"id":14,"cmd":"window.get","window":"w2"}
+< {"id":14,"error":{"code":"unknown_window","message":"No open window has the id \"w2\". An id is issued by `window.list` and stops working when that window closes."}}
+> {"id":15,"cmd":"ping"}
+< {"id":15,"result":{"pong":true}}
 ```
 
 ```
-automation: listening on 127.0.0.1:4713 (default mode virtual, authentication off)
-automation: client connected 127.0.0.1:50704
-automation: client disconnected 127.0.0.1:50704
+automation: listening on 127.0.0.1:4783 (default mode virtual, authentication off)
+automation: client connected 127.0.0.1:52307
+automation: client disconnected 127.0.0.1:52307
 ```
 
-Two things are worth reading twice. `capabilities` has five entries, none of which is a window
-command, and the `window.list` request that follows is answered rather than ignored - and the
-connection is still answering at the end of the session. That is what a partial build is supposed to
-look like.
+Worth reading twice. `capabilities` is the dispatch table, so the window commands are there because
+they are registered rather than because this document says so. `window.list` names two windows, one
+owned by the other, both `shown` - a message loop really ran. `sync` settles on frame 3, and on frame
+5 after `set_title`, so the change and the frame that shows it are two separate facts a script can
+wait between. `minimize` asked for `native` is refused rather than performed, `deactivate` is refused
+because the public API has no such call, and the id of the window the script closed stops resolving
+straight away. The connection answers `ping` at the end: a refused request is an answer, never a
+disconnection.
+
+`--automation-headless` is the sample's scriptable mode with no display: the same window tree, the
+same menu bar and the same pages, on `Kolvir.Backend.Headless`, with a loop that pumps instead of
+returning on its first frame. The pixels go nowhere, so the same run works on a CI runner with no
+desktop at all - which is what section 12's second end-to-end test uses.
 
 ## 12. Running the tests
 
@@ -488,7 +814,15 @@ The suite drives the wire format twice: the line framer and the protocol session
 and JSON, which is where the awkward framing cases live; and a real loopback socket, which is where
 several clients, a split request and a stop with a connection open live. Both need no display.
 
-One test is an end-to-end session against the real sample - it spawns
-`Kolvir.Demo.App --automation PORT`, waits for the socket and round-trips `hello` → `app` → `sync`.
-It is Windows-only and carries `Platform.Win32`, because it opens a real window; the CI matrix
-filters that category out, which is deliberate and is why the other suites run everywhere.
+Two tests go end to end against the real sample, and they exist because a suite that only drives its
+own objects proves nothing about an application:
+
+- **`HeadlessDemoAutomationTests`** spawns `KolvirDemoApp --automation-headless PORT --owned`, waits
+  for the socket and drives every window command this layer has against the sample's own windows. It
+  carries no `Platform` category, so it runs on Linux, macOS and Windows alike: the sample is on
+  `Kolvir.Backend.Headless`, which needs no display.
+- **`DemoAutomationSessionTests`** spawns the sample as a windowed application - `--automation PORT`
+  - and round-trips `hello` → `app` → `sync` against a real window. It is Windows-only and carries
+  `Platform.Win32`, because it opens a real window; the CI matrix filters that category out, which is
+  deliberate. It is the check to run on a desktop after touching the Win32 backend, not the check CI
+  relies on.

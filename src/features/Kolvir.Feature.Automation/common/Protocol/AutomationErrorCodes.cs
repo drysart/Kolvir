@@ -52,6 +52,45 @@ public static class AutomationErrorCodes
     /// <summary>The client asked for a protocol version this build does not speak.</summary>
     public const string UnsupportedProtocol = "unsupported_protocol";
 
+    /// <summary>
+    /// A request named a window that is not open, by an id that was never issued or by a title
+    /// nothing has.
+    /// </summary>
+    /// <remarks>
+    /// A window that has closed is not a window with a stale id: the id stops resolving, so a script
+    /// that closed a window and asks about it again is told, rather than handed whatever window took
+    /// its place in the application's list.
+    /// </remarks>
+    public const string UnknownWindow = "unknown_window";
+
+    /// <summary>A request named two or more windows by one title.</summary>
+    /// <remarks>
+    /// Titles are the application's, not the protocol's: two windows may hold the same one. A
+    /// request that names several is refused rather than resolved to the first, because silently
+    /// driving the wrong window is the failure mode a UI test can least afford.
+    /// </remarks>
+    public const string AmbiguousWindow = "ambiguous_window";
+
+    /// <summary>
+    /// The request named an input mode this layer does not perform for that command - <c>native</c>
+    /// for anything here.
+    /// </summary>
+    /// <remarks>
+    /// Refused rather than approximated. A native window action goes through the window manager and
+    /// produces different observable behaviour from the model-level one, so answering with the
+    /// virtual action would hand a script a result it did not ask for.
+    /// </remarks>
+    public const string ModeNotSupported = "mode_not_supported";
+
+    /// <summary>
+    /// <c>window.action</c> named an action the public API has no way to perform.
+    /// </summary>
+    /// <remarks>
+    /// Distinct from <see cref="InvalidRequest"/> because the request is well formed and names a real
+    /// action; what it cannot have is an implementation. The message says what to do instead.
+    /// </remarks>
+    public const string UnsupportedAction = "unsupported_action";
+
     /// <summary>The command failed in a way it did not describe itself.</summary>
     /// <remarks>
     /// The message carries the exception's message, and the connection stays open: a command that

@@ -33,6 +33,7 @@ internal sealed class AutomationListener
 
     private readonly AutomationOptions _options;
     private readonly CommandRegistry _registry;
+    private readonly WindowRegistry _windows;
     private readonly Application _application;
     private readonly FrameClock _frames;
     private readonly Func<IReadOnlyList<Screen>> _screens;
@@ -52,6 +53,7 @@ internal sealed class AutomationListener
         IPEndPoint endpoint,
         AutomationOptions options,
         CommandRegistry registry,
+        WindowRegistry windows,
         Application application,
         FrameClock frames,
         Func<IReadOnlyList<Screen>> screens,
@@ -60,6 +62,7 @@ internal sealed class AutomationListener
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(windows);
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(frames);
         ArgumentNullException.ThrowIfNull(screens);
@@ -68,6 +71,7 @@ internal sealed class AutomationListener
         RequestedEndpoint = endpoint;
         _options = options;
         _registry = registry;
+        _windows = windows;
         _application = application;
         _frames = frames;
         _screens = screens;
@@ -242,7 +246,7 @@ internal sealed class AutomationListener
             // would be paid on every command.
             client.NoDelay = true;
 
-            var context = new CommandContext(_application, _options, _frames, _registry, _screens)
+            var context = new CommandContext(_application, _options, _frames, _registry, _windows, _screens)
             {
                 Stopping = _stopping.Token,
             };

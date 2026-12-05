@@ -2,8 +2,9 @@ namespace Kolvir.Feature.Automation;
 
 /// <summary>How the automation surface synthesizes input and takes screenshots.</summary>
 /// <remarks>
-/// The mode is chosen per application and reported by <c>hello</c>. It is stored here, and acted on
-/// by the input and screenshot layer: nothing in this layer drives a device.
+/// The mode is chosen per application and reported by <c>hello</c>. The window layer reads it for
+/// <c>window.action</c> - which performs the virtual action and refuses the native one - and the
+/// input and screenshot layer is what acts on it for input itself.
 /// </remarks>
 public enum AutomationInputMode
 {

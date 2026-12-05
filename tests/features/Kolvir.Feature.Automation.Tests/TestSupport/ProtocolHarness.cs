@@ -27,7 +27,8 @@ internal sealed class ProtocolHarness : IDisposable
         Options = options;
         Frames = new FrameClock();
         Registry = CommandRegistry.CreateDefault();
-        Context = new CommandContext(application, options, Frames, Registry, () => screens);
+        Windows = new WindowRegistry();
+        Context = new CommandContext(application, options, Frames, Registry, Windows, () => screens);
         Session = new AutomationSession(Context);
     }
 
@@ -38,6 +39,9 @@ internal sealed class ProtocolHarness : IDisposable
     public FrameClock Frames { get; }
 
     public CommandRegistry Registry { get; }
+
+    /// <summary>The window ids, which a test reads to know what a listing handed out.</summary>
+    public WindowRegistry Windows { get; }
 
     public CommandContext Context { get; }
 
@@ -54,7 +58,9 @@ internal sealed class ProtocolHarness : IDisposable
             refreshRate: 60f),
     ];
 
-    public static ProtocolHarness Create(Action<AutomationOptions>? configure = null)
+    public static ProtocolHarness Create(
+        Action<AutomationOptions>? configure = null,
+        ApplicationOptions? applicationOptions = null)
     {
         var options = new AutomationOptions(0) { Log = _ => { } };
 
@@ -62,7 +68,7 @@ internal sealed class ProtocolHarness : IDisposable
 
         var application = new Application(
             new HeadlessApplicationBackend(),
-            new ApplicationOptions { ApplicationName = "Automation Test" });
+            applicationOptions ?? new ApplicationOptions { ApplicationName = "Automation Test" });
 
         return new ProtocolHarness(application, options, DefaultScreens);
     }

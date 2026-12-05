@@ -39,7 +39,12 @@ internal sealed class CommandRegistry
         .Add(PingCommand.Name, PingCommand.Handle)
         .Add(AppCommand.Name, AppCommand.Handle)
         .Add(SyncCommand.Name, SyncCommand.Handle)
-        .Add(AuthCommand.Name, AuthCommand.Handle);
+        .Add(AuthCommand.Name, AuthCommand.Handle)
+        .Add(WindowListCommand.Name, WindowListCommand.Handle)
+        .Add(WindowGetCommand.Name, WindowGetCommand.Handle)
+        .Add(WindowSubwindowsCommand.Name, WindowSubwindowsCommand.Handle)
+        .Add(WindowMenuCommand.Name, WindowMenuCommand.Handle)
+        .Add(WindowActionCommand.Name, WindowActionCommand.Handle);
 
     /// <summary>Registers <paramref name="handler"/> under <paramref name="name"/>, keeping the list sorted.</summary>
     /// <exception cref="ArgumentException"><paramref name="name"/> is empty or already registered.</exception>

@@ -1,0 +1,189 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace Kolvir.Feature.Automation.Tests;
+
+/// <summary>
+/// Starts the sample application and talks to it over a real socket.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Both end-to-end tests spawn the real <c>KolvirDemoApp</c> through <c>dotnet run</c>, because that
+/// is what an application that opted into the feature looks like: a process, a command line and a
+/// socket, with nothing of the test in the middle. What they disagree about is the backend - the
+/// windowed run for a desktop, <c>--automation-headless</c> for everything else - so the plumbing is
+/// here rather than duplicated.
+/// </para>
+/// <para>
+/// The port is picked by asking the operating system for one and handing that number over, because
+/// the demo binds exactly what it is told and a port chosen by hand is a port another run may hold.
+/// The deadline is generous on purpose: <c>dotnet run</c> may still be building the sample when the
+/// client first tries to connect, and on a cold CI runner that is minutes rather than seconds.
+/// </para>
+/// </remarks>
+internal static class DemoProcess
+{
+    /// <summary>How long <c>dotnet run</c> and the demo's startup are given to open the port.</summary>
+    private static readonly TimeSpan StartupDeadline = TimeSpan.FromMinutes(4);
+
+    /// <summary>The sample's project file, or null when the repository root is not above the binaries.</summary>
+    public static string? FindProject()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+
+        while (directory is not null)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Kolvir.slnx")))
+            {
+                return Path.Combine(
+                    directory.FullName,
+                    "src",
+                    "demo",
+                    "Kolvir.Demo.App",
+                    "Kolvir.Demo.App.csproj");
+            }
+
+            directory = directory.Parent;
+        }
+
+        return null;
+    }
+
+    /// <summary>A port nothing is listening on, so the demo can be told which one to bind.</summary>
+    public static int FreePort()
+    {
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+
+        try
+        {
+            return ((IPEndPoint)probe.LocalEndpoint).Port;
+        }
+        finally
+        {
+            probe.Stop();
+        }
+    }
+
+    /// <summary>
+    /// Starts the sample with <paramref name="arguments"/>, collecting what it writes.
+    /// </summary>
+    /// <param name="project">The path <see cref="FindProject"/> returned.</param>
+    /// <param name="output">Receives its standard output and error, for a failure message.</param>
+    /// <param name="arguments">What follows the <c>--</c> on the demo's own command line.</param>
+    public static Process Start(string project, StringBuilder output, params string[] arguments)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(project);
+        ArgumentNullException.ThrowIfNull(output);
+
+        var start = new ProcessStartInfo("dotnet")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            WorkingDirectory = Path.GetDirectoryName(project)!,
+        };
+
+        start.ArgumentList.Add("run");
+        start.ArgumentList.Add("--project");
+        start.ArgumentList.Add(project);
+        start.ArgumentList.Add("--");
+
+        foreach (string argument in arguments)
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        var process = new Process { StartInfo = start };
+
+        process.OutputDataReceived += (_, e) => Append(output, e.Data);
+        process.ErrorDataReceived += (_, e) => Append(output, e.Data);
+
+        process.Start();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        return process;
+    }
+
+    /// <summary>Connects to <paramref name="port"/>, retrying until the demo's socket is up.</summary>
+    public static RawAutomationClient Connect(Process process, int port, StringBuilder output)
+    {
+        ArgumentNullException.ThrowIfNull(process);
+        ArgumentNullException.ThrowIfNull(output);
+
+        DateTime deadline = DateTime.UtcNow + StartupDeadline;
+
+        while (DateTime.UtcNow < deadline)
+        {
+            if (process.HasExited)
+            {
+                throw new InvalidOperationException(
+                    $"The demo exited with code {process.ExitCode} before its automation socket came up."
+                    + $"{Environment.NewLine}{Text(output)}");
+            }
+
+            try
+            {
+                return RawAutomationClient.Connect(port);
+            }
+            catch (SocketException)
+            {
+                // Either the sample is still being built, or it is up and not there yet.
+            }
+
+            Thread.Sleep(250);
+        }
+
+        throw new TimeoutException(
+            $"Nothing accepted a connection on 127.0.0.1:{port} within {StartupDeadline}."
+            + $"{Environment.NewLine}{Text(output)}");
+    }
+
+    /// <summary>Kills the process if it is still running, and waits for it.</summary>
+    public static void Kill(Process process)
+    {
+        ArgumentNullException.ThrowIfNull(process);
+
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+
+            process.WaitForExit(10000);
+        }
+        catch (InvalidOperationException)
+        {
+            // It exited between the check and the kill, which is the outcome this wanted anyway.
+        }
+    }
+
+    /// <summary>The socket the demo bound, as a client connects to it.</summary>
+    private static void Append(StringBuilder output, string? line)
+    {
+        if (line is null)
+        {
+            return;
+        }
+
+        lock (output)
+        {
+            output.AppendLine(line);
+        }
+    }
+
+    private static string Text(StringBuilder output)
+    {
+        lock (output)
+        {
+            return output.ToString();
+        }
+    }
+
+    /// <summary>Everything the sample wrote so far, for a failure message.</summary>
+    public static string Output(StringBuilder output) => Text(output);
+}
