@@ -141,6 +141,20 @@ public sealed class ForcedFrameTests
             "a forced frame paints the tree as it is now, so a change made between two of them shows");
     }
 
+    [TestMethod]
+    public void SyncRefusesAForceThatIsNotABoolean()
+    {
+        using var harness = ProtocolHarness.Create();
+        Shown(harness, new SKSize(160f, 120f));
+
+        using JsonDocument document = ProtocolHarness.Json(
+            harness.Send("""{"id":1,"cmd":"sync","force":"yes","timeoutMs":50}"""));
+
+        Assert.AreEqual(
+            AutomationErrorCodes.InvalidRequest,
+            document.RootElement.GetProperty("error").GetProperty("code").GetString());
+    }
+
     /// <summary>Registers a window the way the server does, and returns it.</summary>
     private static Window Shown(ProtocolHarness harness, SKSize size, Control? content = null)
     {

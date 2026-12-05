@@ -271,7 +271,8 @@ report which step was slow.
 
 **What it means.** The counter is advanced by the application's own windows as they paint, through
 `UiHost.AddFramePaintedHandler`, so it counts frames the application really drew rather than time
-that passed. `sync` first asks the UI thread to repaint every open window and then waits, which is
+that passed - and, as below, by a frame this feature renders for a window nothing will paint. `sync`
+first asks the UI thread to repaint every open window and then waits, which is
 what makes it usable against an application that has gone idle: a script that changed something and
 an application that has nothing to do look the same from the socket, and without that request the
 wait would be for a frame nothing was going to produce.
