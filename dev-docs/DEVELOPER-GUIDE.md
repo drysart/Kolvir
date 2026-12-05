@@ -1748,7 +1748,9 @@ that, so the sweep gets one repaint per *shown* frame wherever the window is - i
 whose mode reports one rate while its compositor delivers another, which is the case
 [Frame requests](#frame-requests) exists for. A minimised or covered window is delivered no frames,
 so the sweep stops with no code of its own; the first frame after a restore has the whole time it was
-away to spend, because each advance uses the time that actually passed.
+away to spend, because each advance uses the time that actually passed. `ForceTick` is the one way to
+advance it from outside the clock, and it spends that same measured time - [Frame
+requests](#frame-requests) has the rules.
 
 A window with no frame facility - the headless backend, or a backend that declines - keeps the bar's
 own timer, which is a supported clock rather than an error path. It runs at the rate
@@ -5110,6 +5112,36 @@ A frame callback never runs inside a paint. Each backend delivers it from its ow
 the UI thread, so a handler that invalidates is asking for the frame that is about to be drawn
 rather than for a second one after it. That ordering is part of the contract, not an accident of a
 particular backend.
+
+A window whose clock has paused delivers nothing, which is right for a user who cannot see it and
+awkward for anything that has to make the animation *progress*: an automated test rendering frames
+itself, or an automation layer driving an application with no visible window. `ForceTick()` is that
+door, and it is a dispatch on top of the clock rather than a way to un-gate it:
+
+```csharp
+// On the UI thread, after rendering the frame the next advance belongs to.
+manager.ForceTick();
+```
+
+- **It keeps the gate.** The tick callback stays attached, the display link keeps its paused state
+  and the Win32 frame thread's pending flag is neither set nor cleared, so a forced tick and a real
+  tick each deliver exactly once, in whichever order they arrive. An application that never calls it
+  behaves exactly as it did before it existed.
+- **The caller must own the UI thread**, because handlers are documented to run there and may touch
+  controls. A call from another thread throws rather than dispatching on a thread that cannot paint -
+  marshal with `Application.Invoke` or `Application.BeginInvoke` and force the tick from the work
+  that runs there. A process with no `Application` throws too: it has no UI thread to own.
+- **A forced tick from inside a handler throws** instead of recursing - that dispatch is already
+  running, and running it again would advance every registration twice for one call.
+- **A manager with no handler does nothing**, and a window whose scope has no frame request service
+  is still the absence above: the caller handles it, as it handles the fallback timer.
+- **It advances by real time, and a jump is the correct answer.** A handler measures the gap itself
+  with a `TimeProvider`, so a forced tick five minutes after the last one advances the animation by
+  five minutes and the state becomes consistent with the clock. It is not one frame interval, and
+  reading the jump as a defect would put the animation back out of step with time. Nor is it a
+  *virtual* clock: deterministic frame intervals with no real elapsed time need a settable time
+  source plumbed through the animation path, which is a separate feature rather than a half-built
+  part of this one.
 
 An `AnimationSet` learns its window when it is built. `new AnimationSet()` and
 `new AnimationSet(scheduler)` say no window and always run on the timer;

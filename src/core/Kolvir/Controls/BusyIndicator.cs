@@ -430,6 +430,12 @@ public class BusyIndicator : Control
     /// <summary>Whether the spinner holds a frame request. A test seam for the one-clock invariant.</summary>
     internal bool HasFrameRequest => _sweepRequest.IsPending;
 
+    /// <summary>
+    /// How far through a turn the sweep is, as a fraction. A test seam, so a test can assert what a
+    /// frame advanced by rather than only that something asked for a repaint.
+    /// </summary>
+    internal float SweepPhase => _phase;
+
     /// <summary>Whether the fallback timer is running. A test seam for the one-clock invariant.</summary>
     internal bool HasRunningTimer => _timer is { Enabled: true };
 
