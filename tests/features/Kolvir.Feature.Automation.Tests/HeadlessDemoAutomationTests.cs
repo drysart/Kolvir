@@ -85,6 +85,7 @@ public sealed class HeadlessDemoAutomationTests
 
             string mainId;
             string ownedId;
+            JsonElement mainSize = default;
 
             // The socket is open from the moment the feature is attached, which is before the sample
             // has built its window - a deliberate property of the feature, so that a client can ask
@@ -122,6 +123,7 @@ public sealed class HeadlessDemoAutomationTests
                     owned.GetProperty("ownerId").GetString(),
                     "the owned window names its owner by id");
 
+                mainSize = main.GetProperty("clientSize");
                 mainId = main.GetProperty("id").GetString()!;
                 ownedId = owned.GetProperty("id").GetString()!;
             }
@@ -146,6 +148,54 @@ public sealed class HeadlessDemoAutomationTests
                 Assert.AreEqual(1, owned.GetArrayLength());
                 Assert.AreEqual(ownedId, owned[0].GetProperty("id").GetString());
                 Assert.AreEqual("Owned Window", owned[0].GetProperty("title").GetString());
+            }
+
+            // The screenshot layer against a real application: the sample's own window, painted
+            // through the same path `--render` uses, and reassembled from however many response lines
+            // the 1280 by 820 image needs. The dimensions are the assertion that matters - a shot that
+            // returned a blank bitmap of the wrong size would still decode - and the menu bar being
+            // drawn at the top is what says the picture is of this window.
+            ShotPayload.Read(client, $$"""{"id":51,"cmd":"shot","window":"{{mainId}}"}""", out JsonDocument shot, out byte[] png);
+
+            using (shot)
+            {
+                JsonElement result = shot.RootElement.GetProperty("result");
+
+                Assert.AreEqual("virtual", result.GetProperty("mode").GetString());
+                Assert.AreEqual(
+                    (int)Math.Round(mainSize.GetProperty("width").GetDouble()),
+                    result.GetProperty("width").GetInt32(),
+                    "a virtual shot is the control tree's own size, in logical pixels");
+                Assert.AreEqual(
+                    (int)Math.Round(mainSize.GetProperty("height").GetDouble()),
+                    result.GetProperty("height").GetInt32());
+
+                Assert.AreEqual(result.GetProperty("bytes").GetInt32(), png.Length);
+
+                using var image = SkiaSharp.SKBitmap.Decode(png);
+
+                Assert.IsNotNull(image, "the shot decoded as a PNG");
+                Assert.AreEqual(result.GetProperty("width").GetInt32(), image.Width);
+                Assert.AreEqual(result.GetProperty("height").GetInt32(), image.Height);
+            }
+
+            // `native` is refused here either way, and which refusal it is says something: on a build
+            // without a platform half it is `mode_not_supported`, and on Windows - where the package
+            // does have one - it is `native_unavailable`, because the sample's window is on the
+            // headless backend and has no native window to print. What must never happen is the
+            // virtual capture being answered to a native request.
+            using (JsonDocument native = ProtocolHarness.Json(
+                client.Send($$"""{"id":52,"cmd":"shot","window":"{{mainId}}","mode":"native"}""")))
+            {
+                JsonElement error = native.RootElement.GetProperty("error");
+                string code = error.GetProperty("code").GetString()!;
+
+                CollectionAssert.Contains(
+                    new[] { "mode_not_supported", "native_unavailable" },
+                    code,
+                    "a native screenshot is refused on this build, and refused rather than approximated");
+
+                StringAssert.Contains(error.GetProperty("message").GetString(), "native");
             }
 
             using (JsonDocument menu = ProtocolHarness.Json(

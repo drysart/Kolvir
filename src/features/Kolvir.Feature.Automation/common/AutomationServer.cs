@@ -37,6 +37,7 @@ public sealed class AutomationServer : IDisposable
     private readonly CommandRegistry _registry;
     private readonly WindowRegistry _windows = new();
     private readonly ControlRegistry _controls = new();
+    private readonly WindowModeLedger _modes = new();
     private readonly FrameClock _frames = new();
     private readonly object _gate = new();
     private readonly List<IDisposable> _hooks = [];
@@ -171,6 +172,7 @@ public sealed class AutomationServer : IDisposable
             _registry,
             _windows,
             _controls,
+            _modes,
             _accessors,
             _application,
             _frames,
@@ -254,6 +256,7 @@ public sealed class AutomationServer : IDisposable
         // The id goes with the window. A closed window's id has to stop resolving, or a script that
         // kept it would be driving whatever window came next.
         _windows.Forget(window);
+        _modes.Forget(window);
         token?.Dispose();
     }
 

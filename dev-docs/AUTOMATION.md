@@ -1,19 +1,19 @@
 # The automation protocol, version 1
 
-Status: **layers 1, 2 and 3 built.** This document is the specification a client is written against: the
+Status: **layers 1, 2, 3 and 4 built.** This document is the specification a client is written against: the
 framing, the envelope, the error codes, the commands that exist and how they behave. It describes
 the wire, and it changes only when the wire changes.
 
-The plan behind it - why the feature exists, what was decided, how the four layers are being built -
-is [AUTOMATION-PLAN.md](AUTOMATION-PLAN.md). The split is deliberate: a specification that changes
+The plan behind it - why the feature exists, what was decided, how the four layers were built - is
+[AUTOMATION-PLAN.md](AUTOMATION-PLAN.md). The split is deliberate: a specification that changes
 shape whenever a decision changes is a bad specification, and a plan that only lists commands is a
 bad plan.
 
 **This document is not a changelog, and it does not describe what does not exist.** Everything in
-sections 3 to 7 is implemented in this build. Commands for input and screenshots are named in
-section 9 as *not yet* because they are not in version 1 - not because they are forgotten. When a
-later layer adds one, the command joins section 5 and `hello` starts listing it; nothing else in this
-document needs to move.
+sections 3 to 7 is implemented in this build, and everything the four layers were cut into now
+exists: the transport, the protocol, the process information, the windows, the control tree with its
+generated accessors, `wait`, input and screenshots. Section 9 is what version 1 still does not have,
+and nothing left in it is something a later layer owes.
 
 `hello`'s `capabilities` list is the authority on what any given build supports. This document says
 what the protocol allows; the server says what it implements.
@@ -25,9 +25,9 @@ what the protocol allows; the server says what it implements.
 `Kolvir.Feature.Automation` makes a running application scriptable. An application that opts in
 opens a TCP socket at startup and speaks newline-delimited JSON on it; a client can then ask what
 the process is, wait for it to paint a frame, enumerate the application's windows and describe them,
-list what a window shows on top of itself, read its menu bar, and manage it - walk the control tree,
-read and write control properties, subscribe to control events, and wait for a condition - and, in
-the layer above this one, drive input and take screenshots.
+list what a window shows on top of itself, read its menu bar, walk the control tree, read and write
+control properties, subscribe to control events, wait for a condition, drive the pointer, the
+keyboard and text into it, and take a window's or a control's picture.
 
 The feature is a separate package and a deliberate opt-in: nothing in the core library and nothing
 in any backend references it, and an application that does not attach it carries none of it. Section
@@ -41,6 +41,10 @@ in any backend references it, and an application that does not attach it carries
 - **One UTF-8 JSON object per line, in both directions.** Lines are terminated by `\n` and only by
   `\n`. A client that sends `\r\n` is served: a carriage return immediately before the newline is
   trimmed from the line before it is parsed.
+- **A reply is one or more lines, all carrying the request's id.** Every command but `shot` answers
+  with exactly one; `shot` answers with as many as its image needs, each an ordinary response with
+  the same `id` and a `chunk` index, the last of them marked `last`. Section 5.19 is the mechanism
+  and says why it is not a version bump.
 - **Requests are answered in the order they arrive on a connection.** A connection is served by a
   thread of its own, so a request that waits - `sync` does - delays only its own connection.
 - **A blank line is ignored.** It is not a request, and answering it would mean inventing an `id`.
@@ -113,16 +117,24 @@ expects. Omitting `protocol` accepts whatever the build speaks.
 Adding a command is a compatible change and does not move the version. Changing the meaning of an
 existing field, or the shape of an existing response, does.
 
+**Version 2 is not what `shot` needed.** A `shot` reply may be several lines (section 2), and that is
+the one thing in this document that looks like a framing change. It is not one, and the version stays
+at 1 for a specific reason: the continuation is a property of a *new* command's reply, the lines are
+ordinary responses with the request's id in them, and no command that existed in version 1 can return
+one. A client written against version 1 cannot send `shot`, so it cannot be handed a reply it does
+not understand - which is the only thing a version number is protecting.
+
 ## 5. Commands
 
 `hello` lists the commands a build implements, sorted. **This build implements exactly these
-sixteen.** The list is read from the dispatch table the commands are registered in, so a build cannot
+eighteen.** The list is read from the dispatch table the commands are registered in, so a build cannot
 advertise a command it does not have, or have one it does not advertise.
 
 The five window commands - `window.list`, `window.get`, `window.subwindows`, `window.menu` and
 `window.action` - are in section 5.6 onwards, after the item that describes how any of them is
 addressed. The six control commands - `tree`, `control.props`, `control.action`, `events.subscribe`,
-`events.unsubscribe` and `wait` - are in section 5.12 onwards.
+`events.unsubscribe` and `wait` - are in section 5.12 onwards. The two that drive and photograph the
+application, `input` and `shot`, are in section 5.18 onwards.
 
 ### 5.1 `hello`
 
@@ -141,7 +153,8 @@ The handshake. Everything a client needs to know before its first real request.
   "defaultMode":"virtual",
   "authenticationRequired":false,
   "authenticated":true,
-  "capabilities":["app","auth","control.action","control.props","events.subscribe","events.unsubscribe","hello","ping","sync","tree","wait","window.action","window.get","window.list","window.menu","window.subwindows"],
+  "capabilities":["app","auth","control.action","control.props","events.subscribe","events.unsubscribe","hello","input","ping","shot","sync","tree","wait","window.action","window.get","window.list","window.menu","window.subwindows"],
+  "modes":{"default":"virtual","available":["virtual"],"native":{"available":false,"platform":"windows","mechanism":"none","reason":"…"}},
   "accessors":{"attached":true,"types":41}
 }}
 ```
@@ -156,7 +169,17 @@ The handshake. Everything a client needs to know before its first real request.
 | `authenticationRequired` | True when a token is configured and this connection has not presented it. |
 | `authenticated` | True when this connection may run commands. When no token is configured, every connection is authenticated. |
 | `capabilities` | The commands this build implements, sorted. **The authority on what works.** |
+| `modes` | Which input and screenshot modes this build performs, and why it does not perform the other. |
 | `accessors` | Whether generated control accessors are attached, and how many control types they cover. |
+
+**`modes` is what a client reads instead of discovering a mode by failing.** It is
+`{"default":…,"available":[…],"native":{…}}`: `available` is the modes this build really performs,
+sorted, derived from the platform half rather than declared beside it; and the `native` block says
+whether it is among them, which platform the process is on, the facility behind it (`SendInput and
+PrintWindow (Win32)`, or `none`) and - when it is not available - a sentence saying why, naming the
+platform. The build above answers `["virtual"]` on Linux and macOS, and `["native","virtual"]` on a
+Windows build; a request for a mode that is not in `available` is refused with `mode_not_supported`,
+which section 7 describes.
 
 **`accessors` is what tells "this property does not exist" from "this build cannot look".** It is
 `{"attached":true,"types":N}` when the application passed the generated accessor set to
@@ -424,6 +447,7 @@ window.
   "focused":null,
   "hovered":null,
   "overlayCount":0,
+  "desync":{"mixed":false,"modes":[]},
   "menu":{"presentation":"kolvir","owner":"window","open":false,"openIndex":null}
 }}
 ```
@@ -436,6 +460,7 @@ window.
 | `hostClientSize` | The size the control tree was laid out at. Normally the same as `clientSize`; different while a resize is deferred to the next loop turn. |
 | `focused`, `hovered` | The control with focus and the control under the pointer, each as `{"id":…,"name":…,"type":…}`, or `null`. **A name and a type, not a description**: layer 3 owns the control surface. |
 | `overlayCount` | How many controls are painted above the tree. `window.subwindows` lists them. |
+| `desync` | Which input modes this window's interactions have arrived in: `modes` is `["virtual"]`, `["native"]` or both, and `mixed` is true when it is both. Section 7 has the rule. |
 | `menu` | The menu bar's live state, or `null` when the window shows no bar. `presentation` is `kolvir` (the library draws it) or `native` (the platform does); `owner` is `window`, `application` or `none`; `open` and `openIndex` say whether a drop-down is showing, and are `null` when the bar is the platform's - an application cannot ask AppKit which menu is down, and reporting "closed" would be inventing an answer. |
 
 There is deliberately no scroll state. A scroll position belongs to a control, and reading one from
@@ -577,15 +602,21 @@ that a closing handler cancelled answers `false`. A closed window reports only
 `{"window":…,"action":"close","closed":true}` - there is nothing left to describe - and from that
 answer on it is gone: not in a listing, not anyone's child, and its id answers `unknown_window`.
 
-**`mode_not_supported` is the rule that keeps the two modes honest.** An optional `mode` field -
-`virtual` or `native` - says which semantics the request wants; omitted, it is the session's own
-default from `hello`. `native` actions are layer 4's and are not interchangeable: a native minimise
-goes through the window manager, so the platform's animation, its taskbar entry and its restore
-behaviour all run, while a virtual one only sets the model. A request for `native` is therefore
+**`mode_not_supported` is the rule that keeps the two modes honest, and layer 4 did not give window
+management a second one.** An optional `mode` field - `virtual` or `native` - says which semantics the
+request wants; omitted, it is the session's own default from `hello`. A request for `native` is
 answered `mode_not_supported` rather than quietly performed the virtual way - including when the
-session's default mode is `native` and the request says nothing. A script must never get a different
-meaning than the one it asked for, and it must not find out later from a screenshot that does not
-match.
+session's default mode is `native` and the request says nothing - because a script must never get a
+different meaning than the one it asked for.
+
+The reason there is no native form is worth stating, because "layer 4 will add it" was the reason for
+a while and it is now the wrong one. **`Window.State`, `Location`, `ClientSize`, `Title`, `Activate`
+and `Close` are already the backend's own platform calls**: on Win32, `State = Minimized` is
+`ShowWindow(hwnd, SW_MINIMIZE)`, and `Close` runs the application's closing handlers and then the
+platform's teardown. So on a real backend the action this command performs *is* the window-manager
+action, and the only thing a second path built on `WM_SYSCOMMAND` would add is another owner for the
+bookkeeping the library already does. `input` and `shot` are where the two modes genuinely differ, and
+those two have both.
 
 **`deactivate` answers `unsupported_action`.** The public API has no way to deactivate a window: focus
 is moved by activating the window that should have it, which is what `activate` on that window
@@ -728,7 +759,7 @@ The descriptor table for one control, its current values, and a write.
 | `properties[].kind` | `boolean`, `number`, `string`, `enum`, `color`, `size`, `point`, `rect`, `union` or `unsupported`. |
 | `properties[].readable`, `writable` | Whether the property has a public getter / setter. A property with a private setter is readable and not writable, and a write is refused with `property_not_writable` rather than doing nothing. |
 | `events` | The event names `events.subscribe` accepts for this control. |
-| `names` | Optional, on `get`: the properties to read. Absent means every property. |
+| `names` | Optional, on `get`: the properties to read. Absent means every property - with one defect in this layer worth knowing about, recorded in `AUTOMATION-PLAN.md`'s Open section: a control with no maximum size holds `PositiveInfinity` in `MaximumSize`, which JSON cannot carry, so an unqualified `get` answers `internal_error`. Name the properties you want. |
 | `frame` | On `set`: the frame the change settled at. |
 
 **`set` writes on the UI thread and then waits for a frame.** D4's rule survives here for the reason it
@@ -868,6 +899,181 @@ predicate had when it gave up, so a script learns what it was looking at rather 
 failed - "the value never became 5" and "the value was 4" are different facts, and the second one is
 usually the bug report. Exactly one predicate is named per request; two conditions are two waits.
 
+### 5.18 `input`
+
+Pointer, keyboard and text, in either mode, addressed to a control or to a window.
+
+```json
+{"id":40,"cmd":"input","action":"click","window":"w1","controlName":"go"}
+{"id":41,"cmd":"input","action":"click","window":"w1","x":40,"y":22}
+{"id":42,"cmd":"input","action":"doubleClick","window":"w1","controlName":"row"}
+{"id":43,"cmd":"input","action":"drag","window":"w1","controlName":"editor","x":2,"y":14,"to":{"x":140,"y":14}}
+{"id":44,"cmd":"input","action":"wheel","window":"w1","controlName":"scroller","x":150,"y":100,"delta":-144}
+{"id":45,"cmd":"input","action":"keyDown","window":"w1","key":"D","modifiers":"Control"}
+{"id":46,"cmd":"input","action":"keyUp","window":"w1","key":"D","modifiers":"Control"}
+{"id":47,"cmd":"input","action":"text","window":"w1","controlName":"editor","text":"typed by a script"}
+{"id":48,"cmd":"input","action":"leave","window":"w1"}
+{"id":49,"cmd":"input","action":"contextMenu","window":"w1","x":40,"y":22}
+```
+
+```json
+{"id":40,"result":{
+  "action":"click","mode":"virtual","window":"w1","control":"c2",
+  "point":{"x":240,"y":120},
+  "frame":12,"settled":true,
+  "desync":{"mixed":false,"modes":["virtual"]}
+}}
+```
+
+| `action` | What it does | Request fields |
+|---|---|---|
+| `move` | Moves the pointer, with no button held. | the point |
+| `click` | Moves, presses and releases. | the point, `button` |
+| `doubleClick` | The same with the press counted as the second of two. | the point, `button` |
+| `drag` | Moves, presses, moves through four intermediate positions, releases. | the point, `to`, `button` |
+| `wheel` | Moves, then turns the wheel. | the point, `delta` |
+| `contextMenu` | Moves, then presses and releases the right button. | the point |
+| `leave` | The pointer left the window. | - |
+| `keyDown`, `keyUp` | A key's press or release. | `key`, `modifiers` |
+| `text` | Types characters at the caret of whatever has the focus. | `text` |
+
+| Field | Meaning |
+|---|---|
+| `window`, `windowTitle` / `control`, `controlName` | **One** target, exactly as sections 5.6 and 5.12 say. A control names its own window, so the two forms do not combine. |
+| `x`, `y` | A point, in **logical pixels of what the request names** - the window's client area, or the named control's own client area. Optional for a control, where it defaults to the control's centre; required for a window, whose client area has no centre a click can be assumed to mean. |
+| `to` | A drag's end point, `{"x":…,"y":…}`, in the same space as `x` and `y`. Required for `drag`. |
+| `delta` | A wheel turn, in logical pixels, not zero. Positive scrolls toward the start of the content. |
+| `key` | The `Key` member name, matched case-insensitively: the letters `A` to `Z`, the digits `D0` to `D9`, and `Tab`, `Enter`, `Space`, `Escape`, `Backspace`, `Delete`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`. Case is not part of a key - `a` and `A` are one physical key and Shift is a modifier. |
+| `modifiers` | A set, as a string: `"Control"`, `"Shift"`, `"Alt"`, `"Control,Shift"`. `,`, `\|` and `+` all separate. |
+| `button` | `left` (the default), `right` or `middle`. |
+| `mode` | `virtual` or `native`, per request. Omitted, it is the session's default from `hello`. |
+| `timeoutMs` | How long to wait for the frame the input settled at, as `sync` takes it. |
+
+| Reply field | Meaning |
+|---|---|
+| `action`, `mode`, `window`, `control` | What was performed, in which mode, on what. |
+| `point`, `to` | Where it landed and where a drag ended, in the host's **logical** pixels. A control's centre resolved for you is reported here, so a script can see where its click went. |
+| `screen` | Native only: the **physical screen pixels** the platform was told to move to. The one number in the protocol in that unit, and the one to check against a fractionally-scaled display. |
+| `delta` | For `wheel`: the distance actually delivered. Virtual delivers what was asked; native carries whole notches, so a delta that is not a multiple of one is delivered as the nearest whole number of them and reported as such. |
+| `characters` | For `text`: how many UTF-16 code units were **sent**, not how many landed - see below. |
+| `key` | For `keyDown` and `keyUp`: the key, by its own name. |
+| `handled` | For `keyDown`, `wheel` and `contextMenu`: the host's own answer to "did anything consume it". Absent for the actions that have no such answer. |
+| `frame`, `settled` | The frame count the input settled at, and whether that frame arrived. |
+| `desync` | Section 7's mixed-mode report for this window, which the input has just contributed to. |
+
+**A click is a move, a press and a release, in both modes.** That is what a person's click is. A press
+alone would land on the right control and leave the window's `hovered` disagreeing with it, which is
+the divergence section 7 asks this layer not to create by accident.
+
+**`text` goes to whatever has the focus, and with nothing focused it goes nowhere.** `virtual` calls
+`UiHost.ProcessTextInput`, which routes to the focused control's text sinks and then to the focused
+control; `native` sends the same characters through `SendInput`'s unicode path, and the window the
+focus is in decides what to do with them. Neither mode can say what was *inserted*: the characters
+reached the application, and whether a field wanted them is the application's business, exactly as
+with a real keyboard. So the reply reports `characters`, the count it sent, rather than pretending to
+report an insertion it cannot see - a script that means one particular field clicks it first, and
+`control.props` reads `IsFocused` and `Text` back. A `text` that reached an application with no focus
+is a legitimate no-op and not an error.
+
+**This command waits for a frame, and a missing frame is an answer.** D4's rule is that a command
+that causes a repaint returns the frame it settled at, and `click` followed by `shot` must not race -
+so the wait happens before the reply. But an input that nothing handles paints nothing, and answering
+`sync_timeout` would make a script believe its key never arrived, so the wait gives up and the reply
+says `settled:false` with the frame count it saw. That is the difference from `control.props set`,
+where the repaint is the whole point of the write.
+
+**Addressed to a window, a point is window-client; addressed to a control, it is that control's.** A
+control's own coordinates are usually what a script has - a text selection is from column 2 to column
+140 of the text box, not of the window - so the conversion into the host's space is the command's job
+and `ClientToHost` is what does it, zoom included. A request that names a control and gives no point
+gets the control's centre.
+
+**A control in a popup is addressable virtually and refused natively.** A popup has a host of its own,
+and where that host sits inside the window is not part of the public surface; the virtual path
+addresses the popup's host directly and needs no conversion, and the native one answers
+`native_unavailable` rather than guessing a screen point.
+
+### 5.19 `shot`
+
+A window or a control as a PNG, in either mode.
+
+```json
+{"id":60,"cmd":"shot","window":"w1"}
+{"id":61,"cmd":"shot","window":"w1","controlName":"chart"}
+{"id":62,"cmd":"shot","control":"c7","mode":"native"}
+```
+
+```json
+{"id":60,"result":{
+  "window":"w1","mode":"virtual","format":"png",
+  "width":1280,"height":820,"bytes":51234,
+  "sha256":"1f8a…","scaleFactor":1,
+  "chunked":true,"chunks":2,
+  "chunk":0,"data":"iVBORw0KGgo…","last":false
+}}
+```
+
+| Field | Meaning |
+|---|---|
+| `window`, `control` | What was captured. A control names its own window. |
+| `mode` | `virtual` or `native`. |
+| `format` | `png`, and the only format this build writes. |
+| `width`, `height` | The image's pixels. **Logical** for a virtual shot, **physical** for a native one - see `scaleFactor`. |
+| `bytes` | The encoded PNG's length, before base64. |
+| `sha256` | A lowercase hex digest of the encoded PNG, so a client can prove its reassembly before decoding it. |
+| `scaleFactor` | What one logical pixel of the control tree is worth in this image: `1` for a virtual shot by construction, and the window's own scale natively. It is how a script tells a 1x capture from a 2x one without inferring it from the dimensions. |
+| `chunked`, `chunks` | Whether the reply continues past this line, and how many lines it has in total. |
+| `chunk`, `data`, `last` | This line's slice: its index from zero, a base64 fragment, and whether it is the final one. **Concatenate the `data` fields in `chunk` order and base64-decode the result**; each `data` is a fragment of one base64 string, not a base64 string of its own. |
+
+**A virtual shot paints the control tree and involves no window and no compositor.** It calls the same
+`UiHost.Paint` the headless backend's `RenderTo` and the sample's `--render` use, into an `SKBitmap`
+sized to the target, so nothing has to be on screen, visible, attached or focused. A control shot is
+that same paint with the canvas translated by the control's position: the subtree lands at the origin
+of a surface the control's size, and the surface's own bounds do the clipping. That is why a control
+shot is the control's size and not the window's, and why it costs one paint rather than a second
+implementation of painting.
+
+**A virtual shot is in logical pixels and a native one is in physical pixels.** A 1280 by 820 window
+at 150% is 1280 by 820 virtually and 1920 by 1230 natively. Multiplying the virtual paint by the scale
+would mean inventing a device transform for a tree that has none and would still not match what the
+screen shows, so the two are reported honestly and `scaleFactor` is how a client reconciles them.
+
+**A shot of something bigger than a line is a continuation.** This is the large-payload mechanism, and
+it is the reason section 2 says a reply may be more than one line:
+
+- The line cap is 1,048,576 bytes, and a 1080p PNG in base64 is past it. Raising the cap would let one
+  screenshot make the server hold megabytes per client; truncating silently would hand back an image
+  that decodes halfway.
+- So the reply is `chunks` response lines, each an ordinary response carrying the request's `id` and
+  a `chunk` index, the last marked `last:true`. The header is chunk zero, so a single-line reply and a
+  chunked one have the same shape and a client never has to special-case the small one.
+- Each `data` is at most 262,144 base64 characters - a quarter of the line cap - and a multiple of
+  four, so lines are comfortably under it even with their envelope.
+- The lines are written immediately after one another and before anything else on that connection,
+  so a client reading line by line sees a header and its slices with nothing in between.
+- `bytes` and `sha256` are over the whole decoded payload, so `sha256(concat(data)) == sha256` is the
+  check that proves the reassembly.
+
+**What a native shot reports when the window cannot give it one.** A native capture asks the platform
+to render the window into a bitmap, and there are three cases where that cannot be a picture:
+
+- **Minimised** answers `native_unavailable` naming the state. A minimised window has no client area to
+  print and no compositor surface to read, so the capture would be a blank bitmap rather than the
+  window. Restore it (`window.action restore`) and ask again.
+- **Occluded** works. `PrintWindow` with `PW_RENDERFULLCONTENT` asks the window to render itself, so
+  what comes back is the window's own frame rather than a screen grab of whatever is on top of it -
+  which is also why the shot does not need the window to be foreground.
+- **Gone** answers `unknown_window`, by the id rule in section 5.6, and a window that closes between
+  the resolve and the capture is answered the same way.
+
+The window DC is deliberately **not** used, and this repository measured why: the Win32 backend presents
+through a swap-chain tier, and a swap chain does not paint through GDI, so `GetDC(hwnd)` returns the
+class brush - black - while `PrintWindow` returns the frame's real content.
+
+The capture is the **client area**, in both modes, because the two have to frame the same thing: a
+virtual shot paints the tree, which is the client area, and a native shot that included the platform's
+title bar would be a picture a script could not compare with anything.
+
 ## 6. Error codes
 
 `error.code` is the machine-readable half of an error and never changes meaning; `error.message` is
@@ -886,7 +1092,8 @@ the human-readable half and may. A client switches on the code.
 | `unsupported_protocol` | `hello` asked for a protocol version this build does not speak. |
 | `unknown_window` | A window command named a window that is not open: an id that was never issued, an id whose window has closed, or a title nothing has. |
 | `ambiguous_window` | A request named two or more open windows by one title. Ids are what to use instead. |
-| `mode_not_supported` | The request named an input mode this layer does not perform for that command - `native` for `window.action`. Answered rather than approximated. |
+| `mode_not_supported` | The request named a mode this build does not perform: `native` for `input` or `shot` on a build with no platform input path, or `native` for `window.action` on any build. Answered rather than approximated. |
+| `native_unavailable` | This build does perform the mode, but this window cannot be driven or captured natively: no platform window (a headless backend), a minimised window, or a control in a popup whose origin is not public. The message names which. |
 | `unsupported_action` | `window.action` named an action this build has no public way to perform. The message says what to do instead. |
 | `unknown_control` | A control command named a control that is not in the tree: an id that was never issued, an id whose control was removed, or a name nothing has. |
 | `ambiguous_control` | A request named two or more controls by one name in the same tree. Ids are what to use instead. |
@@ -899,30 +1106,54 @@ the human-readable half and may. A client switches on the code.
 
 ## 7. The two input modes
 
-Two modes exist, `virtual` and `native`, and both are declared now even though this layer acts on
-neither.
+Two modes exist, `virtual` and `native`, and **section 5.18 and 5.19 implement both** - with one
+platform boundary, stated here rather than discovered by a script:
 
-| Mode | Input | Screenshots |
-|---|---|---|
-| `virtual` | Synthesized at the Kolvir level, through the host's own processing entry points, so the control tree reacts exactly as it does to a real device and nothing has to be on screen, visible or focused. | Taken from the control tree, so the result does not depend on what the compositor is showing. |
-| `native` | Sent through the operating system's own input queue, so the platform's window manager, focus and hotkey handling all see it. | Taken of the window as the compositor shows it. |
+| Mode | Input | Screenshots | Where it works |
+|---|---|---|---|
+| `virtual` | Synthesized at the Kolvir level, through the host's own `Process*` entry points, so the control tree reacts exactly as it does to a real device and nothing has to be on screen, visible or focused. | Painted from the control tree into an `SKBitmap`, so the result does not depend on what the compositor is showing. | Everywhere. It is the default for that reason. |
+| `native` | Sent through the operating system's own input queue - `SendInput` on Windows - so the platform's window manager, focus and hotkey handling all see it. | Taken of the window, by `PrintWindow` with `PW_RENDERFULLCONTENT`. | **Windows in this build.** Linux and macOS answer `mode_not_supported` and name the platform; they do not fall back to virtual. |
 
-`virtual` is the default because it is the one that works on a build machine: no desktop, no
-visible window, no permission to synthesize input.
+`virtual` is the default because it is the one that works on a build machine: no desktop, no visible
+window, no permission to synthesize input.
 
-**Mixing the two is legal but observable, and that is a property of the feature rather than a
-limitation of this layer.** A virtual click does not move the real pointer, so a window whose
-interactions arrived that way can have a hover state that disagrees with where the operating system
-thinks the pointer is. The server tracks and reports when a window's interactions mixed modes,
-rather than leaving a script to discover the divergence from a screenshot.
+**What "native" means on Windows, in the three places it is not obvious.**
 
-The mode is a property of the session, reported by `hello` and `app`, and the input layer may let a
-client switch it per request.
+- **Pointer.** The request's point is logical client pixels and the platform wants physical screen
+  pixels, so it is multiplied by the window's `scaleFactor` and then passed through `ClientToScreen`,
+  which is the platform's own answer to where the client origin is. On a 200% display a click at
+  client (40, 40) of a window at (313, 88) lands at physical screen (720, 314), and every native input
+  reply reports that number as `screen` so the conversion is checkable rather than assumed.
+  `Window.LogicalToScreen` is deliberately *not* used: it adds the point to `Window.Location`, which is
+  the **frame's** top-left, so a point put through it lands on the title bar.
+- **Keys and modifiers.** A key is sent as a scan code and a virtual-key code together, with
+  `KEYEVENTF_EXTENDEDKEY` for the keys that need it. A modifier is not data on Windows - the
+  application reads `GetKeyState` - so the modifiers are really pressed before the key and released
+  after it, in the order a person would use, which is also what makes a hotkey table see them.
+- **Text** goes through `SendInput`'s unicode path, two events per UTF-16 code unit, so it is
+  independent of the keyboard layout and of whatever modifiers happen to be down.
+
+**Mixing the two is legal but observable, and the server says so rather than leaving a script to
+discover it.** A virtual click does not move the real pointer, so a window whose interactions arrived
+that way can have a `Hovered` control that disagrees with where the operating system thinks the
+pointer is - and the next native screenshot shows a tooltip a virtual one would not. That is not a bug
+in either mode; it is what happens when a test mixes a fiction with a fact. So the server keeps a
+**per-window** ledger of which modes that window's input has arrived in, and reports it as
+`"desync":{"mixed":true,"modes":["native","virtual"]}` on every `input` reply and in `window.get`. It
+belongs to the window rather than to the session or the connection, because two clients driving one
+window are in the same world, and it is not reset when a client leaves: the hover state outlives the
+script that set it. `[]` means nothing has been sent to that window yet.
+
+**The mode is per request**, and the session's default from `hello` - set by
+`AutomationOptions.DefaultMode` - is what a request that says nothing gets. `hello`'s `modes` block is
+how a client asks instead of failing: it lists the modes this build performs, names the platform, and
+gives the reason the other one is missing.
 
 **A command that performs an action rather than synthesizing input still states its mode**, and
-`window.action` is the first: it is virtual-only in this build, and it refuses `native` with
+`window.action` is the one that has only a virtual form - so it refuses `native` with
 `mode_not_supported` rather than performing the model-level action and letting the script believe
-something else happened. Section 5.11 has the reasoning.
+something else happened. Section 5.11 has the reasoning, and it is no longer "a later layer will add
+it": the model-level call *is* the window-manager call on every backend, so there is nothing to add.
 
 ## 8. Security posture and opt-in
 
@@ -1036,17 +1267,27 @@ logged, and the exit proceeds.
 
 ## 9. What version 1 does not have
 
-Named here so that a reader knows the difference between "not yet" and "not planned".
+Named here so that a reader knows the difference between "not yet" and "not planned". **Input and
+screenshots are not on this list any more:** they are sections 5.18 and 5.19, they are in the dispatch
+table, and `hello` lists them.
 
-- **Input** - pointer, keyboard and text, in both modes.
-- **Screenshots** - both modes.
-- **Native window actions** - `window.action` is virtual-only, so a request for `native` is refused
-  rather than performed. Layer 4 adds the platform path.
+- **Native input and screenshots outside Windows.** `virtual` works everywhere and is the default;
+  `native` is Windows in this build and answers `mode_not_supported`, naming the platform, on Linux
+  and macOS. The Apple path would be `CGEventPost` and `CGWindowListCreateImage`; the Linux one has no
+  cross-compositor answer yet, because XTest has no Wayland equivalent. Neither is a translation of
+  the other.
+- **Native window actions** - and not for the reason the earlier version of this list gave. There is
+  no separate native path to build: `Window.State`, `Location`, `ClientSize`, `Title`, `Activate` and
+  `Close` are already the backend's own platform calls, so the action `window.action` performs *is*
+  the window-manager action on a real backend. A request for `native` is therefore refused
+  `mode_not_supported`, with that reasoning in the message. Section 5.11.
+- **Screenshot formats other than PNG**, and a default encoding that is not lossless.
+- **Choosing a region or a scale for a shot.** A shot is the whole of what it names, at the density
+  the mode paints in. `maxBytes` and a cropped region were the alternatives to the continuation in
+  section 5.19 and were not needed once a large result could span lines.
 
-None of these are in the dispatch table, so none of them is in `hello`'s `capabilities`, and this
-build answers each with `unknown_command` and a message pointing at `hello`. That is the designed
-behaviour of a partial build, not a gap: **the capability list is the authority**, and a client that
-asks rather than assumes works against every layer as it lands.
+**The capability list is still the authority.** A client that asks rather than assumes works against
+any build of this package, whatever it was cut down to.
 
 ## 10. AOT posture
 
@@ -1060,6 +1301,11 @@ assertion: **an AOT image was published and driven** - see the measurement below
   with `JsonDocument`; `System.Text.Json`'s reflection serializer is never used, and its source
   generator is not needed either because there is no serializer to generate.
 - **Dispatch is a dictionary of delegates.** Adding a command is one registration in one table.
+- **The native half is P/Invoke, which is AOT-safe by construction.** `SendInput`, `ClientToScreen`,
+  `PrintWindow`, `CreateDIBSection` and their neighbours are declared `[DllImport]` over blittable
+  structs, with no marshalling of strings and no `Marshal.GetDelegateForFunctionPointer`. That is the
+  one kind of native call a trimmed application can always make, and it is why attaching this feature
+  does not change how an application publishes.
 - **Property and event access is source-generated.** For each control type reachable in the
   application's compilation, the generator emits a descriptor table, direct `switch` arms that
   reference the properties and events themselves, and a value converter per property family.
@@ -1117,7 +1363,7 @@ console output is at the end.
 
 ```
 > {"id":1,"cmd":"hello"}
-< {"id":1,"result":{"protocol":1,"server":"Kolvir.Feature.Automation","application":"Kolvir","processId":19304,"defaultMode":"virtual","authenticationRequired":false,"authenticated":true,"capabilities":["app","auth","control.action","control.props","events.subscribe","events.unsubscribe","hello","ping","sync","tree","wait","window.action","window.get","window.list","window.menu","window.subwindows"],"accessors":{"attached":true,"types":41}}}
+< {"id":1,"result":{"protocol":1,"server":"Kolvir.Feature.Automation","application":"Kolvir","processId":19304,"defaultMode":"virtual","authenticationRequired":false,"authenticated":true,"capabilities":["app","auth","control.action","control.props","events.subscribe","events.unsubscribe","hello","input","ping","shot","sync","tree","wait","window.action","window.get","window.list","window.menu","window.subwindows"],"modes":{"default":"virtual","available":["native","virtual"],"native":{"available":true,"platform":"windows","mechanism":"SendInput and PrintWindow (Win32)","reason":null}},"accessors":{"attached":true,"types":41}}}
 > {"id":2,"cmd":"sync","timeoutMs":10000}
 < {"id":2,"result":{"frame":3}}
 > {"id":3,"cmd":"window.list"}
@@ -1148,13 +1394,13 @@ console output is at the end.
 > {"id":15,"cmd":"wait","frame":20,"timeoutMs":2000}
 < {"id":15,"result":{"predicate":"frame","satisfied":false,"frame":11,"elapsedMs":2000,"value":11}}
 > {"id":16,"cmd":"window.get","window":"w2"}
-< {"id":16,"result":{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96,"chrome":"system","captionButtons":"none","chromeCapabilities":{"borderless":false,"captionButtons":false,"windowColors":false},"hostClientSize":{"width":440,"height":170},"focused":null,"hovered":null,"overlayCount":0,"menu":null}}
+< {"id":16,"result":{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96,"chrome":"system","captionButtons":"none","chromeCapabilities":{"borderless":false,"captionButtons":false,"windowColors":false},"hostClientSize":{"width":440,"height":170},"focused":null,"hovered":null,"overlayCount":0,"desync":{"mixed":false,"modes":[]},"menu":null}}
 > {"id":17,"cmd":"window.subwindows","window":"w1"}
 < {"id":17,"result":{"window":"w1","overlays":[],"ownedWindows":[{"id":"w2","title":"Owned Window","shown":true,"overlayCount":0,"children":[]}],"menuBarPresentation":"kolvir","menuBarOwner":"window"}}
 > {"id":18,"cmd":"window.menu","window":"w1"}
 < (elided: the sample's View and Window menus, three levels deep)
 > {"id":19,"cmd":"window.action","window":"w2","action":"minimize","mode":"native"}
-< {"id":19,"error":{"code":"mode_not_supported","message":"`window.action` performs \"minimize\" in virtual mode only. Native window actions arrive in layer 4, and answering a virtual one here would give the script a different meaning than the one it asked for. Send \"mode\":\"virtual\" to accept the model-level action."}}
+< {"id":19,"error":{"code":"mode_not_supported","message":"`window.action` has no native form of \"minimize\" to offer, so it is refused rather than answered with the model-level one. The two are not interchangeable here because there is no second, lower path: Window.State, Location, ClientSize, Title, Activate and Close are already the backend's own platform calls - State is ShowWindow on Win32 - so the virtual action IS the window-manager action on a real backend, and the only thing reaching past it with WM_SYSCOMMAND would change is which layer owns the bookkeeping. Input and screenshots do have two modes (see `input` and `shot`); window management does not. Send \"mode\":\"virtual\" to accept the action."}}
 > {"id":20,"cmd":"window.action","window":"w2","action":"deactivate"}
 < {"id":20,"error":{"code":"unsupported_action","message":"No public API deactivates a window: focus is moved by activating the window that should have it, so `activate` on that window is the action that expresses this. The gap is recorded rather than worked around, because a command that reached past the window's own surface into a backend would not be the virtual mode it claims to be."}}
 > {"id":21,"cmd":"window.action","window":"w2","action":"close"}
@@ -1185,7 +1431,7 @@ worked.
 painted eleven frames in two seconds and never reached twenty. A test that turns that into a failure
 has a number to print; one that slept two seconds and looked would have had nothing.
 
-**The capability list on `id:1` is the sixteen in section 5, and `accessors` says this build covers
+**The capability list on `id:1` is the eighteen in section 5, and `accessors` says this build covers
 41 control types.** Neither is aspirational: both are read out of the tables that answer the requests.
 
 ```
@@ -1194,6 +1440,63 @@ automation: client connected 127.0.0.1:59810
 automation: client disconnected 127.0.0.1:59810
 automation: stopped
 ```
+
+### A session with input and a screenshot
+
+A second capture, and this one from a desktop: `KolvirDemoApp --automation 4813 --automation-mode
+native` on Windows, at **200% display scaling**, driven over a raw socket. It is the layer-4 half of
+the protocol against a real window with a real compositor, and every number in it was measured rather
+than written down.
+
+```
+> {"id":1,"cmd":"hello"}
+< {"id":1,"result":{"protocol":1,"server":"Kolvir.Feature.Automation","application":"Kolvir","processId":15396,"defaultMode":"native","authenticationRequired":false,"authenticated":true,"capabilities":["app","auth","control.action","control.props","events.subscribe","events.unsubscribe","hello","input","ping","shot","sync","tree","wait","window.action","window.get","window.list","window.menu","window.subwindows"],"modes":{"default":"native","available":["native","virtual"],"native":{"available":true,"platform":"windows","mechanism":"SendInput and PrintWindow (Win32)","reason":null}},"accessors":{"attached":true,"types":41}}}
+> {"id":2,"cmd":"window.list"}
+< {"id":2,"result":{"windows":[{"id":"w1","title":"Kolvir - Win32","state":"normal","shown":true,"clientSize":{"width":1280,"height":820},"location":{"x":313.5,"y":88},"minimumClientSize":{"width":820,"height":716},"maximumClientSize":{"width":0,"height":0},"resizable":true,"topMost":false,"hasMenuBar":true,"ownsWindows":false,"ownerId":null,"scaleFactor":2,"dpi":192}]}}
+> {"id":3,"cmd":"shot","window":"w1","mode":"native"}
+< {"id":3,"result":{"window":"w1","mode":"native","format":"png","width":2560,"height":1640,"bytes":172877,"sha256":"115de6e2db30054e2313b52a02785afeb127f91d810bf5b26d6b1f145a7af2c8","scaleFactor":2,"chunked":false,"chunks":1,"chunk":0,"data":"(elided: 230,504 base64 characters)","last":true}}
+> {"id":4,"cmd":"input","action":"move","window":"w1","x":40,"y":40,"mode":"native"}
+< {"id":4,"result":{"action":"move","mode":"native","window":"w1","point":{"x":40,"y":40},"screen":{"x":720,"y":314},"frame":3,"settled":true,"desync":{"mixed":false,"modes":["native"]}}}
+> {"id":5,"cmd":"input","action":"move","window":"w1","x":60,"y":60,"mode":"virtual"}
+< {"id":5,"result":{"action":"move","mode":"virtual","window":"w1","point":{"x":60,"y":60},"frame":4,"settled":true,"desync":{"mixed":true,"modes":["native","virtual"]}}}
+> {"id":6,"cmd":"input","action":"click","window":"w1","x":24,"y":24}
+< {"id":6,"result":{"action":"click","mode":"native","window":"w1","point":{"x":24,"y":24},"screen":{"x":688,"y":282},"frame":5,"settled":true,"desync":{"mixed":true,"modes":["native","virtual"]}}}
+> {"id":7,"cmd":"input","action":"wheel","window":"w1","x":24,"y":24,"delta":-48}
+< {"id":7,"result":{"action":"wheel","mode":"native","window":"w1","point":{"x":24,"y":24},"screen":{"x":688,"y":282},"delta":-48,"frame":6,"settled":true,"desync":{"mixed":true,"modes":["native","virtual"]}}}
+> {"id":8,"cmd":"input","action":"keyDown","window":"w1","key":"Tab"}
+< {"id":8,"result":{"action":"keyDown","mode":"native","window":"w1","key":"Tab","frame":7,"settled":true,"desync":{"mixed":true,"modes":["native","virtual"]}}}
+> {"id":9,"cmd":"window.get","window":"w1"}
+< {"id":9,"result":{"id":"w1","title":"Kolvir - Win32","state":"normal","shown":true,"clientSize":{"width":1280,"height":820},"location":{"x":313.5,"y":88},"minimumClientSize":{"width":820,"height":716},"maximumClientSize":{"width":0,"height":0},"resizable":true,"topMost":false,"hasMenuBar":true,"ownsWindows":false,"ownerId":null,"scaleFactor":2,"dpi":192,"chrome":"system","captionButtons":"none","chromeCapabilities":{"borderless":true,"captionButtons":true,"windowColors":true},"hostClientSize":{"width":1280,"height":820},"focused":null,"hovered":null,"overlayCount":1,"desync":{"mixed":true,"modes":["native","virtual"]},"menu":{"presentation":"kolvir","owner":"window","open":true,"openIndex":0}}}
+> {"id":12,"cmd":"window.action","window":"w1","action":"resize","width":1600,"height":1000,"mode":"virtual"}
+< {"id":12,"result":{"window":"w1","action":"resize","closed":false,"state":"normal","shown":true,"title":"Kolvir - Win32","clientSize":{"width":1600,"height":1000},"location":{"x":313.5,"y":88}}}
+> {"id":13,"cmd":"shot","window":"w1","mode":"native"}
+< {"id":13,"result":{"window":"w1","mode":"native","format":"png","width":3200,"height":2000,"bytes":197456,"sha256":"…","scaleFactor":2,"chunked":true,"chunks":2,"chunk":0,"data":"(elided: 262,144 base64 characters)","last":false}}
+< {"id":13,"result":{"chunk":1,"data":"(elided: 1,132 base64 characters)","last":true}}
+```
+
+**`id:3` is the physical-versus-logical answer, and it is the one worth reading twice.** `window.list`
+says the client area is 1280 by 820 and the display is at 200%; the native capture is 2560 by 1640,
+because a native shot is in the pixels the compositor presents. `scaleFactor:2` is how a client
+reconciles the two without inferring it. The virtual shot of the same window is 1280 by 820.
+
+**`id:4` is the conversion, reported rather than assumed.** A logical client point of (40, 40) became
+physical screen (720, 314): 40 times the scale, then the client origin that `ClientToScreen` knows and
+this document does not. `id:6` shows the same arithmetic at a second point, so it is not a constant
+offset that happened to fit.
+
+**`id:5` is the divergence, named before anyone takes a screenshot.** The window's input has now
+arrived in two modes, and every reply from that point says `"mixed":true`. This is D3's silent
+convergence made loud: without it, the tooltip in the next native capture would be a mystery.
+
+**`id:8` produced `id:9`'s `"open":true`.** The native `Tab` really reached the application - the
+menu bar took it and opened its first menu, `overlayCount` went from 0 to 1 - which is the difference
+between a key that goes through the host's own dispatch and a key the platform's input queue really
+delivered.
+
+**`id:13` is the continuation, from a window that grew.** 3200 by 2000 physical is 197,456 bytes of
+PNG, which is 263,276 base64 characters: one byte past the 262,144 a single line carries, so the reply
+is two lines with the same id, the second 1,132 characters long and marked `last`. A client
+concatenates the two `data` fields, base64-decodes them, and checks the result against `sha256`.
 
 ## 12. Running the tests
 
@@ -1217,11 +1520,24 @@ Two tests go end to end against the real sample, and they exist because a suite 
 own objects proves nothing about an application:
 
 - **`HeadlessDemoAutomationTests`** spawns `KolvirDemoApp --automation-headless PORT --owned`, waits
-  for the socket and drives every window command this layer has against the sample's own windows. It
-  carries no `Platform` category, so it runs on Linux, macOS and Windows alike: the sample is on
-  `Kolvir.Backend.Headless`, which needs no display.
+  for the socket and drives every window command this layer has against the sample's own windows -
+  and, since layer 4, a virtual screenshot of that window too, reassembled from however many lines
+  it took. It carries no `Platform` category, so it runs on Linux, macOS and Windows alike: the
+  sample is on `Kolvir.Backend.Headless`, which needs no display.
 - **`DemoAutomationSessionTests`** spawns the sample as a windowed application - `--automation PORT`
   - and round-trips `hello` → `app` → `sync` against a real window. It is Windows-only and carries
   `Platform.Win32`, because it opens a real window; the CI matrix filters that category out, which is
   deliberate. It is the check to run on a desktop after touching the Win32 backend, not the check CI
-  relies on.
+  relies on. Since layer 4 it also drives `--automation-mode native`: a `PrintWindow` capture of the
+  window with a real assertion on it, a native pointer move, a virtual one, and the mixed-mode report
+  that follows - so the Windows half has an end-to-end test that is not CI's, and the suite says so
+  rather than pretending otherwise.
+
+The input and screenshot cases are ordinary tests over a headless application, and they assert what
+the application did rather than what the host was called with: a click is proved by the button's own
+handler running, a wheel by a panel's offset moving, typing by the characters landing at the caret, a
+drag by a text selection existing, and a screenshot by the pixel at a control's centre being the
+colour that control paints. **The large-payload path is exercised with a real 1920 by 1080 image over
+a real socket**, because a flat 1080p window compresses to tens of kilobytes and would never reach a
+continuation - so the test paints noise, which is the only content that reliably does, and then
+reassembles the slices and checks the digest.

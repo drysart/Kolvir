@@ -35,6 +35,7 @@ internal sealed class AutomationListener
     private readonly CommandRegistry _registry;
     private readonly WindowRegistry _windows;
     private readonly ControlRegistry _controls;
+    private readonly WindowModeLedger _modes;
     private readonly ControlAccessorSet? _accessors;
     private readonly Application _application;
     private readonly FrameClock _frames;
@@ -57,6 +58,7 @@ internal sealed class AutomationListener
         CommandRegistry registry,
         WindowRegistry windows,
         ControlRegistry controls,
+        WindowModeLedger modes,
         ControlAccessorSet? accessors,
         Application application,
         FrameClock frames,
@@ -68,6 +70,7 @@ internal sealed class AutomationListener
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(windows);
         ArgumentNullException.ThrowIfNull(controls);
+        ArgumentNullException.ThrowIfNull(modes);
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(frames);
         ArgumentNullException.ThrowIfNull(screens);
@@ -78,6 +81,7 @@ internal sealed class AutomationListener
         _registry = registry;
         _windows = windows;
         _controls = controls;
+        _modes = modes;
         _accessors = accessors;
         _application = application;
         _frames = frames;
@@ -256,7 +260,7 @@ internal sealed class AutomationListener
             var outbox = new AutomationOutbox();
             var events = _accessors is null ? null : new ControlEventHub(_controls, _frames, outbox);
 
-            var context = new CommandContext(_application, _options, _frames, _registry, _windows, _screens, _controls)
+            var context = new CommandContext(_application, _options, _frames, _registry, _windows, _screens, _controls, _modes)
             {
                 Stopping = _stopping.Token,
                 Accessors = _accessors,

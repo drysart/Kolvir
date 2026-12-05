@@ -57,6 +57,7 @@ internal static class WindowJson
         WriteControl(writer, "focused", detail.Focused);
         WriteControl(writer, "hovered", detail.Hovered);
         writer.WriteNumber("overlayCount", detail.OverlayCount);
+        detail.Desync.Write(writer, "desync");
 
         if (detail.MenuBar is { } menu)
         {

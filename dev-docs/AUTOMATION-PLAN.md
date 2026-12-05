@@ -1,9 +1,9 @@
 # The automation plan
 
-Status: **layer 3 of 4 built.** The transport, the protocol, the process-wide commands, the window
-commands, the control tree, the generated property and event accessors and `wait` exist. Layer 4 -
-input and screenshots - does not, and nothing in this document should be read as describing it as if
-it did.
+Status: **all four layers built.** The transport, the protocol, the process-wide commands, the window
+commands, the control tree, the generated property and event accessors, `wait`, input in both modes
+and screenshots in both modes exist. There is no layer left to land, and nothing in this document is
+a promise about one.
 
 This is the plan: why the feature exists, what it decided, and how it is being built in layers. The
 wire format itself - framing, envelope, error codes, the command catalog - is
@@ -113,6 +113,39 @@ Built and tested in this tree, on top of layer 2:
   disconnect and by removal from the tree, coalescing, and `wait` succeeding, timing out and
   reporting its final reading.
 
+## Layer 4, what is actually there
+
+Built and tested in this tree, on top of layer 3:
+
+- **`input`**, one command with ten actions - `move`, `click`, `doubleClick`, `drag`, `wheel`,
+  `keyDown`, `keyUp`, `text`, `leave` and `contextMenu` - addressed to a control or to a window, in
+  either mode, registered in the same command table as everything else so `hello` advertises it.
+  `virtual` goes through the host's own `ProcessMouseMove`, `ProcessMouseDown`, `ProcessMouseUp`,
+  `ProcessMouseLeave`, `ProcessMouseWheel`, `ProcessContextMenu`, `ProcessKeyDown`, `ProcessKeyUp` and
+  `ProcessTextInput` - the same entry points a backend calls - so hover, focus, pointer capture, the
+  drag threshold, selection and popups all behave as they do for a person.
+- **`shot`**, a window or a control as a PNG in either mode. `virtual` paints the control tree through
+  `UiHost.Paint` into an `SKBitmap`, which is the mechanism the headless backend's `RenderTo` and the
+  sample's `--render` already use; a control shot is that paint with the canvas translated, so it is
+  the control's size in its own coordinates. `native` is `PrintWindow` with `PW_RENDERFULLCONTENT`,
+  cropped to the client area - and the window DC is deliberately not used, because a swap-chain tier
+  never paints through GDI.
+- **A per-window mode ledger** and a `desync` block on every `input` reply and in `window.get`, which
+  is D3's divergence reported rather than left to a screenshot.
+- **`hello`'s `modes` block**, so a client reads which modes a build performs, which platform it is
+  on and why the other one is missing, instead of finding out by failing.
+- **The platform halves**, in the four-folder layout: `windows/` implements `IPlatformInput` over
+  `SendInput`, `ClientToScreen`, `PrintWindow` and GDI, building on the Win32 backend's public
+  `Handle`; `macos/` and `linux/` answer `mode_not_supported` with a reason that names the platform,
+  and the Linux one additionally says so when the *portable* assembly has been loaded on Windows.
+- **The large-result mechanism**: a `shot` reply is one or more response lines with the same id, which
+  is D16.
+- Tests: click, click-on-disabled, wheel, typing at the caret, a key reaching the focused control, a
+  drag selecting text, `leave` clearing the hover, a control's centre resolved, the two refusals, the
+  modes block, the desync report, a virtual screenshot's dimensions and the colour at a control's
+  centre, a control shot's size, a real 1080p image over a real socket taking the continuation path,
+  and a native capture with a native pointer move against the real windowed sample at 200% scaling.
+
 
 Decisions are settled unless they say otherwise. A decision marked *open* is one this plan does not
 claim yet, and the layer that must settle it says so where it appears.
@@ -180,6 +213,37 @@ debugging a screenshot that looks wrong for no reason.
 
 *Settled as design; acted on in layer 4.*
 
+**Built in layer 4, and three things about it changed on contact.**
+
+**The modes are not symmetric across platforms, and the protocol says so rather than pretending.**
+`virtual` is everywhere, because it is the host's own dispatch. `native` is Windows in this build:
+`SendInput` for the pointer, the keys and the text, `PrintWindow` with `PW_RENDERFULLCONTENT` for the
+capture. Linux and macOS answer `mode_not_supported` naming the platform, and they do **not** fall
+back to virtual - which is the whole point of the mode field. `hello`'s `modes` block is how a client
+learns that before it writes the request that fails on it.
+
+**The window part of D3 above was wrong, and layer 4 is what settled it.** The decision listed
+`WM_SYSCOMMAND` beside `SendInput` as a native facility, and layer 2 read that as "layer 4 will give
+`window.action` a native mode". It cannot, and it should not: `Window.State`, `Location`,
+`ClientSize`, `Title`, `Activate` and `Close` are already the backend's own platform calls - on Win32
+`State = Minimized` is `ShowWindow(hwnd, SW_MINIMIZE)` - so the action the command performs *is* the
+window-manager action, and a second path built on `WM_SYSCOMMAND` would add another owner for
+bookkeeping the library already keeps, and nothing else. `window.action` therefore still refuses
+`native` with `mode_not_supported`, and the reason in the message changed from "a later layer" to
+"there is no second path".
+
+**The divergence needed a place to live, and the window is it.** The ledger is per window and
+server-owned, not per session and not per connection, because two clients driving one window are in
+the same world and the hover state outlives the script that set it. It is reported as
+`{"mixed":…,"modes":[…]}` on every `input` reply and in `window.get`, with the same shape whether or
+not anything is wrong.
+
+**One asymmetry the implementation created and the specification now states:** in `virtual`, a
+modifier is the synthesized event's own `Modifiers` field; in `native`, it is a key that is really
+pressed before the key and released after it, because that is what an application reading
+`GetKeyState` sees and what makes a hotkey table work. Same request, same meaning, two mechanisms -
+which is what the two modes are for.
+
 ### D4. Synchronisation is part of the protocol, not the client
 
 `sync` blocks until the application has painted one more frame and reports the frame count it settled
@@ -210,6 +274,13 @@ further frame, so waiting for one would turn a successful action into `sync_time
 therefore reports the state it observed the moment it finished and leaves the frame to the caller's
 own `sync`, which is the primitive this decision exists to provide. Layer 3's property writes have no
 such problem - the window stays on screen and paints - and they keep the rule as written.
+
+**Amended again by layer 4, in the other direction.** `input` waits, because `click` followed by
+`shot` must not race - that is the case this decision exists for. But an input that nothing handles
+paints nothing, and answering `sync_timeout` would make a script believe its key never arrived. So the
+wait is the same primitive and a missing frame is an **answer**: `settled:false` with the frame count
+it saw, rather than an error. That is the difference from `control.props set`, where the repaint is
+the whole point of the write and its absence really is the finding.
 
 ### D5. Capabilities are derived, not aspirational
 
@@ -342,11 +413,19 @@ publishes a small sample with `PublishAot=true`, automation attached, and report
 delta against the same sample without it. A claim of AOT support that was never published does not
 count.
 
-**Measured in layer 3.** `src/demo/Kolvir.Automation.Fixture` was published for `win-x64` with
-`PublishAot=true` three ways and each image was driven over a socket - `hello`, `tree`,
-`control.props list`/`get`/`set`, an `events.subscribe` followed by a `textChanged` notification, a
-`wait`, and `window.action close`. No warnings other than the AOT publish's own, no
-`[RequiresUnreferencedCode]`, `IsAotCompatible` still `true`.
+**Measured in layer 3, and published again in layer 4.** `src/demo/Kolvir.Automation.Fixture` was
+published for `win-x64` with `PublishAot=true` three ways and each image was driven over a socket -
+`hello`, `tree`, `control.props list`/`get`/`set`, an `events.subscribe` followed by a `textChanged`
+notification, a `wait`, and `window.action close`. No warnings other than the AOT publish's own, no
+`[RequiresUnreferencedCode]`, `IsAotCompatible` still `true`. Layer 4 republished the attaching build
+(`dotnet publish -c Release -r win-x64 -p:PublishAot=true`): **0 warnings, a 10,206 KiB executable**,
+and it was driven through the two commands this layer adds - `input` `click` and `text` on the
+fixture's text box, each settling on a frame, and a `shot` of its window returning a 480 by 240 PNG
+with a `sha256`, unchunked because 1,817 bytes of PNG is nothing against the line cap. `hello` in that
+image lists `input` and `shot` in `capabilities` and reports `modes` with `native` unavailable and the
+platform named, which is the portable-assembly case section 7 documents. So the new code is not merely
+AOT-compatible on paper: `[DllImport]` over blittable structs and hand-written
+`Utf8JsonWriter`/`JsonDocument` JSON survive the publish, and the fixture is the evidence.
 
 | Build | Image |
 |---|---|
@@ -395,6 +474,19 @@ overwritten, which is why the first is droppable and the second is not.
 
 *Settled and built.*
 
+**Extended by layer 4, and the extension is what makes the stream scriptable rather than merely
+observable.** The rules above were written for events the *application* raises. Layer 4 makes the
+client a source of them: a synthesized `move` raises `mouseMove`, a `wheel` raises `mouseWheel`, a
+`text` raises `textChanged`, and in `native` mode the platform's own dispatch raises them for real.
+
+- **Coalescing applies to synthesized input exactly as it does to a device**, because it is keyed on
+  the event rather than on where it came from - so a `drag`'s four intermediate moves produce one
+  notification per frame, not four. Nothing about the rule changed, and it is worth saying that
+  nothing needed to.
+- **A subscription is not a substitute for `input`.** An event tells a script what already happened;
+  `input` tells it what to make happen. A script that only subscribed would be watching a stream it
+  could not steer, and one that only sent input would be guessing what the application did with it.
+
 ### D10. Security posture
 
 This is a remote-control socket, and it is treated as one:
@@ -430,15 +522,22 @@ added.
 | 1 | Transport, protocol, process-wide information (`hello`, `app`, `ping`, `sync`, `auth`) | **Built** |
 | 2 | Windows: enumeration, description, subwindows, the menu bar, window actions | **Built** |
 | 3 | The control tree: addressing, generated property access, events, `wait`, the source generator | **Built** |
-| 4 | Input and screenshots, in both `virtual` and `native` modes | Not started |
+| 4 | Input and screenshots, in both `virtual` and `native` modes | **Built** |
 
-The split is not only about review size. Each layer lands with the platform work it needs and the
-tests that can prove it, and each is independently useful: layer 2 alone answers "what windows does
+**All four are built, and the plan is complete.** Layer 4 was the last one: `input`, `shot`, the mode
+machinery above them, the platform halves in `windows/`, `macos/` and `linux/`, and the `modes` block
+`hello` reports. What is *not* built is a native input path outside Windows, and that is a platform
+boundary stated in `AUTOMATION.md` section 7 rather than a layer still owed - `virtual` works
+everywhere, and `native` answers `mode_not_supported` naming the platform.
+
+The split is not only about review size. Each layer landed with the platform work it needed and the
+tests that could prove it, and each is independently useful: layer 2 alone answers "what windows does
 this application have", which is worth having before any property can be read.
 
 The one requirement the ordering imposes on this layer is already met: capabilities come from the
-command table and the protocol has a version, so layers 2 to 4 add registrations rather than
-rewriting the transport.
+command table and the protocol has a version, so layers 2 to 4 added registrations rather than
+rewriting the transport. Layer 4 added two, and `hello` lists eighteen commands without anyone editing
+a second list.
 
 ### D12. How this gets proven
 
@@ -452,35 +551,70 @@ Three kinds of evidence, because each covers what the others cannot:
    with a connection open; the second proves the feature works in an application with a window and a
    real message loop.
    - The windowed one (`--automation`, `hello` → `app` → `sync`) is Windows-only, because it opens a
-     real window, and the CI matrix filters its category out deliberately.
+     real window, and the CI matrix filters its category out deliberately. **Layer 4 added a second
+     one beside it**: `--automation-mode native`, a `PrintWindow` capture with a real assertion on the
+     decoded image, a native pointer move, a virtual one, and the mixed-mode report that follows.
    - **The headless one (`--automation-headless`, every window command) is not, and that is layer 2's
      answer to a real gap**: with only the windowed test, a green matrix said nothing at all about a
      real application on any leg, and the feature's only evidence against one was a manual run. The
-     sample runs on `Kolvir.Backend.Headless` there, so Linux, macOS and Windows all drive it.
+     sample runs on `Kolvir.Backend.Headless` there, so Linux, macOS and Windows all drive it. Layer 4
+     added a virtual screenshot of that window to it, reassembled from however many lines it takes.
 3. **A real `PublishAot=true` build** of a small sample with automation attached, exercised through
    the generated accessors, with its image-size delta reported against the same sample without the
    feature. This is layer 3's obligation, and it is the only evidence that counts for D8.
 
-**What layer 3 actually ran**, in place of the CI this stacked PR does not get - its base is not
+**Layer 4's own evidence is mostly pixels, and that is the shape it should be.** A click is proved by
+a button's handler running, a wheel by a panel's offset moving, typing by the characters landing at
+the caret, a drag by a text selection existing, a screenshot by the pixel at a control's centre being
+the colour that control paints, and a control shot by its dimensions being the control's rather than
+the window's. The large-payload path is **driven with a real 1920 by 1080 image over a real socket**,
+not asserted from a constant - and the image is noise, because a flat 1080p window compresses to tens
+of kilobytes and would leave the chunking code untested while the suite reported green.
+
+**What layer 4 actually ran**, in place of the CI this stacked PR does not get - its base is not
 `develop`, so `tests.yml` does not trigger on it:
 
-- `dotnet build -c Release Kolvir.slnx`: **0 warnings, 0 errors** across the tree, the generator
-  project included.
-- The whole suite, project by project with CI's category filter: **2,701 passed, 0 failed, 3
-  skipped** across 19 test projects. `Kolvir.Feature.Automation.Tests` contributes 93 of those under
-  the filter and 94 with it removed, the extra one being the Windows-only sample session, which also
-  passed. The one project that could not run here is `Kolvir.Backend.AppKit.Tests`, which targets
-  `net10.0-macos` and has no binary on Windows; it builds cleanly, and CI runs it on macOS.
-- The AOT publish and drive described in D8, on the same machine.
-- The generator's own report, which is written to the generated file's header and read out of the
-  build log: assemblies walked, types seen, control types covered, conversions emitted, and the wall
-  time generation took.
+- `dotnet build -c Release Kolvir.slnx`: **0 warnings, 0 errors** across the tree, the `net10.0`
+  and `net10.0-windows` face of the feature both included.
+- The whole suite, project by project with CI's category filter: **2,711 passed, 0 failed, 3
+  skipped**. `Kolvir.Feature.Automation.Tests` contributes 113 under the filter and 115 with it
+  removed, the two extra being the Windows-only sample sessions, which also passed. Run again with
+  the filter taken off entirely - which is what actually exercises the platform-only tests here -
+  the same nineteen projects give **2,928 passed, 0 failed, 21 skipped**. One project cannot run at
+  all: `Kolvir.Backend.AppKit.Tests` targets `net10.0-macos` and has no binary on Windows. It builds
+  cleanly, and CI runs it on macOS.
+- **The native path, driven by hand and by test on this machine.** This VM is an RDP session at
+  **200% display scaling**, which turned out to be the interesting case rather than a limitation: the
+  windowed sample took a `PrintWindow` capture at 2560 by 1640 for a 1280 by 820 client area, a native
+  pointer move reported physical screen (720, 314) for logical client (40, 40), a native `Tab` really
+  reached the application - the menu bar took it and opened its first menu - and a shot of a window
+  resized to 1600 by 1000 came back as two continuation lines because 3200 by 2000 physical is past
+  the line cap. All of it is in `AUTOMATION.md` section 11.
 
-**What could not be run on this machine, and should be run on a machine that has it**: anything that
-needs a GPU driver - the Windows and Linux backends were not exercised here beyond the headless
-sample, because this VM has neither a GL nor a Vulkan driver, and it is an RDP session, so a real
-window's compositor path is not what a person at a desk would see. The headless backend and the AOT
-fixture both run fully in software, which is why the evidence above is headless evidence.
+**What could not be run here, and should be run on a machine that can**: anything that needs a GPU
+driver still could not. The Windows backend was exercised through `PrintWindow`, which asks the window
+to render itself and therefore does not depend on what the compositor presents - but that means the
+capture path proved itself without proving anything about the *present* path, and a machine with a
+real GPU is what would show whether the two agree. Linux and macOS `native` do not exist to run.
+`SendInput` into an RDP session is also not the same as into a desktop session: it worked here, but a
+locked workstation or a session at the logon screen silently drops the events, which is why the refusal
+names that case and why the native test reports a `SendInput` refusal as inconclusive rather than
+turning it into a failure the machine cannot help. The headless backend and the AOT fixture both run
+fully in software, which is why most of the evidence above is headless evidence.
+
+**Layer 3's own run is in the history of this document and is superseded by the numbers above.** It
+was 2,701 passed with 93 in this suite under the filter. This suite is now 113 under the filter and
+115 without it: the twenty extra are layer 4's fifteen `input` and five `shot` tests, and the one
+that only appears without the filter is a shelled-out native capture in the Windows-only sample
+session. The tree-wide figure moved by ten rather than twenty, which this layer cannot account for
+from its own diff - nothing here removed a test from any other project - so the two runs were not
+taken over an identical set of enabled tests and their totals should not be subtracted from one
+another. What is not in doubt is this run's own result, and the suite's own growth, which is exactly
+the tests this layer added. The AOT publish described in D8 was republished and driven again here -
+`input` and `shot` included - and the size figures below are layer 3's, which layer 4 did not
+re-measure three ways because it adds P/Invoke only: `[DllImport]` over blittable structs, with no
+string marshalling and no `Marshal.GetDelegateForFunctionPointer`, which is the one kind of native
+call a trimmed application can always make.
 
 ### D13. Windows, as layer 2 built them
 
@@ -572,6 +706,30 @@ the final reading - because "the value never became 5" and "the value was 4" are
 the second one is usually the bug report. `equals` compares structurally against the value as the
 wire reports it, so `1` matches `1.0` and a rect matches however its members were written.
 
+### D16. A large result is a continuation, not a bigger line
+
+The problem the layer had to solve rather than discover: **the protocol caps a line at 1,048,576
+bytes** (D2), and a 1080p PNG base64-encoded is past it. Three mechanisms were on the table, and the
+choice is worth recording because the other two are still the right answer for something else.
+
+| Mechanism | Why not |
+|---|---|
+| Raise the cap | One screenshot would let one client make the server hold megabytes, and the cap is also what bounds a single request. |
+| An explicit binary frame after the JSON line | It breaks "one JSON object per line" for every client, in both directions, to serve one command. That is a framing change for a payload change. |
+| A documented `maxBytes`, refused with a typed error, so the client asks for a smaller region | Honest, and it leaves a script unable to photograph a 1080p window at all - it would have to implement a retry and a region arithmetic to get a picture of the thing it asked for. |
+| **Chunked continuation inside the existing envelope** | **Chosen.** A `shot` reply is one or more response lines with the same `id`; the header is chunk zero, each line carries a `chunk` index and a slice of base64, the last is marked; `sha256` over the encoded PNG proves the reassembly. |
+
+Three properties made it the choice. **Every line is an ordinary response**, so a client already
+dispatching on `id` needs no new parser. **The header is chunk zero**, so a small result is one line
+of exactly the same shape and a client never special-cases it. And **nothing that existed before can
+return one**, which is why the protocol version does not move - see D5's counterpart in
+`AUTOMATION.md` section 4. A client written against version 1 cannot send `shot`, so it cannot be
+handed a continuation it does not understand.
+
+The cost is that a client has to read until `last`, and the specification says so twice: in the
+framing section and in the command's own. That is a smaller cost than a version bump for every client
+in existence, and it is the reason `bytes` and a digest are in the header rather than inferred.
+
 ## Non-goals
 
 Named so that a reader knows these were decided against rather than forgotten.
@@ -589,25 +747,39 @@ Named so that a reader knows these were decided against rather than forgotten.
 
 ## Open
 
-- **Whether the mode can be switched per request, per connection, or not at all.** The declaration
-  says per request; the input layer is where that gets tested against the mixed-mode reporting in D3.
+Three of these are still genuinely open, and three more were settled by layer 4 without being able to
+be settled before it.
+
 - **Whether a window action should ever deactivate.** `deactivate` is answered `unsupported_action`
   in layer 2 because the public API has no such call: focus is moved by activating the window that
   should have it. Whether the library should grow a `Deactivate()` - or whether "activate the other
-  window" is the honest whole of it - is a question for the core API rather than for this feature,
-  and layer 4's native path is where a real answer would have to be checked against three
-  window managers.
+  window" is the honest whole of it - is a question for the core API rather than for this feature.
 - **Whether the menu bar should be addressable by path, and what invokes an item.** `window.menu`
   reports an index path for every item and the model behind it. Layer 3 did not turn a menu item into
-  a control-like address or give it a `control.action` verb: invoking an item is input, input is
-  layer 4, and a `menu.invoke` written before the input layer would have to guess whether it meant a
-  virtual activation or a real click. The index path is already the address; layer 4 decides who
-  walks it.
+  a control-like address or give it a `control.action` verb, and layer 4 did not add a `menu.invoke`:
+  invoking an item is input, and a script can already do it - a `click` at the item's bounds, or the
+  mnemonic as a `keyDown` with `Alt`. **The capture in `AUTOMATION.md` section 11 shows a native `Tab`
+  opening the sample's menu bar**, which is the input path working on a menu rather than a new command
+  for menus. Whether a `menu.invoke` would add anything a click at the path's rectangle does not is
+  still open, and it is now a question with an answer available rather than a guess.
 - **Whether `wait` should take more than one predicate.** One per request is enough for every wait a
   script has wanted so far, and `satisfied:false` on the first condition is a clear answer. A
-  combinator would be a language rather than a command, and layer 4's input timed waits are where it
-  would first earn its keep.
+  combinator would be a language rather than a command.
 
 Settled since the last revision, and no longer open: **whether `wait` is a command or a parameter**
 (it is a command - D15), and **the exact shape of a generated descriptor for an indexed property or a
-custom-delegate event** (indexers are excluded and events are the `Action` family only - D7).
+custom-delegate event** (indexers are excluded and events are the `Action` family only - D7). Layer 4
+settled three more: **the mode is per request** (D3, and `hello`'s `modes` block is how a client asks
+rather than guesses); **`window.action` has no native form and never will** (D3's amendment - the
+model-level call is the window-manager call on every backend); and **a result larger than a line is a
+continuation** (D16).
+
+One defect layer 4 found and did not fix, because it is layer 3's code and a layer-4 PR that rewrote
+it would make the stack read wrong: **`control.props` with `action:"get"` and no `names` fails with
+`internal_error` on any control.** `Control.MaximumSize` is `SKSize(Single.PositiveInfinity,
+Single.PositiveInfinity)` on a control with no maximum - the setter itself maps any non-positive side
+to infinity - and `Utf8JsonWriter` refuses to write an infinite number. Asking for
+named properties works, so the workaround is `names`, and the fix belongs where the `size` family is
+written - the same answer `window.get` already gives, where `maximumClientSize` is `null` rather than
+a number "no limit" cannot be. It surfaced while driving the published AOT image, not in a test,
+which is why it is recorded here rather than made to disappear in this layer.

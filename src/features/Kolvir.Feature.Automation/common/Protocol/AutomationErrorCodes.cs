@@ -133,6 +133,25 @@ public static class AutomationErrorCodes
     /// <summary>The accessor set has no event of that name on this control.</summary>
     public const string UnknownEvent = "unknown_event";
 
+    /// <summary>
+    /// The window cannot be driven or captured natively, though this build does perform the mode.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Distinct from <see cref="ModeNotSupported"/>, which is about the build and the platform: this one
+    /// is about the window. A window on the headless backend has no native handle to send input to or
+    /// to print; a minimised window has no client area to capture; a control inside a popup has no
+    /// publicly available origin to turn its coordinates into a screen point. Each of those is a fact
+    /// about this window rather than about the mode, and each message says which.
+    /// </para>
+    /// <para>
+    /// Refused rather than approximated, for the same reason as everything else here: a native request
+    /// answered by synthesizing at the Kolvir level would be a result from a different world than the
+    /// one the script asked for.
+    /// </para>
+    /// </remarks>
+    public const string NativeUnavailable = "native_unavailable";
+
     /// <summary>The command failed in a way it did not describe itself.</summary>
     /// <remarks>
     /// The message carries the exception's message, and the connection stays open: a command that

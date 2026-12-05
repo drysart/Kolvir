@@ -17,14 +17,18 @@ namespace Kolvir.Feature.Automation;
 /// the application would make.
 /// </para>
 /// <para>
-/// <b>A mode this layer cannot perform is refused, never approximated.</b> <c>native</c> actions are
-/// layer 4's, and they are not interchangeable: a native minimise goes through the window manager, so
-/// the platform's animation, its taskbar entry and its restore behaviour all run, while a virtual one
-/// only sets the model. Answering the virtual thing to a request that asked for the native one would
-/// give a script a different meaning than the one it wrote, and it would find out by reading a
-/// screenshot that does not match. The answer is
+/// <b>A mode this layer cannot perform is refused, never approximated.</b> <c>native</c> window
+/// actions do not exist as a separate thing, and layer 4 does not add them: the public surface's
+/// <see cref="Window.State"/>, <see cref="Window.Location"/>, <see cref="Window.ClientSize"/>,
+/// <see cref="Window.Title"/>, <see cref="Window.Activate"/> and <see cref="Window.Close"/> are
+/// already the backend's own platform calls - on Win32, <c>State = Minimized</c> is <c>ShowWindow</c>
+/// with <c>SW_MINIMIZE</c> - so the action this command performs *is* the window-manager action on a
+/// real backend. Reaching past it with <c>WM_SYSCOMMAND</c> would give a script the same pixels and a
+/// second set of bookkeeping. Answering the virtual thing to a request that asked for the native one
+/// would give it a different meaning than the one it wrote, so the answer is
 /// <see cref="AutomationErrorCodes.ModeNotSupported"/> instead, including when the session's own
-/// default mode is native and the request did not say.
+/// default mode is native and the request did not say. <c>input</c> and <c>shot</c> are where the two
+/// modes genuinely differ and are both implemented.
 /// </para>
 /// <para>
 /// <b>Nothing here waits for a frame.</b> D4 says every mutating command in the layers above returns
@@ -209,9 +213,14 @@ internal static class WindowActionCommand
         {
             throw new AutomationCommandException(
                 AutomationErrorCodes.ModeNotSupported,
-                $"`window.action` performs \"{action}\" in virtual mode only. Native window actions arrive "
-                + "in layer 4, and answering a virtual one here would give the script a different meaning "
-                + "than the one it asked for. Send \"mode\":\"virtual\" to accept the model-level action.");
+                $"`window.action` has no native form of \"{action}\" to offer, so it is refused rather "
+                + "than answered with the model-level one. The two are not interchangeable here because "
+                + "there is no second, lower path: Window.State, Location, ClientSize, Title, Activate "
+                + "and Close are already the backend's own platform calls - State is ShowWindow on "
+                + "Win32 - so the virtual action IS the window-manager action on a real backend, and "
+                + "the only thing reaching past it with WM_SYSCOMMAND would change is which layer owns "
+                + "the bookkeeping. Input and screenshots do have two modes (see `input` and `shot`); "
+                + "window management does not. Send \"mode\":\"virtual\" to accept the action.");
         }
     }
 
