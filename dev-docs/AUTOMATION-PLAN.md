@@ -142,9 +142,11 @@ Built and tested in this tree, on top of layer 3:
   is D17.
 - Tests: click, click-on-disabled, wheel, typing at the caret, a key reaching the focused control, a
   drag selecting text, `leave` clearing the hover, a control's centre resolved, the two refusals, the
-  modes block, the desync report, a virtual screenshot's dimensions and the colour at a control's
-  centre, a control shot's size, a real 1080p image over a real socket taking the continuation path,
-  and a native capture with a native pointer move against the real windowed sample at 200% scaling.
+  modes block, the desync report, an input settling through the shared `FrameSync` on a window that
+  cannot paint and reporting `painted` and `forced`, a virtual screenshot's dimensions and the colour
+  at a control's centre, a control shot's size, a real 1080p image over a real socket taking the
+  continuation path, and a native capture with a native pointer move against the real windowed sample
+  at 200% scaling.
 
 ## Layer 5, what is actually there
 
@@ -304,8 +306,78 @@ that request a `sync` against an idle application would wait for a frame nothing
 produce. That request is queued, never waited for: a synchronous call from the socket thread would be
 a deadlock against the very thread it is waiting on.
 
+
+**Amendment: a frame the platform will not paint is rendered, not waited for.** As first written, a
+`sync` against a minimised window spent its whole timeout and reported `sync_timeout` - even though
+the write the script had just made had succeeded. The window had stopped painting, and on Win32 its
+frame clock had stopped with it (`IsIconic`, and `DWMWA_CLOAKED` for an occluded one), so no frame
+was ever going to arrive. The answer was true and useless: a script cannot tell "your change did not
+finish" from "the platform was never going to paint this", and the first is the one worth failing on.
+
+So when no window is in a state where the platform would paint it, `sync` ticks the application's
+frame handlers once and then renders the tree itself - `UiHost.PerformLayout()` and
+`UiHost.Paint(canvas, full: true)` into an `SKBitmap` the feature owns - and answers with `painted`
+and `forced` beside `frame`, so a client can tell a rendered frame from one the application drew.
+`"force": true` asks for that pair directly, whatever the window is doing.
+
+Five things are part of the decision rather than details of it:
+
+- **The size is remembered, not read.** A minimised Win32 window can report no client size at all,
+  and a zero-pixel render is a blank image that looks like a defect in the application. The feature
+  remembers the last non-empty size the window had and arranges and paints at that. A window that has
+  never had one is not rendered; a request that forced one is answered `no_render_size` rather than
+  with an empty picture.
+- **A visible window that does not paint is still `sync_timeout`.** Keeping that distinct from "the
+  platform was never going to paint" is the point of having two paths. A blanket "render if the wait
+  was slow" would have hidden the failures this primitive exists to report.
+- **No second frame counter was needed, which was not obvious in advance.** The intent was to count
+  forced frames separately and wait on either counter. `UiHost.Paint` turned out to increment
+  `FrameCount` and raise the frame-painted handlers from any canvas, including one the feature owns -
+  it is the single entry point a backend uses and it has no notion of who is calling. So a forced
+  render already advances the very counter `sync` waits on, and the honest thing to add was the
+  `forced` flag on the answer rather than a second number that would disagree with the first.
+  **The consequence is stated in [AUTOMATION.md](AUTOMATION.md): a forced frame does reach the
+  application's own frame-painted handlers.** Only the present is absent; the document does not claim
+  otherwise, because a handler attached to "a frame was painted" cannot distinguish the two.
+- **A render is not a tick, and a forced settle does both - in that order.** A render paints the
+  current state of an animation whose clock is paused; only a tick moves it. The tick was always going
+  to be a core capability rather than this feature's, because only the manager that holds the handlers
+  can dispatch them, and core's `IFrameRequestManager.ForceTick()` (PR #253) is now that capability:
+  handlers on the calling thread, a throw if the caller does not own the UI thread, a throw on
+  re-entry, and no un-gating of the paused clock.
+  **The tick comes first because the other order is useless**: rendered first, the frame would be the
+  state the pause left behind and the tick would have achieved nothing. The advancement is real
+  elapsed time, so after a pause it is one large jump - correct, and **not** one frame interval - and
+  that sentence is the one a reader otherwise gets wrong.
+  A window with no manager - core registers none, the headless backend registers none, a backend may
+  decline - has no animation to advance, so the tick is skipped and the render still happens: absence
+  is the signal, not a failure.
+- **A tick that cannot be dispatched is not dispatched, not guessed at.** The tick needs the UI
+  thread, so it is only attempted when the settle ran on it: marshalled for a running application, in
+  place for one with no loop only if the calling thread is the one that owns the UI. An application
+  with no loop has nothing whose clock has paused anyway.
+
+The forced frame is proven by behaviour rather than by a screenshot: a `sync` against a window
+that cannot paint answers `forced: true` inside a timeout too short to have waited for one, a window
+that has never had a size is refused with `no_render_size`, the rendered bitmap is the remembered
+size rather than zero pixels, and a change made between two forced renders changes the pixels. What
+those tests cannot cover is a *real* minimised Win32 window, because a headless window can never be
+shown and a shown one needs a desktop; the end-to-end demo test covers the other half - a visible
+window answering with no `forced` field at all.
+
+The tick half needs an application that is really running: a loop on a thread of its own, a socket,
+and a window that is shown and minimised. That harness exists because the tick is dispatched through
+the same marshal the render is, and the manager refuses a tick from any thread but the UI's - so a
+test on an application with no loop would never exercise the path that runs in production. The
+animation is driven by a `TimeProvider` the test advances by hand, which makes "the tick advanced it
+by 1500 ms" an assertion about the feature rather than about how long the machine took, and the same
+suite asserts the three edges: a forced settle with no frame manager still renders, every tick arrives
+on the UI thread, and a *visible* window is still left to paint and still times out when it does not.
+
 `wait` is layer 3's answer to the general case - a control property reaching a value, a control
-appearing or going away, a window reaching a state - and D15 has its shape.
+appearing or going away, a window reaching a state - and D15 has its shape. It uses the same settle:
+`control.props set` and `control.action` go through the forced path above, so a write to a minimised
+window returns a settled frame instead of a timeout, and says `forced` when it was rendered.
 
 **Amended by layer 2, for the window actions.** "Every mutating command above this layer returns the
 frame it settled at" does not survive a minimise, a deactivate or a close: those windows paint no
@@ -315,11 +387,21 @@ own `sync`, which is the primitive this decision exists to provide. Layer 3's pr
 such problem - the window stays on screen and paints - and they keep the rule as written.
 
 **Amended again by layer 4, in the other direction.** `input` waits, because `click` followed by
-`shot` must not race - that is the case this decision exists for. But an input that nothing handles
-paints nothing, and answering `sync_timeout` would make a script believe its key never arrived. So the
-wait is the same primitive and a missing frame is an **answer**: `settled:false` with the frame count
-it saw, rather than an error. That is the difference from `control.props set`, where the repaint is
-the whole point of the write and its absence really is the finding.
+`shot` must not race - that is the case this decision exists for - and it waits through the same
+`FrameSync` settle, so a click on a window the platform will not paint gets a rendered frame with
+`painted` and `forced` rather than a timeout. It passes `force: false` on purpose: a visible window
+really does paint its own response to an input, and asking for a render there would report a tree the
+compositor is about to draw rather than the frame that was presented. What survives of the amendment
+is narrower than it was - an input that nothing handles paints nothing, and answering `sync_timeout`
+would make a script believe its key never arrived, so the wait gives up and reports `settled:false`
+with the frame count it saw, which can now only be a window that could have painted and did not.
+
+**The forced settle does not reverse that amendment, and it is worth saying why.** It makes `sync`
+succeed against a window that will not paint, so the sequence the amendment recommends - action, then
+`sync` - now completes instead of timing out, and a caller that wants a picture of a minimised window
+gets one. What it does not do is make the action itself wait: the action still answers with the state
+it observed, because a wait there would still be a wait for a frame nobody promised, and because
+`sync` already reports `painted` and `forced` so the caller can tell which of the two it received.
 
 ### D5. Capabilities are derived, not aspirational
 
@@ -474,15 +556,16 @@ AOT-compatible on paper: `[DllImport]` over blittable structs and hand-written
 | Build | Image |
 |---|---|
 | No automation attached (`KOLVIR_AUTOMATION_OFF`) | 8,435 KiB |
-| Automation attached, accessors for the `Control` floor only | 9,460 KiB |
-| Automation attached, accessors for all 38 control types | 9,943 KiB |
+| Automation attached, accessors for the `Control` floor only | 9,504 KiB |
+| Automation attached, accessors for all 38 control types | 9,986 KiB |
 
-**Attaching automation costs about 1,508 KiB on this application; the generated accessors are about
-483 KiB of that**, the rest being the protocol, the listener, both directions of JSON and the
-snapshot machinery. Two things are worth reading into that: the accessor cost is the retention the
-decision accepted and is roughly a third of the total, and the parts that are not retention - the
-protocol itself - are the larger half, which is a fact about how much is being shipped rather than
-about whether it can be trimmed.
+**Attaching automation costs about 1,552 KiB on this application; the generated accessors are about
+483 KiB of that**, the rest being the protocol, the listener, both directions of JSON, the snapshot
+machinery and the settle. Two things are worth reading into that: the accessor cost is the retention
+the decision accepted and is under a third of the total, and the parts that are not retention - the
+protocol and the settle - are the larger half, which is a fact about how much is being shipped rather
+than about whether it can be trimmed. The figures are measured on the merged tree, so the settle layer
+2 forced into `sync` is in them.
 
 This is one application's number. It is reported so the tradeoff is something a reader can argue with
 rather than an adjective, and `KolvirAutomationTypes` is the lever if the number is wrong for theirs.
@@ -582,7 +665,7 @@ added.
 
 | Layer | Contents | State |
 |---|---|---|
-| 1 | Transport, protocol, process-wide information (`hello`, `app`, `ping`, `sync`, `auth`) | **Built** |
+| 1 | Transport, protocol, process-wide information (`hello`, `app`, `ping`, `sync`, `auth`), and the tick-then-render that makes `sync` work against a window nothing will paint | **Built** |
 | 2 | Windows: enumeration, description, subwindows, the menu bar, window actions | **Built** |
 | 3 | The control tree: addressing, generated property access, events, `wait`, the source generator | **Built** |
 | 4 | Input and screenshots, in both `virtual` and `native` modes | **Built** |
@@ -704,11 +787,12 @@ build on `macvm` above rather than CI.
 
 - `dotnet build -c Release Kolvir.slnx`: **0 warnings, 0 errors** across the tree, the `net10.0`
   and `net10.0-windows` face of the feature both included.
-- The whole suite, project by project with CI's category filter: **2,711 passed, 0 failed, 3
-  skipped**. `Kolvir.Feature.Automation.Tests` contributes 113 under the filter and 115 with it
-  removed, the two extra being the Windows-only sample sessions, which also passed. Run again with
-  the filter taken off entirely - which is what actually exercises the platform-only tests here -
-  the same nineteen projects give **2,928 passed, 0 failed, 21 skipped**. One project cannot run at
+- The whole suite, project by project with CI's category filter: **2,744 passed, 0 failed, 3
+  skipped**, on the tree merged with layer 3's subscription redesign and its forced settle.
+  `Kolvir.Feature.Automation.Tests` contributes 136 under the filter and 138 with it removed, the two
+  extra being the Windows-only sample sessions, which also passed. Run again with the filter taken
+  off entirely - which is what actually exercises the platform-only tests here - the same nineteen
+  projects give **2,963 passed, 0 failed, 21 skipped**. One project cannot run at
   all: `Kolvir.Backend.AppKit.Tests` targets `net10.0-macos` and has no binary on Windows. It builds
   cleanly, and CI runs it on macOS.
 - **The native path, driven by hand and by test on this machine.** This VM is an RDP session at
@@ -718,6 +802,10 @@ build on `macvm` above rather than CI.
   reached the application - the menu bar took it and opened its first menu - and a shot of a window
   resized to 1600 by 1000 came back as two continuation lines because 3200 by 2000 physical is past
   the line cap. All of it is in `AUTOMATION.md` section 11.
+- The AOT publish and drive described in D8, on the same machine.
+- The generator's own report, which is written to the generated file's header and read out of the
+  build log: assemblies walked, types seen, control types covered, conversions emitted, and the wall
+  time generation took. Both were layer 3's, and layer 4 republished the fixture afterwards.
 
 **What could not be run here, and should be run on a machine that can**: anything that needs a GPU
 driver still could not. The Windows backend was exercised through `PrintWindow`, which asks the window
@@ -731,14 +819,12 @@ turning it into a failure the machine cannot help. The headless backend and the 
 fully in software, which is why most of the evidence above is headless evidence.
 
 **Layer 3's own run is in the history of this document and is superseded by the numbers above.** It
-was 2,701 passed with 93 in this suite under the filter. This suite is now 113 under the filter and
-115 without it: the twenty extra are layer 4's fifteen `input` and five `shot` tests, and the one
-that only appears without the filter is a shelled-out native capture in the Windows-only sample
-session. The tree-wide figure moved by ten rather than twenty, which this layer cannot account for
-from its own diff - nothing here removed a test from any other project - so the two runs were not
-taken over an identical set of enabled tests and their totals should not be subtracted from one
-another. What is not in doubt is this run's own result, and the suite's own growth, which is exactly
-the tests this layer added. The AOT publish described in D8 was republished and driven again here -
+was 2,701 passed with 93 in this suite under the filter; this run is 2,744 with 136. The difference is
+layer 4's twenty input and screenshot tests plus the tests layer 3 landed after that run - the
+subscription redesign and the shared settle. An earlier revision of this paragraph said the two totals
+could not be reconciled; they can now, because those tests are in the tree rather than still to come,
+and what remains worth saying is that the growth is theirs as much as this layer's. The AOT publish
+described in D8 was republished and driven again here -
 `input` and `shot` included - and the size figures below are layer 3's, which layer 4 did not
 re-measure three ways because it adds P/Invoke only: `[DllImport]` over blittable structs, with no
 string marshalling and no `Marshal.GetDelegateForFunctionPointer`, which is the one kind of native
@@ -813,12 +899,14 @@ state combined with everything above it. A control inside a hidden panel reports
 because that is the question a script is asking; if it wanted the stored flag it would be asking
 about a control it cannot see anyway.
 
-**`set` waits for a frame and the window actions do not.** D4 says a mutating command returns the
-frame it settled at, and section D13 says window actions are the exception because a minimised or
-closed window paints nothing more. A property write is on D4's side of that line - a control that is
-on screen paints after being written to, and waiting is the difference between reading the model and
-reading the screen - so `control.props set` and `control.action` both wait, and a write no frame
-follows answers `sync_timeout` with the write already done.
+**`set` settles and the window actions do not.** D4 says a mutating command returns the frame it
+settled at, and section D13 says window actions are the exception because a minimised or closed window
+paints nothing more. A property write is on D4's side of that line - a control that is on screen paints
+after being written to, and settling is the difference between reading the model and reading the
+screen - so `control.props set` and `control.action` go through the same settle `sync` does. That
+includes the forced path D4 gained in layer 2: writing to a minimised window returns a rendered frame
+with `forced` beside it rather than a timeout, which is the case a script actually writes, and it is
+tested against a real loop with a real minimised window.
 
 ### D15. `wait`
 

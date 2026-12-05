@@ -209,6 +209,31 @@ public sealed class HeadlessDemoAutomationTests
                     "a refused native request never carries the virtual capture in its place");
             }
 
+            // A virtual shot paints the sample's control tree from the connection's thread, and the
+            // sample's own pump paints the same tree while it runs. Those two must not be concurrent -
+            // the second half of the assertion is that the application survived, which is what it did
+            // not do when the pump's backend ran a synchronous marshal inline on the caller's thread.
+            // A burst rather than one shot because the failure is a race: one is a coin toss, forty is
+            // the same coin tossed forty times, and this is the cheapest way to keep the contract tested.
+            for (int attempt = 0; attempt < 40; attempt++)
+            {
+                ShotPayload.Read(
+                    client,
+                    $$"""{"id":{{200 + attempt}},"cmd":"shot","window":"{{mainId}}"}""",
+                    out JsonDocument burst,
+                    out _);
+
+                burst.Dispose();
+            }
+
+            using (JsonDocument alive = ProtocolHarness.Json(
+                client.Send("""{"id":300,"cmd":"ping"}""")))
+            {
+                Assert.IsTrue(
+                    alive.RootElement.GetProperty("result").GetProperty("pong").GetBoolean(),
+                    "forty screenshots did not take the application down");
+            }
+
             using (JsonDocument menu = ProtocolHarness.Json(
                 client.Send($$"""{"id":6,"cmd":"window.menu","window":"{{mainId}}"}""")))
             {
@@ -278,6 +303,10 @@ public sealed class HeadlessDemoAutomationTests
         }
         catch (Exception ex)
         {
+            // The sample often dies or stops at the moment a request goes unanswered, and its last words
+            // arrive asynchronously, so the output is flushed before it is quoted.
+            DemoProcess.Flush(process, TimeSpan.FromSeconds(3));
+
             Assert.Fail(
                 $"{ex.Message}{Environment.NewLine}"
                 + $"{DemoProcess.Describe(process)}{Environment.NewLine}"

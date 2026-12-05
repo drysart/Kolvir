@@ -102,6 +102,13 @@ internal sealed class Gtk4FrameRequestManager : IFrameRequestManager, IDisposabl
         }
     }
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// The tick callback and the window's visibility are untouched - this is one dispatch on the
+    /// thread that owns the widget, not a way to ask GTK for the frame the clock is withholding.
+    /// </remarks>
+    public void ForceTick() => _handlers.ForceDispatch();
+
     /// <summary>
     /// Attaches the tick callback, if there is a drawing area to attach it to. A registration that
     /// arrives before the native window exists leaves this to <see cref="OnViewCreated"/>.
