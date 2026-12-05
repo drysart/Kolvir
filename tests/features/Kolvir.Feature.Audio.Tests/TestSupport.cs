@@ -1,6 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
 using Kolvir.Backend.Headless;
-using Kolvir.Undo;
 
 namespace Kolvir.Feature.Audio.Tests;
 
@@ -96,25 +95,4 @@ internal sealed class TestApplicationBackend : IApplicationBackend
 
     public void RunApplicationHooks(ApplicationPhase phase, Application application) =>
         _inner.RunApplicationHooks(phase, application);
-}
-
-/// <summary>
-/// A clock that only moves when a test says so, one tick per millisecond.
-/// </summary>
-/// <remarks>
-/// Every position this feature reports is computed from <see cref="UndoClock.Current"/>, so a test
-/// drives the sound instead of waiting for it. Nothing in this suite sleeps.
-/// </remarks>
-internal sealed class AudioTestClock : TimeProvider
-{
-    private long _ticks;
-
-    public override long TimestampFrequency => 1_000;
-
-    public override long GetTimestamp() => _ticks;
-
-    public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddMilliseconds(_ticks);
-
-    /// <summary>Moves the clock forward by <paramref name="milliseconds"/>.</summary>
-    public void Advance(long milliseconds) => _ticks += milliseconds;
 }

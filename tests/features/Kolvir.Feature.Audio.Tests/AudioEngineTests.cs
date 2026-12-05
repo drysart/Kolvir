@@ -18,12 +18,12 @@ public sealed class AudioEngineTests
 {
     private TestApplicationBackend _backend = null!;
     private Application _application = null!;
-    private AudioTestClock _clock = null!;
+    private TestClock _clock = null!;
 
     [TestInitialize]
     public void Setup()
     {
-        _clock = new AudioTestClock();
+        _clock = new TestClock();
         UndoClock.Current = _clock;
         _backend = new TestApplicationBackend();
         _application = new Application(_backend);

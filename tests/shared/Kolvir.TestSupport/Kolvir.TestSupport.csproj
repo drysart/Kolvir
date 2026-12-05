@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Support the test assemblies share, and nothing else. It is a library with no package
+       reference and no project reference at all, which is what makes it safe for every suite to
+       depend on: it cannot reach the library, a backend or another feature, so a test assembly
+       taking a reference to it takes no dependency it did not already have. That is why it exists
+       rather than each suite keeping its own copy of the same fake.
+
+       The one thing in it today is the manual clock, and the copies it replaced are the argument for
+       the project: the core suite and two feature suites each had an identical twenty-line
+       TimeProvider that only moved when a test advanced it. A new test author reaching for "a
+       clock" found whichever copy was nearest, and a suite with no copy at all slept instead. Here
+       there is one, it is a project reference away from any suite, and the deterministic path is
+       also the short one. -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Kolvir.TestSupport</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+    <!-- Not part of the shipped library, so the trim/AOT analyzers that Directory.Build.props turns
+         on for every consumer of Kolvir buy nothing here. -->
+    <IsAotCompatible>false</IsAotCompatible>
+  </PropertyGroup>
+
+</Project>

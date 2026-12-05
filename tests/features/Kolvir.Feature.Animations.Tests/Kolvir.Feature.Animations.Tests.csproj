@@ -51,6 +51,10 @@
     <ProjectReference Include="..\..\..\src\core\Kolvir\Kolvir.csproj" />
     <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.Animations\Kolvir.Feature.Animations.csproj" />
     <ProjectReference Include="..\..\..\src\backends\Kolvir.Backend.Headless\Kolvir.Backend.Headless.csproj" />
+    <!-- The manual clock the timeline is asserted against, shared with the other suites rather than
+         copied: one implementation means a new test cannot pick a subtly different fake. -->
+    <ProjectReference Include="..\..\shared\Kolvir.TestSupport\Kolvir.TestSupport.csproj" />
+    <Using Include="Kolvir.TestSupport" />
   </ItemGroup>
 
 </Project>
