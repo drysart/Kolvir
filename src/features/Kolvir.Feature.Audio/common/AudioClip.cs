@@ -7,9 +7,19 @@ namespace Kolvir.Feature.Audio;
 /// <para>
 /// The audio counterpart of <see cref="ImageData"/>, and it keeps the same two rules. A clip is
 /// immutable once it is loaded, so one clip can play on several voices at once without copying or
-/// locking. And a clip belongs to the application that loaded it: disposing one while a voice is
-/// still playing it is the application's mistake, in the same way that disposing an image under a
-/// control that is drawing it is.
+/// locking. And a clip belongs to the application that loaded it: nobody else releases it, and the
+/// thing to be careful with is the voice rather than the clip - disposing a <see cref="Voice"/> that
+/// is still playing is what stops the sound, and the clip it was playing outlives it.
+/// </para>
+/// <para>
+/// <b>A clip owns nothing, which is the one way it differs from <see cref="ImageData"/>: it is not
+/// disposable.</b> The native memory is the <see cref="AudioBuffer"/>'s, which the decoder allocates
+/// and fills; a clip neither allocates it nor releases it, and the clip
+/// <see cref="IAudioEngine.Load"/> returns is the only handle on its buffer, so that memory lives as
+/// long as the process does - the right lifetime for a click or a jingle, and the reason there is no
+/// call to make here and none to forget. A later version makes a clip disposable, for the streaming
+/// case where it reads a stream rather than a buffer, because a stream is a resource the clip would
+/// own. This type is not that one yet.
 /// </para>
 /// <para>
 /// <b>Everything is float32, non-interleaved planes.</b> The WAV reader converts 8-, 16-, 24- and
