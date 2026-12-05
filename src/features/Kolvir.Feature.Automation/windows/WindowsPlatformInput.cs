@@ -62,6 +62,14 @@ internal sealed class WindowsPlatformInput : IPlatformInput
     public string Mechanism => Supported ? "SendInput and PrintWindow (Win32)" : "none";
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Both halves are the same facility on Windows - <c>SendInput</c> and <c>PrintWindow</c> - and
+    /// neither needs a permission, so both are available exactly when the assembly is loaded on the
+    /// platform it was built for.
+    /// </remarks>
+    public NativeAvailability Availability => NativeAvailability.Both(Supported, UnsupportedReason);
+
+    /// <inheritdoc />
     public NativeScreenPoint MovePointer(Window window, SKPoint client)
     {
         IntPtr hwnd = HandleOf(window);

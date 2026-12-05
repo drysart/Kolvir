@@ -62,6 +62,7 @@ internal static class ShotCommand
     {
         AutomationInputMode mode = InputModes.Read(context, request);
         InputModes.Require(mode, Name);
+        InputModes.RequireFacility(mode, Name, PlatformInput.Current.Availability.Screenshots, "a screenshot");
 
         Window window = Resolve(context, request, out Control? control, out string? controlId);
 

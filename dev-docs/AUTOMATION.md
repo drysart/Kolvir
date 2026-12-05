@@ -154,7 +154,7 @@ The handshake. Everything a client needs to know before its first real request.
   "authenticationRequired":false,
   "authenticated":true,
   "capabilities":["app","auth","control.action","control.props","events.subscribe","events.unsubscribe","hello","input","ping","shot","sync","tree","wait","window.action","window.get","window.list","window.menu","window.subwindows"],
-  "modes":{"default":"virtual","available":["virtual"],"native":{"available":false,"platform":"windows","mechanism":"none","reason":"…"}},
+  "modes":{"default":"virtual","available":["native","virtual"],"native":{"available":false,"platform":"macos","mechanism":"CGEventPost and ScreenCaptureKit (CoreGraphics)","reason":"macOS has not granted this process Screen Recording, which a capture needs: …","input":{"available":true,"reason":null},"screenshots":{"available":false,"reason":"macOS has not granted this process Screen Recording, which a capture needs: …"}}},
   "accessors":{"attached":true,"types":41}
 }}
 ```
@@ -173,13 +173,30 @@ The handshake. Everything a client needs to know before its first real request.
 | `accessors` | Whether generated control accessors are attached, and how many control types they cover. |
 
 **`modes` is what a client reads instead of discovering a mode by failing.** It is
-`{"default":…,"available":[…],"native":{…}}`: `available` is the modes this build really performs,
-sorted, derived from the platform half rather than declared beside it; and the `native` block says
-whether it is among them, which platform the process is on, the facility behind it (`SendInput and
-PrintWindow (Win32)`, or `none`) and - when it is not available - a sentence saying why, naming the
-platform. The build above answers `["virtual"]` on Linux and macOS, and `["native","virtual"]` on a
-Windows build; a request for a mode that is not in `available` is refused with `mode_not_supported`,
-which section 7 describes.
+`{"default":…,"available":[…],"native":{…}}`: `available` is the modes this build implements, sorted,
+derived from the platform half rather than declared beside it, and a request for a mode that is not in
+it is refused with `mode_not_supported`, which section 7 describes. The `native` block then says which
+platform the process is on, the facility behind it (`SendInput and PrintWindow (Win32)`,
+`CGEventPost and ScreenCaptureKit (CoreGraphics)`, or `none`), and **three answers rather than
+one**:
+
+| Field | Meaning |
+|---|---|
+| `native.available` | Whether `native` can be performed **now**: the platform implements it and every permission it needs is granted. |
+| `native.input` | The same question for input alone: `{"available":…,"reason":…}`. |
+| `native.screenshots` | The same question for a capture alone: `{"available":…,"reason":…}`. |
+
+**Two halves, because macOS gates them with two permissions.** Accessibility lets a synthesized event
+reach the input queue and Screen Recording lets a capture read a window the process does not own; they
+are two rows in two System Settings panes and a person can hold one without the other. So a macOS with
+Accessibility granted and Screen Recording not says exactly that - `input.available:true`,
+`screenshots.available:false` with the sentence naming the pane - and a client decides what to send
+before it sends anything. `available` still lists `native`, because the build *implements* it and the
+obstacle is a grant rather than the platform, which is why the refusal for that case is
+`native_unavailable` and not `mode_not_supported`. Windows needs no permission, so both halves are
+available whenever the mode is, and Linux has no path, so both are unavailable with the platform's
+reason.
+
 
 **`accessors` is what tells "this property does not exist" from "this build cannot look".** It is
 `{"attached":true,"types":N}` when the application passed the generated accessor set to
@@ -1065,7 +1082,7 @@ Pointer, keyboard and text, in either mode, addressed to a control or to a windo
 |---|---|
 | `action`, `mode`, `window`, `control` | What was performed, in which mode, on what. |
 | `point`, `to` | Where it landed and where a drag ended, in the host's **logical** pixels. A control's centre resolved for you is reported here, so a script can see where its click went. |
-| `screen` | Native only: the **physical screen pixels** the platform was told to move to. The one number in the protocol in that unit, and the one to check against a fractionally-scaled display. |
+| `screen` | Native only: where the pointer was moved to, in **physical screen pixels**. The one number in the protocol in that unit, and the one to check against a fractionally-scaled display. Both platforms reach it differently and report it the same way - Windows' `ClientToScreen` answers in pixels, and on macOS the global display point the event carried is multiplied by the window's `scaleFactor` - so a script compares this against a display's pixel geometry on either of them. |
 | `delta` | For `wheel`: the distance actually delivered. Virtual delivers what was asked; native carries whole notches, so a delta that is not a multiple of one is delivered as the nearest whole number of them and reported as such. |
 | `characters` | For `text`: how many UTF-16 code units were **sent**, not how many landed - see below. |
 | `key` | For `keyDown` and `keyUp`: the key, by its own name. |
@@ -1167,20 +1184,70 @@ it is the reason section 2 says a reply may be more than one line:
   check that proves the reassembly.
 
 **What a native shot reports when the window cannot give it one.** A native capture asks the platform
-to render the window into a bitmap, and there are three cases where that cannot be a picture:
+for the window's own pixels, and there are four cases where that cannot be a picture. Both platforms
+answer them the same way, because a script must not have to know which one it is on:
 
-- **Minimised** answers `native_unavailable` naming the state. A minimised window has no client area to
-  print and no compositor surface to read, so the capture would be a blank bitmap rather than the
-  window. Restore it (`window.action restore`) and ask again.
-- **Occluded** works. `PrintWindow` with `PW_RENDERFULLCONTENT` asks the window to render itself, so
-  what comes back is the window's own frame rather than a screen grab of whatever is on top of it -
-  which is also why the shot does not need the window to be foreground.
-- **Gone** answers `unknown_window`, by the id rule in section 5.6, and a window that closes between
-  the resolve and the capture is answered the same way.
+- **Minimised** answers `native_unavailable` naming the state. On Windows a minimised window has no
+  client area to print; on macOS the window server stops drawing it and it leaves ScreenCaptureKit's
+  shareable list, so the capture would be a blank image rather than the window. Restore it
+  (`window.action restore`) and ask again.
+- **Occluded** works on both. Windows asks the window to render itself with `PrintWindow` and
+  `PW_RENDERFULLCONTENT`; macOS asks ScreenCaptureKit for that one window rather than for the screen.
+  Neither is a screen grab of whatever is on top, which is also why the shot does not need the window to
+  be foreground.
+- **Off every display** is a window that still exists and no longer intersects a display. Measured on
+  macOS 27.2: a window moved 4000 points to the left is clamped to the nearest display edge by the
+  platform and captures normally; one that a window server places entirely off every display leaves
+  ScreenCaptureKit's shareable list, and the answer is `native_unavailable` naming that rather than a
+  blank PNG.
+- **Gone** answers `unknown_window`, by the id rule in section 5.6, and a window that closes between the
+  resolve and the capture is answered the same way.
 
-The window DC is deliberately **not** used, and this repository measured why: the Win32 backend presents
-through a swap-chain tier, and a swap chain does not paint through GDI, so `GetDC(hwnd)` returns the
-class brush - black - while `PrintWindow` returns the frame's real content.
+**On Windows, the window DC is deliberately not used**, and this repository measured why: the Win32
+backend presents through a swap-chain tier, and a swap chain does not paint through GDI, so
+`GetDC(hwnd)` returns the class brush - black - while `PrintWindow` returns the frame's real content.
+
+**On macOS, an empty image is a refusal and is reported rather than returned.** Screen Recording is what
+lets a capture read a window, and without it macOS produces an empty image instead of failing. So a
+capture that comes back with no pixels answers `native_unavailable` naming that permission and the pane
+that grants it; it is never encoded into a black PNG that a client could mistake for the window. A
+genuinely black window still has opaque pixels, so the two cannot be confused. See section 7 for how the
+permission is probed and reported before the request is made.
+
+**The macOS capture is ScreenCaptureKit, and the measurement is why.** The first version of this layer
+used `CGWindowListCreateImage` - the call section 9 used to name as "what the Apple path would be" -
+resolved at run time, because the macOS 27 SDK marks it `obsoleted in macOS 15.0` and a C file that calls
+it does not compile even though the framework still exports it. Run on a Mac, it produced an image whose
+bytes were **all zero** for the window the feature exists to photograph. Three measurements on the same
+window, at the same moment, settled what that meant:
+
+| Taken by | Result |
+|---|---|
+| the process that owns the window, `CGWindowListCreateImage` with the window's number | 2560 by 1656, every byte zero |
+| the same process, the same call for the compositor's rectangle over it | 2560 by 1656, every byte zero |
+| a different process, the same window | content |
+| `screencapture` of the same rectangle | content |
+| **the owning process, `SCScreenshotManager`** | **2560 by 1656, 99.98% of bytes non-zero** |
+
+So the deprecated call cannot photograph a window whose content the application presents itself, and
+`SCScreenshotManager` - ScreenCaptureKit's one-shot capture, macOS 14 and later - can. It is also what
+Apple's own header points at, so the measurement and the platform's direction agree. The reply is
+unchanged: the same PNG, the same `width`, `height`, `scaleFactor` and continuation chunking, cropped to
+the client area the same way. What changed is that it is asynchronous, so the capture blocks on the
+completion with a bounded wait and answers `native_unavailable` naming the timeout rather than hanging.
+
+**ScreenCaptureKit needs the window number, and there is no public seam to the `NSWindow` that owns it.**
+The backend keeps its `NSWindow` `internal`, with `InternalsVisibleTo` for its own tests, and neither
+`Window` nor `IWindowBackend` exposes a native handle - deliberately, because a handle is exactly the
+platform state the portable surface exists to hide. Widening a backend's public surface for a feature's
+benefit is what the cost policy says not to do, so the number is found instead:
+`CGWindowListCopyWindowInfo` lists every window with its owner process, its layer and its frame, and the
+window being addressed is the entry whose frame top-left and width are the portable `Window`'s own. That
+match is exact rather than approximate, because a macOS window has no side borders and so its frame's
+width *is* its client area's; the title bar changes the frame's height and not its corner. Two windows of
+one process at the same place and size are answered as ambiguous rather than guessed at. The window's
+title is deliberately not part of the match: the window server withholds `kCGWindowName` from a process
+without Screen Recording, and input must not need that permission to find a window.
 
 The capture is the **client area**, in both modes, because the two have to frame the same thing: a
 virtual shot paints the tree, which is the client area, and a native shot that included the platform's
@@ -1204,8 +1271,8 @@ the human-readable half and may. A client switches on the code.
 | `unsupported_protocol` | `hello` asked for a protocol version this build does not speak. |
 | `unknown_window` | A window command named a window that is not open: an id that was never issued, an id whose window has closed, or a title nothing has. |
 | `ambiguous_window` | A request named two or more open windows by one title. Ids are what to use instead. |
-| `mode_not_supported` | The request named a mode this build does not perform: `native` for `input` or `shot` on a build with no platform input path, or `native` for `window.action` on any build. Answered rather than approximated. |
-| `native_unavailable` | This build does perform the mode, but this window cannot be driven or captured natively: no platform window (a headless backend), a minimised window, or a control in a popup whose origin is not public. The message names which. |
+| `mode_not_supported` | The request named a mode this build does not perform: `native` for `input` or `shot` on a build with no platform input path - the portable assembly, or Linux, where XTest has no Wayland equivalent - or `native` for `window.action` on any build. Answered rather than approximated. `hello`'s `modes` block listed it as unavailable before the request was sent. |
+| `native_unavailable` | This build does perform the mode, but this particular request cannot be performed natively: a permission macOS has not granted this process (Accessibility for input, Screen Recording for a capture), no composited platform window (a headless backend, or one the window server does not list), a minimised window, a window server that returned no image, or a control in a popup whose origin is not public. The message names which - and, when it is a permission, names the System Settings pane that grants it. This is the code that means "fixable", as against `mode_not_supported` which means "not on this platform". |
 | `unsupported_action` | `window.action` named an action this build has no public way to perform. The message says what to do instead. |
 | `unknown_control` | The request named a control id that does not currently name a live control - never issued, or its control has since been collected - or a name nothing in the named window's tree has. Ids are never reused, so such an id will never start naming a different control; a client whose control was collected learns it from `subscriptionEnded` on its subscriptions. |
 | `control_detached` | The command needed the control to be in a window's tree, and it is not: something removed it from its parent. `tree`, `control.props set` and `control.action` answer this; `list`, `get` and the event commands work. See 5.12. |
@@ -1227,12 +1294,28 @@ platform boundary, stated here rather than discovered by a script:
 | Mode | Input | Screenshots | Where it works |
 |---|---|---|---|
 | `virtual` | Synthesized at the Kolvir level, through the host's own `Process*` entry points, so the control tree reacts exactly as it does to a real device and nothing has to be on screen, visible or focused. | Painted from the control tree into an `SKBitmap`, so the result does not depend on what the compositor is showing. | Everywhere. It is the default for that reason. |
-| `native` | Sent through the operating system's own input queue - `SendInput` on Windows - so the platform's window manager, focus and hotkey handling all see it. | Taken of the window, by `PrintWindow` with `PW_RENDERFULLCONTENT`. | **Windows in this build.** Linux and macOS answer `mode_not_supported` and name the platform; they do not fall back to virtual. |
+| `native` | Sent through the operating system's own input queue - `SendInput` on Windows, `CGEventPost` at the HID tap on macOS - so the platform's window manager, focus and hotkey handling all see it. | Taken of the window's own pixels - by `PrintWindow` with `PW_RENDERFULLCONTENT` on Windows, by ScreenCaptureKit's `SCScreenshotManager` on macOS. | **Windows, and macOS with its two permissions granted.** Linux answers `mode_not_supported`, because XTest has no Wayland equivalent and a portable Linux path is a design of its own. Neither falls back to virtual. |
+
+| Platform | `native` input | `native` screenshots | What it needs |
+|---|---|---|---|
+| Windows | yes | yes | A desktop and a window the window manager owns; no permission to grant. |
+| macOS | yes | yes | **Accessibility** for input and **Screen Recording** for a capture - two separate grants in two System Settings panes, reported per half in `hello` so a client can see which one is missing. |
+| Linux | no | no | Nothing to grant: the platform has no cross-compositor path yet, so the answer is `mode_not_supported` naming the platform. |
 
 `virtual` is the default because it is the one that works on a build machine: no desktop, no visible
 window, no permission to synthesize input.
 
+**Where to grant them, on macOS.** Input needs **System Settings > Privacy & Security > Accessibility**:
+without it a posted `CGEvent` returns no error and does nothing observable, so a click would look
+delivered and be a no-op. A capture needs **System Settings > Privacy & Security > Screen & System Audio
+Recording** (called "Screen Recording" on macOS 14 and earlier): without it the window server returns an
+empty image rather than failing. Both are asked for by the application's own binary, and **a grant
+usually does not reach a process that is already running**, so the refusal says to relaunch. `hello`
+probes both - `AXIsProcessTrusted` and `CGPreflightScreenCaptureAccess`, neither of which prompts - and
+reports them as `native.input` and `native.screenshots`, each with the sentence that names its pane.
+
 **What "native" means on Windows, in the three places it is not obvious.**
+
 
 - **Pointer.** The request's point is logical client pixels and the platform wants physical screen
   pixels, so it is multiplied by the window's `scaleFactor` and then passed through `ClientToScreen`,
@@ -1247,6 +1330,41 @@ window, no permission to synthesize input.
   after it, in the order a person would use, which is also what makes a hotkey table see them.
 - **Text** goes through `SendInput`'s unicode path, two events per UTF-16 code unit, so it is
   independent of the keyboard layout and of whatever modifiers happen to be down.
+
+**What "native" means on macOS, in the five places it is not obvious.**
+
+- **Pointer, and the three coordinate systems.** A request's point is logical client pixels, measuring
+  from the client area's top-left and growing down. `CGEventPost` takes its mouse location in
+  **CoreGraphics' global display space**: origin at the top-left of the *main* display, `y` growing
+  down, and measured in **points** rather than pixels - so a 1440-point display is 1440 wide there and
+  2880 pixels wide on a 2x panel. AppKit's own geometry is the third system and the one that disagrees
+  most: bottom-left origin, `y` growing up, and a secondary display to the left of the main one at a
+  negative `x`. A client point therefore becomes a global point by adding it to the client area's
+  origin - the window's frame top-left plus the title bar's height, both in points - and by scaling
+  nothing at all. The backing scale enters only where pixels do: a capture's dimensions, and the
+  `screen` figure this command reports. The whole conversion is `MacCoordinateSpace` in the source and
+  it is asserted by arithmetic in the suite, on a 2x display, on a non-integral scale and on a display
+  not at the origin.
+- **Keys, and the modifier the protocol does not have.** A key is a `CGKeyCode`, which is an ANSI
+  *position* - A is 0x00, S is 0x01, Z is 0x06, and they are not in alphabetical order. A modifier is a
+  key that is really down: a `kCGEventFlagsChanged` event for the modifier's own key code, plus the
+  flag on the key event, which is what an application reading `NSEvent.ModifierFlags` and a global
+  hotkey table both compare against. **`modifiers:"Control"` is Control (^), not Command (⌘).** The
+  protocol carries three modifiers and Command is not one of them, so a ⌘-shortcut cannot be invoked
+  natively in protocol version 1 - see section 9.
+- **Wheel.** `kCGScrollEventUnitPixel` with the same pixel `delta` the request gave, so a notch is the
+  same `UiHost.WheelPixelsPerDetent` on both platforms and the reply's `delta` describes what was
+  delivered. A line-unit event would deliver whatever this platform thinks a line is - the AppKit
+  backend measures a line at 15 points to make three lines land near 48 pixels - which is neither a
+  constant a client could predict nor the number the reply would report.
+- **Text.** `CGEventKeyboardSetUnicodeString` on a key event, so the characters are independent of the
+  keyboard layout and of the modifiers that happen to be down. The platform truncates a string past 20
+  UTF-16 units, so a longer `text` is several events - the request is still one request and the reply
+  still reports one `characters` count.
+- **A double click is a click count.** Two down/up pairs are two single clicks to AppKit however quickly
+  they arrive, because the count travels in the event: the second press within the double-click interval
+  and at nearly the same place carries `kCGMouseEventClickState` 2, which is what the window server sets
+  for a person's double click.
 
 **Mixing the two is legal but observable, and the server says so rather than leaving a script to
 discover it.** A virtual click does not move the real pointer, so a window whose interactions arrived
@@ -1397,11 +1515,23 @@ Named here so that a reader knows the difference between "not yet" and "not plan
 screenshots are not on this list any more:** they are sections 5.18 and 5.19, they are in the dispatch
 table, and `hello` lists them.
 
-- **Native input and screenshots outside Windows.** `virtual` works everywhere and is the default;
-  `native` is Windows in this build and answers `mode_not_supported`, naming the platform, on Linux
-  and macOS. The Apple path would be `CGEventPost` and `CGWindowListCreateImage`; the Linux one has no
-  cross-compositor answer yet, because XTest has no Wayland equivalent. Neither is a translation of
-  the other.
+- **Native input and screenshots on Linux.** `virtual` works everywhere and is the default; `native` is
+  Windows and macOS in this build, and Linux answers `mode_not_supported` naming the platform. XTest has
+  no Wayland equivalent, so a portable Linux path is a design of its own - per compositor, or through a
+  portal - rather than a translation of either of the two that exist.
+- **Command (⌘) as a modifier.** The protocol's `modifiers` carries `Control`, `Shift` and `Alt`, and on
+  macOS those are Control, Shift and Option. No request therefore produces a ⌘-shortcut natively, which
+  is the one place the Apple half is materially weaker than a person at a keyboard. Adding a fourth
+  modifier is a protocol change and not a platform detail - `Modifiers` is the control tree's own type
+  and every mode shares it - so it is a decision for a later version. A script that needs ⌘ today drives
+  the menu through `window.menu` and `control.action` instead.
+- **ScreenCaptureKit's live stream, and the `NSWindow` seam.** A capture uses `SCScreenshotManager`, the
+  one-shot half of ScreenCaptureKit, and reaches it through the Objective-C runtime because the package
+  has no bindings. What is not here: a continuous `SCStream` (a video of a window is a different
+  feature), and a public way for a feature to ask a backend for the window it owns. The window number is
+  found through `CGWindowListCopyWindowInfo` instead - section 5.19 - which works and does not widen a
+  backend for one feature's benefit, but a public `NSWindow` (or a native handle on `IWindowBackend`)
+  would be the tidier path and is a core decision rather than a platform one.
 - **Native window actions** - and not for the reason the earlier version of this list gave. There is
   no separate native path to build: `Window.State`, `Location`, `ClientSize`, `Title`, `Activate` and
   `Close` are already the backend's own platform calls, so the action `window.action` performs *is*
@@ -1676,3 +1806,39 @@ colour that control paints. **The large-payload path is exercised with a real 19
 a real socket**, because a flat 1080p window compresses to tens of kilobytes and would never reach a
 continuation - so the test paints noise, which is the only content that reliably does, and then
 reassembles the slices and checks the digest.
+
+### The macOS native path, which a CI runner cannot run
+
+Everything above is portable and runs on all three legs. The macOS half of `native` cannot:
+`CGEventPost` needs a logged-in desktop session and the Accessibility grant, and a window capture needs
+a window the window server draws and the Screen Recording grant. A hosted runner has neither the session
+nor the grants, and neither can be given to it. So, exactly as the Windows half does:
+
+- **The arithmetic and the policy are unit tests that run everywhere.** `MacCoordinateSpaceTests`
+  asserts the point-to-global conversion on a 2x display, on a display not at the origin, on a
+  non-integral scale, and the flip between AppKit's bottom-left space and CoreGraphics' top-left one;
+  `NativeCapabilityTests` asserts `hello`'s block under each permission combination - both granted,
+  neither, input only, screenshots only, and a probe that cannot answer at all - and the refusal each
+  one produces. Neither calls TCC: the two probes are injectable precisely so that a unit test can
+  state a permission rather than ask for one.
+- **The posting and the capturing carry `Platform.AppKit` and are skipped visibly.** The CI filter drops
+  that category (`tests.yml`), so the suite reports them as filtered out rather than as passing, and a
+  run on a Mac with the grants executes them for real.
+- **The recipe, when there is no Mac in CI.** On a Mac with a logged-in session, `dotnet build
+  Kolvir.Demo.App -c Debug`, then `dotnet run --project src/demo/Kolvir.Demo.App --launch-profile mac --
+  --automation 4711` (`dev-docs/MACOS-TESTRUN.md` has the details and the traps). Then, from a shell:
+  `hello` and read `modes.native.input.available` and `modes.native.screenshots.available` - both true
+  is the working case, and a false one names the pane to open; `{"cmd":"input","action":"click",...}`
+  replies with a `screen` point that is the window's own client origin plus the point, doubled by the
+  display's scale; `{"cmd":"shot","mode":"native"}` returns a PNG whose `width` and `height` are the
+  client area at the display's backing scale, which on a 2x Retina display is exactly twice the numbers
+  `window.get` reports. If Screen Recording is revoked mid-run, the capture answers `native_unavailable`
+  rather than returning a black image.
+
+**The compile check is a build on a Mac, not CI.** `tests.yml`'s macOS job installs the macOS workload
+and builds `Kolvir.Backend.AppKit` for `net10.0-macos`, but nothing on that job builds the sample (its
+NativeAOT publish is skipped there), so this feature's own `net10.0-macos` inner build - the whole of
+`macos/` - is not something the matrix compiles. `dotnet build -c Release
+src/features/Kolvir.Feature.Automation` on a Mac with the workload is the check, and both inner builds
+come out with no warnings.
+

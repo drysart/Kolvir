@@ -25,15 +25,26 @@ internal static class HostPlatform
     public static string Description => RuntimeInformation.OSDescription;
 }
 
-/// <summary>A point in physical screen pixels, which is the unit <c>SendInput</c> takes.</summary>
-/// <param name="X">The physical horizontal position on the virtual desktop.</param>
-/// <param name="Y">The physical vertical position on the virtual desktop.</param>
+/// <summary>A point in physical screen pixels, which is what a native input reply reports.</summary>
+/// <param name="X">The physical horizontal position on the desktop.</param>
+/// <param name="Y">The physical vertical position on the desktop.</param>
 /// <remarks>
+/// <para>
 /// Reported back in every native input reply, so a script can see the conversion rather than trust
 /// it. It is the one number in this layer that is neither logical nor window-relative, which is
 /// exactly why it is named rather than implied.
+/// </para>
+/// <para>
+/// <b>Both platforms report pixels, and they are reached differently.</b> Windows asks
+/// <c>ClientToScreen</c> for a physical virtual-desktop pixel directly. macOS posts a point in
+/// CoreGraphics' global display space, which is in points, so the point is multiplied by the window's
+/// backing scale before it is reported - a 2x display gives twice the number the platform was handed,
+/// which is what keeps <c>screen</c> in one unit across the two. The fields are floats rather than ints
+/// because a point that is not on a whole-point boundary is a real position on macOS, and the number
+/// reported must be the number used rather than a rounded version of it.
+/// </para>
 /// </remarks>
-internal readonly record struct NativeScreenPoint(int X, int Y);
+internal readonly record struct NativeScreenPoint(float X, float Y);
 
 /// <summary>
 /// The platform half of input and screenshots: the part that has to reach the operating system.
@@ -79,6 +90,25 @@ internal interface IPlatformInput
     /// mechanism, so a transcript says how the input was delivered rather than only that it was.
     /// </remarks>
     string Mechanism { get; }
+
+    /// <summary>
+    /// Whether each half of <c>native</c> can run <em>right now</em>, given the permissions this
+    /// process has.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Read on every request rather than cached at construction, because both permissions on macOS can
+    /// be granted while the process runs and a build that cached "no" would keep refusing after the
+    /// grant. It is a probe of two cheap platform calls, not a state machine.
+    /// </para>
+    /// <para>
+    /// Windows and Linux answer both halves the same way: Windows because it needs no permission at all,
+    /// Linux because it has no path to permit. macOS answers them separately, because Accessibility and
+    /// Screen Recording are separate grants and a person can hold one without the other - see
+    /// <see cref="MacNativePolicy"/>.
+    /// </para>
+    /// </remarks>
+    NativeAvailability Availability { get; }
 
     /// <summary>Moves the real pointer to a point given in the window's logical client pixels.</summary>
     /// <param name="window">The window whose client space <paramref name="client"/> is in.</param>
