@@ -180,6 +180,14 @@ internal static class ControlPropsCommand
                 + "marks it unsupported, and reading it answers {\"$unsupported\":\"...\"}.");
         }
 
+        // The write's contract is the frame it settled at, and a control that is not in a tree has no
+        // window to paint one. Refused precisely rather than performed with a frame that would mean
+        // nothing: `get` still answers for a detached control, and `set` says why it will not.
+        ControlAddress.RequireAttached(
+            context,
+            control,
+            $"`control.props set` waits for the frame \"{property}\" settles at");
+
         UiThread.Run(
             context.Application,
             () =>

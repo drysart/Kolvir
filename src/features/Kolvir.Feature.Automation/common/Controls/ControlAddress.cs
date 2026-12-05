@@ -55,7 +55,9 @@ internal static class ControlAddress
             {
                 throw new AutomationCommandException(
                     AutomationErrorCodes.UnknownControl,
-                    $"No live control has the id \"{requested}\". An id is issued by `tree` and stops working when that control goes away.");
+                    $"The control id \"{requested}\" does not currently name a live control. An id is issued by " +
+                    "`tree`, stops working when that control goes away, and is never given to another control - " +
+                    "so this one will not start working again. `tree` reports the controls that are there.");
             }
 
             id = requested;
@@ -130,6 +132,53 @@ internal static class ControlAddress
             ?? throw new AutomationCommandException(
                 AutomationErrorCodes.UnknownControl,
                 "This window has no control tree: nothing has been put on it.");
+    }
+
+    /// <summary>
+    /// True when <paramref name="control"/> is in a tree, which is to say that it has a window.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// UI-thread only, and the caller marshals. A control removed from its parent has no window: it is
+    /// still alive, still addressable by the id a client holds, and still holds its event
+    /// subscriptions, but it has no position to report, nothing to focus and no frame to wait for.
+    /// </para>
+    /// <para>
+    /// This is the dividing line the commands share, and they share it deliberately: an id that the
+    /// server can still resolve must never be answered <c>unknown_control</c>, because that would be a
+    /// lie about an object the server is holding. What a detached control cannot do is answered with
+    /// <c>control_detached</c>, and what it can - <c>list</c>, <c>get</c>, and unsubscribing - is
+    /// answered normally.
+    /// </para>
+    /// </remarks>
+    public static bool IsAttached(Control control)
+    {
+        ArgumentNullException.ThrowIfNull(control);
+
+        return control.Window is not null;
+    }
+
+    /// <summary>
+    /// Refuses a control that is not in a tree, naming what the command needed it for.
+    /// </summary>
+    /// <exception cref="AutomationCommandException"><see cref="AutomationErrorCodes.ControlDetached"/>.</exception>
+    public static void RequireAttached(CommandContext context, Control control, string requirement)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(control);
+        ArgumentNullException.ThrowIfNull(requirement);
+
+        if (UiThread.Read(context.Application, () => IsAttached(control)))
+        {
+            return;
+        }
+
+        throw new AutomationCommandException(
+            AutomationErrorCodes.ControlDetached,
+            $"{requirement}, and control \"{context.Controls.IdOf(control)}\" is not in a window's tree at the "
+            + "moment - something removed it from its parent. It is still there: `control.props list` and "
+            + "`control.props get` answer for it, and its subscriptions keep running. Add it back and it "
+            + "answers here too.");
     }
 
     private static bool TryWindow(CommandContext context, JsonElement request, out Window? window)

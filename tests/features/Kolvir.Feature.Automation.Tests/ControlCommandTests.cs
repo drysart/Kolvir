@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Kolvir.Feature.Automation.Generated;
 using SkiaSharp;
@@ -385,33 +386,47 @@ public sealed class ControlCommandTests
         using RawAutomationClient client = RawAutomationClient.Connect(harness.Port);
         _ = client.Send("""{"id":1,"cmd":"hello"}""");
 
+        string id;
+
         using (JsonDocument tree = ProtocolHarness.Json(
             client.Send("""{"id":2,"cmd":"tree","windowTitle":"Socket","depth":1}""")))
         {
-            string id = tree.RootElement.GetProperty("result").GetProperty("root").GetProperty("id").GetString()!;
+            id = tree.RootElement.GetProperty("result").GetProperty("root").GetProperty("id").GetString()!;
 
             using JsonDocument subscribe = ProtocolHarness.Json(
                 client.Send($$"""{"id":3,"cmd":"events.subscribe","control":"{{id}}","event":"probe"}"""));
 
             Assert.IsTrue(subscribe.RootElement.GetProperty("result").GetProperty("subscribed").GetBoolean());
             Assert.AreEqual(1, subscribe.RootElement.GetProperty("result").GetProperty("subscriptions").GetInt32());
+
+            Assert.AreEqual(
+                "s1",
+                subscribe.RootElement.GetProperty("result").GetProperty("subscriptionId").GetString(),
+                "no id was asked for, so the first generated one is reported back");
         }
 
-        Assert.AreEqual(1, probe.HandlerCount, "the control really has a handler attached");
+        using (JsonDocument second = ProtocolHarness.Json(
+            client.Send($$"""{"id":4,"cmd":"events.subscribe","control":"{{id}}","event":"probe","subscriptionId":"second"}""")))
+        {
+            Assert.AreEqual(2, second.RootElement.GetProperty("result").GetProperty("subscriptions").GetInt32());
+        }
+
+        Assert.AreEqual(2, probe.HandlerCount, "the control really has two handlers attached");
 
         client.Dispose();
 
         // The observable is the control's own handler count, not a log line: a subscription that
-        // outlived its connection would still be a handler the control has to invoke.
+        // outlived its connection would still be a handler the control has to invoke. Both of them go,
+        // because a connection carries all of its subscriptions out with it.
         Eventually.True(
             () => probe.HandlerCount == 0,
-            "the subscription was removed when the connection ended, leaving the control with no handler");
+            "every subscription was removed when the connection ended, leaving the control with no handler");
 
         probe.RaiseProbe();
     }
 
     [TestMethod]
-    public void ExplicitUnsubscribeRemovesTheHandlerImmediately()
+    public void ExplicitUnsubscribeEndsTheSubscriptionItNames()
     {
         using ProtocolHarness harness = Create();
         var probe = new ProbeControl { Name = "probe" };
@@ -426,18 +441,47 @@ public sealed class ControlCommandTests
 
         Assert.AreEqual(1, probe.HandlerCount);
 
+        // The id is the only thing that names a subscription: a control and an event can carry
+        // several, so (control, event) is not an address.
         using (JsonDocument unsubscribe = ProtocolHarness.Json(
-            harness.Send($$"""{"id":2,"cmd":"events.unsubscribe","control":"{{id}}","event":"probe"}""")))
+            harness.Send("""{"id":2,"cmd":"events.unsubscribe","subscriptionId":"s1"}""")))
         {
-            Assert.IsTrue(unsubscribe.RootElement.GetProperty("result").GetProperty("unsubscribed").GetBoolean());
-            Assert.AreEqual(0, unsubscribe.RootElement.GetProperty("result").GetProperty("subscriptions").GetInt32());
+            JsonElement result = unsubscribe.RootElement.GetProperty("result");
+            Assert.IsTrue(result.GetProperty("unsubscribed").GetBoolean());
+            Assert.AreEqual(0, result.GetProperty("subscriptions").GetInt32());
+            Assert.AreEqual(id, result.GetProperty("control").GetString(), "the reply says what ended");
+            Assert.AreEqual("probe", result.GetProperty("event").GetString());
         }
 
-        Assert.AreEqual(0, probe.HandlerCount);
+        Assert.AreEqual(0, probe.HandlerCount, "the handler came off the control");
     }
 
     [TestMethod]
-    public void ASubscriptionEndsWhenItsControlLeavesTheTreeAndNothingFiresAfterwards()
+    public void UnsubscribeWithAnUnknownIdIsAnError()
+    {
+        using ProtocolHarness harness = Create();
+        var probe = new ProbeControl { Name = "probe" };
+        Open("Unknown", probe);
+
+        using JsonDocument document = ProtocolHarness.Json(
+            harness.Send("""{"id":1,"cmd":"events.unsubscribe","subscriptionId":"s99"}"""));
+
+        Assert.AreEqual(
+            "unknown_subscription",
+            document.RootElement.GetProperty("error").GetProperty("code").GetString(),
+            "an id that names nothing is a fact the client needs, not a silent success");
+
+        // And the form that used to exist is gone: a control and an event do not name one subscription.
+        using JsonDocument byPair = ProtocolHarness.Json(
+            harness.Send("""{"id":2,"cmd":"events.unsubscribe","control":"c1","event":"probe"}"""));
+
+        Assert.AreEqual(
+            "invalid_request",
+            byPair.RootElement.GetProperty("error").GetProperty("code").GetString());
+    }
+
+    [TestMethod]
+    public void ARemovedAndReAddedControlKeepsItsSubscriptionAndItsId()
     {
         using ProtocolHarness harness = Create();
         var probe = new ProbeControl { Name = "probe" };
@@ -446,20 +490,128 @@ public sealed class ControlCommandTests
         Open("Leaving", panel);
 
         ControlAccessor accessor = ControlAccessors.All.For(probe);
-        harness.Events!.Subscribe(accessor, probe, "probe");
+        string subscriptionId = harness.Events!.Subscribe(accessor, probe, "probe", subscriptionId: null);
 
         Assert.AreEqual(1, probe.HandlerCount);
         Assert.AreEqual(1, harness.Events.SubscriptionCount);
 
+        probe.RaiseProbe();
+        Assert.AreEqual(subscriptionId, TakeNotification(harness).GetProperty("subscriptionId").GetString());
+
+        // Removing the control from the tree does not end anything: the subscription, its handler and
+        // the strong reference that keeps the control alive all stay. What stops is delivery - a
+        // detached control has no window to report against.
         panel.Controls.Remove(probe);
 
-        Assert.AreEqual(0, probe.HandlerCount, "leaving the tree removed the handler");
-        Assert.AreEqual(0, harness.Events.SubscriptionCount, "and the subscription with it");
+        Assert.AreEqual(1, probe.HandlerCount, "leaving the tree did not remove the handler");
+        Assert.AreEqual(1, harness.Events.SubscriptionCount, "and did not end the subscription");
 
-        // A control that fires once more during its own teardown must not reach a subscription that has
-        // gone, and must not throw doing it.
         probe.RaiseProbe();
-        Assert.IsFalse(harness.Outbox!.TryTake(out _), "nothing was queued for a subscription that had ended");
+        Assert.IsFalse(harness.Outbox!.TryTake(out _), "a detached control reports nothing");
+
+        // Put it back, and the same subscription - by the same id - picks up where it left off.
+        panel.Controls.Add(probe);
+        probe.RaiseProbe();
+
+        JsonElement resumed = TakeNotification(harness);
+        Assert.AreEqual(subscriptionId, resumed.GetProperty("subscriptionId").GetString());
+        Assert.AreEqual("probe", resumed.GetProperty("event").GetString());
+        Assert.AreEqual(1, harness.Events.SubscriptionCount);
+    }
+
+    [TestMethod]
+    public void TwoSubscriptionsOnOneControlEventBothFireWithTheirOwnIds()
+    {
+        using ProtocolHarness harness = Create();
+        var probe = new ProbeControl { Name = "probe" };
+        Open("Twice", probe);
+
+        ControlAccessor accessor = ControlAccessors.All.For(probe);
+        string first = harness.Events!.Subscribe(accessor, probe, "probe", subscriptionId: null);
+        string second = harness.Events.Subscribe(accessor, probe, "probe", subscriptionId: "mine");
+
+        Assert.AreNotEqual(first, second);
+        Assert.AreEqual(2, probe.HandlerCount, "each subscription is its own handler");
+        Assert.AreEqual(2, harness.Events.SubscriptionCount);
+
+        probe.RaiseProbe();
+
+        JsonElement one = TakeNotification(harness);
+        JsonElement two = TakeNotification(harness);
+
+        CollectionAssert.AreEquivalent(
+            new[] { first, second },
+            new[] { one.GetProperty("subscriptionId").GetString(), two.GetProperty("subscriptionId").GetString() },
+            "both fired, and each notification says which subscription it belongs to");
+
+        // And unsubscribing one leaves the other alone.
+        harness.Events.Unsubscribe(first);
+
+        Assert.AreEqual(1, probe.HandlerCount);
+        Assert.AreEqual(1, harness.Events.SubscriptionCount);
+
+        probe.RaiseProbe();
+
+        JsonElement survivor = TakeNotification(harness);
+        Assert.AreEqual("mine", survivor.GetProperty("subscriptionId").GetString(), "only the survivor fired");
+        Assert.IsFalse(harness.Outbox!.TryTake(out _), "and it fired once, not twice");
+    }
+
+    [TestMethod]
+    public void AClientChosenIdThatIsAlreadyLiveIsRefusedRatherThanReplacingTheSubscription()
+    {
+        using ProtocolHarness harness = Create();
+        var probe = new ProbeControl { Name = "probe" };
+        Open("Duplicate", probe);
+        string id = RootId(harness, "Duplicate");
+
+        using (JsonDocument first = ProtocolHarness.Json(
+            harness.Send($$"""{"id":1,"cmd":"events.subscribe","control":"{{id}}","event":"probe","subscriptionId":"mine"}""")))
+        {
+            Assert.AreEqual("mine", first.RootElement.GetProperty("result").GetProperty("subscriptionId").GetString());
+        }
+
+        using JsonDocument duplicate = ProtocolHarness.Json(
+            harness.Send($$"""{"id":2,"cmd":"events.subscribe","control":"{{id}}","event":"probe","subscriptionId":"mine"}"""));
+
+        Assert.AreEqual(
+            "duplicate_subscription",
+            duplicate.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+        // The refused one changed nothing: one handler, one subscription, and it still fires.
+        Assert.AreEqual(1, probe.HandlerCount);
+        Assert.AreEqual(1, harness.Events!.SubscriptionCount);
+
+        probe.RaiseProbe();
+        JsonElement notification = TakeNotification(harness);
+        Assert.AreEqual("mine", notification.GetProperty("subscriptionId").GetString());
+
+        harness.Events.Unsubscribe("mine");
+        Assert.AreEqual(0, probe.HandlerCount);
+    }
+
+    [TestMethod]
+    public void AGeneratedIdStepsPastAnIdTheClientChose()
+    {
+        using ProtocolHarness harness = Create();
+        var probe = new ProbeControl { Name = "probe" };
+        Open("Namespace", probe);
+
+        ControlAccessor accessor = ControlAccessors.All.For(probe);
+
+        // The client took the name the generator would have used first. The generator must not collide
+        // with it, and must not reuse the id after the client's subscription ends either.
+        string chosen = harness.Events!.Subscribe(accessor, probe, "probe", subscriptionId: "s1");
+        string generated = harness.Events.Subscribe(accessor, probe, "probe", subscriptionId: null);
+
+        Assert.AreEqual("s1", chosen);
+        Assert.AreEqual("s2", generated, "the generated id stepped past the client's");
+
+        harness.Events.Unsubscribe(chosen);
+        Assert.AreEqual(
+            "s3",
+            harness.Events.Subscribe(accessor, probe, "probe", subscriptionId: null),
+            "the counter only goes up, so no generated id is ever handed out twice");
     }
 
     [TestMethod]
@@ -475,7 +627,7 @@ public sealed class ControlCommandTests
             "mouseMove",
             "the derived mouseMove pair is the one the generator reports");
 
-        harness.Events!.Subscribe(accessor, probe, "mouseMove");
+        harness.Events!.Subscribe(accessor, probe, "mouseMove", subscriptionId: null);
         Assert.AreEqual(1, probe.MoveHandlerCount);
 
         for (int index = 0; index < 200; index++)
@@ -492,6 +644,7 @@ public sealed class ControlCommandTests
             Assert.AreEqual("control", document.RootElement.GetProperty("event").GetString());
             Assert.AreEqual("mouseMove", data.GetProperty("event").GetString());
             Assert.AreEqual("c1", data.GetProperty("control").GetString());
+            Assert.AreEqual("s1", data.GetProperty("subscriptionId").GetString());
             Assert.AreEqual(
                 199d,
                 data.GetProperty("args").GetProperty("location").GetProperty("x").GetDouble(),
@@ -519,6 +672,218 @@ public sealed class ControlCommandTests
                 700d,
                 document.RootElement.GetProperty("data").GetProperty("args").GetProperty("location").GetProperty("x").GetDouble());
         }
+    }
+
+    [TestMethod]
+    public void CoalescingIsPerSubscriptionSoASecondSubscriberIsNotSwallowedByTheFirst()
+    {
+        using ProtocolHarness harness = Create();
+        var probe = new MoveProbeControl { Name = "mover" };
+        Open("TwoMovers", probe);
+
+        ControlAccessor accessor = ControlAccessors.All.For(probe);
+        harness.Events!.Subscribe(accessor, probe, "mouseMove", subscriptionId: null);
+        harness.Events.Subscribe(accessor, probe, "mouseMove", subscriptionId: "second");
+
+        for (int index = 0; index < 50; index++)
+        {
+            probe.RaiseMove(index, index);
+        }
+
+        harness.Events.Flush();
+
+        JsonElement one = TakeNotification(harness);
+        JsonElement two = TakeNotification(harness);
+
+        CollectionAssert.AreEquivalent(
+            new[] { "s1", "second" },
+            new[] { one.GetProperty("subscriptionId").GetString(), two.GetProperty("subscriptionId").GetString() },
+            "coalescing across subscriptions would silently drop one client's interest");
+
+        Assert.IsFalse(harness.Outbox!.TryTake(out _), "each subscription reports once per frame, not more");
+    }
+
+    [TestMethod]
+    public void ADetachedControlAnswersForPropertiesAndRefusesWhatNeedsAWindow()
+    {
+        using ProtocolHarness harness = Create();
+        var probe = new ProbeControl { Name = "probe", Text = "still here" };
+        var panel = new Panel { Name = "root" };
+        panel.Controls.Add(probe);
+        Open("Detaching", panel);
+
+        string id = ChildId(harness, "Detaching", "probe");
+        panel.Controls.Remove(probe);
+
+        // The id still resolves - the server is holding the object - so `get` answers, and `list`
+        // describes the type. `unknown_control` here would be a lie.
+        using (JsonDocument document = ProtocolHarness.Json(
+            harness.Send($$"""{"id":1,"cmd":"control.props","control":"{{id}}","action":"get","names":["Text"]}""")))
+        {
+            Assert.AreEqual("still here", document.RootElement.GetProperty("result").GetProperty("values").GetProperty("Text").GetString());
+        }
+
+        // What needs a window answers precisely: a tree has positions in window coordinates, focus
+        // needs a host, and a write's frame needs something to paint.
+        AssertError(
+            harness.Send($$"""{"id":2,"cmd":"tree","control":"{{id}}"}"""),
+            "control_detached");
+
+        AssertError(
+            harness.Send($$"""{"id":3,"cmd":"control.action","control":"{{id}}","action":"focus"}"""),
+            "control_detached");
+
+        AssertError(
+            harness.Send($$"""{"id":4,"cmd":"control.props","control":"{{id}}","action":"set","property":"Text","value":"x"}"""),
+            "control_detached");
+
+        // And it is not in any tree, so nothing lists it.
+        using (JsonDocument document = ProtocolHarness.Json(
+            harness.Send("""{"id":5,"cmd":"tree","windowTitle":"Detaching","depth":2}""")))
+        {
+            Assert.AreEqual(1, document.RootElement.GetProperty("result").GetProperty("nodes").GetInt32());
+        }
+    }
+
+    [TestMethod]
+    public void ADetachedControlStillUnsubscribesByItsSubscriptionId()
+    {
+        using ProtocolHarness harness = Create();
+        var probe = new ProbeControl { Name = "probe" };
+        var panel = new Panel { Name = "root" };
+        panel.Controls.Add(probe);
+        Open("Gone", panel);
+
+        ControlAccessor accessor = ControlAccessors.All.For(probe);
+        harness.Events!.Subscribe(accessor, probe, "probe", subscriptionId: null);
+        panel.Controls.Remove(probe);
+
+        using (JsonDocument document = ProtocolHarness.Json(
+            harness.Send("""{"id":1,"cmd":"events.unsubscribe","subscriptionId":"s1"}""")))
+        {
+            Assert.IsTrue(document.RootElement.GetProperty("result").GetProperty("unsubscribed").GetBoolean());
+        }
+
+        Assert.AreEqual(0, probe.HandlerCount, "the handler came off the control it no longer shares a window with");
+        Assert.AreEqual(0, harness.Events.SubscriptionCount);
+    }
+
+    [TestMethod]
+    public void ACollectedControlRetiresItsSubscriptionAndSaysSoOnTheNextRequest()
+    {
+        using ProtocolHarness harness = Create();
+
+        string subscriptionId = SubscribeToACollectableControl(harness);
+
+        // The subscription exists while the control it names does not: the only strong reference died
+        // with the helper below, and the subscription holds a weak one by design. A request is what
+        // makes the connection sweep - the reliable half of collection detection, which needs no
+        // finalizer to have run.
+        Assert.AreEqual(1, harness.Events!.SubscriptionCount);
+
+        ForceCollection();
+
+        harness.Send("""{"id":1,"cmd":"ping"}""");
+
+        JsonElement ended = TakeSubscriptionEnded(harness);
+        Assert.AreEqual(subscriptionId, ended.GetProperty("subscriptionId").GetString());
+        Assert.AreEqual("control_collected", ended.GetProperty("reason").GetString());
+        Assert.IsFalse(ended.TryGetProperty("control", out _), "the message is about the subscription, not the control");
+
+        Assert.AreEqual(0, harness.Events.SubscriptionCount, "the subscription was retired");
+
+        // The id is gone with it: ids are never reused, so this is a permanent answer rather than a
+        // hint that something else now holds the number.
+        AssertError(
+            harness.Send($$"""{"id":2,"cmd":"events.unsubscribe","subscriptionId":"{{subscriptionId}}"}"""),
+            "unknown_subscription");
+    }
+
+    [TestMethod]
+    public void ACollectedControlThatStopsANameResolvingIsUnknownRatherThanSilentlyRetargeted()
+    {
+        using ProtocolHarness harness = Create();
+
+        string id = SubscribeToACollectableControl(harness);
+        ForceCollection();
+        harness.Send("""{"id":1,"cmd":"ping"}""");
+
+        // The registry pruned the dead entry in the same sweep, so the id names nothing - and because
+        // the counter only goes up, it never will again.
+        using JsonDocument document = ProtocolHarness.Json(
+            harness.Send($$"""{"id":10,"cmd":"control.props","control":"{{id}}","action":"list"}"""));
+
+        Assert.AreEqual(
+            "unknown_control",
+            document.RootElement.GetProperty("error").GetProperty("code").GetString());
+    }
+
+    [TestMethod]
+    public void TheTrackerFinalizerAnnouncesACollectedControlToAClientThatHasGoneQuiet()
+    {
+        using ProtocolHarness harness = Create();
+
+        string subscriptionId = SubscribeToACollectableControl(harness);
+
+        // No request is sent after this point, so the sweep cannot be what notices. This is the
+        // best-effort half: a finalizer on the tracker the control's ConditionalWeakTable entry held.
+        // It is timing-dependent by nature, so the assertion is a bounded wait rather than a sleep, and
+        // the deterministic half lives in the test above.
+        ForceCollection();
+
+        JsonElement? ended = null;
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+
+        while (DateTime.UtcNow < deadline && ended is null)
+        {
+            if (harness.Outbox!.TryTake(out byte[]? line))
+            {
+                using JsonDocument document = JsonDocument.Parse(line!);
+
+                if (document.RootElement.GetProperty("event").GetString() == "subscriptionEnded")
+                {
+                    ended = document.RootElement.GetProperty("data").Clone();
+                }
+            }
+            else
+            {
+                Thread.Sleep(10);
+            }
+        }
+
+        Assert.IsTrue(ended.HasValue, "the finalizer reported the collection without a request being sent");
+        Assert.AreEqual(subscriptionId, ended!.Value.GetProperty("subscriptionId").GetString());
+        Assert.AreEqual("control_collected", ended.Value.GetProperty("reason").GetString());
+    }
+
+    /// <summary>
+    /// Subscribes to a control that nothing else holds, and lets it die.
+    /// </summary>
+    /// <returns>The subscription id.</returns>
+    /// <remarks>
+    /// The control is created in a method of its own and never returned, so once this frame is gone the
+    /// only reference to it is the subscription's, and that one is weak by design.
+    /// <c>NoInlining</c> keeps the JIT from extending the local's life into the caller's frame, which is
+    /// what would otherwise keep the control alive through the caller's collection.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static string SubscribeToACollectableControl(ProtocolHarness harness)
+    {
+        var probe = new ProbeControl { Name = "doomed" };
+        ControlAccessor accessor = ControlAccessors.All.For(probe);
+
+        return harness.Events!.Subscribe(accessor, probe, "probe", subscriptionId: null);
+    }
+
+    private static void ForceCollection()
+    {
+        for (int round = 0; round < 3; round++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        GC.Collect();
     }
 
     [TestMethod]
@@ -674,7 +1039,57 @@ public sealed class ControlCommandTests
         }
     }
 
+
     private static ProtocolHarness Create() => ProtocolHarness.Create(accessors: ControlAccessors.All);
+
+    /// <summary>
+    /// Takes one queued notification and answers its <c>data</c> object.
+    /// </summary>
+    /// <remarks>
+    /// Cloned out of the document because the document is disposed at the end of this method, and a
+    /// <see cref="JsonElement"/> does not outlive it.
+    /// </remarks>
+    private static JsonElement TakeNotification(ProtocolHarness harness)
+    {
+        Assert.IsTrue(harness.Outbox!.TryTake(out byte[]? line), "a notification was expected");
+
+        using JsonDocument document = JsonDocument.Parse(line!);
+        Assert.AreEqual("control", document.RootElement.GetProperty("event").GetString());
+
+        return document.RootElement.GetProperty("data").Clone();
+    }
+
+    /// <summary>
+    /// Takes one <c>subscriptionEnded</c> notification and answers its <c>data</c> object.
+    /// </summary>
+    /// <remarks>
+    /// A separate reader from <see cref="TakeNotification"/> on purpose: the two envelopes carry
+    /// different things, and a test that accepted either would not be asserting the shape the protocol
+    /// states.
+    /// </remarks>
+    private static JsonElement TakeSubscriptionEnded(ProtocolHarness harness)
+    {
+        Assert.IsTrue(harness.Outbox!.TryTake(out byte[]? line), "a subscription-end notification was expected");
+
+        using JsonDocument document = JsonDocument.Parse(line!);
+        Assert.AreEqual(
+            "subscriptionEnded",
+            document.RootElement.GetProperty("event").GetString(),
+            "the message is about the subscription, so it has its own envelope");
+
+        return document.RootElement.GetProperty("data").Clone();
+    }
+
+    private static void AssertError(string? response, string code)
+    {
+        using JsonDocument document = ProtocolHarness.Json(response);
+
+        Assert.IsTrue(
+            document.RootElement.TryGetProperty("error", out JsonElement error),
+            $"expected {code}, and got {response}");
+
+        Assert.AreEqual(code, error.GetProperty("code").GetString(), response);
+    }
 
     private static Window Open(string title, Control? content = null)
     {
@@ -689,6 +1104,27 @@ public sealed class ControlCommandTests
             harness.Send($$"""{"id":1,"cmd":"tree","windowTitle":"{{windowTitle}}","depth":0}"""));
 
         return document.RootElement.GetProperty("result").GetProperty("root").GetProperty("id").GetString()!;
+    }
+
+    /// <summary>The id of the control of that name, one level under the window's root.</summary>
+    private static string ChildId(ProtocolHarness harness, string windowTitle, string name)
+    {
+        using JsonDocument document = ProtocolHarness.Json(
+            harness.Send($$"""{"id":1,"cmd":"tree","windowTitle":"{{windowTitle}}","depth":2}"""));
+
+        foreach (JsonElement child in document.RootElement
+            .GetProperty("result")
+            .GetProperty("root")
+            .GetProperty("children")
+            .EnumerateArray())
+        {
+            if (child.GetProperty("name").GetString() == name)
+            {
+                return child.GetProperty("id").GetString()!;
+            }
+        }
+
+        throw new AssertFailedException($"No control of \"{name}\" under the window \"{windowTitle}\".");
     }
 
     private static void Set(ProtocolHarness harness, string controlId, string property, string json)

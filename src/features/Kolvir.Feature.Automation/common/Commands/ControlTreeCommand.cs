@@ -35,6 +35,13 @@ internal static class ControlTreeCommand
         {
             root = ControlAddress.Resolve(context, request, out string id);
             controlId = id;
+
+            // A tree reports positions in window coordinates, and a control that is not in a tree has
+            // no window to be positioned against. Refused precisely rather than answered with zeros.
+            ControlAddress.RequireAttached(
+                context,
+                root,
+                "`tree` reports positions in window coordinates");
         }
         else
         {
