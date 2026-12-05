@@ -49,7 +49,7 @@ internal static class WindowSubwindowsCommand
                     throw WindowAddress.Closed(id);
                 }
 
-                IReadOnlyList<Window> open = context.Application.Windows;
+                IReadOnlyList<Window> open = WindowSnapshot.Live(context.Application.Windows);
 
                 return (
                     Owned: OwnedWindowSnapshot.Take(context.Windows, window, open),

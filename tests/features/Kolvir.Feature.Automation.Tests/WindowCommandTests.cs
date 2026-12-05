@@ -478,6 +478,60 @@ public sealed class WindowCommandTests
     }
 
     [TestMethod]
+    public void AWindowThatClosedDuringAPaintIsGoneFromTheListingBeforeItsTeardownRuns()
+    {
+        using var harness = ProtocolHarness.Create();
+        Window main = Open("Main");
+        Window owned = Open("Owned", owner: main);
+
+        Assert.AreEqual("w1", IdOfFirstWindow(harness));
+
+        // Closing from inside a paint is the one case the application defers: the surface it is
+        // painting must not be torn down underneath it, so the window becomes closed immediately and
+        // its teardown - and the removal from the application's list - moves to the next loop turn.
+        // This harness never runs one, which is what makes that state reachable as an assertion rather
+        // than as the race a CI runner found: a listing taken right after the close must not see it.
+        using IDisposable hook = UiHost.AddFrameStartingHandler(
+            host =>
+            {
+                if (ReferenceEquals(host, owned.Host))
+                {
+                    owned.Close();
+                }
+            });
+
+        using (var bitmap = new SKBitmap(8, 8))
+        using (var canvas = new SKCanvas(bitmap))
+        {
+            owned.Host.Paint(canvas);
+        }
+
+        Assert.IsTrue(owned.IsClosed, "the window answered that it closed");
+        Assert.IsTrue(
+            harness.Application.Windows.Contains(owned),
+            "and the application has not removed it yet, which is the state under test");
+
+        using (JsonDocument document = ProtocolHarness.Json(harness.Send("""{"id":2,"cmd":"window.list"}""")))
+        {
+            JsonElement windows = document.RootElement.GetProperty("result").GetProperty("windows");
+
+            Assert.AreEqual(1, windows.GetArrayLength(), "a closed window is not listed");
+            Assert.AreEqual("w1", windows[0].GetProperty("id").GetString());
+            Assert.IsFalse(
+                windows[0].GetProperty("ownsWindows").GetBoolean(),
+                "and it is not counted as anyone's child either");
+        }
+
+        using (JsonDocument document = ProtocolHarness.Json(
+            harness.Send("""{"id":3,"cmd":"window.get","window":"w2"}""")))
+        {
+            Assert.AreEqual(AutomationErrorCodes.UnknownWindow, ErrorCode(document));
+        }
+
+        Assert.IsFalse(main.IsClosed);
+    }
+
+    [TestMethod]
     public void AClosedWindowsIdStopsResolvingAndIsNeverHandedOutAgain()
     {
         using var harness = ProtocolHarness.Create();

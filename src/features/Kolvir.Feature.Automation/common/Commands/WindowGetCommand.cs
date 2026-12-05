@@ -40,7 +40,7 @@ internal static class WindowGetCommand
                     throw WindowAddress.Closed(id);
                 }
 
-                return WindowDetailSnapshot.Take(context, window, context.Application.Windows);
+                return WindowDetailSnapshot.Take(context, window, WindowSnapshot.Live(context.Application.Windows));
             });
 
         WindowJson.WriteDetail(result, detail);

@@ -35,7 +35,7 @@ internal static class WindowListCommand
             context.Application,
             () =>
             {
-                IReadOnlyList<Window> open = context.Application.Windows;
+                List<Window> open = WindowSnapshot.Live(context.Application.Windows);
                 var snapshots = new List<WindowSnapshot>(open.Count);
 
                 foreach (Window window in open)

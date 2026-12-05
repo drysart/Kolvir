@@ -380,6 +380,13 @@ including windows owned by another one.
 The list is read on the UI thread, so an answer arrives once the loop is free - the same property
 `app`'s screen list has, and for the same reason.
 
+**A window that has closed is not listed**, even in the moment before the application has finished
+tearing it down. A close asked for while the loop is painting finishes on the next turn - the surface
+being painted cannot be destroyed underneath it - so a window can answer `{"closed":true}` and still
+be registered for a few milliseconds. The protocol's view of it settles on the answer rather than on
+the application's bookkeeping: it is not listed, it is nobody's `ownerId`, it is in nobody's
+`ownsWindows`, and its id does not resolve.
+
 ### 5.8 `window.get`
 
 One window in more detail: everything `window.list` reports, plus what only makes sense for a single
@@ -556,7 +563,8 @@ properties and methods - `Window.State`, `Location`, `ClientSize`, `Title`, `Act
 The reply reports what the window looked like once the action had been applied, so a test asserts the
 change from the same line that made it; `closed` says whether the window is still open, and a close
 that a closing handler cancelled answers `false`. A closed window reports only
-`{"window":…,"action":"close","closed":true}` - there is nothing left to describe.
+`{"window":…,"action":"close","closed":true}` - there is nothing left to describe - and from that
+answer on it is gone: not in a listing, not anyone's child, and its id answers `unknown_window`.
 
 **`mode_not_supported` is the rule that keeps the two modes honest.** An optional `mode` field -
 `virtual` or `native` - says which semantics the request wants; omitted, it is the session's own

@@ -23,7 +23,6 @@ namespace Kolvir.Feature.Automation;
 internal sealed record WindowSnapshot
 {
     public required string Id { get; init; }
-
     public required string Title { get; init; }
 
     /// <summary>The display state, as the protocol spells it.</summary>
@@ -53,6 +52,35 @@ internal sealed record WindowSnapshot
     public required SKSize MinimumClientSize { get; init; }
 
     public required SKSize MaximumClientSize { get; init; }
+
+    /// <summary>
+    /// The windows every listing and every relationship walk is computed from: the application's, less
+    /// the ones that have closed.
+    /// </summary>
+    /// <remarks>
+    /// A close asked for while the UI thread is painting finishes its teardown on the next loop turn,
+    /// so a window that has already answered <c>{"closed":true}</c> can still be registered for a
+    /// moment. The protocol's view of it is settled from the answer, not from the application's
+    /// bookkeeping: it is not listed, it is nobody's owner and nobody's child, and its id does not
+    /// resolve. Filtering here rather than in each command is what keeps those three statements true
+    /// together.
+    /// </remarks>
+    public static List<Window> Live(IReadOnlyList<Window> windows)
+    {
+        ArgumentNullException.ThrowIfNull(windows);
+
+        var live = new List<Window>(windows.Count);
+
+        foreach (Window window in windows)
+        {
+            if (!window.IsClosed)
+            {
+                live.Add(window);
+            }
+        }
+
+        return live;
+    }
 
     /// <summary>
     /// Takes the snapshot of <paramref name="window"/>. UI-thread only, and the caller marshals.

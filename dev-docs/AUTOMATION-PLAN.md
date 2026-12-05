@@ -359,7 +359,10 @@ made against the real API rather than in advance.
 **Ids are a registry, not a position.** `w1`, `w2`, … assigned on first sighting, kept for as long as
 the window is open, never reused. D6's amendment has the reasoning, and the rejected alternative is
 worth being explicit about: an index into `Application.Windows` is stable right up until another
-window opens, which is exactly when a script is least likely to be looking.
+window opens, which is exactly when a script is least likely to be looking. A window that has answered
+`closed` is gone from the protocol's view at once, even while the application is still finishing a
+teardown it deferred to a loop turn - which is a rule the Windows CI leg found rather than one that was
+designed, and it is now asserted by closing a window from inside a paint.
 
 **Subwindows are what the public surface offers, and nothing more.** Owned windows (nested as they are
 owned, because a dialog owned by a dialog has to be expressible) and `UiHost.Overlays` - which is
