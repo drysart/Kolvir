@@ -22,7 +22,7 @@ namespace Kolvir;
 /// own the window's lifetime; you do, with <see cref="Dispose"/>.
 /// </para>
 /// </remarks>
-public sealed partial class Window : IDisposable
+public sealed partial class Window : IDisposable, IHasScrollbarTheme
 {
     private Action<object>? _shown;
     private Action<object, CancelEventArgs>? _closing;
@@ -49,6 +49,7 @@ public sealed partial class Window : IDisposable
     private bool _clientSizeDeferred;
     private Union<SKColor, ThemeColor, InheritedValue> _captionColor = PropertyValue.Inherited;
     private Union<SKColor, ThemeColor, InheritedValue> _borderColor = PropertyValue.Inherited;
+    private Union<ScrollbarTheme, InheritedValue> _scrollbarTheme = PropertyValue.Inherited;
 
     /// <summary>Creates an untitled window with no content.</summary>
     /// <exception cref="InvalidOperationException">No <see cref="Application"/> exists yet.</exception>
@@ -495,6 +496,62 @@ public sealed partial class Window : IDisposable
             value.ThrowIfUnspecified();
             Backend.BorderColor = ResolveChromeColor(value);
             _borderColor = value;
+        }
+    }
+
+    /// <summary>
+    /// The theme every scrollbar in this window paints with unless a control between it and the bar
+    /// assigns one: a <see cref="Kolvir.ScrollbarTheme"/>, or <see cref="PropertyValue.Inherited"/>
+    /// for the built-in appearance. Defaults to <see cref="PropertyValue.Inherited"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The window is the last place the walk looks, so one assignment here themes the whole tree -
+    /// every <see cref="Panel"/>, list and multi-line field in it - without touching any of them.
+    /// A nearer control that implements <see cref="IHasScrollbarTheme"/> still wins for the bars
+    /// under it.
+    /// </para>
+    /// <para>
+    /// The window is not a control, so it is not in the tree the walk covers; the walk falls back to
+    /// it after the root, which is also why the assignment has to invalidate the tree itself.
+    /// <see cref="EffectiveScrollbarTheme"/> is what the window resolved, which for a window is the
+    /// same as what was assigned unless that was inherited.
+    /// </para>
+    /// </remarks>
+    public Union<ScrollbarTheme, InheritedValue> ScrollbarTheme
+    {
+        get => _scrollbarTheme;
+        set
+        {
+            if (_scrollbarTheme.Equals(value))
+            {
+                return;
+            }
+
+            _scrollbarTheme = value;
+
+            // The tree below resolved against the old answer and nothing in it can see this window
+            // change, so the invalidation goes down from the root.
+            Host.Root?.InvalidateAppearanceTree();
+        }
+    }
+
+    /// <summary>
+    /// The theme this window's scrollbars paint with: the assigned one, else
+    /// <see cref="Kolvir.ScrollbarTheme.Default"/>. There is nothing above a window to inherit from.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// <see cref="Kolvir.ScrollbarTheme"/> was assigned <c>default</c>, so it holds no case.
+    /// </exception>
+    public ScrollbarTheme EffectiveScrollbarTheme
+    {
+        get
+        {
+            _scrollbarTheme.ThrowIfUnspecified();
+
+            return _scrollbarTheme.TryGetValue<ScrollbarTheme>(out var assigned)
+                ? assigned
+                : Kolvir.ScrollbarTheme.Default;
         }
     }
 

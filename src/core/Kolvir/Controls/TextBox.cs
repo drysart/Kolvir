@@ -17,7 +17,7 @@ namespace Kolvir;
 /// editable control and only runs a timer while this text box has focus and is displayed. Adapters
 /// only need to install a platform clipboard into <see cref="Clipboard.Current"/>.
 /// </remarks>
-public class TextBox : Control, IScrollHost
+public class TextBox : Control, IScrollHost, IHasScrollbarTheme
 {
     private const float HorizontalCaretPadding = 2f;
 
@@ -190,6 +190,30 @@ public class TextBox : Control, IScrollHost
     void IScrollHost.RemoveScrollRequestedHandler(Func<ScrollRequest, bool> handler) =>
         MultilineFeature?.RemoveScrollRequestedHandler(handler);
 
+    // The scrollbar theme is the multi-line feature's, and it is implemented explicitly for the
+    // same reason the offsets above are: the assignment belongs to the feature and Multiline stays
+    // the only way an application reaches it. Implementing it at all is what puts the assignment at
+    // the text box in the inheritance walk - the field's bars are parented to this control, so
+    // without it a nearer container would answer before the field's own theme did, and a
+    // single-line field answers with what it inherits so it stays transparent to the walk.
+
+    /// <inheritdoc />
+    Union<ScrollbarTheme, InheritedValue> IHasScrollbarTheme.ScrollbarTheme
+    {
+        get => MultilineFeature?.ScrollbarTheme ?? PropertyValue.Inherited;
+        set
+        {
+            if (MultilineFeature is { } feature)
+            {
+                feature.ScrollbarTheme = value;
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    ScrollbarTheme IHasScrollbarTheme.EffectiveScrollbarTheme =>
+        MultilineFeature?.EffectiveScrollbarTheme ?? ScrollbarThemeState.AnswerFromAncestors(this);
+
     /// <summary>
     /// The text as a value. A multi-line box normalises what it is given: CRLF and a lone CR become
     /// the single line feed its line model uses, and a tab becomes spaces, because Tab moves the
@@ -272,7 +296,15 @@ public class TextBox : Control, IScrollHost
     /// Text at another size takes other room, so the horizontal scroll offset is clamped to what
     /// the text now needs - a font that shrank must not leave the field scrolled past its end.
     /// </summary>
-    protected override void OnAppearanceChanged() => ClampScroll();
+    /// <remarks>
+    /// The multi-line feature is told as well: it is not a control, so the tree walk that got here
+    /// cannot reach its cached scrollbar theme or its bars, and this is the only place that can.
+    /// </remarks>
+    protected override void OnAppearanceChanged()
+    {
+        ClampScroll();
+        MultilineFeature?.InvalidateScrollbarTheme();
+    }
 
     /// <summary>The insertion point's caret, which this text box owns and positions.</summary>
     public Caret Caret => _caret;

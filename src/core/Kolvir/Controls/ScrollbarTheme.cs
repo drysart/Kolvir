@@ -17,9 +17,11 @@ namespace Kolvir;
 /// <para>
 /// This is a sealed record rather than the library's usual <c>readonly record struct</c>. A struct's
 /// default value bypasses the initialiser for <see cref="ShowArrows"/>, so
-/// <c>default(ScrollbarTheme)</c> would silently remove the arrow buttons; an unset theme is
-/// spelled <c>null</c> instead, and the type is assigned once per control rather than copied into
-/// every paint call.
+/// <c>default(ScrollbarTheme)</c> would silently remove the arrow buttons. "No theme was assigned"
+/// is therefore a separate case of the property that holds one - <see cref="InheritedValue"/>, which
+/// an application spells <see cref="PropertyValue.Inherited"/> - rather than the absence of this
+/// type, and the built-in appearance is <see cref="Default"/>. The type itself is assigned once per
+/// control and handed to the paint calls rather than copied into each of them.
 /// </para>
 /// </remarks>
 public sealed record ScrollbarTheme

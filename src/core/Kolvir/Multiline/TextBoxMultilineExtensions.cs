@@ -72,16 +72,20 @@ public static class TextBoxMultilineExtensions
         }
 
         /// <summary>
-        /// The theme the field's scrollbars paint with, or null for the built-in appearance.
-        /// Ignored while <c>Multiline</c> is false, because the state it applies to does not exist.
+        /// The theme the field's scrollbars paint with: a <see cref="ScrollbarTheme"/>, or
+        /// <see cref="PropertyValue.Inherited"/> to take the field's place in the tree, which is the
+        /// window's theme when nothing nearer assigns one. Defaults to
+        /// <see cref="PropertyValue.Inherited"/>. Ignored while <c>Multiline</c> is false, because the
+        /// state it applies to does not exist.
         /// </summary>
         /// <remarks>
         /// It applies to a bar that already exists and to one the field creates when its text first
-        /// overflows.
+        /// overflows, because a bar reads what its container paints with when it paints. An
+        /// assignment here answers for every scrollbar below the field as well.
         /// </remarks>
-        public ScrollbarTheme? ScrollbarTheme
+        public Union<ScrollbarTheme, InheritedValue> ScrollbarTheme
         {
-            get => textBox.MultilineFeature?.ScrollbarTheme;
+            get => textBox.MultilineFeature?.ScrollbarTheme ?? PropertyValue.Inherited;
             set
             {
                 if (textBox.MultilineFeature is { } feature)

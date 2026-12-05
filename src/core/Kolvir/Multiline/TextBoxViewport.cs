@@ -49,8 +49,23 @@ internal interface ITextBoxMultiline
     /// <summary>Whether long lines wrap, or stay on one visual line and scroll sideways.</summary>
     bool WordWrap { get; set; }
 
-    /// <summary>The theme the field's scrollbars paint with, or null for the built-in appearance.</summary>
-    ScrollbarTheme? ScrollbarTheme { get; set; }
+    /// <summary>
+    /// The theme the field's scrollbars paint with: a <see cref="ScrollbarTheme"/>, or
+    /// <see cref="PropertyValue.Inherited"/> to take the field's place in the tree.
+    /// </summary>
+    Union<ScrollbarTheme, InheritedValue> ScrollbarTheme { get; set; }
+
+    /// <summary>The theme the field's scrollbars actually paint with, after inheritance.</summary>
+    ScrollbarTheme EffectiveScrollbarTheme { get; }
+
+    /// <summary>
+    /// Drops what the field's ancestors answered for the scrollbar theme and re-reads it on the bars.
+    /// </summary>
+    /// <remarks>
+    /// The control calls this when its appearance is invalidated. The feature is not a control, so
+    /// the walk that invalidates the tree cannot reach either its cache or its bars.
+    /// </remarks>
+    void InvalidateScrollbarTheme();
 
     /// <summary>Normalises line breaks and expands tabs, without touching anything else.</summary>
     string SanitizeText(string text);

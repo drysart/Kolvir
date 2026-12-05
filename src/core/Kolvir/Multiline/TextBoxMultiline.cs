@@ -33,7 +33,7 @@ namespace Kolvir.Multiline;
 /// was taken at, so any other move invalidates it without a hook.
 /// </para>
 /// </remarks>
-internal sealed class TextBoxMultiline : ITextBoxMultiline
+internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
 {
     /// <summary>How wide a wrapped box asks to be when nothing constrains it.</summary>
     private const float PreferredWidth = 320f;
@@ -46,6 +46,12 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
 
     private readonly TextBox _textBox;
     private readonly ScrollBars _scroll;
+
+    // The theme assigned on the field, and what the field's place in the tree answered for it. It
+    // lives here rather than on the control so that a box that never turns multiline on pays
+    // nothing for it, and the control forwards the interface to it - which is what puts the
+    // assignment at the text box in the walk and keeps a nearer container from beating it.
+    private ScrollbarThemeState _scrollbarTheme = ScrollbarThemeState.Inherited;
 
     private List<TextLine>? _lines;
     private string? _linesText;
@@ -142,10 +148,32 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline
     }
 
     /// <inheritdoc />
-    public ScrollbarTheme? ScrollbarTheme
+    public Union<ScrollbarTheme, InheritedValue> ScrollbarTheme
     {
-        get => _scroll.ScrollbarTheme;
-        set => _scroll.ScrollbarTheme = value;
+        get => _scrollbarTheme.Assigned;
+        set
+        {
+            if (_scrollbarTheme.Assigned.Equals(value))
+            {
+                return;
+            }
+
+            _scrollbarTheme.Assigned = value;
+
+            // The field is the control the tree can walk and this feature is not, so the invalidation
+            // goes through it: it drops the cache below and tells this feature's bars to re-read.
+            _textBox.InvalidateAppearanceTree();
+        }
+    }
+
+    /// <inheritdoc />
+    public ScrollbarTheme EffectiveScrollbarTheme => _scrollbarTheme.Resolve(_textBox);
+
+    /// <inheritdoc />
+    public void InvalidateScrollbarTheme()
+    {
+        _scrollbarTheme.Forget();
+        _scroll.RefreshThemes();
     }
 
     /// <inheritdoc />

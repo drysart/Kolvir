@@ -1165,9 +1165,25 @@ duration of zero means instant. Nothing glides without the opt-in.
 #### Scrollbar appearance
 
 A bar paints through `ScrollbarTheme`, one immutable value holding every part's colour in every
-state and whether the arrow buttons exist. A standalone `ScrollBar` and the scrolling containers
-all expose it as `ScrollbarTheme`, where it reaches both the bar that already exists and any bar
-created later when content starts to overflow.
+state and whether the arrow buttons exist. A standalone `ScrollBar`, the scrolling containers and
+the `Window` all expose it as `ScrollbarTheme`, and it inherits: a control that assigns none takes
+the nearest ancestor's, so one assignment on the window themes every scrollbar in it.
+
+The property is a `Union<ScrollbarTheme, InheritedValue>`, the same shape `Font` and `ForeColor`
+use. The initial value is `PropertyValue.Inherited` and assigning that is how an application gives
+a control back to the tree; `null` is no longer a legal assignment, and the built-in appearance is
+`ScrollbarTheme.Default`. `EffectiveScrollbarTheme` reports what a control actually paints with,
+after the walk, exactly as `EffectiveForeColor` does.
+
+The walk skips a control that does not implement `IHasScrollbarTheme` instead of stopping at it, and
+it is cached and dropped by the same invalidation the colours use, so re-assigning a theme on an
+ancestor reaches bars that already read their answer. A window that assigns nothing - or a control
+in no window at all - resolves to `ScrollbarTheme.Default`, which is why an unthemed tree paints
+exactly as it did before the theme could be inherited.
+
+A bar is not handed a copy when it is made. It reads the answer from the nearest implementing
+ancestor whenever it paints, so a bar created later, when content finally overflows, paints exactly
+like the ones that were there before it.
 
 Each colour is a `Union<SKColor, ThemeColor>` and may be left unset; an unset colour is the
 built-in colour for that part in that state. A theme can therefore change the thumb alone and
@@ -1185,6 +1201,9 @@ var bars = new ScrollbarTheme
 
 var themed = new Panel { VerticalScroll = ScrollStyle.Automatic, ScrollbarTheme = bars };
 var bare = new ScrollBar { ScrollbarTheme = ScrollbarTheme.Default with { ShowArrows = false } };
+
+window.ScrollbarTheme = bars;                    // every bar in the window that nothing below overrides
+panel.ScrollbarTheme = PropertyValue.Inherited;  // back to whatever the nearest ancestor says
 ```
 
 | Part | At rest | Under the pointer | Held | Disabled |
@@ -1470,7 +1489,7 @@ thousand items cost one control.
 | `TopIndex` | The first row at the top of the viewport, clamped to what can actually scroll |
 | `HorizontalScroll`, `VerticalScroll` | The same `ScrollStyle` values a panel takes; vertical defaults to `Automatic`, horizontal to `None` |
 | `ScrollBarThickness` | The gutter width, 16 px by default |
-| `ScrollbarTheme` | The theme both bars paint with. It is inherited by a bar created later when the rows start to overflow, so the assignment order does not matter |
+| `ScrollbarTheme` | The theme both bars paint with: an assigned `ScrollbarTheme`, or `PropertyValue.Inherited` (the default) to take the nearest ancestor's, up to the window's. Read `EffectiveScrollbarTheme` for the answer. A bar created later, when the rows start to overflow, inherits the same way, so the assignment order does not matter |
 | `VerticalOffset`, `HorizontalOffset`, `ViewportRect` | Where the rows are scrolled to, and the area they are painted into - the client area less the gutters of the bars that are showing |
 | `EmptyText` | Muted text drawn while the list has no rows |
 | `EnsureVisible(i)`, `ScrollTo`, `ScrollBy` | Bring a row into view, or drive the offset directly |
@@ -2971,7 +2990,7 @@ application that never imports the namespace carries none of its code. It adds:
 | --- | --- |
 | `Multiline` | Off by default. When true `Enter` inserts a line break, the text wraps or scrolls sideways, and a scrollbar appears when the content is taller than the box. Turning it off again drops the line breaks and releases the feature |
 | `WordWrap` | True by default. True wraps at word boundaries and never scrolls sideways; false keeps each logical line on one visual line and adds a horizontal bar |
-| `ScrollbarTheme` | The theme both bars paint with, including a bar the field creates later when the text overflows. Ignored while `Multiline` is false, because the state it applies to does not exist |
+| `ScrollbarTheme` | The theme both bars paint with, including a bar the field creates later when the text overflows: an assigned `ScrollbarTheme`, or `PropertyValue.Inherited` (the default) to take the nearest ancestor's, up to the window's. Ignored while `Multiline` is false, because the state it applies to does not exist |
 | `VerticalScrollBar`, `HorizontalScrollBar`, `VerticalOffset`, `HorizontalOffset` | The bars and the scroll state, for an application that wants to read them |
 
 ```csharp
@@ -3674,6 +3693,11 @@ default.** `DefaultFont`, `DefaultForeColor` and `DefaultBackColor` are the clas
 | `BackColor` | The background assigned here: an `SKColor`, a `ThemeColor` role, or `PropertyValue.Inherited` |
 | `EffectiveBackColor` | The resolved background colour, as an `SKColor`; `SKColors.Transparent` means nothing is painted |
 | `DefaultBackColor` | What a control of this class paints when nothing else answers; the base is `SKColors.Transparent`, a field `InputBackground`, a tab control or a panel that looks like a card `Surface` |
+
+`ScrollbarTheme` inherits by the same rule but is not a member of `Control`: it is on
+`IHasScrollbarTheme`, which only the controls that own scrollbars implement, because a field or a
+virtual on the base class would be paid by every control that can never have a bar.
+[Scrollbar appearance](#scrollbar-appearance) has the details.
 
 A font can be assigned in part as well, which is the one thing a complete `Font` cannot express: a
 `Font` always names its family, so `Theme.DefaultFont.WithSize(14f)` stops inheriting the parent
