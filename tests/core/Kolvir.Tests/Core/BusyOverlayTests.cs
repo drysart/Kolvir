@@ -338,6 +338,48 @@ public sealed class BusyOverlayTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void AForcedTickTurnsTheSpinnerByTheTimeThatPassedAndTheNextAddsToIt()
+    {
+        var windows = new FrameWindows();
+        var clock = new TestClock();
+        var spinner = new BusyIndicator { Dock = DockStyle.Fill, Clock = clock };
+
+        using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(spinner), 120f, 80f, options: windows.Options("busy-indicator-forced-tick"));
+        var frames = windows.Provide(scene.Window);
+
+        scene.RunWhileShown(() =>
+        {
+            // The spinner takes its frame request from the paint, and the fake never fires on its
+            // own: the facility is attached and silent, which is what a window whose clock has
+            // paused looks like from here.
+            scene.Paint();
+            scene.Paint();
+
+            Assert.AreEqual(1, frames.Registrations, "the on-screen spinner took one frame request");
+            Assert.AreEqual(0f, spinner.SweepPhase, 0f);
+
+            clock.Advance(TimeSpan.FromMilliseconds(500));
+            frames.ForceTick();
+
+            Assert.AreEqual(0.45f, spinner.SweepPhase, 1e-4f, "half a second of a turn that takes 1.11 s");
+
+            scene.Paint();
+
+            clock.Advance(TimeSpan.FromMilliseconds(300));
+            frames.ForceTick();
+
+            Assert.AreEqual(
+                0.72f,
+                spinner.SweepPhase,
+                1e-4f,
+                "the second tick adds 0.27 to what was there rather than replacing it");
+
+            scene.Paint();
+            Assert.AreEqual(1, frames.Registrations, "and neither forced tick disturbed the frame request");
+        });
+    }
+
+    [TestMethod]
     public void AFrameSpeedIsAFloorOnHowOftenTheSpinnerAdvances()
     {
         var windows = new FrameWindows();

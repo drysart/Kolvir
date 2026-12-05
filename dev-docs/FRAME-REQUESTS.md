@@ -222,6 +222,56 @@ from inside it - and delivering the handlers again there would advance every reg
 something the display showed once. The guard lives in the shared half (§4), so no backend has to
 remember it.
 
+**D20. `ForceTick` dispatches the handlers once, on the calling thread, and does not un-gate the
+clock.** Premise 3's gate is the design: a window that is minimised, cloaked or occluded is delivered
+no frames, which is what §10 records a minimised window doing - zero, and nothing raised while it is
+down. The consequence is that a process with no visible window does not tick at all, so an automated
+test can render the current state - a paint into a bitmap needs nothing from the clock - but cannot
+make the animation *progress*. `ForceTick` closes that hole without weakening the gate:
+
+- **It is a dispatch on top of the clock, not a second clock.** The one method on
+  `IFrameRequestManager` runs the shared half's walk once, now, on the thread that called it. Nothing
+  in a backend is consulted, re-armed, paused or reset: the tick callback stays attached, the display
+  link keeps its `Paused` state, and `Win32FrameDelivery`'s pending flag is neither set nor cleared.
+  A frame already queued for the UI thread is still delivered, and the next compositor pass queues
+  one more - so a forced tick and a real tick each deliver exactly once, in whichever order they
+  arrive. An application that never calls it runs exactly the code it ran before it existed, which is
+  the property that makes this safe to add to a shipped contract.
+- **The caller must own the UI thread, and one that does not gets an exception rather than a
+  foreign-thread dispatch.** Handlers are documented to run on the UI thread and a handler may touch
+  controls (D6), so dispatching them anywhere else would break a guarantee the caller has no way to
+  see broken. The check is `Application.CheckAccess` (`Application.cs:545`) - the definition every
+  other thread check in the library uses - and the exception names the rule and the fix: marshal with
+  `Application.Invoke` or `Application.BeginInvoke`, then force the tick from the work that runs
+  there. A process with no `Application` at all has no UI thread to own, so it throws as well rather
+  than trusting whoever holds a hand-built window scope: the Win32 manager already refuses to post a
+  frame in that state (`Post`, `Win32FrameRequestManager.cs`), and this is the same answer.
+- **A forced tick from inside a dispatch throws; it does not recurse.** A frame that arrives while
+  one is being dispatched is dropped, because two announcements of one displayed frame are one frame
+  (D6). A caller who asks twice, or from inside its own handler, has made a mistake instead - asking
+  for a tick from a handler would run every registration twice for one call - so it is an exception
+  naming the rule. The guard is the same `_dispatching` flag, read rather than ignored.
+- **The advancement is real time, and a jump is correct.** A handler measures the gap itself with a
+  `TimeProvider` (D5, and the seam `BusyIndicator` and `ProgressBar` already take for their floors), so
+  a forced tick five minutes after the last one advances the animation by five minutes. That is the
+  right answer and not a defect: the state becomes consistent with the clock, and one forced tick is
+  never worth one frame interval. The alternative - advancing by the last interval or by a nominal
+  16.7 ms - would put the animation deliberately out of step with the time that actually passed,
+  which is the drift `SMOOTH-SCROLLING.md` §11 measured this timeline to avoid.
+- **No handlers is a no-op, and no manager is still the caller's problem.** A manager with nothing
+  registered returns without touching the facility, attaches nothing and allocates nothing. A window
+  whose scope has no `IFrameRequestManager` - the headless backend, a backend that declined, a window
+  that never had one - stays the absence §6 already describes: it is the caller's to handle, and the
+  one method added here does not change what absence means.
+- **What it is not.** It does not advance a *virtual* clock. Deterministic frame intervals with no
+  real elapsed time - a test that wants "one frame" to mean exactly 16.666 ms whatever the wall clock
+  did - need a settable `TimeProvider` plumbed through the animation path, which is a feature of its
+  own (§11) rather than something this method half-provides.
+
+The cost is what D19's table implies for one more member: a method on an interface every backend
+already implements, one call into the shared walk per invocation, no allocation and no retained
+state - the three implementations are one line each because the rule lives in the shared half (§4).
+
 ## 3. What "once per frame" means, platform by platform
 
 One rule first, because it constrains all three implementations.
@@ -761,7 +811,14 @@ implements the interface and lets a test deliver a frame on demand buys:
   exception leaves;
 - a handler that asks for a frame from inside a frame getting one dispatch and not two, which is
   what a modal dialog's nested loop would otherwise cause;
-- every handler and every member running on the calling thread.
+- every handler and every member running on the calling thread;
+- a forced tick running each handler once, in registration order, counted apart from the frames the
+  display announced, and a manager with no handler dispatching nothing and attaching nothing;
+- a forced tick from inside a dispatch throwing rather than recursing, one from another thread
+  throwing with the thread rule in its message and running no handler, and one from a process with
+  no application throwing for the same reason;
+- a forced tick and a real tick each delivering once in either order, which is the property that
+  makes forcing a tick safe to interleave with the clock.
 
 **A control's floor is measured against a clock the test owns.** A speed the application sets on
 `BusyIndicator.AnimationSpeed` or `ProgressBar.MarqueeAnimationSpeed` is a floor on how often the
@@ -773,6 +830,17 @@ an application, and the tests hand in a clock they advance by hand: a 20 ms gap 
 the assertion is about the floor rather than about the runner's scheduling. The seam is per control
 rather than a process-wide static like `UndoClock`, because a suite that runs two controls on two
 clocks would otherwise share one - and because the public API does not have to grow for it.
+
+The same clock makes a *forced* tick's advancement exact rather than approximately right, which is
+the assertion D20 needs and why the two controls expose their phase to their own test assembly.
+`AForcedTickTurnsTheSpinnerByTheTimeThatPassedAndTheNextAddsToIt` (`BusyOverlayTests`) and
+`AForcedTickAdvancesTheMarqueeByTheTimeThatPassedAndTheNextAddsToIt` (`ProgressBarTests`) each
+advance the test's clock by 500 ms, force a tick and assert the phase is the 0.45 or 0.40 those five
+hundred milliseconds buy, then advance by 300 ms, force a second tick and assert the sum. Nothing is
+delivered in between: the fake's facility is attached and silent, which is what a paused clock looks
+like, and the only dispatch is the forced one. A test that asserted "a repaint was asked for" would
+pass on a forced tick that advanced by one nominal interval; asserting the phase is what makes the
+real-time rule the thing under test.
 
 The same reasoning does not reach the Win32 frame clock's thread lifetime, which is asserted on the
 thread itself instead: the clock exposes its loop thread to its own test assembly, and a joined
@@ -799,8 +867,8 @@ last, that a frame is coalesced while the UI thread is busy, that the visibility
 before every dispatch, and that a missing `DwmFlush` or a disabled composition falls back to the
 timer. What it cannot prove is cadence - see §10.
 
-As built (layer 5), that is four files and twenty-two tests, and each pins a decision rather than a
-line of code:
+As built (layer 5 and D20), that is five files and twenty-four tests, and each pins a decision rather
+than a line of code:
 
 - `Win32FrameClockTests` - no subscription means no thread (`Waits` stays zero); the first
   subscription starts it; two subscriptions share one thread and one frame reaches each; the last
@@ -820,6 +888,10 @@ line of code:
 - `Win32FrameServiceRegistrationTests` - a composing desktop gets a window-scoped manager and an
   application-scoped clock; composition off and a missing `DwmFlush` each produce neither, so the
   scheduler's timer is the whole fallback.
+- `Win32FrameForcedTickTests` - a forced tick beside a real `Win32FrameDelivery` whose frame is still
+  queued: the handlers run once for the force, the queued frame still delivers once when the UI
+  thread takes it, the flag is down afterwards so the next pass queues as usual, and a force between
+  two arrivals does not clear the flag that bounds the hop at one.
 
 What only a real display can prove, and what a run on this box did prove (numbers in §10): that
 `DwmFlush` really paces at the compositor's rate, that the interval the manager delivers agrees with
@@ -1023,6 +1095,14 @@ later pass reads it as this stack's defect, and nothing here diagnoses it.
   timer takes over. Whether it should - and how, without a second clock the scheduler does not know
   about - is unanswered. It is worth noting that Windows 8 and later do not let a user turn
   composition off, so this needs a session type rather than a setting to happen at all.
+- **A settable time source, and with it deterministic frame intervals.** D20's forced tick advances
+  by real elapsed time, so it cannot be used to *sample* an animation: a test that wants "one frame"
+  to mean exactly 16.666 ms needs a `TimeProvider` the animation path reads and the test owns, in
+  place of `TimeProvider.System` at every point between a control's measurement and its phase. That is
+  a feature of its own - the controls already take the clock (the floors), the timeline does not -
+  and it is deliberately not half-built here. A virtual clock would also make a forced tick's
+  meaning ambiguous, which is why D20 is written down as "real time, and a jump is correct" rather
+  than left to the first reader to infer.
 - **A frame timestamp, and with it velocity.** §2 D5 defers it. The design that would need it is the
   momentum work `SMOOTH-SCROLLING.md` §12 defers, and adding a parameter to the handler is a breaking
   change to a shape that will by then have a consumer - which is an argument for getting it right the

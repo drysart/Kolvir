@@ -511,6 +511,12 @@ public class ProgressBar : Control
     /// <summary>Whether the bar holds a frame request. A test seam for the one-clock invariant.</summary>
     internal bool HasFrameRequest => _marqueeFrameRequest.IsPending;
 
+    /// <summary>
+    /// How far through a sweep the marquee is, as a fraction. A test seam, so a test can assert what
+    /// a frame advanced by rather than only that something asked for a repaint.
+    /// </summary>
+    internal float MarqueePhase => _marqueePhase;
+
     /// <summary>Whether the fallback timer is running. A test seam for the one-clock invariant.</summary>
     internal bool HasRunningTimer => _marquee is { Enabled: true };
 
