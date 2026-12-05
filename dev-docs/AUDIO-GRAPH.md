@@ -131,6 +131,7 @@ stereo is the same arithmetic here as in a browser.
 | `DynamicsCompressorNode` | Threshold, knee, ratio, attack and release, with `Reduction` readable. The one node whose sound is ours rather than the specification's. |
 | `ConvolverNode` | Partitioned convolution with an impulse response, up to ten seconds. Zero added latency, because the partition is the quantum. |
 | `AnalyserNode` | A pass-through that keeps the last `FftSize` frames and transforms them when a meter asks, on the asking thread. |
+| `AudioWorkletNode<TProcessor>` | The application's own `AudioProcessor`, hosted in the graph: a func that builds it, the parameters it declares, and `Enqueue` to reach it between quanta. |
 
 `AudioBufferSourceNode` is the whole of clip playback: `Voice` is one of these and a `GainNode`, which
 is why `playbackRate` is the pitch control and `loop` is the same loop the clip API has.
@@ -145,20 +146,49 @@ other cross-thread notification uses. `Voice.AddFinishedHandler` is that pattern
 ```csharp
 public sealed class TremoloNode : AudioProcessor
 {
+    private static readonly AudioParamDescriptor[] Declared = [new("depth", 0.5f, 0f, 1f, AudioParamAutomationRate.ARate)];
+
+    private IReadOnlyList<AudioParam> _parameters = [];
+
+    public override ReadOnlySpan<AudioParamDescriptor> ParameterDescriptors => Declared;
+
+    public override void BindParameters(IReadOnlyList<AudioParam> parameters) => _parameters = parameters;
+
     public override TimeSpan TailTime => TimeSpan.Zero;
 
     public override void Process(in AudioQuantum quantum)
     {
         var input = quantum.GetInput(0, 0);
         var output = quantum.GetOutput(0, 0);
+        var depth = _parameters[0].QuantumValues;
 
         for (int frame = 0; frame < quantum.Frames; frame++)
         {
-            output[frame] = input[frame] * ((frame & 64) == 0 ? 0.5f : 1f);
+            output[frame] = input[frame] * (1f - (depth[frame] * ((frame & 64) == 0 ? 1f : 0f)));
         }
     }
 }
+
+var tremolo = new AudioWorkletNode<TremoloNode>(context, static () => new TremoloNode());
+tremolo.Parameters[0].LinearRampToValueAtTime(0.2f, context.CurrentTime + 1);
 ```
+
+**`AudioParamDescriptor`s come off an instance and become `AudioParam`s once.** The set is read at
+construction, and each descriptor becomes a parameter with its default, its range and its rate;
+`BindParameters` hands that list to the processor, so the a-rate curve is readable per frame through
+`AudioParam.QuantumValues`. A processor with no parameters declares none and overrides nothing.
+
+**Reaching the processor while it renders** is `Enqueue`, which the render thread performs at a
+quantum boundary and never during one:
+
+```csharp
+tremolo.Enqueue(static processor => processor.Reset());
+```
+
+There is no message port and no `AddModule`. A browser needs both to cross a realm its worklet does
+not share; here the processor is an ordinary object on this heap, so configuration is a command and
+notification is `Application.BeginInvoke`. Anything continuously valued belongs on a parameter, which
+is sample-accurate where a command is only as smooth as the boundaries are frequent.
 
 **The rules a processor lives by**, and they are the contract rather than advice:
 
@@ -199,7 +229,7 @@ parameter with no events is a constant and costs nothing per frame.
 The plan stages these, and each one is a node or a member whose absence is a work item rather than a
 stub:
 
-- **The rest of the node inventory**: `ConvolverNode`, `AnalyserNode`, and `AudioWorkletNode` with
+- **Nothing from the inventory is missing any more.** What is left in the plan is polish:: `ConvolverNode`, `AnalyserNode`, and `AudioWorkletNode` with
   its `AudioProcessor` hosting rules. The `AudioProcessor` contract above is what they are built on, and
   the naming rule is what they are named by.
 - **`PannerNode` with HRTF**, which is a research-grade lift rather than a member, and

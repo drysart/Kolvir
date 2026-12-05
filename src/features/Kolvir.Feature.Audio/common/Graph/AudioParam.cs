@@ -93,6 +93,14 @@ public sealed class AudioParam
     /// <summary>The per-frame values of a quantum that is not constant.</summary>
     internal unsafe float* Values => _values;
 
+    /// <summary>The values this parameter had for each frame of the quantum being rendered.</summary>
+    /// <remarks>
+    /// What a processor of the application's own reads to follow an automation curve: the values are
+    /// filled before every node's <c>Process</c> is called, so the span is valid inside one. It is over
+    /// memory the graph owns and is not a copy.
+    /// </remarks>
+    public unsafe ReadOnlySpan<float> QuantumValues => new(_values, AudioGraphConstants.FramesPerQuantum);
+
     /// <summary>
     /// Steps the parameter to a value at a time and holds it until the next event.
     /// </summary>

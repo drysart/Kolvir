@@ -31,6 +31,32 @@ public abstract class AudioProcessor : IDisposable
     public abstract TimeSpan TailTime { get; }
 
     /// <summary>
+    /// The parameters this processor declares, read once when its node is built, or empty for a
+    /// processor with none.
+    /// </summary>
+    /// <remarks>
+    /// An instance member rather than a static one, because nothing looks it up without an instance:
+    /// a worklet node takes a func that builds the processor, calls it once, and reads this off the
+    /// result. The set is frozen into <see cref="AudioParam"/>s at that moment and never consulted
+    /// again.
+    /// </remarks>
+    public virtual ReadOnlySpan<AudioParamDescriptor> ParameterDescriptors => default;
+
+    /// <summary>
+    /// Gives the processor the parameters its node built from those descriptors, once, on the thread
+    /// that built the node.
+    /// </summary>
+    /// <param name="parameters">The node's parameters, in the order the descriptors declared them.</param>
+    /// <remarks>
+    /// A processor that reads an automation curve keeps this list and reads
+    /// <c>AudioParam.QuantumValues</c> from it inside <see cref="Process"/> - which is the
+    /// a-rate, sample-accurate way to follow a parameter, and the reason it needs no message port.
+    /// </remarks>
+    public virtual void BindParameters(IReadOnlyList<AudioParam> parameters)
+    {
+    }
+
+    /// <summary>
     /// Renders one quantum: read the inputs, write the outputs.
     /// </summary>
     /// <param name="quantum">The planes for this quantum, already summed and already zeroed.</param>
