@@ -136,6 +136,12 @@ stereo is the same arithmetic here as in a browser.
 `AudioBufferSourceNode` is the whole of clip playback: `Voice` is one of these and a `GainNode`, which
 is why `playbackRate` is the pitch control and `loop` is the same loop the clip API has.
 
+A `StereoPannerNode` pans by equal power, so a mono signal panned centre arrives at -3 dB in each
+channel rather than at full level in both. That is the specification's arithmetic and not a defect, but
+it means a pan is not free next to a fan-in: two sources summed into one input arrive at full level,
+while the same two panned centre arrive 3 dB down. Read `Pan` as routing, not as level - a `GainNode`
+is what changes level.
+
 **`Ended` is raised on the render thread**, after the quantum that reached the end of the buffer - so a
 handler that touches a control is a bug, and the way out is the same `Application.BeginInvoke` every
 other cross-thread notification uses. `Voice.AddFinishedHandler` is that pattern: it subscribes to
@@ -224,18 +230,18 @@ one exception, and it is the one that has to be.
 accurate. A k-rate parameter is evaluated once per quantum, which is what a filter's `Q` wants. A
 parameter with no events is a constant and costs nothing per frame.
 
-## 7. What is not here yet
+## 7. What is not here
 
-The plan stages these, and each one is a node or a member whose absence is a work item rather than a
-stub:
+Every node the inventory listed exists. What is absent is absent on purpose:
 
-- **Nothing from the inventory is missing any more.** What is left in the plan is polish:: `ConvolverNode`, `AnalyserNode`, and `AudioWorkletNode` with
-  its `AudioProcessor` hosting rules. The `AudioProcessor` contract above is what they are built on, and
-  the naming rule is what they are named by.
-- **`PannerNode` with HRTF**, which is a research-grade lift rather than a member, and
-  `MediaElementAudioSourceNode` and `MediaStreamAudioSourceNode`, which have no analogue here: there
-  is no media element and no capture device.
+- **`PannerNode` with HRTF** is a research-grade lift rather than a member, and a binaural pan
+  nobody has measured is worse than a stereo one that is right.
+- **`MediaElementAudioSourceNode` and `MediaStreamAudioSourceNode`** have no analogue here: there is
+  no media element and no capture device to be a source.
 - **`ScriptProcessorNode`**, which the specification deprecated in favour of the worklet.
+- **`WaveShaperNode.Oversample`** is `None` only, and the other two throw where they are set: the
+  specification prescribes no filter for the resampling, so no two browsers agree.
 
 No member exists for a thing this library cannot do. A method that throws `NotSupportedException`
-would read as a platform limitation, which is the one reading that would be wrong.
+would read as a platform limitation, which is the one reading that would be wrong - which is why
+oversampling throws at the property that asked for it rather than at a render.

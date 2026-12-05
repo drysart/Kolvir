@@ -128,7 +128,7 @@ voice.Stop();
 var where = voice.Position;                                // where in the clip, right now
 ```
 
-The graph those calls now render through has an API of its own - AudioContext, IAudioNode, AudioParam and the node inventory - described in [AUDIO-GRAPH.md](AUDIO-GRAPH.md). clip.Play() and Voice are a facade over it rather than a second implementation.
+The graph those calls now render through has an API of its own - `AudioContext`, `IAudioNode`, `AudioParam` and the node inventory - described in [AUDIO-GRAPH.md](AUDIO-GRAPH.md). `clip.Play()` and `Voice` are a facade over it rather than a second implementation, and `audio.GetContext(device)` hands an application the context a device renders into, so its own nodes render in the same graph rather than beside it.
 
 The rules, each one already the rule somewhere else in the library:
 
@@ -297,6 +297,8 @@ target only, and nothing else.
 | 9 | Demo **Audio** page; `DEVELOPER-GUIDE.md` section; `FEATURE-COST-POLICY.md` worked example | **done** |
 | 10 | `common/Graph`: the renderer, `AudioParam` and its timeline, `AudioBuffer` over native memory, the command ring, the three drivers, `AudioDestinationNode`, `GainNode`, `ConstantSourceNode` | **done** |
 | 11 | The port: `AudioBufferSourceNode`, one sink per platform, `Voice` over the graph, and `IPlatformVoice` deleted | **done** |
+| 12 | The node inventory: oscillator and waves, delay and filters, the routing pair, panner and compressor, convolver and analyser, and the worklet | **done** |
+| 13 | The graph reference (`AUDIO-GRAPH.md`), `DEVELOPER-GUIDE.md`'s graph section and the sample's Graph page | **done** |
 
 ### Spike runs
 
