@@ -123,66 +123,65 @@ public sealed class Win32FrameClockTests
 
     /// <summary>
     /// The churn the frame thread's lifetime is claimed to survive: a thousand add/remove cycles
-    /// leave nothing spinning, no thread behind, and no CPU after the last release.
+    /// leave nothing spinning and no thread behind.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The claim is asserted as what a joined thread looks like from outside - the fake's wait count
-    /// stops growing - rather than as a duration, which is the same rule the two-hundred-cycle test
-    /// follows. The thread and processor figures are printed rather than asserted so a later reader
-    /// can see the numbers this ran at without the test depending on the machine it runs on.
+    /// The claim is "nothing is spinning", and a terminated thread is the observable that states it:
+    /// a joined thread cannot make another wait, so the fake's count cannot grow either. That is a
+    /// fact about a thread object rather than a measurement over a window, so it reads the same on an
+    /// idle runner and on a loaded one.
     /// </para>
     /// <para>
-    /// The processor-time comparison is deliberately the one measurement in this family that stays
-    /// wall-clock. It asks a rate question about the whole process over an interval - is anything
-    /// still being scheduled - and no injected clock can answer that, because the thing being
-    /// measured is the operating system's accounting of a thread rather than time passing in the
-    /// code under test. The joined-thread checks above and in the other tests are the deterministic
-    /// half; this one is the sampled half, and the pair is the point.
+    /// Every cycle's thread is captured before its subscription is released, so the assertion is
+    /// about the thread that cycle started rather than about whatever the clock's slot holds at the
+    /// end. That covers the one case a liveness check would otherwise miss: a thread that leaked but
+    /// was idle rather than spinning would still be alive, and still named in the array.
+    /// </para>
+    /// <para>
+    /// This replaces a processor-time comparison - CPU consumed over 1.5 s, sampled once before the
+    /// churn and once after, allowed 100 ms of drift - which was a proxy for this state rather than
+    /// the state itself. Two sleeps, and a rate question about the whole process that a busy machine
+    /// or a paused VM could answer differently with nothing wrong in the code. The thread is the
+    /// resource the clock owns, so the thread is what the test checks.
+    /// </para>
+    /// <para>
+    /// The timeout is a hang guard rather than a threshold. The work is a thousand thread lifetimes,
+    /// about half a second when the scheduler has a core to spare, and it is the one part of this
+    /// that a fully saturated machine can slow down: with every core taken by other work, each wait
+    /// costs a round of the scheduler. That is a duration and not a verdict - the assertions are the
+    /// same either way - and two minutes is some two hundred times the idle figure.
     /// </para>
     /// </remarks>
     [TestMethod]
-    [Timeout(300000)]
+    [Timeout(120000)]
     public void AThousandAddRemoveCyclesLeaveNothingSpinning()
     {
+        const int Cycles = 1000;
+
         var interop = new FakeWin32FrameInterop();
-        var process = System.Diagnostics.Process.GetCurrentProcess();
-
-        // The harness itself is not quiet - the runtime's own threads tick - so the claim is that the
-        // clock adds nothing to what the process was already doing, measured the same way twice.
-        process.Refresh();
-        var idleBefore = process.TotalProcessorTime.TotalMilliseconds;
-        Thread.Sleep(1500);
-        process.Refresh();
-        var idleMs = process.TotalProcessorTime.TotalMilliseconds - idleBefore;
-
         using var clock = new Win32FrameClock(interop);
 
-        var threadsBefore = process.Threads.Count;
-        var cpuBefore = process.TotalProcessorTime.TotalMilliseconds;
+        var threads = new Thread?[Cycles];
 
-        for (var i = 0; i < 1000; i++)
+        for (var cycle = 0; cycle < Cycles; cycle++)
         {
-            using var subscription = clock.Subscribe(static () => { });
+            var subscription = clock.Subscribe(static () => { });
+
+            threads[cycle] = clock.FrameThread;
+
+            Assert.IsNotNull(threads[cycle], $"cycle {cycle + 1} started the thread");
+
+            subscription.Dispose();
+
+            Assert.IsFalse(threads[cycle]!.IsAlive, $"cycle {cycle + 1} left its thread running");
         }
 
-        var waits = interop.Waits;
-        var cpuAtRelease = process.TotalProcessorTime.TotalMilliseconds;
+        Assert.IsNull(clock.FrameThread, "the last release left the clock with no thread to run");
 
-        Thread.Sleep(1500);
+        int alive = threads.Count(static thread => thread!.IsAlive);
 
-        process.Refresh();
-        var cpuQuiet = process.TotalProcessorTime.TotalMilliseconds - cpuAtRelease;
-
-        Console.WriteLine(
-            $"1000 cycles: threads {threadsBefore} -> {process.Threads.Count}; "
-            + $"cpu {cpuBefore:0.0} -> {cpuAtRelease:0.0} ms; "
-            + $"quiet before {idleMs:0.0} ms and after {cpuQuiet:0.0} ms per 1.5 s");
-
-        Assert.AreEqual(waits, interop.Waits, "every cycle released the thread it started");
-        Assert.IsTrue(
-            cpuQuiet <= idleMs + 100.0,
-            $"nothing is spinning after the last release ({cpuQuiet:0.0} ms vs {idleMs:0.0} ms idle)");
+        Assert.AreEqual(0, alive, $"{alive} of {Cycles} cycles left a thread running");
     }
 
     [TestMethod]

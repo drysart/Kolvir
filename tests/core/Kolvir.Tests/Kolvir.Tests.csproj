@@ -52,6 +52,13 @@
     <!-- Kolvir.Backend (the selector) is deliberately not referenced. The suite needs the headless
          backend and nothing else, and the selector resolves a platform backend for the platform it
          is built for - which for a portable suite is the one thing it must not depend on. -->
+    <!-- The manual clock every time-dependent test drives. It is a project of its own so the suites
+         share one implementation instead of each keeping a copy; it references nothing, so a
+         reference to it adds no dependency of its own. -->
+    <ProjectReference Include="..\..\shared\Kolvir.TestSupport\Kolvir.TestSupport.csproj" />
+    <!-- One clock, one name: a test writes `new TestClock()` and imports nothing, which is what keeps
+         the deterministic choice the shortest one to reach for. -->
+    <Using Include="Kolvir.TestSupport" />
   </ItemGroup>
 
   <!-- The one embedded face is the demo's, reused rather than copied: one .ttf in the repository

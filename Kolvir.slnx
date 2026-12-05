@@ -62,6 +62,11 @@
   <Folder Name="/tests/core/">
     <Project Path="tests/core/Kolvir.Tests/Kolvir.Tests.csproj" />
   </Folder>
+  <!-- Support the test assemblies share: a library no suite ships, referenced by the suites that need
+       a hand-driven clock. -->
+  <Folder Name="/tests/shared/">
+    <Project Path="tests/shared/Kolvir.TestSupport/Kolvir.TestSupport.csproj" />
+  </Folder>
   <Folder Name="/tests/demo/">
     <Project Path="tests/demo/Kolvir.Demo.App.Tests/Kolvir.Demo.App.Tests.csproj" />
   </Folder>

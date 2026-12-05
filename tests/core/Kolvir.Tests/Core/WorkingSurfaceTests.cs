@@ -104,6 +104,14 @@ public sealed class WorkingSurfaceTests
     }
 
     /// <summary>Median and p95 milliseconds per frame for one surface, after two warm-up frames.</summary>
+    /// <remarks>
+    /// A timing sample that nothing asserts on is not a flake. The numbers are printed because they
+    /// are the shape of the change - a 16-bit surface could have cost several times the 8-bit one -
+    /// and the assertion beside them is that both surfaces drew at all. No pass or fail anywhere
+    /// depends on how long these frames took, so a busy runner changes the log line and not the
+    /// result. The measurement carries the exemption marker the rule in TESTING-RUNBOOK.md asks for,
+    /// which is what makes that distinction a stated decision rather than an assumption.
+    /// </remarks>
     private static (double Median, double P95) Time(SKSurface surface)
     {
         for (int i = 0; i < WarmUpFrames; i++)
@@ -116,10 +124,10 @@ public sealed class WorkingSurfaceTests
 
         for (int frame = 0; frame < MeasuredFrames; frame++)
         {
-            long started = Stopwatch.GetTimestamp();
+            long started = Stopwatch.GetTimestamp(); // wall-clock-exempt: printed, never asserted
             DrawScene(surface.Canvas);
             surface.Canvas.Flush();
-            samples.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            samples.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds); // wall-clock-exempt: same sample
         }
 
         samples.Sort();

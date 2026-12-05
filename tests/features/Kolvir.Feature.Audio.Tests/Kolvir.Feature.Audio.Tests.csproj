@@ -39,6 +39,10 @@
          its wait. The tests create a real application on the headless backend so they can own that
          wait rather than sleep through it. -->
     <ProjectReference Include="..\..\..\src\backends\Kolvir.Backend.Headless\Kolvir.Backend.Headless.csproj" />
+    <!-- The manual clock a voice's position is driven by, shared with the core suite rather than
+         copied into this one. -->
+    <ProjectReference Include="..\..\shared\Kolvir.TestSupport\Kolvir.TestSupport.csproj" />
+    <Using Include="Kolvir.TestSupport" />
   </ItemGroup>
 
 </Project>

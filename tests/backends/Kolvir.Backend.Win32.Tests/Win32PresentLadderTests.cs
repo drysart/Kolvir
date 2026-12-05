@@ -1106,6 +1106,9 @@ public sealed class Win32PresentLadderTests
 
                 for (int frame = 0; frame < 8; frame++)
                 {
+                    // wall-clock-exempt: the 1500 ms ceiling below catches a frame wedged behind the
+                    // settle window, not a slow runner - a software-rasterised frame here is single-digit
+                    // milliseconds, so the margin is two orders of magnitude.
                     var present = Stopwatch.StartNew();
                     Assert.AreEqual(Win32PresentResult.Presented, surface.Present(), $"frame {frame} went out");
                     present.Stop();
@@ -1164,6 +1167,8 @@ public sealed class Win32PresentLadderTests
                 const int Burst = 120;
                 const uint Tick = 0x0400 + 1;
 
+                // wall-clock-exempt: printed, never asserted - the burst's total is a figure for the
+                // design note rather than a threshold.
                 var ticked = Stopwatch.StartNew();
                 double worstGap = 0;
                 long lastTick = 0;
@@ -1175,7 +1180,7 @@ public sealed class Win32PresentLadderTests
                     // is what does not arrive while the user drags an edge.
                     PostMessageW(hwnd, Tick, IntPtr.Zero, IntPtr.Zero);
 
-                    var resize = Stopwatch.StartNew();
+                    var resize = Stopwatch.StartNew(); // wall-clock-exempt: printed, never asserted
                     Assert.IsTrue(surface.Resize(1024 + (step * 4), 600 + (step * 2)), $"size change {step} succeeded");
                     resize.Stop();
 
@@ -1186,6 +1191,8 @@ public sealed class Win32PresentLadderTests
                     {
                         if (message.message == Tick)
                         {
+                            // wall-clock-exempt: the 250 ms bound below is a pump that stopped being
+                            // serviced, not a slow machine - a serviced message costs microseconds.
                             long now = Stopwatch.GetTimestamp();
                             if (lastTick != 0)
                             {
@@ -1568,6 +1575,8 @@ public sealed class Win32PresentLadderTests
 
                 for (int frame = 0; frame < 12; frame++)
                 {
+                    // wall-clock-exempt: the 1500 ms ceiling below catches a frame held up by the
+                    // settle window, not a slow runner.
                     var present = System.Diagnostics.Stopwatch.StartNew();
                     var result = surface.Present();
                     present.Stop();
@@ -1644,6 +1653,8 @@ public sealed class Win32PresentLadderTests
                 Win32PresentProbe.ResetCounters();
                 created = Win32D3D12Surface.SwapChainsCreated;
 
+                // wall-clock-exempt: printed, never asserted - the cost of a hundred size changes is
+                // a figure that goes in the log, and the assertions beside it count chains.
                 var timer = System.Diagnostics.Stopwatch.StartNew();
 
                 for (int step = 0; step < 100; step++)
@@ -1661,7 +1672,7 @@ public sealed class Win32PresentLadderTests
                 Assert.AreEqual(87, surface.ChainFormat, "and keeps the format it already presented in");
 
                 // The figure the table quotes: one size change at 4K on this machine.
-                var large = System.Diagnostics.Stopwatch.StartNew();
+                var large = System.Diagnostics.Stopwatch.StartNew(); // wall-clock-exempt: printed, never asserted
                 Assert.IsTrue(surface.Resize(3840, 2160), "the 4K resize succeeded");
                 large.Stop();
 
@@ -1770,6 +1781,9 @@ public sealed class Win32PresentLadderTests
             {
                 surface.RenegotiateOutput();
 
+                // wall-clock-exempt: the 100 ms bound below catches a per-rung chain rebuild on the UI
+                // thread, which was ~200 MB of churn, not a slow runner - one throwaway chain costs a
+                // few milliseconds.
                 var timer = System.Diagnostics.Stopwatch.StartNew();
 
                 for (int index = 0; index < 5; index++)
@@ -1800,7 +1814,7 @@ public sealed class Win32PresentLadderTests
                 // taken in rather than scaled into an estimate.
                 surface.Resize(1920, 1080);
 
-                var allocate = System.Diagnostics.Stopwatch.StartNew();
+                var allocate = System.Diagnostics.Stopwatch.StartNew(); // wall-clock-exempt: printed, never asserted
                 bool resized = surface.Resize(3840, 2160);
                 allocate.Stop();
 
