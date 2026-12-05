@@ -224,7 +224,15 @@ public sealed class ProtocolSessionTests
 
         Assert.AreEqual(Environment.ProcessId, result.GetProperty("processId").GetInt32());
         Assert.AreEqual("Automation Test", result.GetProperty("name").GetString());
-        Assert.IsTrue(result.GetProperty("privateBytes").GetInt64() > 0, "private bytes are reported");
+
+        // Private bytes is what the process committed, which macOS's Process does not answer for a
+        // process it did not start - the field is present everywhere and positive where the platform
+        // can measure it. Working set is the one every platform reports.
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.IsTrue(result.GetProperty("privateBytes").GetInt64() > 0, "private bytes are reported");
+        }
+
         Assert.IsTrue(result.GetProperty("workingSetBytes").GetInt64() > 0, "working set is reported");
         Assert.IsTrue(result.GetProperty("managedHeapBytes").GetInt64() > 0, "the managed heap is reported");
         Assert.IsTrue(result.GetProperty("threadCount").GetInt32() > 0);

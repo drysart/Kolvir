@@ -109,22 +109,22 @@ internal static class DemoProcess
     }
 
     /// <summary>Connects to <paramref name="port"/>, retrying until the demo's socket is up.</summary>
+    /// <remarks>
+    /// The connect is attempted before the process is judged: on macOS <c>dotnet run</c> can hand the
+    /// application to a process of its own and return, so the process this test holds is a launcher
+    /// that has already exited while the application is still coming up. A process that exited
+    /// therefore only ends the wait once the socket has had a grace period to appear without it.
+    /// </remarks>
     public static RawAutomationClient Connect(Process process, int port, StringBuilder output)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(output);
 
         DateTime deadline = DateTime.UtcNow + StartupDeadline;
+        DateTime? exitedAt = null;
 
         while (DateTime.UtcNow < deadline)
         {
-            if (process.HasExited)
-            {
-                throw new InvalidOperationException(
-                    $"The demo exited with code {process.ExitCode} before its automation socket came up."
-                    + $"{Environment.NewLine}{Text(output)}");
-            }
-
             try
             {
                 return RawAutomationClient.Connect(port);
@@ -132,6 +132,19 @@ internal static class DemoProcess
             catch (SocketException)
             {
                 // Either the sample is still being built, or it is up and not there yet.
+            }
+
+            if (process.HasExited)
+            {
+                exitedAt ??= DateTime.UtcNow;
+
+                if (DateTime.UtcNow - exitedAt > TimeSpan.FromSeconds(15))
+                {
+                    throw new InvalidOperationException(
+                        $"The demo exited with code {process.ExitCode} and nothing was listening on "
+                        + $"127.0.0.1:{port} fifteen seconds later."
+                        + $"{Environment.NewLine}{Text(output)}");
+                }
             }
 
             Thread.Sleep(250);

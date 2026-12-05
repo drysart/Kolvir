@@ -264,7 +264,7 @@ public sealed class WindowCommandTests
         Assert.AreEqual(4, items.GetArrayLength());
 
         Assert.AreEqual("0.0", items[0].GetProperty("path").GetString());
-        Assert.AreEqual("Ctrl+O", items[0].GetProperty("shortcut").GetString());
+        Assert.AreEqual(Accelerators.Of("O"), items[0].GetProperty("shortcut").GetString());
         Assert.IsFalse(items[0].GetProperty("separator").GetBoolean());
         Assert.IsTrue(items[0].GetProperty("enabled").GetBoolean());
 
