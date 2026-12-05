@@ -1023,9 +1023,10 @@ and what the node already has to do for `PlaybackRate`. So a clip never needs to
 rate, and one clip plays on two devices whose contexts have different rates without a second
 copy.
 
-Writing to a buffer that a source is playing is the application's mistake, in the same words
-`AUDIO.md` already uses for disposing a clip that is playing. No copy on write, no versioning,
-no throw - the ownership rule is the documentation.
+Writing to a buffer that a source is playing is the application's mistake, in the same spirit as the
+ownership rule `AUDIO.md` states: the buffer behind a clip belongs to the application and the voices
+belong to the engine, and neither half enforces the other's. No copy on write, no versioning, no
+throw - the ownership rule is the documentation.
 
 ### D16. `AnalyserNode` does its work on demand
 

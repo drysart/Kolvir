@@ -143,8 +143,11 @@ The rules, each one already the rule somewhere else in the library:
   worklet: an `AudioProcessor` runs on the render thread, so its per-quantum work allocates nothing
   and its notifications to the application go through the same channel.
 - **The application owns the clip; the engine owns the voices.** Assigning a clip to two voices is
-  ordinary, and disposing a clip that is playing is the application's mistake - the same contract as
-  `ImageData` and `PictureBox.Image`.
+  ordinary, and the thing to be careful with is the voice rather than the clip: disposing a `Voice`
+  that is still playing is what stops the sound. A clip is not disposable, because it owns nothing:
+  the memory behind it belongs to the `AudioBuffer` the decoder filled, and the clip `Load` returns is
+  the only handle on that buffer. A later version makes a clip disposable for the streaming case,
+  where it would own a stream rather than a buffer.
 - **A voice belongs to the device it started on.** If that endpoint disappears the voice goes `Lost`
   and stops; it does not migrate to the new default. `Play()` with no device resolves the default at
   the moment of the call.
