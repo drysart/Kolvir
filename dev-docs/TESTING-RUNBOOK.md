@@ -5,9 +5,70 @@ versions read from the machine, screenshot and input routes exercised - rather t
 route stops working, work through this document before experimenting.
 
 The suite that CI runs is not this: `DEVELOPER-GUIDE.md` ("Running the tests") has the local `dotnet test`
-commands and the category filter, and `.github/workflows/tests.yml` is what the pull request runs. This
-document is about the machines that have a **desktop**, where a window can be seen, clicked and
-photographed.
+commands and the category filter, and `.github/workflows/tests.yml` is what the pull request runs. What a
+test is allowed to depend on is the next section, and it applies to every suite in `tests/` rather than to
+the machines below. This document's remaining sections are about the machines that have a **desktop**, where
+a window can be seen, clicked and photographed.
+
+## Deterministic tests
+
+The rule: **a test must not depend on how fast the runner is.** A test that passes on an idle laptop and
+fails on a busy CI runner is not a flake to retry, it is a bug in the test, and it is the kind of bug that
+costs a session to diagnose because the failure looks like the code under test. This repository has paid for
+it twice already: the spinner's and the marquee bar's frame floors were asserted by sampling the system clock
+(#248), and a Win32 resource test compared processor time over two 1.5-second sleeps against a fixed
+tolerance.
+
+What that means in practice:
+
+- **Drive time; do not wait for it.** Every time-dependent behaviour takes a `TimeProvider` - through
+  `UndoClock.Current`, a control's own clock, or the `ITimerBackend` an application hands out, which a test
+  replaces with one it fires by hand. A test installs `TestClock` from `tests/shared/Kolvir.TestSupport` (a
+  project reference away from every suite) and calls `Advance`, so "after five seconds" is five seconds of
+  the test's choosing.
+- **No `Thread.Sleep`, no `Task.Delay`, no `Thread.SpinWait`.** If the code under test has to *do* something
+  before the assertion, it has to be observable without waiting for it: a thread that has been joined is not
+  alive, a callback the test raised synchronously has already run, a queue the fake recorded is readable. The
+  answer to "wait until it has happened" is to make the test own the thing that happens, not to sleep.
+- **No `DateTime.Now`, `DateTime.UtcNow`, `Environment.TickCount`, or `Stopwatch` in a condition.** A
+  measurement is allowed when it is *printed* and nothing asserts on it - the working-surface rendering sample
+  does that, and says so - but a threshold against a wall clock is a test that measures the machine.
+- **`UndoClock.Current = TimeProvider.System` belongs in a cleanup, not a test.** Resetting the static clock is
+  what stops one test's clock leaking into the next; installing the system clock anywhere else is exactly the
+  dependency this section forbids.
+- **A signalling wait is not a sleep.** `SemaphoreSlim.Wait(timeout)`, `ManualResetEventSlim.Wait(timeout)` and
+  `SpinWait.SpinUntil(condition, timeout)` are allowed when the assertion is on the condition: the timeout is a
+  hang guard, and a slow runner makes it wait longer rather than changing the result.
+
+### When a test genuinely cannot be made deterministic
+
+Some things are not the code's to decide: a GPU present path, a real compositor's pacing, the operating
+system's accounting of a thread. Those tests are still worth having, and they are allowed - but they must
+*state* it, with a marker comment on the line or in the comment block immediately above it:
+
+```csharp
+// wall-clock-exempt: the 250 ms bound below is a pump that stopped being serviced,
+// not a slow machine - a serviced message costs microseconds.
+long now = Stopwatch.GetTimestamp();
+```
+
+The reason is for the reader and the reviewer, not for a parser. If the reason is hard to write, that is the
+sign the test should be made deterministic instead: prefer the observable state (a joined thread, a count that
+did not move, a callback that did or did not run) over any duration.
+
+### It is enforced, not just written down
+
+`tests/core/Kolvir.Tests/Conventions/TestTimeRuleTests.cs` scans every `.cs` file under `tests/` for the
+mechanisms above and fails with the file, the line and the pattern, unless the line carries a
+`wall-clock-exempt:` reason. It runs as part of the core suite on all three CI legs, so the next person to
+reach for `Thread.Sleep` gets a failing test that names their line rather than a flake six weeks later.
+
+It cannot see everything, and the gap is deliberate: an assertion against a value a stopwatch measured three
+lines earlier (`worst < 1500`) is not mechanically distinguishable from a domain value that happens to be
+called `Elapsed`. That is why the marker is required on the *measurement* - reviewing the reason is where that
+half of the rule lives.
+
+When a new suite is added to `tests/`, it is scanned without being listed anywhere. Nothing needs registering.
 
 ## Pick a host
 
