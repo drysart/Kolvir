@@ -248,6 +248,32 @@ internal static class DemoProcess
         return Connect(process, port, output);
     }
 
+    /// <summary>
+    /// Waits briefly for a process that is exiting to finish writing what it has to say.
+    /// </summary>
+    /// <remarks>
+    /// A failure is often the moment the sample crashed or stopped, and its last line - the exception it
+    /// died of - is read asynchronously. Capturing the output the instant the test notices a closed
+    /// socket can therefore miss exactly the line that explains why.
+    /// </remarks>
+    public static void Flush(Process process, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(process);
+
+        try
+        {
+            if (process.HasExited || process.WaitForExit(timeout))
+            {
+                // The overload without a timeout waits for the redirected streams to be drained.
+                process.WaitForExit();
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // Not started, or already cleaned up; there is nothing left to read.
+        }
+    }
+
     /// <summary>Kills the process if it is still running, and waits for it.</summary>
     public static void Kill(Process process)
     {
