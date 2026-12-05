@@ -169,6 +169,48 @@ public sealed class ProgressBarTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void AForcedTickAdvancesTheMarqueeByTheTimeThatPassedAndTheNextAddsToIt()
+    {
+        var windows = new FrameWindows();
+        var clock = new TestClock();
+        var bar = new ProgressBar { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee, Clock = clock };
+
+        using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(bar), 200f, 40f, options: windows.Options("progress-bar-forced-tick"));
+        var frames = windows.Provide(scene.Window);
+
+        scene.RunWhileShown(() =>
+        {
+            // The bar takes its frame request from the paint, and nothing dispatches after it: the
+            // facility is attached and silent, which is where a minimised window's clock leaves it.
+            scene.Paint();
+            scene.Paint();
+
+            Assert.AreEqual(1, frames.Registrations, "the on-screen bar took one frame request");
+            Assert.AreEqual(0, frames.Frames, "and the display has delivered no frame to advance it");
+            Assert.AreEqual(0f, bar.MarqueePhase, 0f);
+
+            clock.Advance(TimeSpan.FromMilliseconds(500));
+            frames.ForceTick();
+
+            Assert.AreEqual(0.4f, bar.MarqueePhase, 1e-4f, "half a second of a sweep that takes 1.25 s");
+
+            scene.Paint();
+
+            clock.Advance(TimeSpan.FromMilliseconds(300));
+            frames.ForceTick();
+
+            Assert.AreEqual(
+                0.64f,
+                bar.MarqueePhase,
+                1e-4f,
+                "the second tick adds 0.24 to what was there rather than replacing it");
+
+            scene.Paint();
+            Assert.AreEqual(1, frames.Registrations, "and neither forced tick disturbed the frame request");
+        });
+    }
+
+    [TestMethod]
     public void HidingTheBarReleasesTheFrameRequestAndShowingItAsksForAnother()
     {
         var windows = new FrameWindows();
