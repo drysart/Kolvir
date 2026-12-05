@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 namespace Kolvir.Feature.Audio;
 
 /// <summary>
-/// The macOS half: output devices from the HAL, sound from <c>AudioQueue</c>.
+/// The macOS half: output devices from the HAL, and one continuous <c>AudioQueue</c> per context.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -67,8 +67,48 @@ internal sealed class CoreAudioPlatform : IPlatformAudio
     }
 
     /// <inheritdoc/>
-    public IPlatformVoice Open(PlatformDevice device, AudioClip clip, float volume, bool loop) =>
-        new AudioQueueVoice(device, clip, volume, loop);
+    public int PreferredSampleRate(PlatformDevice device)
+    {
+        // The UID is what a queue takes, so the device has to be found again by it to ask the HAL a
+        // question about it.
+        foreach (var id in DeviceIds())
+        {
+            if (StringProperty(id, CoreAudioNative.PropertyDeviceUid, CoreAudioNative.ScopeGlobal) != device.Id)
+            {
+                continue;
+            }
+
+            var address = CoreAudioNative.Address(CoreAudioNative.PropertyNominalSampleRate, CoreAudioNative.ScopeOutput);
+            uint size = sizeof(double);
+            var value = Marshal.AllocHGlobal((int)size);
+
+            try
+            {
+                if (CoreAudioNative.Hal.AudioObjectGetPropertyData(
+                        id, ref address, 0u, IntPtr.Zero, ref size, value) == 0)
+                {
+                    var rate = (int)Math.Round(Marshal.PtrToStructure<double>(value));
+
+                    if (rate >= 3_000 && rate <= 384_000)
+                    {
+                        return rate;
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(value);
+            }
+
+            break;
+        }
+
+        return 44_100;
+    }
+
+    /// <inheritdoc/>
+    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels) =>
+        new AudioQueueSink(device, sampleRate, channels);
 
     /// <summary>Every object the HAL knows about, including the ones that are not output devices.</summary>
     private static uint[] DeviceIds()
@@ -79,44 +119,54 @@ internal sealed class CoreAudioPlatform : IPlatformAudio
         }
 
         var ids = new uint[data.Length / sizeof(uint)];
-        Buffer.BlockCopy(data, 0, ids, 0, ids.Length * sizeof(uint));
+        Buffer.BlockCopy(data, 0, ids, 0, data.Length);
 
         return ids;
     }
 
-    /// <summary>The console default output's <c>AudioDeviceID</c>, or 0 when there is none.</summary>
+    /// <summary>The console's default output, or zero when the HAL has no opinion.</summary>
     private static uint DefaultOutput()
     {
         var address = CoreAudioNative.Address(CoreAudioNative.PropertyDefaultOutput, CoreAudioNative.ScopeGlobal);
         uint size = sizeof(uint);
-        var pointer = Marshal.AllocHGlobal(sizeof(uint));
+        var value = Marshal.AllocHGlobal((int)size);
 
         try
         {
             return CoreAudioNative.Hal.AudioObjectGetPropertyData(
-                CoreAudioNative.SystemObject, ref address, 0, IntPtr.Zero, ref size, pointer) == 0
-                ? (uint)Marshal.ReadInt32(pointer)
-                : 0;
+                CoreAudioNative.SystemObject, ref address, 0u, IntPtr.Zero, ref size, value) == 0
+                ? (uint)Marshal.ReadInt32(value)
+                : 0u;
         }
         finally
         {
-            Marshal.FreeHGlobal(pointer);
+            Marshal.FreeHGlobal(value);
         }
     }
 
-    /// <summary>Whether a device has at least one output stream, which is what "speaker" means here.</summary>
+    /// <summary>Whether a device has at least one output stream, which is what makes it playable.</summary>
     private static bool HasOutputStream(uint device)
     {
-        if (!TryRead(device, CoreAudioNative.PropertyStreamConfiguration, CoreAudioNative.ScopeOutput, out byte[] data))
+        if (!TryRead(device, CoreAudioNative.PropertyStreamConfiguration, CoreAudioNative.ScopeOutput, out byte[] data) ||
+            data.Length < sizeof(uint))
         {
             return false;
         }
 
-        // An AudioBufferList starts with how many buffers follow it.
-        return data.Length >= sizeof(uint) && BitConverter.ToUInt32(data, 0) > 0;
+        uint count = BitConverter.ToUInt32(data, 0);
+
+        for (int i = 0; i < count && (i + 1) * 12 <= data.Length; i++)
+        {
+            if (BitConverter.ToUInt32(data, (i * 12) + 4) > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
-    /// <summary>Reads a property whose value is a <c>CFString</c>, and releases what it was given.</summary>
+    /// <summary>Reads a string property and releases the reference the HAL handed over.</summary>
     private static string StringProperty(uint device, uint selector, uint scope)
     {
         var address = CoreAudioNative.Address(selector, scope);
@@ -173,149 +223,182 @@ internal sealed class CoreAudioPlatform : IPlatformAudio
 }
 
 /// <summary>
-/// One clip playing on one macOS device: an <c>AudioQueue</c> with the whole clip in one buffer.
+/// One continuous stream: an <c>AudioQueue</c> of float blocks, aimed at one device.
 /// </summary>
 /// <remarks>
 /// <para>
-/// A queue carries its own converter, so the clip is handed over in its own format and the device's
-/// rate is CoreAudio's problem. Looping is a re-enqueue: the buffer callback fires when the audio has
-/// been consumed, and for a looping voice the same buffer goes back on the queue.
+/// <b>The buffers are the queue's, and the free list is ours.</b> Three buffers are allocated once;
+/// the queue hands one back through the completion callback when it has played, which is the only
+/// moment it is safe to fill it again. <see cref="TryWrite"/> takes one from that free list and
+/// answers false when there is none, so nothing here ever waits.
 /// </para>
 /// <para>
-/// <b>The buffer is allocated by the queue and filled by us.</b> That is the whole interop hazard of
-/// this half: <c>AudioQueueBuffer</c> starts with the capacity, the payload pointer and the byte count,
-/// and the payload is written through the pointer rather than through the structure.
+/// The queue carries its own converter, so the device's rate is CoreAudio's problem once the queue is
+/// opened at the context's rate - which is the same arrangement the graph had before the port, with
+/// the clip replaced by a block.
 /// </para>
 /// </remarks>
-internal sealed class AudioQueueVoice : IPlatformVoice
+internal sealed unsafe class AudioQueueSink : IPlatformSink
 {
-    private readonly AudioClip _clip;
-    private readonly bool _loops;
+    /// <summary>How many blocks may be in flight.</summary>
+    private const int Slots = 3;
+
     private readonly object _gate = new();
 
-    // Rooted for the life of the voice: the queue calls this from its own thread, and a collected
+    // Rooted for the life of the sink: the queue calls this from its own thread, and a collected
     // delegate here is a crash inside CoreAudio.
     private readonly CoreAudioNative.QueueCallback _bufferDone;
 
+    private readonly IntPtr[] _buffers = new IntPtr[Slots];
+    private readonly int[] _next = new int[Slots];
+    private readonly int _blockBytes;
+
     private IntPtr _queue;
-    private float _volume;
-    private bool _stopped;
+    private TaskCompletionSource? _pending;
+    private string? _failure;
+    private int _freeHead = -1;
     private bool _disposed;
 
-    public AudioQueueVoice(PlatformDevice device, AudioClip clip, float volume, bool loop)
+    /// <summary>Builds the queue, aims it at the device and allocates the ring.</summary>
+    /// <param name="device">The device to play on.</param>
+    /// <param name="sampleRate">The rate the blocks arrive at.</param>
+    /// <param name="channels">How many interleaved channels each frame has.</param>
+    public AudioQueueSink(PlatformDevice device, int sampleRate, int channels)
     {
-        Device = device;
-        _clip = clip;
-        _volume = volume;
-        _loops = loop;
         _bufferDone = OnBufferDone;
+        _blockBytes = AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum *
+            channels * sizeof(float);
+
+        var format = new CoreAudioNative.StreamFormat
+        {
+            sampleRate = sampleRate,
+            formatId = CoreAudioNative.FormatLinearPcm,
+            formatFlags = CoreAudioNative.FormatFloatPacked,
+            bytesPerPacket = (uint)(channels * sizeof(float)),
+            framesPerPacket = 1,
+            bytesPerFrame = (uint)(channels * sizeof(float)),
+            channelsPerFrame = (uint)channels,
+            bitsPerChannel = 32,
+        };
+
+        try
+        {
+            int status = CoreAudioNative.Queue.AudioQueueNewOutput(
+                ref format, _bufferDone, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, out _queue);
+
+            if (status != 0)
+            {
+                Volatile.Write(ref _failure, $"AudioQueueNewOutput failed ({status}).");
+                return;
+            }
+
+            Aim(device.Id);
+
+            for (int slot = 0; slot < Slots; slot++)
+            {
+                if (CoreAudioNative.Queue.AudioQueueAllocateBuffer(_queue, (uint)_blockBytes, out IntPtr buffer) != 0 ||
+                    buffer == IntPtr.Zero)
+                {
+                    Volatile.Write(ref _failure, "AudioQueueAllocateBuffer failed.");
+                    Release();
+                    return;
+                }
+
+                _buffers[slot] = buffer;
+                _next[slot] = slot == 0 ? -1 : slot - 1;
+            }
+
+            _freeHead = Slots - 1;
+        }
+        catch (Exception error)
+        {
+            Volatile.Write(ref _failure, $"AudioQueue could not open a stream: {error.Message}");
+            Release();
+        }
     }
 
     /// <inheritdoc/>
-    public event Action<bool>? Ended;
+    public string? Failure => Volatile.Read(ref _failure);
 
-    /// <summary>The device this voice plays on.</summary>
-    public PlatformDevice Device { get; }
-
-    /// <summary>Why no queue could be opened, or null when there is one.</summary>
-    public string? Failure { get; private set; }
+    /// <inheritdoc/>
+    public TimeSpan? OutputLatency => null;
 
     /// <inheritdoc/>
     public void Start()
     {
         lock (_gate)
         {
-            if (_queue != IntPtr.Zero || _stopped)
+            if (_disposed || _queue == IntPtr.Zero)
             {
                 return;
             }
-
-            try
-            {
-                Open();
-            }
-            catch (Exception error)
-            {
-                Failure = error.Message;
-            }
-        }
-
-        if (Failure is not null)
-        {
-            Ended?.Invoke(true);
-            return;
         }
 
         CoreAudioNative.Queue.AudioQueueStart(_queue, IntPtr.Zero);
     }
 
     /// <inheritdoc/>
-    public void Pause()
+    public bool TryWrite(ReadOnlyMemory<byte> block)
     {
-        lock (_gate)
+        if (_queue == IntPtr.Zero || Failure is not null)
         {
-            if (_queue != IntPtr.Zero)
-            {
-                CoreAudioNative.Queue.AudioQueuePause(_queue);
-            }
+            return false;
         }
+
+        var source = block.Span;
+
+        if (source.Length != _blockBytes)
+        {
+            return false;
+        }
+
+        int slot = Pop();
+
+        if (slot < 0)
+        {
+            return false;
+        }
+
+        var buffer = _buffers[slot];
+        var header = Marshal.PtrToStructure<CoreAudioNative.QueueBuffer>(buffer);
+
+        source.CopyTo(new Span<byte>((void*)header.audioData, _blockBytes));
+        header.audioDataByteSize = (uint)_blockBytes;
+        Marshal.StructureToPtr(header, buffer, false);
+
+        if (CoreAudioNative.Queue.AudioQueueEnqueueBuffer(_queue, buffer, 0, IntPtr.Zero) != 0)
+        {
+            Push(slot);
+            Volatile.Write(ref _failure, "AudioQueueEnqueueBuffer failed.");
+            CompletePending();
+            return false;
+        }
+
+        return true;
     }
 
     /// <inheritdoc/>
-    public void Resume()
+    public ValueTask WriteAsync(ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
     {
-        lock (_gate)
-        {
-            if (_queue != IntPtr.Zero)
-            {
-                CoreAudioNative.Queue.AudioQueueStart(_queue, IntPtr.Zero);
-            }
-        }
+        WriteSlow(block, cancellationToken);
+
+        return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc/>
     public void Stop()
     {
-        IntPtr queue;
-
-        lock (_gate)
+        if (_queue == IntPtr.Zero)
         {
-            if (_stopped)
-            {
-                return;
-            }
-
-            _stopped = true;
-            queue = _queue;
+            return;
         }
 
-        if (queue != IntPtr.Zero)
-        {
-            // Immediate, because stopping a sound should be heard now rather than after the buffer
-            // that is already on the queue has played out.
-            CoreAudioNative.Queue.AudioQueueStop(queue, true);
-        }
-    }
-
-    /// <inheritdoc/>
-    public void SetVolume(float volume)
-    {
-        lock (_gate)
-        {
-            _volume = volume;
-
-            if (_queue != IntPtr.Zero)
-            {
-                CoreAudioNative.Queue.AudioQueueSetParameter(_queue, CoreAudioNative.QueueParamVolume, volume);
-            }
-        }
+        CoreAudioNative.Queue.AudioQueueStop(_queue, true);
     }
 
     /// <inheritdoc/>
     public void Dispose()
     {
-        IntPtr queue;
-
         lock (_gate)
         {
             if (_disposed)
@@ -324,108 +407,114 @@ internal sealed class AudioQueueVoice : IPlatformVoice
             }
 
             _disposed = true;
-            _stopped = true;
-            queue = _queue;
-            _queue = IntPtr.Zero;
         }
 
-        if (queue != IntPtr.Zero)
-        {
-            // Disposing the queue releases the buffers it allocated, which is why they are not freed
-            // here: the queue owns them until it is gone.
-            CoreAudioNative.Queue.AudioQueueDispose(queue, true);
-        }
+        CompletePending();
+        Release();
     }
 
-    /// <summary>Builds the queue, aims it at the device and puts the clip on it.</summary>
-    private void Open()
-    {
-        var format = new CoreAudioNative.StreamFormat
-        {
-            sampleRate = _clip.SampleRate,
-            formatId = CoreAudioNative.FormatLinearPcm,
-            formatFlags = CoreAudioNative.FormatSignedIntegerPacked,
-            bytesPerPacket = (uint)(_clip.Channels * 2),
-            framesPerPacket = 1,
-            bytesPerFrame = (uint)(_clip.Channels * 2),
-            channelsPerFrame = (uint)_clip.Channels,
-            bitsPerChannel = 16,
-        };
-
-        int status = CoreAudioNative.Queue.AudioQueueNewOutput(
-            ref format, _bufferDone, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, out _queue);
-
-        if (status != 0)
-        {
-            throw new InvalidOperationException($"AudioQueueNewOutput failed ({status}).");
-        }
-
-        Aim();
-
-        CoreAudioNative.Queue.AudioQueueSetParameter(_queue, CoreAudioNative.QueueParamVolume, _volume);
-
-        var payload = _clip.Samples.ToArray();
-        status = CoreAudioNative.Queue.AudioQueueAllocateBuffer(_queue, (uint)Math.Max(payload.Length, 2), out IntPtr buffer);
-
-        if (status != 0 || buffer == IntPtr.Zero)
-        {
-            throw new InvalidOperationException($"AudioQueueAllocateBuffer failed ({status}).");
-        }
-
-        var header = Marshal.PtrToStructure<CoreAudioNative.QueueBuffer>(buffer);
-        Marshal.Copy(payload, 0, header.audioData, payload.Length);
-        header.audioDataByteSize = (uint)payload.Length;
-        Marshal.StructureToPtr(header, buffer, false);
-
-        if (CoreAudioNative.Queue.AudioQueueEnqueueBuffer(_queue, buffer, 0, IntPtr.Zero) != 0)
-        {
-            throw new InvalidOperationException("AudioQueueEnqueueBuffer failed.");
-        }
-    }
-
-    /// <summary>
-    /// The clip has been played out. A looping voice puts the same buffer back on the queue, which is
-    /// what looping is here; a voice that does not loop has finished.
-    /// </summary>
     /// <remarks>
-    /// Called on AudioToolbox's thread, which is why it reads the two flags and does not touch anything
-    /// else the application could be using at the same time.
+    /// The wait is taken on the calling thread rather than by an awaiting continuation: a completion
+    /// posted to a pool thread would move the graph off the render thread, which is the one thing that
+    /// thread exists to prevent. A cancelled wait returns rather than throwing, because a context that
+    /// is closing is not an error a sink should report.
     /// </remarks>
-    private void OnBufferDone(IntPtr userData, IntPtr queue, IntPtr buffer)
+    private void WriteSlow(ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
     {
-        lock (_gate)
+        while (!TryWrite(block))
         {
-            if (_stopped || _disposed)
+            if (Failure is not null || _disposed)
+            {
+                return;
+            }
+
+            var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _pending, pending);
+
+            try
+            {
+                pending.Task.WaitAsync(cancellationToken).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
             {
                 return;
             }
         }
+    }
 
-        if (_loops)
+    /// <summary>A buffer has been played out, so it is free to be filled again.</summary>
+    /// <remarks>
+    /// Called on AudioToolbox's thread, which is why it only touches the free list and the pending
+    /// completion - both of which are the render thread's own hand-off points.
+    /// </remarks>
+    private void OnBufferDone(IntPtr userData, IntPtr queue, IntPtr buffer)
+    {
+        for (int slot = 0; slot < Slots; slot++)
         {
-            CoreAudioNative.Queue.AudioQueueEnqueueBuffer(queue, buffer, 0, IntPtr.Zero);
-            return;
+            if (_buffers[slot] == buffer)
+            {
+                Push(slot);
+                break;
+            }
         }
 
-        Ended?.Invoke(false);
+        CompletePending();
+    }
+
+    private int Pop()
+    {
+        while (true)
+        {
+            int head = Volatile.Read(ref _freeHead);
+
+            if (head < 0)
+            {
+                return -1;
+            }
+
+            if (Interlocked.CompareExchange(ref _freeHead, _next[head], head) == head)
+            {
+                return head;
+            }
+        }
+    }
+
+    private void Push(int slot)
+    {
+        while (true)
+        {
+            int head = Volatile.Read(ref _freeHead);
+            _next[slot] = head;
+
+            if (Interlocked.CompareExchange(ref _freeHead, slot, head) == head)
+            {
+                return;
+            }
+        }
+    }
+
+    private void CompletePending()
+    {
+        var pending = Interlocked.Exchange(ref _pending, null);
+        pending?.TrySetResult();
     }
 
     /// <summary>
-    /// Points the queue at the device the voice was started on.
+    /// Points the queue at the device it was opened for.
     /// </summary>
     /// <remarks>
     /// <c>kAudioQueueProperty_CurrentDevice</c> takes a pointer <i>to</i> a <c>CFStringRef</c>, not the
     /// reference itself - handing it the reference is a segfault inside AudioToolbox rather than an
     /// error code, which is worth remembering before changing this.
     /// </remarks>
-    private void Aim()
+    private void Aim(string uid)
     {
-        var uid = CoreAudioNative.CreateString(Device.Id);
+        var name = CoreAudioNative.CreateString(uid);
         var holder = Marshal.AllocHGlobal(IntPtr.Size);
 
         try
         {
-            Marshal.WriteIntPtr(holder, uid);
+            Marshal.WriteIntPtr(holder, name);
 
             if (CoreAudioNative.Queue.AudioQueueSetProperty(
                     _queue, CoreAudioNative.QueuePropertyCurrentDevice, holder, IntPtr.Size) != 0)
@@ -437,7 +526,20 @@ internal sealed class AudioQueueVoice : IPlatformVoice
         finally
         {
             Marshal.FreeHGlobal(holder);
-            CoreAudioNative.CoreFoundation.CFRelease(uid);
+            CoreAudioNative.CoreFoundation.CFRelease(name);
+        }
+    }
+
+    private void Release()
+    {
+        var queue = _queue;
+        _queue = IntPtr.Zero;
+
+        if (queue != IntPtr.Zero)
+        {
+            // Disposing the queue releases the buffers it allocated, which is why they are not freed
+            // here: the queue owns them until it is gone.
+            CoreAudioNative.Queue.AudioQueueDispose(queue, true);
         }
     }
 }

@@ -8443,23 +8443,59 @@ or whose device went away, not for a voice the application stopped.
 | | Windows | macOS | Linux |
 |---|---|---|---|
 | Enumeration | MMDevice (`IMMDeviceEnumerator`) | CoreAudio HAL (`kAudioHardwarePropertyDevices`) | PulseAudio (`pa_context_get_sink_info_list`) |
-| Playback | XAudio2, through [Vortice.XAudio2](https://www.nuget.org/packages/Vortice.XAudio2) | `AudioQueue` | `pa_simple` |
-| Looping | `XAUDIO2_BUFFER.LoopCount` | the buffer is re-enqueued | the writer rewinds |
+| Playback | one XAudio2 mastering voice per device | one `AudioQueue` per device | one `pa_stream` per device |
 | Device selection | the MMDevice id string | the device UID | the sink name |
 
-Each platform mixes streams for us, so one voice is one stream and the package carries no mixer.
+One stream per device, not per voice: the graph mixes every node into the device's output.
 `Vortice.XAudio2` is the only NuGet dependency and it is referenced by the Windows target alone: the
 packed dependency groups put it under `net10.0-windows` only, so a Linux or macOS application never
 restores it.
 
-**WAV is decoded in managed code, into 16-bit signed PCM.** Nothing native is needed for a beep, and
-one format means the three platform halves agree on what they are opening a stream with. 8-, 24- and
-32-bit integers, 32-bit floats and the `WAVE_FORMAT_EXTENSIBLE` header are all converted on the way
-in; a compressed or truncated file throws from `Load` rather than playing as silence, on every
-machine, whether or not there is anything to hear it through.
+**WAV is decoded in managed code, into planar float.** Nothing native is needed for a beep, and one
+format - the format the graph renders and every sink takes - means nothing is converted between the
+decoder and the mixer. 8-, 16-, 24- and 32-bit integers, 32-bit floats and the
+`WAVE_FORMAT_EXTENSIBLE` header are all converted on the way in; a compressed or truncated file throws
+from `Load` rather than playing as silence, on every machine, whether or not there is anything to hear
+it through.
+
+### The processing graph
+
+The clip API is a facade over a node graph, and the graph is public: `audio.GetContext(device)` hands
+out the context a device renders into, and nodes are built in it.
+
+```csharp
+var context = audio.GetContext(device);
+
+var oscillator = new OscillatorNode(context) { Type = OscillatorType.Sawtooth, Frequency = { Value = 220f } };
+var filter = new BiquadFilterNode(context) { Type = BiquadFilterType.Lowpass, Frequency = { Value = 1200f } };
+var gain = new GainNode(context) { Gain = { Value = 0.15f } };
+
+oscillator.Connect(filter).Connect(gain).Connect(context.Destination);
+oscillator.Start();
+
+double now = context.CurrentTime;
+filter.Frequency.SetValueAtTime(200f, now);
+filter.Frequency.ExponentialRampToValueAtTime(6000f, now + 1.5);
+```
+
+The vocabulary is the Web Audio API's and the spelling is C#'s - `Connect`, `SetValueAtTime`,
+`IAudioNode` - so the MDN page for a node is the specification of what it does. [AUDIO-GRAPH.md](AUDIO-GRAPH.md)
+is the reference for all sixteen nodes, `AudioParam` and the render rules; the short version is:
+
+- **A graph renders 128-frame quanta on the context's own thread**, never on the UI thread, and the
+  sink is fed one block at a time. `CurrentTime` is the frames rendered over the sample rate.
+- **Nothing allocates while rendering.** Planes are native memory owned by each node, filled before
+  the node runs; the debug build fails a test that allocates in `Process`.
+- **A cycle is legal only through a `DelayNode`**, which reads what it wrote a quantum earlier.
+- **Your own DSP is a node**: derive from `AudioProcessor`, hand it to
+  `new AudioWorkletNode<TProcessor>(context, () => new TProcessor())`, and see its parameters through
+  `BindParameters`. `Process` gets 128 frames, must not allocate, lock, block or throw, and
+  `Enqueue` is how the UI thread configures it between quanta.
 
 The sample's **Audio** page plays a click, a tone and a sweep on the device picked from the live
-list, and reports the voice's position while it plays - which is the one thing no test can check.
+list, and reports the voice's position while it plays; the **Graph** page plays a filtered sawtooth,
+sweeps its cutoff, adds a delayed copy and reads the analyser - which is the one thing no test can
+check.
 
 ## Running the application
 

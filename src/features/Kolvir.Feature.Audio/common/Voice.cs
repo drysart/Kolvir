@@ -12,6 +12,13 @@ namespace Kolvir.Feature.Audio;
 /// there is no way to create one.
 /// </para>
 /// <para>
+/// <b>A voice is two graph nodes and nothing else.</b> A source node carrying the clip's buffer and a
+/// gain node for the volume, connected to the context's destination; a pause is a short fade and a
+/// scheduled stop, a resume is a new source started at the remembered offset. There is no
+/// per-voice platform stream any more, which is why the six behaviours that used to exist three
+/// times now exist once.
+/// </para>
+/// <para>
 /// <b>The position is computed, never accumulated.</b> A voice records the position it was started
 /// from and the timestamp it was started at, and <see cref="Position"/> is that anchor plus however
 /// long the clock has run since - the same rule <see cref="ImageData"/> uses, for the same reason: a
@@ -20,11 +27,10 @@ namespace Kolvir.Feature.Audio;
 /// position wraps inside the clip.
 /// </para>
 /// <para>
-/// <b>Nothing calls the application on the audio thread.</b> The platform half reports the end of a
-/// clip from whatever thread it processes on; the handlers <see cref="AddFinishedHandler"/> adds
-/// are called through <see cref="Application.BeginInvoke"/>, so a handler may touch controls.
-/// Before an application exists - in a test, or before the loop starts - handlers run inline on the
-/// thread that noticed.
+/// <b>Nothing calls the application on the audio thread.</b> The source node reports the end of a
+/// clip from the render thread; the handlers <see cref="AddFinishedHandler"/> adds are called through
+/// <see cref="Application.BeginInvoke"/>, so a handler may touch controls. Before an application
+/// exists - in a test, or before the loop starts - handlers run inline on the thread that noticed.
 /// </para>
 /// <para>
 /// A voice belongs to the device it was started on. If that device disappears the voice stops and
@@ -34,13 +40,23 @@ namespace Kolvir.Feature.Audio;
 /// </remarks>
 public sealed class Voice : IDisposable
 {
+    /// <summary>How long the fade at each end of a pause lasts.</summary>
+    /// <remarks>
+    /// A source stopped at a quantum boundary is a step discontinuity, and a step in a running sound
+    /// is a click - so the pause is a five-millisecond ramp and a stop scheduled at the instant the
+    /// ramp arrives. Five milliseconds is short enough not to be heard as a fade and long enough that
+    /// the step is not.
+    /// </remarks>
+    private static readonly double FadeSeconds = 0.005;
+
     private readonly object _gate = new();
     private readonly AudioClip _clip;
     private readonly AudioDeviceInfo _device;
-    private readonly IPlatformVoice? _platform;
-    private readonly NullTimeline? _timeline;
+    private readonly AudioContext _context;
+    private readonly GainNode _gain;
     private readonly bool _loops;
 
+    private AudioBufferSourceNode? _source;
     private Action<Voice>? _finished;
     private long _anchorTimestamp;
     private TimeSpan _anchorPosition;
@@ -56,35 +72,24 @@ public sealed class Voice : IDisposable
     internal Voice(
         AudioClip clip,
         AudioDeviceInfo device,
-        IPlatformVoice? platformVoice,
-        NullTimeline? timeline,
+        AudioContext context,
+        AudioBufferSourceNode source,
+        GainNode gain,
         bool loop,
         float volume)
     {
         _clip = clip;
         _device = device;
-        _platform = platformVoice;
-        _timeline = timeline;
+        _context = context;
+        _source = source;
+        _gain = gain;
         _loops = loop;
         _volume = Clamp(volume);
         _anchorTimestamp = UndoClock.Current.GetTimestamp();
-
-        if (_platform is not null)
-        {
-            _platform.Ended += OnPlatformEnded;
-            _platform.SetVolume(_volume);
-        }
-
         _state = State.Playing;
 
-        if (_platform is not null)
-        {
-            _platform.Start();
-        }
-        else
-        {
-            _timeline?.Schedule(this, _clip.Duration, _loops ? _clip.Duration : TimeSpan.Zero);
-        }
+        source.Ended += OnSourceEnded;
+        context.SinkLost += OnSinkLost;
     }
 
     /// <summary>Whether the voice repeats until it is stopped.</summary>
@@ -117,7 +122,15 @@ public sealed class Voice : IDisposable
         }
     }
 
-    /// <summary>The volume of this voice, between 0 and 1. Values outside that range are clamped.</summary>
+    /// <summary>
+    /// The volume of this voice, between 0 and 1. Values outside that range are clamped.
+    /// </summary>
+    /// <remarks>
+    /// A step rather than a ramp, heard at the next quantum: the gain node's value is assigned, and
+    /// an assignment is immediate. A caller who wants a fade has the graph's own
+    /// <see cref="AudioParam.LinearRampToValueAtTime"/>, which is the whole reason the parameter
+    /// exists.
+    /// </remarks>
     public float Volume
     {
         get => _volume;
@@ -135,7 +148,8 @@ public sealed class Voice : IDisposable
                 _volume = volume;
             }
 
-            _platform?.SetVolume(volume);
+            _gain.Gain.CancelScheduledValues(_context.CurrentTime);
+            _gain.Gain.Value = volume;
         }
     }
 
@@ -208,8 +222,17 @@ public sealed class Voice : IDisposable
     }
 
     /// <summary>Stops the sound without ending the voice: <see cref="Resume"/> continues from here.</summary>
+    /// <remarks>
+    /// The pause is a five-millisecond fade and a stop scheduled at the instant the fade arrives,
+    /// which is why the two are scheduled as one pair: an immediate stop truncates the ramp and
+    /// produces the very click the ramp exists to prevent. On a context that is not rendering the
+    /// fade would never happen, so there it stops at once - there is no sound to click.
+    /// </remarks>
     public void Pause()
     {
+        AudioBufferSourceNode? source;
+        double now;
+
         lock (_gate)
         {
             if (_state != State.Playing)
@@ -220,19 +243,35 @@ public sealed class Voice : IDisposable
             _anchorPosition = PositionLocked();
             _anchorTimestamp = UndoClock.Current.GetTimestamp();
             _state = State.Paused;
+            source = _source;
+            now = _context.CurrentTime;
         }
 
-        // The device keeps its position in the clip across a pause, so the platform half only has to
-        // stop consuming; the null device has no deadline while it is paused.
-        _platform?.Pause();
-        _timeline?.Cancel(this);
+        if (source is null)
+        {
+            return;
+        }
+
+        if (_context.State == AudioContextState.Running)
+        {
+            double fadeEnd = now + FadeSeconds;
+
+            _gain.Gain.LinearRampToValueAtTime(0f, fadeEnd);
+            source.Stop(fadeEnd);
+            return;
+        }
+
+        _gain.Gain.SetValueAtTime(0f, now);
+        source.Stop();
     }
 
     /// <summary>Continues a paused voice from where <see cref="Pause"/> stopped it.</summary>
     public void Resume()
     {
-        TimeSpan remaining;
-        bool loops;
+        TimeSpan offset;
+        AudioBufferSourceNode? previous;
+        AudioBufferSourceNode source;
+        double now;
 
         lock (_gate)
         {
@@ -243,21 +282,41 @@ public sealed class Voice : IDisposable
 
             _anchorTimestamp = UndoClock.Current.GetTimestamp();
             _state = State.Playing;
-            remaining = _clip.Duration - _anchorPosition;
-            loops = _loops;
+            offset = _anchorPosition;
+            previous = _source;
+            now = _context.CurrentTime;
+
+            source = new AudioBufferSourceNode(_context, _clip.Buffer) { Loop = _loops };
+            _source = source;
         }
 
-        _platform?.Resume();
+        source.Ended += OnSourceEnded;
+        source.Connect(_gain);
 
-        if (_platform is null)
-        {
-            _timeline?.Schedule(this, remaining, loops ? _clip.Duration : TimeSpan.Zero);
-        }
+        // The pause scheduled a ramp that may end after this instant, and it is no longer wanted:
+        // resuming before the fade completes would otherwise leave the gain falling while the new
+        // source is already playing. Cancelling from now drops that ramp, and the value it left
+        // behind is at most a few milliseconds of gain, well below a step anyone hears.
+        _gain.Gain.CancelScheduledValues(now);
+
+        // The paused voice's gain is at or near zero; resuming ramps it back, so the sound continues
+        // from where it was rather than arriving as a step.
+        _gain.Gain.SetValueAtTime(0f, now);
+        _gain.Gain.LinearRampToValueAtTime(_volume, now + FadeSeconds);
+
+        source.Start(now, offset.TotalSeconds);
+
+        // The old source is silent by now - its stop was scheduled at the end of the fade - and it
+        // is this voice's, so it goes now rather than at the next pause.
+        previous?.Dispose();
+
+        _ = _context.ResumeAsync();
     }
 
     /// <summary>Stops the voice for good, which is what disposing it does too.</summary>
     public void Stop()
     {
+        AudioBufferSourceNode? source;
         bool autoDispose;
 
         lock (_gate)
@@ -269,11 +328,20 @@ public sealed class Voice : IDisposable
 
             _anchorPosition = PositionLocked();
             _state = State.Stopped;
+            source = _source;
+            _source = null;
             autoDispose = _detached;
         }
 
-        _platform?.Stop();
-        _timeline?.Cancel(this);
+        if (source is not null)
+        {
+            source.Ended -= OnSourceEnded;
+            source.Stop();
+            source.Dispose();
+        }
+
+        _gain.Gain.CancelScheduledValues(_context.CurrentTime);
+        _gain.Gain.Value = 0f;
 
         if (autoDispose)
         {
@@ -281,10 +349,10 @@ public sealed class Voice : IDisposable
         }
     }
 
-    /// <summary>Stops the voice and releases the stream it holds on the device.</summary>
+    /// <summary>Stops the voice and releases the nodes it holds.</summary>
     public void Dispose()
     {
-        IPlatformVoice? platform;
+        AudioBufferSourceNode? source;
 
         lock (_gate)
         {
@@ -295,24 +363,24 @@ public sealed class Voice : IDisposable
 
             _disposed = true;
             _state = State.Disposed;
-            platform = _platform;
+            source = _source;
+            _source = null;
         }
 
-        _timeline?.Cancel(this);
+        _context.SinkLost -= OnSinkLost;
 
-        if (platform is not null)
+        if (source is not null)
         {
-            platform.Ended -= OnPlatformEnded;
-            platform.Stop();
-            platform.Dispose();
+            source.Ended -= OnSourceEnded;
+            source.Stop();
+            source.Dispose();
         }
+
+        _gain.Dispose();
     }
 
-    /// <summary>
-    /// Tells the voice its clip ran out, which for a real device is the platform half's report and for
-    /// the null device is the timeline's deadline.
-    /// </summary>
-    internal void Complete() => End(lost: false);
+    /// <summary>Marks the voice as owned by nobody: it releases itself when it finishes.</summary>
+    internal void Detach() => _detached = true;
 
     /// <summary>Delivers the end of the clip to the application, on the UI thread.</summary>
     private void End(bool lost)
@@ -353,8 +421,11 @@ public sealed class Voice : IDisposable
         }
     }
 
-    /// <summary>The platform half reports the end, from whatever thread it processes on.</summary>
-    private void OnPlatformEnded(bool lost) => End(lost);
+    /// <summary>The source reports the end, from the render thread.</summary>
+    private void OnSourceEnded() => End(lost: false);
+
+    /// <summary>The context reports that its stream failed, from the render thread.</summary>
+    private void OnSinkLost() => End(lost: true);
 
     /// <summary>
     /// The position, for callers that already hold the gate: the anchor plus the clock, wrapped or
@@ -399,9 +470,6 @@ public sealed class Voice : IDisposable
     }
 
     private static float Clamp(float volume) => float.IsNaN(volume) ? 0f : Math.Clamp(volume, 0f, 1f);
-
-    /// <summary>Marks the voice as owned by nobody: it releases itself when it finishes.</summary>
-    internal void Detach() => _detached = true;
 
     /// <summary>Where a voice is in its life, which is more states than the public surface exposes.</summary>
     private enum State

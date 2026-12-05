@@ -707,6 +707,7 @@ public sealed class DemoUi
         ("chromeless-window", "Chromeless window", demo => new ChromelessWindowPage(demo)),
         ("app-badge", "App badge", demo => new AppBadgePage(demo)),
         ("audio", "Audio", demo => new AudioPage(demo)),
+        ("graph", "Graph", demo => new GraphPage(demo)),
         ("virtual-dom", "Virtual DOM", demo => new VirtualDomPage(demo)),
         ("observables", "Observables", demo => new ObservablesPage(demo)),
         ("observable-list", "Observable list", demo => new ObservableListPage(demo)),

@@ -7,10 +7,11 @@ namespace Kolvir.Feature.Audio;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Two libraries, two jobs. Enumeration needs the asynchronous <c>pa_context</c> API and a main loop to
-/// drive it, because the simple API has no way to list sinks at all. Playback uses the blocking
-/// <c>pa_simple</c> API, which can still be aimed at a sink by name - so the awkward half of Pulse is
-/// confined to reading a list, and a voice is a thread that writes blocks.
+/// <b>One API, two jobs.</b> Enumeration needs a <c>pa_context</c> on a main loop, and playback needs a
+/// <c>pa_stream</c> on the same loop, so the two share the machinery instead of splitting into a
+/// simple API for one and an asynchronous API for the other. That is a change from the version that
+/// played each voice through <c>pa_simple</c>: the simple API cannot answer "is there room", which is
+/// exactly the question a non-blocking sink has to ask, so it can no longer carry a stream.
 /// </para>
 /// <para>
 /// <b>The structures are the first members only.</b> <c>pa_sink_info</c> is a long record of volume,
@@ -30,22 +31,29 @@ internal static class PulseNative
     /// <summary><c>PA_STREAM_PLAYBACK</c>: a stream that carries audio to a sink.</summary>
     internal const int StreamPlayback = 1;
 
-    /// <summary><c>PA_SAMPLE_S16LE</c>, which is the format every clip is decoded into.</summary>
+    /// <summary><c>PA_SAMPLE_S16LE</c>, which the enumeration still sees in a sink's spec.</summary>
     internal const int SampleS16Le = 3;
+
+    /// <summary><c>PA_SAMPLE_FLOAT32LE</c>, which is what the graph produces.</summary>
+    internal const int SampleFloat32Le = 5;
 
     /// <summary><c>PA_CONTEXT_READY</c>: connected, and able to answer questions.</summary>
     internal const int ContextReady = 4;
 
+    /// <summary><c>PA_STREAM_READY</c>: connected, and able to take audio.</summary>
+    internal const int StreamReady = 4;
+
     /// <summary><c>PA_OPERATION_RUNNING</c>: not finished, so the main loop has to keep running.</summary>
     internal const int OperationRunning = 0;
 
+    /// <summary><c>PA_SEEK_RELATIVE</c>: append to what the stream already holds.</summary>
+    internal const int SeekRelative = 0;
+
     /// <summary>
-    /// Whether both libraries this half needs are present, which is the one check that decides
-    /// between a real device list and a reason.
+    /// Whether the library this half needs is present, which is the one check that decides between a
+    /// real device list and a reason.
     /// </summary>
-    internal static bool IsAvailable { get; } =
-        NativeLibrary.TryLoad("libpulse.so.0", out _) &&
-        NativeLibrary.TryLoad("libpulse-simple.so.0", out _);
+    internal static bool IsAvailable { get; } = NativeLibrary.TryLoad("libpulse.so.0", out _);
 
     /// <summary>
     /// Reads a C string out of a PulseAudio structure, tolerating the null the server may leave in any
@@ -90,6 +98,23 @@ internal static class PulseNative
         [DllImport("libpulse.so.0")]
         internal static extern int pa_mainloop_iterate(IntPtr mainloop, int block, out int retval);
 
+        /// <summary>
+        /// Waits for the main loop's descriptors, with a timeout in microseconds.
+        /// </summary>
+        /// <remarks>
+        /// Split from <c>pa_mainloop_iterate</c> so that the wait can be bounded: a sink that is
+        /// waiting for the server has to be able to look at a cancellation token, and an unbounded
+        /// poll cannot.
+        /// </remarks>
+        [DllImport("libpulse.so.0")]
+        internal static extern int pa_mainloop_prepare(IntPtr mainloop, int timeoutUsec);
+
+        [DllImport("libpulse.so.0")]
+        internal static extern int pa_mainloop_poll(IntPtr mainloop);
+
+        [DllImport("libpulse.so.0")]
+        internal static extern int pa_mainloop_dispatch(IntPtr mainloop);
+
         [DllImport("libpulse.so.0")]
         internal static extern void pa_mainloop_free(IntPtr mainloop);
 
@@ -123,27 +148,47 @@ internal static class PulseNative
         internal static extern void pa_operation_unref(IntPtr operation);
     }
 
-    internal static class Simple
+    internal static class Stream
     {
-        [DllImport("libpulse-simple.so.0")]
-        internal static extern IntPtr pa_simple_new(
-            string? server,
-            string name,
-            int direction,
+        [DllImport("libpulse.so.0")]
+        internal static extern IntPtr pa_stream_new(
+            IntPtr context, string name, ref SampleSpec spec, IntPtr channelMap);
+
+        [DllImport("libpulse.so.0")]
+        internal static extern int pa_stream_connect_playback(
+            IntPtr stream,
             string? device,
-            string streamName,
-            ref SampleSpec spec,
-            IntPtr channelMap,
             IntPtr bufferAttr,
-            out int error);
+            int flags,
+            IntPtr volume,
+            IntPtr syncStream);
 
-        [DllImport("libpulse-simple.so.0")]
-        internal static extern int pa_simple_write(IntPtr simple, byte[] data, nuint bytes, out int error);
+        [DllImport("libpulse.so.0")]
+        internal static extern int pa_stream_get_state(IntPtr stream);
 
-        [DllImport("libpulse-simple.so.0")]
-        internal static extern int pa_simple_flush(IntPtr simple, out int error);
+        /// <summary>How many bytes the server will take right now, which is the question the sink asks.</summary>
+        [DllImport("libpulse.so.0")]
+        internal static extern nuint pa_stream_writable_size(IntPtr stream);
 
-        [DllImport("libpulse-simple.so.0")]
-        internal static extern void pa_simple_free(IntPtr simple);
+        [DllImport("libpulse.so.0")]
+        internal static extern int pa_stream_write(
+            IntPtr stream,
+            IntPtr data,
+            nuint bytes,
+            IntPtr freeCallback,
+            long offset,
+            int seekMode);
+
+        [DllImport("libpulse.so.0")]
+        internal static extern int pa_stream_cork(IntPtr stream, int cork, IntPtr callback, IntPtr userData);
+
+        [DllImport("libpulse.so.0")]
+        internal static extern int pa_stream_disconnect(IntPtr stream);
+
+        [DllImport("libpulse.so.0")]
+        internal static extern void pa_stream_unref(IntPtr stream);
+
+        [DllImport("libpulse.so.0")]
+        internal static extern int pa_stream_get_latency(IntPtr stream, out long microseconds, out int negative);
     }
 }

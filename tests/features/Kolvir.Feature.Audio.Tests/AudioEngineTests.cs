@@ -5,13 +5,13 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 namespace Kolvir.Feature.Audio.Tests;
 
 /// <summary>
-/// The devices an engine reports, what a voice does on the silent device, and what reaches the
-/// platform half when a voice plays on a real one.
+/// The devices an engine reports, what a voice does, and what reaches the sink the graph renders into.
 /// </summary>
 /// <remarks>
-/// The null device's promise is a timing promise - a voice on it finishes when it would have sounded
-/// - so these tests drive the clock and the timer rather than waiting for either. The other half is
-/// the seam: which device a voice opens on, and which of the voice's calls reach the platform.
+/// Every rendering assertion steps the graph by hand: the engine is built in manual mode, so a context
+/// renders exactly when the test pumps it and no assertion depends on how fast the runner is. What a
+/// voice promises about time - its position, a pause, a loop - is still the clock's, and the tests
+/// drive that clock rather than waiting for it.
 /// </remarks>
 [TestClass]
 public sealed class AudioEngineTests
@@ -35,6 +35,10 @@ public sealed class AudioEngineTests
         _application.Dispose();
         UndoClock.Current = TimeProvider.System;
     }
+
+    /// <summary>A 100 ms mono clip at 8 kHz, which is 800 frames.</summary>
+    private static AudioClip Clip(AudioEngine engine) =>
+        engine.Load(new MemoryStream(Wav.Pcm(new short[800], sampleRate: 8000)));
 
     [TestMethod]
     public void AnEngineWithNoPlatformStillHasADeviceAndADefault()
@@ -78,28 +82,48 @@ public sealed class AudioEngineTests
     }
 
     [TestMethod]
+    public void AContextIsCreatedOnFirstUseAndTheSameOneComesBack()
+    {
+        var platform = new RecordingPlatform();
+        platform.Devices.Add(new PlatformDevice("speakers", "Speakers", IsDefault: true));
+
+        using var engine = new AudioEngine(platform, manual: true);
+
+        Assert.IsFalse(engine.HasContext(), "a context nothing has asked for has no thread and no stream");
+
+        var first = engine.GetContext();
+        var second = engine.GetContext();
+
+        Assert.AreSame(first, second, "one context per device, because one device has one clock");
+        Assert.IsTrue(engine.HasContext(), "so an application that would build its own knows it is a second stream");
+        Assert.AreEqual(0, platform.Sinks.Count, "no stream is opened until something plays");
+        Assert.AreEqual(AudioContextState.Suspended, first.State, "a context is cheap until a sound needs it");
+    }
+
+    [TestMethod]
     public void AVoiceOnTheSilentDeviceFinishesWhenItWouldHaveSounded()
     {
-        using var engine = new AudioEngine(platform: null);
-        var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[800], sampleRate: 8000)));
+        using var engine = new AudioEngine(platform: null, manual: true);
+        var clip = Clip(engine);
 
         var voice = clip.Start();
         var finished = 0;
         voice.AddFinishedHandler(_ => finished++);
 
+        var context = engine.GetContext();
+
         using var error = _application.AddUnhandledExceptionHandler(
             (_, args) => Assert.Fail($"a queued action threw: {args.Exception}"));
 
-        _clock.Advance(99);
-        _backend.Timer.Fire();
+        // 99 ms of audio is one block short of the clip's end.
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(90));
         _backend.Drain();
-        Assert.IsFalse(voice.IsFinished, "a 100 ms clip is not over at 99 ms");
+        Assert.IsFalse(voice.IsFinished, "a 100 ms clip is not over at 90 ms");
 
-        _clock.Advance(1);
-        _backend.Timer.Fire();
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(20));
         _backend.Drain();
 
-        Assert.IsTrue(voice.IsFinished, "the timeline fired at the clip's end");
+        Assert.IsTrue(voice.IsFinished, "the source reaches the end of the buffer");
         Assert.AreEqual(1, finished, "the handler runs once");
         Assert.AreEqual(clip.Duration, voice.Position, "a finished voice stops at the end of the clip");
     }
@@ -107,14 +131,12 @@ public sealed class AudioEngineTests
     [TestMethod]
     public void ALoopingVoiceWrapsInsideTheClipInsteadOfFinishing()
     {
-        using var engine = new AudioEngine(platform: null);
-        var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[800], sampleRate: 8000)));
+        using var engine = new AudioEngine(platform: null, manual: true);
+        var clip = Clip(engine);
 
         var voice = clip.Start(loop: true);
 
         _clock.Advance(150);
-        _backend.Timer.Fire();
-        _backend.Drain();
 
         Assert.IsFalse(voice.IsFinished, "a looping voice has no end to reach");
         Assert.AreEqual(TimeSpan.FromMilliseconds(50), voice.Position, "the position wraps at the end of the clip");
@@ -123,8 +145,8 @@ public sealed class AudioEngineTests
     [TestMethod]
     public void PausingFreezesThePositionAndResumingContinuesIt()
     {
-        using var engine = new AudioEngine(platform: null);
-        var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[800], sampleRate: 8000)));
+        using var engine = new AudioEngine(platform: null, manual: true);
+        var clip = Clip(engine);
 
         var voice = clip.Start();
 
@@ -142,12 +164,52 @@ public sealed class AudioEngineTests
     }
 
     [TestMethod]
+    public void PausesFadeIsMeasuredToReachZeroBeforeTheSourceStops()
+    {
+        // The promise the port made: a pause is a five-millisecond ramp and a stop scheduled at the
+        // instant the ramp arrives. Rendering it is the only way to see that the ramp is not
+        // truncated - which is what an immediate stop did, and what made the click.
+        var platform = new RecordingPlatform();
+        platform.Devices.Add(new PlatformDevice("speakers", "Speakers", IsDefault: true));
+        platform.PreferredRate = 44_100;
+
+        using var engine = new AudioEngine(platform, manual: true);
+        var clip = engine.Load(new MemoryStream(Wav.Flats([1f, 1f, 1f, 1f], sampleRate: 44_100)));
+        var voice = clip.Start(loop: true, volume: 1f);
+
+        var context = engine.GetContext();
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(20));
+
+        voice.Pause();
+
+        var sink = platform.Sinks[0];
+        int framesPerBlock = AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum;
+        var before = sink.BlockCount;
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(20));
+
+        var samples = sink.Channel(0).AsSpan(before * framesPerBlock);
+        int firstZero = samples.IndexOf(0f);
+
+        Assert.IsTrue(firstZero > 0, "the gain takes more than one frame to reach zero, so it is a ramp and not a step");
+
+        for (int frame = 0; frame < firstZero; frame++)
+        {
+            Assert.IsTrue(samples[frame] > 0f, "the ramp runs monotonically down to silence");
+        }
+
+        for (int frame = firstZero; frame < samples.Length; frame++)
+        {
+            Assert.AreEqual(0f, samples[frame], 0f, "after the fade nothing is left of the voice");
+        }
+    }
+
+    [TestMethod]
     public void AVoiceTheApplicationStoppedDoesNotReportThatItFinished()
     {
         // "Finished" means the clip played out, which is what a chained sequence reacts to. A voice
         // the application stopped is not something it needs to be told about.
-        using var engine = new AudioEngine(platform: null);
-        var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[800], sampleRate: 8000)));
+        using var engine = new AudioEngine(platform: null, manual: true);
+        var clip = Clip(engine);
 
         var voice = clip.Start();
         var finished = 0;
@@ -155,7 +217,7 @@ public sealed class AudioEngineTests
 
         voice.Stop();
         _clock.Advance(1000);
-        _backend.Timer.Fire();
+        TestGraph.PumpFor(engine.GetContext(), TimeSpan.FromMilliseconds(200));
         _backend.Drain();
 
         Assert.AreEqual(0, finished);
@@ -165,7 +227,7 @@ public sealed class AudioEngineTests
     [TestMethod]
     public void VolumeIsClampedRatherThanTrusted()
     {
-        using var engine = new AudioEngine(platform: null);
+        using var engine = new AudioEngine(platform: null, manual: true);
         var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[8], sampleRate: 8000)));
 
         var voice = clip.Start(volume: 4f);
@@ -179,54 +241,68 @@ public sealed class AudioEngineTests
     }
 
     [TestMethod]
-    public void AVoiceOnARealDeviceIsOpenedOnItAndDrivenThroughTheSeam()
+    public void AVoiceOnARealDeviceRendersThroughItsSinksStream()
     {
         var platform = new RecordingPlatform();
         platform.Devices.Add(new PlatformDevice("speakers", "Speakers", IsDefault: true));
         platform.Devices.Add(new PlatformDevice("headset", "Headset", IsDefault: false));
+        platform.PreferredRate = 48_000;
 
-        using var engine = new AudioEngine(platform);
+        using var engine = new AudioEngine(platform, manual: true);
         var headset = engine.Devices.First(device => device.Id == "headset");
-        var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[800], sampleRate: 8000)));
+        var clip = engine.Load(new MemoryStream(Wav.Flats([0.5f, 0.5f, 0.5f, 0.5f], sampleRate: 48_000)));
 
         var voice = clip.Start(headset, loop: true, volume: 0.5f);
+        var context = engine.GetContext(headset);
 
-        Assert.AreEqual(1, platform.Voices.Count);
-        var opened = platform.Voices[0];
-        Assert.AreEqual("headset", opened.Device.Id);
-        Assert.IsTrue(opened.Loops, "the platform loops natively, so the engine asks it to");
-        Assert.AreEqual(0.5f, opened.Volume);
-        Assert.AreEqual(1, opened.Starts);
+        Assert.AreEqual(1, platform.Sinks.Count, "one stream per context, not per voice");
+        Assert.AreEqual(48_000, platform.Sinks[0].Rate, "the context was built at the rate the device prefers");
 
-        voice.Volume = 0.25f;
-        Assert.AreEqual(0.25f, opened.Volume, "a volume change reaches the device, not a field");
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(20));
 
-        voice.Pause();
-        Assert.AreEqual(1, opened.Pauses);
+        var samples = platform.Sinks[0].Channel(0);
 
-        voice.Resume();
-        Assert.AreEqual(1, opened.Resumes);
-
-        voice.Dispose();
-        Assert.IsTrue(opened.IsDisposed, "disposing the voice releases the stream");
+        Assert.IsTrue(platform.Sinks[0].Started, "the stream was started");
+        Assert.AreEqual(0.25f, samples[^1], 1e-6f, "the clip is half amplitude and the voice volume halves it again");
+        Assert.AreEqual("headset", voice.Device.Id);
     }
 
     [TestMethod]
-    public void TheDevicesEndOfTheClipReachesTheApplicationThroughTheUiThread()
+    public void AVolumeChangeIsHeardInTheNextBlock()
     {
         var platform = new RecordingPlatform();
         platform.Devices.Add(new PlatformDevice("speakers", "Speakers", IsDefault: true));
+        platform.PreferredRate = 44_100;
 
-        using var engine = new AudioEngine(platform);
-        var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[800], sampleRate: 8000)));
+        using var engine = new AudioEngine(platform, manual: true);
+        var clip = engine.Load(new MemoryStream(Wav.Flats([1f, 1f, 1f, 1f], sampleRate: 44_100)));
+        var voice = clip.Start(loop: true, volume: 1f);
+        var context = engine.GetContext();
+
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(20));
+        voice.Volume = 0.25f;
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(20));
+
+        var samples = platform.Sinks[0].Channel(0);
+
+        Assert.AreEqual(1f, samples[0], 1e-6f);
+        Assert.AreEqual(0.25f, samples[^1], 1e-6f, "a volume change is a step, heard at the next quantum");
+    }
+
+    [TestMethod]
+    public void TheSourcesEndReachesTheApplicationThroughTheUiThread()
+    {
+        using var engine = new AudioEngine(platform: null, manual: true);
+        var clip = Clip(engine);
+        var context = engine.GetContext();
 
         var voice = clip.Start();
         var finished = 0;
         voice.AddFinishedHandler(_ => finished++);
 
-        platform.Voices[0].ReportEnded();
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(200));
 
-        Assert.IsTrue(voice.IsFinished, "the state is set where the platform reported it");
+        Assert.IsTrue(voice.IsFinished, "the state is set where the source reported it");
         Assert.AreEqual(0, finished, "but the handler waits for the UI thread");
 
         _backend.Drain();
@@ -234,19 +310,28 @@ public sealed class AudioEngineTests
     }
 
     [TestMethod]
-    public void ADeviceThatWentAwayIsReportedAsLost()
+    public void AStreamThatFailsIsReportedAsALostVoiceAndTheClockKeepsRunning()
     {
         var platform = new RecordingPlatform();
         platform.Devices.Add(new PlatformDevice("speakers", "Speakers", IsDefault: true));
+        platform.PreferredRate = 44_100;
 
-        using var engine = new AudioEngine(platform);
-        var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[800], sampleRate: 8000)));
+        using var engine = new AudioEngine(platform, manual: true);
+        var clip = engine.Load(new MemoryStream(Wav.Flats([1f, 1f, 1f, 1f], sampleRate: 44_100)));
+        var voice = clip.Start(loop: true);
+        var context = engine.GetContext();
 
-        var voice = clip.Start();
-        platform.Voices[0].ReportEnded(lost: true);
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(20));
 
-        Assert.IsTrue(voice.IsLost);
+        platform.Sinks[0].FailAfter(0);
+        double before = context.CurrentTime;
+
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(40));
+
+        Assert.IsTrue(voice.IsLost, "a stream that went away is a voice that was interrupted");
         Assert.IsFalse(voice.IsFinished, "a lost voice did not play out");
+        Assert.IsTrue(context.CurrentTime > before, "the clock keeps running, so sequencing off it cannot hang");
+        Assert.AreEqual(AudioContextState.Running, context.State, "the context renders into silence rather than stopping");
     }
 
     [TestMethod]
@@ -255,9 +340,9 @@ public sealed class AudioEngineTests
         var platform = new RecordingPlatform();
         platform.Devices.Add(new PlatformDevice("speakers", "Speakers", IsDefault: true));
 
-        using var engine = new AudioEngine(platform);
+        using var engine = new AudioEngine(platform, manual: true);
         var stale = engine.Devices[0];
-        var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[800], sampleRate: 8000)));
+        var clip = Clip(engine);
 
         platform.Devices.Clear();
         platform.Devices.Add(new PlatformDevice("headset", "Headset", IsDefault: true));
@@ -271,20 +356,28 @@ public sealed class AudioEngineTests
     [TestMethod]
     public void PlayingWithoutKeepingTheVoiceStillReleasesIt()
     {
-        var platform = new RecordingPlatform();
-        platform.Devices.Add(new PlatformDevice("speakers", "Speakers", IsDefault: true));
-
-        using var engine = new AudioEngine(platform);
-        var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[800], sampleRate: 8000)));
+        using var engine = new AudioEngine(platform: null, manual: true);
+        var clip = Clip(engine);
+        var context = engine.GetContext();
 
         clip.Play();
 
-        Assert.AreEqual(1, platform.Voices.Count, "the sound is playing");
-        Assert.IsFalse(platform.Voices[0].IsDisposed, "and nothing has finished yet");
+        // Registration is a command the render thread applies, so nothing is in the graph until a
+        // block has been rendered - which is also the first block the sound is heard in.
+        TestGraph.Pump(context, 1);
 
-        platform.Voices[0].ReportEnded();
+        int withVoice = context.ActiveNodes;
+        Assert.IsTrue(withVoice > 0, "the sound is a source and a gain, and they are in the graph");
+
+        TestGraph.PumpFor(context, TimeSpan.FromMilliseconds(200));
         _backend.Drain();
 
-        Assert.IsTrue(platform.Voices[0].IsDisposed, "a voice nobody kept releases itself when it ends");
+        // The nodes are retired at the next quantum boundary, so the graph is empty one block later.
+        TestGraph.Pump(context, 1);
+
+        Assert.AreEqual(
+            withVoice - 2,
+            context.ActiveNodes,
+            "a voice nobody kept releases its own nodes when its clip ends");
     }
 }

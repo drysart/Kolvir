@@ -54,6 +54,12 @@ internal static class CoreAudioNative
     /// <summary><c>kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked</c>: 16-bit signed, packed.</summary>
     internal const uint FormatSignedIntegerPacked = 4 | 8;
 
+    /// <summary><c>kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked</c>: the graph's own sample format.</summary>
+    internal const uint FormatFloatPacked = 1 | 8;
+
+    /// <summary><c>kAudioDevicePropertyNominalSampleRate</c> ('nsrt'), in Hz as a float64.</summary>
+    internal const uint PropertyNominalSampleRate = 0x6E737274;
+
     /// <summary><c>kAudioQueueProperty_CurrentDevice</c> ('aqcd'), which takes a device UID.</summary>
     internal const uint QueuePropertyCurrentDevice = 0x61716364;
 

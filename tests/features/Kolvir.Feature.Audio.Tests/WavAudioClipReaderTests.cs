@@ -6,10 +6,10 @@ namespace Kolvir.Feature.Audio.Tests;
 /// What the WAV reader accepts, what it converts on the way in, and what it refuses.
 /// </summary>
 /// <remarks>
-/// The conversion to 16-bit PCM is the contract the platform halves rely on: they open a stream with
-/// one format, so a reader that quietly left a file at its own width would produce a stream that plays
-/// at the wrong speed on two of the three platforms. The refusals matter for the opposite reason -
-/// "no audio device" must not become "no idea whether this file was any good".
+/// The conversion to float is the contract the graph relies on: it renders in planar float at the
+/// context's own rate, so a reader that handed back an integer format would put the conversion in
+/// every node instead of in one place. The refusals matter for the opposite reason - "no audio
+/// device" must not become "no idea whether this file was any good".
 /// </remarks>
 [TestClass]
 public sealed class WavAudioClipReaderTests
@@ -25,12 +25,19 @@ public sealed class WavAudioClipReaderTests
     [TestMethod]
     public void PcmSixteenKeepsItsSamplesAndItsLength()
     {
+        // Full scale maps to one rather than to the integer, so a clip's samples are in the same units
+        // as everything the graph renders - which is the whole reason the reader converts at all.
         short[] samples = [0, 1000, -1000, 32767, -32768, 5];
         var clip = _engine.Load(new MemoryStream(Wav.Pcm(samples, sampleRate: 8000, channels: 1)));
 
         Assert.AreEqual(8000, clip.SampleRate);
         Assert.AreEqual(1, clip.Channels);
-        CollectionAssert.AreEqual(samples, Enumerable.Range(0, samples.Length).Select(i => Wav.SampleAt(clip, i)).ToArray());
+        Assert.AreEqual(samples.Length, clip.Frames);
+
+        for (int i = 0; i < samples.Length; i++)
+        {
+            Assert.AreEqual(samples[i] / 32768f, Wav.SampleAt(clip, i), 1e-7, $"sample {i}");
+        }
     }
 
     [TestMethod]
@@ -47,14 +54,14 @@ public sealed class WavAudioClipReaderTests
     public void EightBitSamplesAreUnsignedAndAreWidened()
     {
         // 8-bit WAV is unsigned with 128 as silence; the two ends of the range have to land on the two
-        // ends of the 16-bit range, not in the middle of it.
+        // ends of the float range, not in the middle of it.
         var file = WithData([128, 255, 0, 129], bitsPerSample: 8);
         var clip = _engine.Load(new MemoryStream(file));
 
-        Assert.AreEqual(0, Wav.SampleAt(clip, 0), "128 is silence");
-        Assert.AreEqual(32512, Wav.SampleAt(clip, 1), "255 is just under full scale");
-        Assert.AreEqual(-32768, Wav.SampleAt(clip, 2), "0 is the bottom of the range");
-        Assert.AreEqual(256, Wav.SampleAt(clip, 3));
+        Assert.AreEqual(0f, Wav.SampleAt(clip, 0), 1e-7, "128 is silence");
+        Assert.AreEqual(127 / 128f, Wav.SampleAt(clip, 1), 1e-7, "255 is just under full scale");
+        Assert.AreEqual(-1f, Wav.SampleAt(clip, 2), 1e-7, "0 is the bottom of the range");
+        Assert.AreEqual(1 / 128f, Wav.SampleAt(clip, 3), 1e-7);
     }
 
     [TestMethod]
@@ -67,20 +74,24 @@ public sealed class WavAudioClipReaderTests
         var clip = _engine.Load(new MemoryStream(file));
 
         Assert.IsTrue(Wav.SampleAt(clip, 0) < 0, "a negative 24-bit sample stays negative");
-        Assert.AreEqual(0, Wav.SampleAt(clip, 1));
-        Assert.AreEqual(256, Wav.SampleAt(clip, 2), "the top sixteen of the twenty-four bits are kept");
+        Assert.AreEqual(-1f / 8388608f, Wav.SampleAt(clip, 0), 1e-12);
+        Assert.AreEqual(0f, Wav.SampleAt(clip, 1), 1e-7);
+        Assert.AreEqual(65536 / 8388608f, Wav.SampleAt(clip, 2), 1e-7, "the top byte is the one that carries the value");
     }
 
     [TestMethod]
-    public void FloatSamplesAreClampedRatherThanWrapped()
+    public void FloatSamplesPassThroughAndOnlyANonFiniteOneBecomesSilence()
     {
+        // A float file is already in the graph's format, so it is not clamped on the way in: how loud
+        // a sample is allowed to be is the sink's business, and clamping here would quietly rewrite a
+        // clip a caller deliberately made hotter than full scale.
         var file = WithFloat([1.5f, -1.5f, 0.5f, float.NaN]);
         var clip = _engine.Load(new MemoryStream(file));
 
-        Assert.AreEqual(short.MaxValue, Wav.SampleAt(clip, 0));
-        Assert.AreEqual(short.MinValue, Wav.SampleAt(clip, 1));
-        Assert.AreEqual(16383, Wav.SampleAt(clip, 2));
-        Assert.AreEqual(0, Wav.SampleAt(clip, 3), "a NaN sample is silence, not a click");
+        Assert.AreEqual(1.5f, Wav.SampleAt(clip, 0), 1e-7);
+        Assert.AreEqual(-1.5f, Wav.SampleAt(clip, 1), 1e-7);
+        Assert.AreEqual(0.5f, Wav.SampleAt(clip, 2), 1e-7);
+        Assert.AreEqual(0f, Wav.SampleAt(clip, 3), 1e-7, "a NaN sample is silence, not a click");
     }
 
     [TestMethod]
@@ -88,8 +99,8 @@ public sealed class WavAudioClipReaderTests
     {
         var clip = _engine.Load(new MemoryStream(Wav.Extensible([100, -100])));
 
-        Assert.AreEqual(100, Wav.SampleAt(clip, 0));
-        Assert.AreEqual(-100, Wav.SampleAt(clip, 1));
+        Assert.AreEqual(100 / 32768f, Wav.SampleAt(clip, 0), 1e-7);
+        Assert.AreEqual(-100 / 32768f, Wav.SampleAt(clip, 1), 1e-7);
     }
 
     [TestMethod]
@@ -98,7 +109,7 @@ public sealed class WavAudioClipReaderTests
         var clip = _engine.Load(new MemoryStream(Wav.OddSizedChunkBeforeData([7, 8])));
 
         Assert.AreEqual(2, clip.Frames);
-        Assert.AreEqual(7, Wav.SampleAt(clip, 0));
+        Assert.AreEqual(7 / 32768f, Wav.SampleAt(clip, 0), 1e-7);
     }
 
     [TestMethod]

@@ -5,15 +5,13 @@ using Vortice.XAudio2;
 namespace Kolvir.Feature.Audio;
 
 /// <summary>
-/// The Windows half: endpoints from MMDevice, voices from XAudio2.
+/// The Windows half: endpoints from MMDevice, and one continuous XAudio2 stream per context.
 /// </summary>
 /// <remarks>
 /// <para>
-/// XAudio2 does the work this feature would otherwise have to write - it mixes the voices, resamples a
-/// clip to the device's rate and loops a buffer natively - so a voice here is a source voice and
-/// nothing else. That is what keeps the package a thin shim on this platform, and it is why the
-/// alternative of talking to WASAPI directly was dropped: WASAPI has no voice concept, no loop and no
-/// volume.
+/// XAudio2 is what turns a block into sound here. The graph mixes, resamples and schedules; the
+/// platform's job is to take interleaved float blocks and play them in order, which is a source voice
+/// and a ring of three submitted buffers.
 /// </para>
 /// <para>
 /// <b>XAudio2 is probed before it is used.</b> It ships with Windows, so in practice this is a check
@@ -27,6 +25,9 @@ internal sealed class XAudio2Platform : IPlatformAudio
 {
     private static readonly bool Available = NativeLibrary.TryLoad("xaudio2_9.dll", out _);
 
+    /// <summary>The rate the Windows half answers with, because XAudio2 will not say.</summary>
+    private const int AssumedRate = 48_000;
+
     /// <inheritdoc/>
     public string Path => Available ? "XAudio2" : "audio (XAudio2 is not installed)";
 
@@ -37,218 +38,273 @@ internal sealed class XAudio2Platform : IPlatformAudio
     public IReadOnlyList<PlatformDevice> Enumerate() => Available ? MmDevice.Enumerate() : [];
 
     /// <inheritdoc/>
-    public IPlatformVoice Open(PlatformDevice device, AudioClip clip, float volume, bool loop) =>
-        new XAudio2Voice(device, clip, volume, loop);
+    public int PreferredSampleRate(PlatformDevice device) => AssumedRate;
+
+    /// <inheritdoc/>
+    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels) =>
+        Available
+            ? new XAudio2Sink(device, sampleRate, channels)
+            : new FailedSink("XAudio2 is not installed");
 }
 
 /// <summary>
-/// One clip playing on one Windows endpoint: an XAudio2 engine, a mastering voice for the device and a
-/// source voice carrying the clip.
+/// One continuous stream: an XAudio2 engine, a mastering voice for the device, a source voice carrying
+/// float blocks, and a ring of three buffers.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>One engine per voice, on purpose.</b> XAudio2 sends a source voice to the mastering voice that
-/// was created first unless it is told otherwise, so several devices in one engine means a send list
-/// per voice and a mastering voice per device and sample rate. An engine per voice is a few kilobytes
-/// and one audio thread, a UI sound is one of a handful playing at once, and the routing question
-/// disappears: this voice's mastering voice is on this voice's device.
+/// <b>Three buffers, and the ring is the whole pacing mechanism.</b> A buffer is submitted only when
+/// one of the three has finished playing, so the graph is never more than three blocks ahead of the
+/// device and never behind it - and <see cref="TryWrite"/> answers "is one free" without waiting for
+/// anything.
 /// </para>
 /// <para>
-/// The clip is submitted as one buffer with <c>EndOfStream</c> set and <c>LoopCount</c> when the voice
-/// loops, so looping and the end of the sound are XAudio2's to report rather than ours to count. The
-/// buffer is owned by the voice until it is disposed, because XAudio2 reads from it on its own thread.
+/// The buffers are unmanaged memory this sink owns, filled by a straight copy: XAudio2 reads them on
+/// its own thread, and the graph's own block is reused for the next quantum the moment the copy is
+/// done, so the two cannot share one.
 /// </para>
 /// </remarks>
-internal sealed class XAudio2Voice : IPlatformVoice
+internal sealed class XAudio2Sink : IPlatformSink
 {
-    /// <summary><c>XAUDIO2_LOOP_INFINITE</c>: loop until the voice is stopped.</summary>
-    private const uint LoopInfinite = 255;
+    /// <summary>How many blocks may be in flight: one being filled, one queued, one playing.</summary>
+    private const int Slots = 3;
 
-    private readonly AudioClip _clip;
-    private readonly bool _loops;
     private readonly object _gate = new();
+    private readonly IntPtr[] _memory = new IntPtr[Slots];
+    private readonly Vortice.XAudio2.AudioBuffer[] _buffers = new Vortice.XAudio2.AudioBuffer[Slots];
 
     private IXAudio2? _engine;
     private IXAudio2MasteringVoice? _mastering;
     private IXAudio2SourceVoice? _voice;
-    private AudioBuffer? _buffer;
-    private float _volume;
-    private bool _stopped;
+    private TaskCompletionSource? _pending;
+    private string? _failure;
+    private int _head;
+    private int _tail;
+    private int _blockBytes;
+    private bool _disposed;
 
-    public XAudio2Voice(PlatformDevice device, AudioClip clip, float volume, bool loop)
+    /// <summary>Opens the engine, the mastering voice and the source voice, or records why not.</summary>
+    /// <param name="device">The endpoint to play on.</param>
+    /// <param name="sampleRate">The rate the blocks arrive at.</param>
+    /// <param name="channels">How many interleaved channels each frame has.</param>
+    public XAudio2Sink(PlatformDevice device, int sampleRate, int channels)
     {
-        Device = device;
-        _clip = clip;
-        _volume = volume;
-        _loops = loop;
+        _blockBytes = AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum *
+            channels * sizeof(float);
+
+        try
+        {
+            _engine = XAudio2.XAudio2Create(registerCallback: false);
+
+            // The mastering voice is created at the context's own format, so the source voice and its
+            // output agree and XAudio2 resamples once, to the device.
+            _mastering = _engine.CreateMasteringVoice((uint)channels, (uint)sampleRate, deviceId: device.Id);
+            _engine.StartEngine();
+
+            var format = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, channels);
+            _voice = _engine.CreateSourceVoice(format, enableCallbackEvents: true);
+            _voice.BufferEnd += OnBufferEnd;
+            _voice.VoiceError += OnVoiceError;
+
+            for (int slot = 0; slot < Slots; slot++)
+            {
+                _memory[slot] = Marshal.AllocHGlobal(_blockBytes);
+                _buffers[slot] = new Vortice.XAudio2.AudioBuffer(_memory[slot], (uint)_blockBytes, BufferFlags.None);
+            }
+        }
+        catch (Exception error)
+        {
+            Volatile.Write(ref _failure, $"XAudio2 could not open a stream: {error.Message}");
+            Release();
+        }
     }
 
     /// <inheritdoc/>
-    public event Action<bool>? Ended;
+    public string? Failure => Volatile.Read(ref _failure);
 
-    /// <summary>The device this voice plays on.</summary>
-    public PlatformDevice Device { get; }
-
-    /// <summary>Why no voice could be opened, or null when there is one.</summary>
-    public string? Failure { get; private set; }
+    /// <inheritdoc/>
+    public TimeSpan? OutputLatency => null;
 
     /// <inheritdoc/>
     public void Start()
     {
         lock (_gate)
         {
-            if (_voice is not null || _stopped)
+            if (_disposed)
             {
-                return;
-            }
-
-            try
-            {
-                Open();
-            }
-            catch (Exception error)
-            {
-                // A device that vanished between enumeration and playback is not an application's bug:
-                // it is reported as a lost device, which is what it is.
-                Failure = error.Message;
-                Ended?.Invoke(true);
                 return;
             }
         }
 
-        // Started outside the lock, because XAudio2 calls back on its own thread and a callback that
-        // wanted the lock while it was held would deadlock on the first block.
         _voice?.Start();
     }
 
     /// <inheritdoc/>
-    public void Pause()
+    public unsafe bool TryWrite(ReadOnlyMemory<byte> block)
     {
-        lock (_gate)
+        var voice = _voice;
+
+        if (voice is null || Failure is not null)
         {
-            _voice?.Stop();
+            return false;
         }
+
+        int tail = Volatile.Read(ref _tail);
+        int head = Volatile.Read(ref _head);
+
+        // One buffer being filled, one queued and one playing: a fourth would be a block the device
+        // has no room for, and waiting for it here is exactly what this design refuses to do.
+        if (tail - head >= Slots)
+        {
+            return false;
+        }
+
+        var source = block.Span;
+
+        if (source.Length != _blockBytes)
+        {
+            return false;
+        }
+
+        int slot = tail % Slots;
+        source.CopyTo(new Span<byte>((void*)_memory[slot], _blockBytes));
+        try
+        {
+            voice.SubmitSourceBuffer(_buffers[slot]);
+        }
+        catch (Exception error)
+        {
+            Volatile.Write(ref _failure, $"XAudio2 refused a buffer: {error.Message}");
+            CompletePending();
+            return false;
+        }
+
+        Volatile.Write(ref _tail, tail + 1);
+        return true;
     }
 
     /// <inheritdoc/>
-    public void Resume()
-    {
-        lock (_gate)
-        {
-            // Stopping a source voice keeps its queued buffer, so starting it again continues from
-            // where it stopped rather than from the beginning of the clip.
-            _voice?.Start();
-        }
-    }
+    public ValueTask WriteAsync(ReadOnlyMemory<byte> block, CancellationToken cancellationToken) =>
+        new(WriteSlowAsync(block, cancellationToken));
 
     /// <inheritdoc/>
     public void Stop()
     {
-        IXAudio2SourceVoice? voice;
+        var voice = _voice;
 
-        lock (_gate)
+        if (voice is null)
         {
-            if (_stopped)
-            {
-                return;
-            }
-
-            _stopped = true;
-            voice = _voice;
+            return;
         }
 
-        voice?.Stop();
-    }
-
-    /// <inheritdoc/>
-    public void SetVolume(float volume)
-    {
-        lock (_gate)
+        try
         {
-            _volume = volume;
-
-            if (_voice is not null)
-            {
-                _voice.Volume = volume;
-            }
+            voice.Stop();
+            voice.FlushSourceBuffers();
+        }
+        catch (Exception)
+        {
+            // A device that has gone is not a condition a close should propagate.
         }
     }
 
     /// <inheritdoc/>
     public void Dispose()
     {
-        IXAudio2SourceVoice? voice;
-        IXAudio2MasteringVoice? mastering;
-        IXAudio2? engine;
-        AudioBuffer? buffer;
-
         lock (_gate)
         {
-            _stopped = true;
-            voice = _voice;
-            _voice = null;
-            mastering = _mastering;
-            _mastering = null;
-            engine = _engine;
-            _engine = null;
-            buffer = _buffer;
-            _buffer = null;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
         }
+
+        CompletePending();
+        Release();
+    }
+
+    private async Task WriteSlowAsync(ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
+    {
+        while (!TryWrite(block))
+        {
+            if (Failure is not null || _disposed)
+            {
+                return;
+            }
+
+            await WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private Task WaitForRoomAsync(CancellationToken cancellationToken)
+    {
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref _pending, pending);
+
+        return pending.Task.WaitAsync(cancellationToken);
+    }
+
+    /// <summary>One submitted buffer has played out, so its slot is free again.</summary>
+    private void OnBufferEnd(IntPtr context)
+    {
+        Volatile.Write(ref _head, Volatile.Read(ref _head) + 1);
+        CompletePending();
+    }
+
+    /// <summary>The engine or the device failed, which is reported rather than thrown.</summary>
+    private void OnVoiceError(IXAudio2SourceVoice.VoiceErrorArgs args)
+    {
+        Volatile.Write(ref _failure, $"XAudio2 reported a voice error: {args}");
+        CompletePending();
+    }
+
+    private void CompletePending()
+    {
+        var pending = Interlocked.Exchange(ref _pending, null);
+        pending?.TrySetResult();
+    }
+
+    private void Release()
+    {
+        var voice = _voice;
+        var mastering = _mastering;
+        var engine = _engine;
+
+        _voice = null;
+        _mastering = null;
+        _engine = null;
 
         if (voice is not null)
         {
             voice.BufferEnd -= OnBufferEnd;
-            voice.StreamEnd -= OnStreamEnd;
             voice.VoiceError -= OnVoiceError;
-            voice.Stop();
+
+            try
+            {
+                voice.Stop();
+            }
+            catch (Exception)
+            {
+                // Nothing to do about a voice that has already stopped.
+            }
+
             voice.Dispose();
         }
 
-        // The buffer outlives the voice's last read, and only then is it safe to free.
-        buffer?.Dispose();
+        for (int slot = 0; slot < Slots; slot++)
+        {
+            _buffers[slot]?.Dispose();
+
+            if (_memory[slot] != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_memory[slot]);
+                _memory[slot] = IntPtr.Zero;
+            }
+        }
+
         mastering?.Dispose();
         engine?.Dispose();
     }
-
-    /// <summary>Builds the engine, the mastering voice for this device and the source voice for this clip.</summary>
-    private void Open()
-    {
-        _engine = XAudio2.XAudio2Create(registerCallback: false);
-
-        // The mastering voice is created at the clip's own format, so the source voice and its output
-        // agree on a rate and XAudio2 only has to resample once, to the device.
-        _mastering = _engine.CreateMasteringVoice(
-            (uint)_clip.Channels,
-            (uint)_clip.SampleRate,
-            deviceId: Device.Id);
-
-        _engine.StartEngine();
-
-        var format = new WaveFormat(_clip.SampleRate, 16, _clip.Channels);
-        _voice = _engine.CreateSourceVoice(format, enableCallbackEvents: true);
-
-        _voice.Volume = _volume;
-        _voice.BufferEnd += OnBufferEnd;
-        _voice.StreamEnd += OnStreamEnd;
-        _voice.VoiceError += OnVoiceError;
-
-        // One buffer for the whole clip, owned until this voice is disposed: XAudio2 reads it from its
-        // own thread, and handing it a managed array it might later collect is how a sound becomes a
-        // click or a crash.
-        _buffer = new AudioBuffer(_clip.Samples.ToArray())
-        {
-            LoopCount = _loops ? LoopInfinite : 0,
-        };
-
-        _voice.SubmitSourceBuffer(_buffer);
-    }
-
-    /// <summary>Every submitted buffer has played, which is the end of a clip that does not loop.</summary>
-    private void OnBufferEnd(IntPtr context) => Ended?.Invoke(false);
-
-    /// <summary>XAudio2 reports a whole stream, which arrives after the buffer that ended it.</summary>
-    private void OnStreamEnd() => Ended?.Invoke(false);
-
-    /// <summary>The device went away, or the engine failed: either way the sound has stopped.</summary>
-    private void OnVoiceError(IXAudio2SourceVoice.VoiceErrorArgs args) => Ended?.Invoke(true);
 }

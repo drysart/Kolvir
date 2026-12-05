@@ -4,11 +4,15 @@ A cross-platform way to play sound: load a clip, play it, stop it, and know wher
 duration. It is the audio counterpart of `Image` - the same shape of object, the same clock rule, the
 same ownership rule - with a device underneath where the picture had a drawing surface.
 
-Scope is deliberate and small: **UI sounds**. One-shot playback, looping, per-voice volume, pause and
-stop, a position that can drive a progress bar, and a list of output devices to choose between. Not in
-this feature, and not planned on the strength of it: recording and capture, a mixing graph or any DSP,
-MIDI, and streaming music with seek. If music playback arrives it arrives as playback of whole decoded
-clips first, because that is what the rest of this document already has to solve.
+Scope started small - **UI sounds** - and has grown the one thing UI sounds could not reach: a
+**processing graph**. One-shot playback, looping, per-voice volume, pause and stop, a position that can
+drive a progress bar, and a list of devices to choose between, and underneath them a Web Audio shaped
+graph of nodes - oscillators, filters, delays, a worklet for the application's own DSP - that renders
+on its own thread at the context's own rate. The graph is additive: every clip behaviour below is
+unchanged except where section 8 records otherwise. Not in this feature, and not planned on the
+strength of it: recording and capture, MIDI, and streaming music with seek. If music playback arrives
+it arrives as playback of whole decoded clips first, because that is what the rest of this document
+already has to solve.
 
 ## 1. The rung: 3
 
@@ -39,8 +43,8 @@ The surface consequence is section 5's rule again: a separate assembly cannot ad
 |---|---|---|---|
 | Enumerate outputs | `IMMDeviceEnumerator` (id, friendly name, default role) | HAL: `AudioObjectGetPropertyData` on `kAudioHardwarePropertyDevices`, filtered to devices with output streams | `pa_context_get_sink_info_list` |
 | Default device | `eConsole`/`eMultimedia` role | `kAudioHardwarePropertyDefaultOutputDevice` | `pa_context_get_sink_info_by_name("@DEFAULT_SINK@")` |
-| Play to a chosen endpoint | `IXAudio2::CreateMasteringVoice` with the MMDevice id, through `Vortice.XAudio2` | `AudioQueue` with `kAudioQueueProperty_CurrentDevice` set to the device UID | `pa_simple_new(dev: sinkName, ...)` |
-| Mixing and resampling | XAudio2 mixes the voices and resamples to the mastering voice | AudioQueue converts; the device mixes | the server mixes across streams; the package converts to the sink's rate |
+| Play to a chosen endpoint | one `IXAudio2MasteringVoice` per device, with the MMDevice id, through `Vortice.XAudio2` | one `AudioQueue` per device, with `kAudioQueueProperty_CurrentDevice` set to the device UID | one `pa_stream` per device, named after the sink |
+| Mixing and resampling | the graph mixes and resamples into one float stream; XAudio2 converts that to the mastering voice | the graph mixes; AudioQueue converts | the graph mixes and resamples; the server mixes across streams |
 | Decode | Media Foundation, or ours | AVFoundation/AudioToolbox, or ours | GStreamer, or ours |
 | With no sound server | normal on any desktop | normal | **the common case on a bare VM or a container** |
 
@@ -81,9 +85,12 @@ in section 9.
 - **`AudioQueue` runs with no run loop.** `AudioQueueNewOutput` with a null run loop and a null run
   loop mode starts and plays on its own threads, which is what a UI-sound engine wants: no
   `CFRunLoop` to own and no thread of ours in the path.
-- **`pa_simple` cannot enumerate but can target.** The simple API has no sink list, so enumeration
-  needs the asynchronous `pa_context` and its main loop, while playback can stay on the blocking
-  simple API and still pick the sink by name.
+- **`pa_simple` was the wrong API for a pull-shaped stream.** It has no sink list, so enumeration
+  needs the asynchronous `pa_context` and its main loop whatever plays the sound - and it cannot
+  answer "is there room", which is why it blocks. Playback therefore uses `pa_stream` with
+  `pa_mainloop_prepare`/`pa_mainloop_poll`/`pa_mainloop_dispatch` driven from the package's own
+  thread and `pa_stream_writable_size` for the question. This is the one place the Linux half is
+  fiddly rather than small, and it is the least testable code in the feature.
 - **`pa_context_get_server_info` could not be decoded.** `default_sink_name` read as garbage from the
   `pa_server_info` layout, so the default is resolved with `pa_context_get_sink_info_by_name` on the
   literal name `@DEFAULT_SINK@`, which returns an ordinary `pa_sink_info`.
@@ -121,6 +128,8 @@ voice.Stop();
 var where = voice.Position;                                // where in the clip, right now
 ```
 
+The graph those calls now render through has an API of its own - `AudioContext`, `IAudioNode`, `AudioParam` and the node inventory - described in [AUDIO-GRAPH.md](AUDIO-GRAPH.md). `clip.Play()` and `Voice` are a facade over it rather than a second implementation, and `audio.GetContext(device)` hands an application the context a device renders into, so its own nodes render in the same graph rather than beside it.
+
 The rules, each one already the rule somewhere else in the library:
 
 - **The position is computed, never accumulated.** A voice records the anchor it started from and the
@@ -129,11 +138,16 @@ The rules, each one already the rule somewhere else in the library:
   audio thread is late, and a paused voice is frozen at a stored position rather than at wherever a
   counter happened to be.
 - **Nothing calls the application on the audio thread.** `Finished` and device changes are posted
-  through `Application.BeginInvoke`, which is the rule `Timer` follows. The audio thread allocates
-  nothing, takes no lock the UI thread holds, and never touches the control tree.
+  through `Application.BeginInvoke`, which is the rule `Timer` follows. The render thread allocates
+  nothing, takes no lock the UI thread holds, and never touches the control tree. That now includes a
+  worklet: an `AudioProcessor` runs on the render thread, so its per-quantum work allocates nothing
+  and its notifications to the application go through the same channel.
 - **The application owns the clip; the engine owns the voices.** Assigning a clip to two voices is
-  ordinary, and disposing a clip that is playing is the application's mistake - the same contract as
-  `ImageData` and `PictureBox.Image`.
+  ordinary, and the thing to be careful with is the voice rather than the clip: disposing a `Voice`
+  that is still playing is what stops the sound. A clip is not disposable, because it owns nothing:
+  the memory behind it belongs to the `AudioBuffer` the decoder filled, and the clip `Load` returns is
+  the only handle on that buffer. A later version makes a clip disposable for the streaming case,
+  where it would own a stream rather than a buffer.
 - **A voice belongs to the device it started on.** If that endpoint disappears the voice goes `Lost`
   and stops; it does not migrate to the new default. `Play()` with no device resolves the default at
   the moment of the call.
@@ -143,7 +157,8 @@ The rules, each one already the rule somewhere else in the library:
 - **`audio.Path` is the diagnostic**, in the same form as `GraphicsPath`: `XAudio2`, `CoreAudio`,
   `PulseAudio`, or the reason it bound to nothing - `audio (libpulse is not installed)`,
   `audio (no platform)`. One line, because when a machine makes no noise the first question is what
-  the feature thinks it is talking to.
+  the feature thinks it is talking to. A stream that fails mid-run keeps its reason too, so a device
+  that went away is readable rather than reported as a silent machine.
 
 ## 4. Devices, and the null device
 
@@ -166,8 +181,10 @@ The rules that make it a device rather than a stub:
 - **It is a real implementation.** It is not a mock for tests: it ships, applications may select it
   deliberately (a silent mode, an offline render), and a test that runs against it is testing the
   same code path an application without sound runs.
-- **It never produces samples.** Voices on it advance a timeline; nothing is mixed and nothing is
-  written, so it costs a timer per engine rather than a thread per device.
+- **It really renders and throws the samples away.** The null device is an ordinary sink at the
+  device's rate and channel count, so a graph on it is the same graph with the same clock and the
+  same latency, and a silent machine costs one render thread per context rather than a timer per
+  engine. That is the price of one code path, and it is the change section 8 records.
 
 ## 5. What the platforms cannot do
 
@@ -181,35 +198,41 @@ Stated in the feature's own terms, the way the badge feature states its own:
 - **A device removed mid-playback** - the voice stops and reports `Lost`. It does not follow the new
   default. Windows and PulseAudio both report device changes; macOS reports them through the HAL
   property listeners.
-- **Per-voice effects, panning, per-device latency reporting** - not offered anywhere. A feature that
-  exists on one platform and not the others is the kind of asymmetry that reads as broken.
+- **Per-device latency reporting** - measured on Windows and PulseAudio, estimated elsewhere, and
+  marked as an estimate rather than dressed up as a measurement. Per-voice effects and panning are no
+  longer on this list: they are graph nodes, so they exist on every platform by construction.
 
 ## 6. Layout
 
 ```
 ../src/features/Kolvir.Feature.Audio/
-    common/     IAudioEngine, AudioDeviceInfo, AudioClip, Voice, the timeline, WAV decoding
-    windows/    MMDevice enumeration, XAudio2 playback through Vortice.XAudio2
-    macos/      CoreAudio enumeration, AudioQueue playback
-    linux/      libpulse enumeration and playback
+    common/     the processing graph, IAudioEngine, AudioDeviceInfo, AudioClip, Voice, WAV decoding
+    windows/    MMDevice enumeration, one XAudio2 mastering voice per device
+    macos/      CoreAudio enumeration, one AudioQueue per device
+    linux/      libpulse enumeration, one pa_stream per device
 ```
 
-`common/` holds everything that is not a platform call, including the null device, the voice timeline
-and the WAV decoder, because all three are ordinary code. The platform folders hold `IPlatformAudio`:
-enumerate, and open a voice - a stream - for one clip on one device. That is a small interface, and
-the voice timeline, looping, volume and the null device are written once against it.
+`common/` holds everything that is not a platform call, including the whole processing graph, the null
+sink and the WAV decoder, because all three are ordinary code. The platform folders hold
+`IPlatformAudio`: enumerate, and open one `IPlatformSink` for one device - an open stream at a rate
+and a channel count that takes interleaved float blocks. That is a smaller interface than the one it
+replaces, and every behaviour a voice has - looping, volume, pause, position, the end of a clip - is
+written once against it, in the graph.
 
-Two shapes inside the seam are worth naming, because they decide the platform halves:
+Three shapes inside the seam are worth naming, because they decide the platform halves:
 
-- **One voice is one stream.** All three platforms mix streams for us, so a voice opens its own and
-  none of them has to share a stream between voices. That is also what lets a platform loop natively
-  where it can, and it is why there is no mixer in this package.
-- **Clips are 16-bit signed PCM.** The WAV reader converts 8-, 24- and 32-bit integers and 32-bit
-  floats to that one format as it loads, so the platform halves agree on one format to open a stream
-  with and no conversion happens twice.
-- **The silent device runs on one timer.** A voice there has no samples to consume, so the engine
-  keeps the deadlines and aims a single timer at the nearest one, re-aiming it every time it fires.
-  That is why a chained sequence of sounds takes the same time on a build machine as on speakers.
+- **One stream per device.** The graph mixes every node into the destination's stereo (or mono)
+  output, so a device has a stream and a voice is two nodes in it. Nothing loops natively any more: a
+  loop is a `AudioBufferSourceNode` reading its own buffer again, which costs nothing and behaves the
+  same on all three platforms.
+- **Clips are float32 planes.** The WAV reader scales 8-, 16-, 24- and 32-bit integers and passes
+  32-bit floats through, and the sinks take interleaved float, so between the decoder and the device
+  nothing is converted - and a clip is a `Span<float>` per channel rather than a byte buffer.
+- **The graph is pulled, not pushed.** A render thread asks the graph for a fixed quantum of 128
+  frames at the context's own rate and hands the driver a block of two quanta; the driver offers the
+  block to the sink and, if the device has no room, waits for the platform's own completion signal.
+  That is what keeps graph code off platform callback threads and lets an offline context render the
+  same graph with no thread at all.
 
 **`Vortice.XAudio2` is the package's one NuGet dependency, and it is Windows-only in two senses.** It
 belongs in the `net10.0-windows` item group of the package's project file and nowhere else: its
@@ -228,10 +251,11 @@ target only, and nothing else.
 
 ## 7. Testing
 
-- **A virtual device driven by the test clock.** `TimeProvider` is already the library's clock, so a
-  test plays a two-second clip, advances the clock, and asserts the position, the loop wrap and the
-  arrival of `Finished` without sleeping. The null device is this device with the mixing stage
-  removed, so the same tests cover it.
+- **A pump instead of a clock.** A context built in manual mode renders only when the test asks it
+  to, so a test renders a quantum, asserts on the samples, and renders the next - the same renderer,
+  the same block and the same sink as the realtime path, with the waiting removed. No test sleeps,
+  waits on a wall clock or starts a thread: `TestTimeRuleTests` fails the build if one does. Offline
+  rendering is the same idea without a sink at all, and is what the golden-PCM tests compare against.
 - **A capturing device for the samples.** Internal to the test project: the same timeline, with the
   frames it would have written retained, so volume scaling and WAV decoding are checked on numbers
   rather than on ears.
@@ -248,15 +272,18 @@ target only, and nothing else.
 | Decision | Why, and what was rejected |
 |---|---|
 | Rung 3 package | Section 1. Rejected: a seam in `Kolvir.Backend.*` (every application pays, and the backends are the wrong place for a feature most apps never enable). |
-| v1 is UI sounds only | One-shot, loop, volume, position, pause/stop. Rejected for now: streaming music with seek, mixing graph, DSP, capture, MIDI. |
+| UI sounds, and then the graph they needed | One-shot, loop, volume, position, pause/stop, and beneath them a Web Audio shaped node graph that renders on its own thread. Rejected for now: streaming music with seek, capture, MIDI. See [AUDIO-GRAPH.md](AUDIO-GRAPH.md). |
 | Devices are enumerable and selectable | Requested, and it is cheaper to do now than to retrofit: it decides the API shape (`Start(device:)`), and on Linux it forces the asynchronous `pa_context` for enumeration rather than the simple API alone. |
 | A `NullAudioDevice`, always present and the default when nothing else is | Never-empty `Devices`, never-null `DefaultDevice`, no `if` at every call site, and a silent machine is the common case on Linux VMs and CI. It is clock-driven so timing-dependent application logic keeps working, and it carries a `Reason` so silence is explainable. |
 | No third-party audio library | Rejected SDL2 (brings a competing window and event loop), miniaudio (a native blob in the deliverable), NAudio (Windows only, and a wrapper over WASAPI anyway). Everything used is in-box except `libpulse`, a system library rather than a shipped one - and `Vortice.XAudio2`, see the next row. |
 | Windows playback is XAudio2 through `Vortice.XAudio2` | XAudio2 enumerates nothing in 2.9, so MMDevice was needed regardless, and its voice interfaces cannot be hand-declared from .NET (measured: garbage from `GetVoiceDetails`, fast-fail in `GetState`). The wrapper is MIT, 65 KB itself, and was measured doing every v1 behaviour - device selection, callbacks, volume, native loop, pause/resume. What it buys is that the package stays a thin shim on all three platforms: XAudio2 mixes, resamples and loops, so there is no Windows-only mixer here. Rejected: hand-rolled WASAPI (works, was spiked, but XAudio2 gives no volume, no loop and no mixing, so Windows alone would need a mixer and a render thread), XAudio2 behind our own vtable interop (the measurement above), and WASAPI exclusive mode (section 10 on latency). |
 | WAV in managed code first | Zero native cost and it covers UI sounds. Vorbis/MP3 later, as vendored single-file decoders in this package rather than by dragging in Media Foundation or GStreamer for a beep. |
-| Clips are normalised to 16-bit PCM on load | One format for the three platform halves to open a stream with, and one the platforms all accept without a resampler in the path. Rejected: keeping each file's own width and letting the platform convert, which would make a 24-bit file sound wrong on whichever platform did not convert it correctly. |
+| Clips are normalised to float32 planes on load | One format for the graph to render in, the format all three sinks take, and the only format in which a mix can be summed without clipping at an intermediate step. Rejected: 16-bit PCM, which was right when a platform played the samples and wrong the moment the package recorded them; and keeping each file's own width, which would make a 24-bit file sound wrong wherever nobody converted it. |
 | Position computed from a clock | Section 3. Rejected: a frame counter incremented by the audio callback, which is wrong the moment a callback is late and wrong in a different way when the clock is a test's. |
 | No hotplug events in v1 | A snapshot list and `Refresh()`. The change notifications exist on all three platforms and are a follow-up, not a v1 requirement. |
+| The graph is Web Audio's, in C#'s spelling | The shape is specified to the level of coefficient formulas, so "the same graph renders the same samples" is a claim a test can hold. Types are `PascalCase`, interfaces take `I`, parameters are `camelCase`, and events follow `AddXHandler` rather than `on*`. Rejected: a design of our own, which would buy nothing a reader could look up. |
+| Pause is a 5 ms fade, and resume starts a new source | A source stopped at a quantum boundary is a step discontinuity, and a step is a click. Five milliseconds is short enough not to be heard as a fade. Rejected: `context.Suspend()`, which pauses every other voice on the device. |
+| A worklet is an ordinary `AudioProcessor` | There is nothing to load and nothing to name, so `AddModule(name, factory)` and a registry would have no members and a string to misspell. A processor shares the heap with the UI thread, so the port and its messages would imitate a realm boundary this library does not have. |
 
 ## 9. Steps
 
@@ -269,8 +296,12 @@ target only, and nothing else.
 | 5 | `linux/`: `IPlatformAudio` over libpulse, with `NativeLibrary.TryLoad` and the reason strings, and `AddAudio()` | **done** |
 | 6 | `windows/`: MMDevice enumeration, XAudio2 voices through `Vortice.XAudio2`, scoped to the Windows target | **done** |
 | 7 | `macos/`: CoreAudio enumeration and AudioQueue output | **done** |
-| 8 | Tests: the timeline, the null device's invariants, WAV decoding, volume | **done** |
+| 8 | Tests: the timeline, the null device's invariants, WAV decoding, volume - now as sink and PCM assertions rather than voice assertions | **done** |
 | 9 | Demo **Audio** page; `DEVELOPER-GUIDE.md` section; `FEATURE-COST-POLICY.md` worked example | **done** |
+| 10 | `common/Graph`: the renderer, `AudioParam` and its timeline, `AudioBuffer` over native memory, the command ring, the three drivers, `AudioDestinationNode`, `GainNode`, `ConstantSourceNode` | **done** |
+| 11 | The port: `AudioBufferSourceNode`, one sink per platform, `Voice` over the graph, and `IPlatformVoice` deleted | **done** |
+| 12 | The node inventory: oscillator and waves, delay and filters, the routing pair, panner and compressor, convolver and analyser, and the worklet | **done** |
+| 13 | The graph reference (`AUDIO-GRAPH.md`), `DEVELOPER-GUIDE.md`'s graph section and the sample's Graph page | **done** |
 
 ### Spike runs
 
