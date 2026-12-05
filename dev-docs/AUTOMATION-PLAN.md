@@ -150,12 +150,13 @@ frame clock had stopped with it (`IsIconic`, and `DWMWA_CLOAKED` for an occluded
 was ever going to arrive. The answer was true and useless: a script cannot tell "your change did not
 finish" from "the platform was never going to paint this", and the first is the one worth failing on.
 
-So when no window is in a state where the platform would paint it, `sync` renders the tree itself -
-`UiHost.PerformLayout()` and `UiHost.Paint(canvas, full: true)` into an `SKBitmap` the feature owns -
-and answers with `painted` and `forced` beside `frame`, so a client can tell a rendered frame from
-one the application drew. `"force": true` asks for that render directly, whatever the window is doing.
+So when no window is in a state where the platform would paint it, `sync` ticks the application's
+frame handlers once and then renders the tree itself - `UiHost.PerformLayout()` and
+`UiHost.Paint(canvas, full: true)` into an `SKBitmap` the feature owns - and answers with `painted`
+and `forced` beside `frame`, so a client can tell a rendered frame from one the application drew.
+`"force": true` asks for that pair directly, whatever the window is doing.
 
-Four things are part of the decision rather than details of it:
+Five things are part of the decision rather than details of it:
 
 - **The size is remembered, not read.** A minimised Win32 window can report no client size at all,
   and a zero-pixel render is a blank image that looks like a defect in the application. The feature
@@ -174,13 +175,23 @@ Four things are part of the decision rather than details of it:
   **The consequence is stated in [AUTOMATION.md](AUTOMATION.md): a forced frame does reach the
   application's own frame-painted handlers.** Only the present is absent; the document does not claim
   otherwise, because a handler attached to "a frame was painted" cannot distinguish the two.
-- **A render is not a tick.** A forced render paints the current state of an animation whose clock is
-  paused. Advancing the animation is a *forced tick* - dispatching the application's frame-request
-  handlers out of band - which only the frame-request manager can do, so it is a core capability
-  rather than part of this feature, with its own change. `SyncCommand`'s forced-render path leaves the
-  place it goes and a comment saying so; the two are documented apart because conflating them is the
-  mistake a reader makes, and because a tick advances by the real time that passed, which after a
-  pause is one large jump rather than one frame interval.
+- **A render is not a tick, and a forced settle does both - in that order.** A render paints the
+  current state of an animation whose clock is paused; only a tick moves it. The tick was always going
+  to be a core capability rather than this feature's, because only the manager that holds the handlers
+  can dispatch them, and core's `IFrameRequestManager.ForceTick()` (PR #253) is now that capability:
+  handlers on the calling thread, a throw if the caller does not own the UI thread, a throw on
+  re-entry, and no un-gating of the paused clock.
+  **The tick comes first because the other order is useless**: rendered first, the frame would be the
+  state the pause left behind and the tick would have achieved nothing. The advancement is real
+  elapsed time, so after a pause it is one large jump - correct, and **not** one frame interval - and
+  that sentence is the one a reader otherwise gets wrong.
+  A window with no manager - core registers none, the headless backend registers none, a backend may
+  decline - has no animation to advance, so the tick is skipped and the render still happens: absence
+  is the signal, not a failure.
+- **A tick that cannot be dispatched is not dispatched, not guessed at.** The tick needs the UI
+  thread, so it is only attempted when the settle ran on it: marshalled for a running application, in
+  place for one with no loop only if the calling thread is the one that owns the UI. An application
+  with no loop has nothing whose clock has paused anyway.
 
 `wait` arrives in layer 3, when there is a predicate worth waiting on - a control property reaching a
 value, a window appearing.
@@ -312,7 +323,7 @@ added.
 
 | Layer | Contents | State |
 |---|---|---|
-| 1 | Transport, protocol, process-wide information (`hello`, `app`, `ping`, `sync`, `auth`), and the forced frame that makes `sync` work against a window nothing will paint | **Built** |
+| 1 | Transport, protocol, process-wide information (`hello`, `app`, `ping`, `sync`, `auth`), and the tick-then-render that makes `sync` work against a window nothing will paint | **Built** |
 | 2 | Windows: enumeration, description, subwindows, the menu bar, window actions | Not started |
 | 3 | The control tree: addressing, generated property access, events, `wait`, the source generator | Not started |
 | 4 | Input and screenshots, in both `virtual` and `native` modes | Not started |
@@ -349,6 +360,15 @@ size rather than zero pixels, and a change made between two forced renders chang
 those tests cannot cover is a *real* minimised Win32 window, because a headless window can never be
 shown and a shown one needs a desktop; the end-to-end demo test covers the other half - a visible
 window answering with no `forced` field at all.
+
+The tick half needs an application that is really running: a loop on a thread of its own, a socket,
+and a window that is shown and minimised. That harness exists because the tick is dispatched through
+the same marshal the render is, and the manager refuses a tick from any thread but the UI's - so a
+test on an application with no loop would never exercise the path that runs in production. The
+animation is driven by a `TimeProvider` the test advances by hand, which makes "the tick advanced it
+by 1500 ms" an assertion about the feature rather than about how long the machine took, and the same
+suite asserts the three edges: a forced settle with no frame manager still renders, every tick arrives
+on the UI thread, and a *visible* window is still left to paint and still times out when it does not.
 
 ## Non-goals
 

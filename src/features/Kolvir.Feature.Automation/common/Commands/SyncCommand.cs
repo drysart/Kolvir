@@ -26,11 +26,12 @@ namespace Kolvir.Feature.Automation;
 /// <b>A window the platform will not paint is rendered instead of waited for.</b> A minimised,
 /// hidden or otherwise unpaintable window produces no frame at all, so waiting would spend the whole
 /// timeout to report that a write which succeeded had not finished. When no window is in a state
-/// where the platform would paint it, this renders the tree itself - see
-/// <see cref="ForcedRenderer"/> - and answers with <c>painted</c> and <c>forced</c> so a client can
-/// tell a real frame from a rendered one. A client may also ask for that with <c>"force": true</c>,
-/// which renders whether or not a window could have painted. An application with no window at all
-/// still waits rather than rendering nothing, because a window may yet be created.
+/// where the platform would paint it, this ticks the application's frame handlers once and then
+/// renders the tree itself - see <see cref="ForcedRenderer"/> - and answers with <c>painted</c> and
+/// <c>forced</c> so a client can tell a real frame from a rendered one. A client may also ask for
+/// that with <c>"force": true</c>, which renders whether or not a window could have painted. An
+/// application with no window at all still waits rather than rendering nothing, because a window may
+/// yet be created.
 /// </para>
 /// <para>
 /// <b>A timeout that is genuine is still a timeout.</b> A window that is visible, unminimised and
@@ -101,7 +102,9 @@ internal static class SyncCommand
     /// An application that is not running has no loop, so there is no UI thread to marshal to and
     /// nothing else touching the tree: the calling thread is the only reader, and settles in place.
     /// That is a test harness or a client that connected during startup, and waiting out a timeout
-    /// there would report a slow application that does not exist.
+    /// there would report a slow application that does not exist. A tick is dispatched there only if
+    /// that thread is the one that owns the UI, which is what <see cref="IFrameRequestManager"/>
+    /// requires and throws for.
     /// </para>
     /// </remarks>
     private static int Settle(CommandContext context, bool force)
@@ -117,7 +120,7 @@ internal static class SyncCommand
                 {
                     if (force || !context.Renderer.AnyWindowCanPaint())
                     {
-                        rendered = Render(context);
+                        rendered = Render(context, tick: true);
                     }
                 },
                 synchronous: true);
@@ -127,34 +130,33 @@ internal static class SyncCommand
 
         if (force || !context.Renderer.AnyWindowCanPaint())
         {
-            return Render(context);
+            return Render(context, tick: application.CheckAccess());
         }
 
         return 0;
     }
 
-    /// <summary>Renders every window that can be rendered, and disposes the pixels it did not need.</summary>
-    private static int Render(CommandContext context)
+    /// <summary>
+    /// Renders every window that can be rendered, and disposes the pixels it did not need.
+    /// </summary>
+    /// <param name="context">The session's context.</param>
+    /// <param name="tick">
+    /// True to run the application's frame-request handlers once first. It is false only when the
+    /// caller cannot be on the UI thread, which is the one thing those handlers may not run on.
+    /// </param>
+    /// <remarks>
+    /// <b>A forced settle ticks, then renders, and the order is the reason it is useful.</b> A
+    /// minimised window's frame clock is paused, so an animation has stopped where it was: the tick
+    /// is what moves it, and the render is what shows where it got to. Rendered first, the frame
+    /// would be the state the pause left behind and the tick would have achieved nothing.
+    /// </remarks>
+    private static int Render(CommandContext context, bool tick)
     {
-        // A forced *tick* belongs here, before the render: dispatch the frame-request handlers the
-        // application's windows hold, once, out of band, so an animation whose clock has paused
-        // advances before the pixels are taken. It is deliberately not written yet. Only the
-        // IFrameRequestManager a window's scope provides can dispatch the handlers it holds, and the
-        // member that does it is a core capability with its own change; this feature must not reach
-        // into the manager by any other route, reflection least of all. When it exists, the call is:
-        //
-        //     foreach (Window window in context.Application.Windows)
-        //     {
-        //         if (window.Services.GetService(typeof(IFrameRequestManager)) is IFrameRequestManager manager)
-        //         {
-        //             manager.ForceFrame();   // the name the core change settles on
-        //         }
-        //     }
-        //
-        // A window with no manager - the headless backend registers none, and a backend may decline
-        // - means no tick is available for it, which is not an error: the render below still draws
-        // the current state. A tick is not a render: a tick advances the animation by the real time
-        // that has passed, and a render only shows where it got to.
+        if (tick)
+        {
+            Tick(context.Application);
+        }
+
         List<ForcedFrame> frames = context.Renderer.RenderAll();
 
         try
@@ -166,6 +168,47 @@ internal static class SyncCommand
             foreach (ForcedFrame frame in frames)
             {
                 frame.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Runs each window's frame-request handlers once, now, so an animation whose clock has paused
+    /// advances by the real time that has passed.
+    /// </summary>
+    /// <param name="application">The application whose windows to tick. It must own the UI thread.</param>
+    /// <remarks>
+    /// <para>
+    /// <b>The jump is the correct answer, not a defect.</b> A handler measures the gap itself with a
+    /// <see cref="TimeProvider"/>, so a forced tick after a pause advances the animation by the whole
+    /// pause. One forced tick is not one frame interval, and treating the jump as a bug would put the
+    /// animation back out of step with the clock it is driven from.
+    /// </para>
+    /// <para>
+    /// <b>The manager is optional and its absence is not a failure.</b> Core registers none, the
+    /// headless backend registers none, and an application with no frame facility has no animation to
+    /// advance: the render below still paints whatever state it is in. That is why this asks rather
+    /// than reaching into anything, and why a window without one is skipped rather than reported.
+    /// </para>
+    /// <para>
+    /// <b>This is core's capability, not this feature's.</b> Only the manager that holds the handlers
+    /// can dispatch them, so the dispatch rule - the UI thread, no dispatch from inside a dispatch -
+    /// lives in <see cref="IFrameRequestManager.ForceTick"/> and throws rather than being worked
+    /// around here.
+    /// </para>
+    /// </remarks>
+    private static void Tick(Application application)
+    {
+        foreach (Window window in application.Windows)
+        {
+            if (window.IsClosed)
+            {
+                continue;
+            }
+
+            if (window.Services.GetService(typeof(IFrameRequestManager)) is IFrameRequestManager manager)
+            {
+                manager.ForceTick();
             }
         }
     }
