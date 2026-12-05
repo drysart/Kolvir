@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using SkiaSharp;
 
 namespace Kolvir;
@@ -41,7 +40,8 @@ public class ProgressBar : Control
     private ProgressBarStyle _style = ProgressBarStyle.Continuous;
     private TimeSpan? _marqueeAnimationSpeed;
     private TimeSpan _marqueeInterval = FallbackMarqueeAnimationSpeed;
-    private long _marqueeTimestamp;
+    private TimeProvider _clock = TimeProvider.System;
+    private long? _marqueeTimestamp;
     private Timer? _marquee;
     private FrameRequest _marqueeFrameRequest;
     private Window? _marqueeWindow;
@@ -354,7 +354,7 @@ public class ProgressBar : Control
             // Stamped here rather than on the first frame, so the time between the start and the
             // frame that follows it is part of the sweep. The handler runs on the UI thread, and
             // the manager defers a registration made during a paint to the next frame.
-            _marqueeTimestamp = Stopwatch.GetTimestamp();
+            _marqueeTimestamp = _clock.GetTimestamp();
             _marqueeFrameRequest = manager.AddFrameRequestedHandler(OnMarqueeFrame);
             return;
         }
@@ -372,7 +372,7 @@ public class ProgressBar : Control
             _marquee.Interval = _marqueeInterval;
         }
 
-        _marqueeTimestamp = 0;
+        _marqueeTimestamp = null;
         _marquee.Start();
     }
 
@@ -433,10 +433,10 @@ public class ProgressBar : Control
         // Measured, not assumed: the platform's timer granularity rarely matches the interval it
         // was asked for, and a display-driven interval is not exact either. Advancing by the time
         // that actually passed is what keeps MarqueeSweepsPerSecond a real unit.
-        long now = Stopwatch.GetTimestamp();
-        TimeSpan elapsed = _marqueeTimestamp == 0
-            ? _marqueeInterval
-            : Stopwatch.GetElapsedTime(_marqueeTimestamp, now);
+        long now = _clock.GetTimestamp();
+        TimeSpan elapsed = _marqueeTimestamp is { } stamp
+            ? _clock.GetElapsedTime(stamp, now)
+            : _marqueeInterval;
 
         _marqueeTimestamp = now;
         AdvanceMarquee(elapsed);
@@ -472,17 +472,17 @@ public class ProgressBar : Control
             return;
         }
 
-        long now = Stopwatch.GetTimestamp();
+        long now = _clock.GetTimestamp();
 
         // Unstamped only if a frame arrived before the start's own stamp landed; measuring from
         // the epoch instead would jump the sweep by however long the process has been running.
-        if (_marqueeTimestamp == 0)
+        if (_marqueeTimestamp is not { } stamp)
         {
             _marqueeTimestamp = now;
             return;
         }
 
-        TimeSpan elapsed = Stopwatch.GetElapsedTime(_marqueeTimestamp, now);
+        TimeSpan elapsed = _clock.GetElapsedTime(stamp, now);
 
         if (_marqueeAnimationSpeed is { } speed && elapsed < speed)
         {
@@ -491,6 +491,21 @@ public class ProgressBar : Control
 
         _marqueeTimestamp = now;
         AdvanceMarquee(elapsed);
+    }
+
+    /// <summary>
+    /// The clock the sweep measures its gaps with. Defaults to <see cref="TimeProvider.System"/>.
+    /// </summary>
+    /// <remarks>
+    /// A seam rather than API. The floor is a question about a gap, and a test that sleeps for the
+    /// short side of one can only promise the gap is at least what it asked for - never that it is
+    /// under the floor - so it would assert a premise the primitive cannot provide. Replacing the
+    /// clock makes the gap the test chose. Assigning null restores the system clock.
+    /// </remarks>
+    internal TimeProvider Clock
+    {
+        get => _clock;
+        set => _clock = value ?? TimeProvider.System;
     }
 
     /// <summary>Whether the bar holds a frame request. A test seam for the one-clock invariant.</summary>

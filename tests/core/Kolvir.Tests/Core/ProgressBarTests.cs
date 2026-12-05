@@ -11,9 +11,10 @@ namespace Kolvir.Tests;
 /// <remarks>
 /// <para>
 /// These are the first tests this control has had, and the ones that matter are about which clock it
-/// holds rather than about the arithmetic inside a frame - that arithmetic is unchanged from the
-/// timer path, and the sweep's speed is measured on a real display instead
-/// (<c>FRAME-REQUESTS.md</c> section 10).
+/// holds and what its floor means rather than about the arithmetic inside a frame - that arithmetic
+/// is unchanged from the timer path, and the sweep's speed on a real display is still a hardware
+/// observation (<c>FRAME-REQUESTS.md</c> section 10). The floor itself is asserted against a clock
+/// the test owns (<see cref="TestClock"/>), so the gap a frame sees is the gap the test chose.
 /// </para>
 /// <para>
 /// An advance is observed as <see cref="UiHost.IsUpdatePending"/>: the effect of an advance is an
@@ -55,7 +56,8 @@ public sealed class ProgressBarTests : HeadlessTestBase
     public void AFramesAdvanceInvalidatesTheBarOnceAndThePaintBetweenThemDoesNot()
     {
         var windows = new FrameWindows();
-        var bar = new ProgressBar { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee };
+        var clock = new TestClock();
+        var bar = new ProgressBar { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee, Clock = clock };
 
         using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(bar), 200f, 40f, options: windows.Options("progress-bar-frames"));
         var frames = windows.Provide(scene.Window);
@@ -71,7 +73,8 @@ public sealed class ProgressBarTests : HeadlessTestBase
 
             for (var i = 0; i < 3; i++)
             {
-                Thread.Sleep(20);
+                // One display's time, so each frame is a real gap rather than an instant.
+                clock.Advance(TimeSpan.FromMilliseconds(16));
                 frames.Dispatch();
 
                 Assert.IsTrue(scene.Host.IsUpdatePending, $"frame {i + 1} advanced the sweep and asked for a repaint");
@@ -88,11 +91,13 @@ public sealed class ProgressBarTests : HeadlessTestBase
     public void AFrameSpeedIsAFloorOnHowOftenTheBarAdvances()
     {
         var windows = new FrameWindows();
+        var clock = new TestClock();
         var bar = new ProgressBar
         {
             Dock = DockStyle.Fill,
             Style = ProgressBarStyle.Marquee,
             MarqueeAnimationSpeed = TimeSpan.FromMilliseconds(250),
+            Clock = clock,
         };
 
         using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(bar), 200f, 40f, options: windows.Options("progress-bar-frames"));
@@ -100,26 +105,24 @@ public sealed class ProgressBarTests : HeadlessTestBase
 
         scene.RunWhileShown(() =>
         {
+            // The clock is stamped when the marquee starts, and every gap below is the test's, so
+            // the floor is asserted exactly rather than hoped for through a sleep.
             scene.Paint();
             scene.Paint();
 
-            // The clock is stamped when the marquee starts, so the first frame would measure the
-            // test's own setup rather than a gap the test chose. Take one frame after the floor has
-            // certainly passed: it advances, and that advance moves the stamp, so the frame below
-            // is measured from here.
-            Thread.Sleep(300);
+            clock.Advance(TimeSpan.FromMilliseconds(300));
             frames.Dispatch();
-            Assert.IsTrue(
-                scene.Host.IsUpdatePending,
-                "a frame past the floor advances and moves the clock's stamp");
+            Assert.IsTrue(scene.Host.IsUpdatePending, "a frame past the floor advances and moves the clock's stamp");
             scene.Paint();
 
             frames.Dispatch();
-            Assert.IsFalse(scene.Host.IsUpdatePending, "a frame inside the speed the application asked for advances nothing");
+            Assert.IsFalse(scene.Host.IsUpdatePending, "a frame with no gap inside the speed the application asked for advances nothing");
 
-            Thread.Sleep(300);
+            clock.Advance(TimeSpan.FromMilliseconds(300));
             frames.Dispatch();
             Assert.IsTrue(scene.Host.IsUpdatePending, "and a frame past it spends the time that passed");
+
+            scene.Paint();
         });
     }
 
@@ -127,11 +130,13 @@ public sealed class ProgressBarTests : HeadlessTestBase
     public void AThrottledFrameLeavesItsTimeForTheNextAdvance()
     {
         var windows = new FrameWindows();
+        var clock = new TestClock();
         var bar = new ProgressBar
         {
             Dock = DockStyle.Fill,
             Style = ProgressBarStyle.Marquee,
             MarqueeAnimationSpeed = TimeSpan.FromMilliseconds(120),
+            Clock = clock,
         };
 
         using var scene = HeadlessScene.Create(new HeadlessApplicationBackend(), Hosting(bar), 200f, 40f, options: windows.Options("progress-bar-frames"));
@@ -139,30 +144,27 @@ public sealed class ProgressBarTests : HeadlessTestBase
 
         scene.RunWhileShown(() =>
         {
+            // The clock is stamped when the marquee starts, and every gap below is the test's: this
+            // asserts the floor exactly instead of hoping a sleep landed under it.
             scene.Paint();
             scene.Paint();
 
-            // The clock is stamped when the marquee starts, so the first frame would measure the
-            // test's own setup rather than a gap the test chose. Take one frame after the floor has
-            // certainly passed: it advances, and that advance moves the stamp, so everything below
-            // starts from here. The margin is half the floor, which is what keeps the first gap
-            // below it however slowly the runner dispatches.
-            Thread.Sleep(150);
+            clock.Advance(TimeSpan.FromMilliseconds(130));
             frames.Dispatch();
-            Assert.IsTrue(
-                scene.Host.IsUpdatePending,
-                "a frame past the floor advances and moves the clock's stamp");
+            Assert.IsTrue(scene.Host.IsUpdatePending, "a frame past the floor advances and moves the clock's stamp");
             scene.Paint();
 
-            Thread.Sleep(20);
+            clock.Advance(TimeSpan.FromMilliseconds(20));
             frames.Dispatch();
             Assert.IsFalse(scene.Host.IsUpdatePending, "20 ms is below the 120 ms floor");
 
-            Thread.Sleep(130);
+            clock.Advance(TimeSpan.FromMilliseconds(120));
             frames.Dispatch();
             Assert.IsTrue(
                 scene.Host.IsUpdatePending,
-                "150 ms is past the floor only because the frame that was held kept its time");
+                "and the held frame's time was not lost: 140 ms has passed since the last advance");
+
+            scene.Paint();
         });
     }
 
