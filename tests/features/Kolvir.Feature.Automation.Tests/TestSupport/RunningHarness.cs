@@ -348,16 +348,18 @@ internal sealed class RunningHarness : IDisposable
 
     private void WaitUntilRunning()
     {
-        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
-        while (DateTime.UtcNow < deadline)
+        // The conditions below are what says the loop started; the pause between looks is a wait on
+        // the deadline's own handle, so a loaded runner waits longer rather than failing.
+        while (!timeoutSource.IsCancellationRequested)
         {
             if (Application.IsRunning && MainWindow.IsShown && Backend.UiThreadId != 0)
             {
                 return;
             }
 
-            Thread.Sleep(10);
+            timeoutSource.Token.WaitHandle.WaitOne(10);
         }
 
         throw new InvalidOperationException("The application's loop did not start within 10 seconds.");

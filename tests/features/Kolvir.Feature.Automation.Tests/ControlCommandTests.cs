@@ -891,9 +891,11 @@ public sealed class ControlCommandTests
         ForceCollection();
 
         JsonElement? ended = null;
-        var deadline = DateTime.UtcNow.AddSeconds(5);
+        using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(5));
 
-        while (DateTime.UtcNow < deadline && ended is null)
+        // The pause between polls is a wait on the deadline's own handle: the finalizer is what the
+        // test is waiting for, and the deadline is a hang guard rather than a threshold.
+        while (!timeoutSource.IsCancellationRequested && ended is null)
         {
             if (harness.Outbox!.TryTake(out byte[]? line))
             {
@@ -906,7 +908,7 @@ public sealed class ControlCommandTests
             }
             else
             {
-                Thread.Sleep(10);
+                timeoutSource.Token.WaitHandle.WaitOne(10);
             }
         }
 
@@ -953,11 +955,9 @@ public sealed class ControlCommandTests
         Task<string?> waiting = Task.Run(
             () => harness.Send("""{"id":1,"cmd":"wait","frame":2,"timeoutMs":5000}"""));
 
-        while (!waiting.IsCompleted)
-        {
-            harness.Frames.RecordFrame();
-            Thread.Sleep(2);
-        }
+        Assert.IsTrue(
+            ProtocolHarness.RecordFramesUntilCompleted(waiting, harness.Frames.RecordFrame, ProtocolHarness.CommandDeadline),
+            "the wait did not answer");
 
         using JsonDocument document = ProtocolHarness.Json(waiting.Result);
         JsonElement result = document.RootElement.GetProperty("result");
