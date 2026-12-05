@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Kolvir;
 using Kolvir.Backend.Headless;
 using Microsoft.Extensions.DependencyInjection;
@@ -27,7 +28,15 @@ internal sealed class PumpingHeadlessBackend : IApplicationBackend
     private static readonly TimeSpan Budget = TimeSpan.FromMinutes(10);
 
     private readonly HeadlessApplicationBackend _inner = new();
+
+    // Work another thread asked for, waiting for the loop to run it. One consumer (this loop) and
+    // several producers (every connection), so it is a lock around a queue rather than a
+    // concurrent collection with no batch boundary.
+    private readonly object _workGate = new();
+    private readonly Queue<Action> _work = new();
     private Application? _application;
+    private volatile bool _pumping;
+    private volatile bool _pumped;
 
     public void Initialize(Application application)
     {
@@ -37,18 +46,39 @@ internal sealed class PumpingHeadlessBackend : IApplicationBackend
         _inner.Initialize(application);
     }
 
-    /// <summary>Pumps queued work and paints dirty windows until the application exits.</summary>
+    /// <summary>Pumps queued work until the application exits, then leaves it to the backend.</summary>
     public int Run()
     {
         DateTime deadline = DateTime.UtcNow + Budget;
 
-        while (DateTime.UtcNow < deadline && !(_application?.IsExiting ?? false))
+        _pumping = true;
+
+        try
         {
-            _inner.DrainPending();
-            PaintDirtyWindows();
-            Thread.Sleep(1);
+            while (DateTime.UtcNow < deadline && !(_application?.IsExiting ?? false))
+            {
+                _inner.DrainPending();
+                RunQueuedWork();
+                PaintDirtyWindows();
+
+                // The queue is drained on this thread and filled by timers and by whatever a command
+                // queues, so a short wait is the difference between a busy spin and a loop. A headless
+                // session has no work to do between requests, which is why this is not a frame cadence.
+                Thread.Sleep(1);
+            }
+        }
+        finally
+        {
+            _pumping = false;
+            _pumped = true;
+
+            // A caller that queued work in the instant before the loop ended is still waiting for it,
+            // and this thread is the last one that can run it.
+            RunQueuedWork();
         }
 
+        // The final drain is the backend's own: it runs whatever the exit left behind and reports
+        // the exit code the application settled on.
         return _inner.Run();
     }
 
@@ -101,7 +131,70 @@ internal sealed class PumpingHeadlessBackend : IApplicationBackend
 
     public void Quit(int exitCode) => _inner.Quit(exitCode);
 
-    public void Invoke(Action action, bool synchronous) => _inner.Invoke(action, synchronous);
+    public void Invoke(Action action, bool synchronous)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+
+        if (!synchronous || !_pumping || _pumped)
+        {
+            _inner.Invoke(action, synchronous);
+            return;
+        }
+
+        ExceptionDispatchInfo? failure = null;
+        using var finished = new ManualResetEventSlim(false);
+
+        lock (_workGate)
+        {
+            if (!_pumping)
+            {
+                // The loop ended between the check above and here; inline is right again.
+                _inner.Invoke(action, synchronous);
+                return;
+            }
+
+            _work.Enqueue(() =>
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    // The action's exception belongs to the caller that asked for it, not to the loop.
+                    failure = ExceptionDispatchInfo.Capture(ex);
+                }
+                finally
+                {
+                    finished.Set();
+                }
+            });
+        }
+
+        finished.Wait();
+        failure?.Throw();
+    }
+
+    /// <summary>Runs the work other threads queued, in the order they queued it.</summary>
+    private void RunQueuedWork()
+    {
+        while (true)
+        {
+            Action work;
+
+            lock (_workGate)
+            {
+                if (_work.Count == 0)
+                {
+                    return;
+                }
+
+                work = _work.Dequeue();
+            }
+
+            work();
+        }
+    }
 
     public IWindowBackend CreateWindow(Window window) => _inner.CreateWindow(window);
 

@@ -131,7 +131,9 @@ internal sealed class AutomationSession
 
             try
             {
-                return ResponseWriter.Result(id, result => handler(_context, request, result));
+                byte[] response = ResponseWriter.Result(id, result => handler(_context, request, result));
+
+                return ResponseWriter.WithContinuations(id, response, _context.TakeContinuations());
             }
             catch (AutomationCommandException ex)
             {
@@ -150,6 +152,12 @@ internal sealed class AutomationSession
                     id,
                     AutomationErrorCodes.InternalError,
                     $"{name}: {ex.Message}");
+            }
+            finally
+            {
+                // A command that added continuations and then threw has none worthy of being written,
+                // and one left behind would be written after the *next* request's response.
+                _context.TakeContinuations();
             }
         }
     }

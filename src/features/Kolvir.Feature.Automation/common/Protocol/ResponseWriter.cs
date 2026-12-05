@@ -65,6 +65,58 @@ internal static class ResponseWriter
         });
     }
 
+    /// <summary>
+    /// A response followed by the continuation lines its command added, as one block of bytes.
+    /// </summary>
+    /// <param name="id">The request's id, which every line carries.</param>
+    /// <param name="first">The response <see cref="Result"/> already wrote.</param>
+    /// <param name="continuations">The lines the command asked for, in the order they are written.</param>
+    /// <returns>Every line, each newline-terminated, ready for the socket.</returns>
+    /// <remarks>
+    /// One byte array rather than a list, because the connection writes what a request produced in one
+    /// call: that is what keeps a continuation from interleaving with another client's response or with
+    /// a notification on the same connection. The lines are whole and ordered, so a client that reads
+    /// line by line sees a header and its slices and nothing in between.
+    /// </remarks>
+    public static byte[] WithContinuations(
+        JsonElement id,
+        byte[] first,
+        IReadOnlyList<Func<JsonElement, byte[]>> continuations)
+    {
+        ArgumentNullException.ThrowIfNull(first);
+        ArgumentNullException.ThrowIfNull(continuations);
+
+        if (continuations.Count == 0)
+        {
+            return first;
+        }
+
+        var lines = new List<byte[]>(continuations.Count + 1) { first };
+
+        foreach (Func<JsonElement, byte[]> line in continuations)
+        {
+            lines.Add(line(id));
+        }
+
+        int length = 0;
+
+        foreach (byte[] line in lines)
+        {
+            length += line.Length;
+        }
+
+        var block = new byte[length];
+        int at = 0;
+
+        foreach (byte[] line in lines)
+        {
+            line.CopyTo(block, at);
+            at += line.Length;
+        }
+
+        return block;
+    }
+
     /// <summary>Runs <paramref name="body"/> inside one object and appends the newline terminator.</summary>
     private static byte[] Build(Action<Utf8JsonWriter> body)
     {

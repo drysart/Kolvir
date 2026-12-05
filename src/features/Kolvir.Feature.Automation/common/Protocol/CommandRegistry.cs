@@ -50,7 +50,9 @@ internal sealed class CommandRegistry
         .Add(ControlActionCommand.Name, ControlActionCommand.Handle)
         .Add(EventSubscribeCommand.Name, EventSubscribeCommand.Handle)
         .Add(EventUnsubscribeCommand.Name, EventUnsubscribeCommand.Handle)
-        .Add(WaitCommand.Name, WaitCommand.Handle);
+        .Add(WaitCommand.Name, WaitCommand.Handle)
+        .Add(InputCommand.Name, InputCommand.Handle)
+        .Add(ShotCommand.Name, ShotCommand.Handle);
 
     /// <summary>Registers <paramref name="handler"/> under <paramref name="name"/>, keeping the list sorted.</summary>
     /// <exception cref="ArgumentException"><paramref name="name"/> is empty or already registered.</exception>

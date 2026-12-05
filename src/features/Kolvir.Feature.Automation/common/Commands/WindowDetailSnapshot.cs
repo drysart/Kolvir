@@ -51,6 +51,16 @@ internal sealed record WindowDetailSnapshot
     /// <summary>How many controls are painted above the tree. <c>window.subwindows</c> lists them.</summary>
     public required int OverlayCount { get; init; }
 
+    /// <summary>
+    /// Which input modes this window's interactions have arrived in, and whether they mixed.
+    /// </summary>
+    /// <remarks>
+    /// The observation side of D3's rule: a window whose hover state was set virtually and whose next
+    /// observation comes from a native capture is in two worlds at once, and this is where a script is
+    /// told so rather than left to work it out from a screenshot that looks wrong for no reason.
+    /// </remarks>
+    public required MixedState Desync { get; init; }
+
     /// <summary>The menu bar's live state, or null when the window shows no bar.</summary>
     public MenuBarState? MenuBar { get; init; }
 
@@ -78,6 +88,7 @@ internal sealed record WindowDetailSnapshot
             Focused = ControlReference.Take(window.Host.FocusedControl),
             Hovered = ControlReference.Take(window.Host.HoveredControl),
             OverlayCount = window.Host.Overlays.Count,
+            Desync = context.Modes.Of(window),
             MenuBar = window.MenuBar is null && context.Application.Options.MenuBar is null
                 ? null
                 : MenuBarState.Take(context.Application, window),

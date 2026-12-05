@@ -54,7 +54,11 @@ public sealed class HeadlessDemoAutomationTests
 
         try
         {
-            using RawAutomationClient client = DemoProcess.Connect(process, port, output);
+            // The harness has to be answering before anything is asserted about it: a first request that
+            // lands while a cold runner is still building the sample is a statement about the runner,
+            // and connecting through the probe is what tells that apart from a server that answers
+            // nothing at all.
+            using RawAutomationClient client = DemoProcess.ConnectAnswering(process, port, output);
 
             using (JsonDocument hello = ProtocolHarness.Json(client.Send("""{"id":"hello","cmd":"hello"}""")))
             {
@@ -85,6 +89,7 @@ public sealed class HeadlessDemoAutomationTests
 
             string mainId;
             string ownedId;
+            JsonElement mainSize = default;
 
             // The socket is open from the moment the feature is attached, which is before the sample
             // has built its window - a deliberate property of the feature, so that a client can ask
@@ -122,6 +127,7 @@ public sealed class HeadlessDemoAutomationTests
                     owned.GetProperty("ownerId").GetString(),
                     "the owned window names its owner by id");
 
+                mainSize = main.GetProperty("clientSize");
                 mainId = main.GetProperty("id").GetString()!;
                 ownedId = owned.GetProperty("id").GetString()!;
             }
@@ -146,6 +152,86 @@ public sealed class HeadlessDemoAutomationTests
                 Assert.AreEqual(1, owned.GetArrayLength());
                 Assert.AreEqual(ownedId, owned[0].GetProperty("id").GetString());
                 Assert.AreEqual("Owned Window", owned[0].GetProperty("title").GetString());
+            }
+
+            // The screenshot layer against a real application: the sample's own window, painted
+            // through the same path `--render` uses, and reassembled from however many response lines
+            // the 1280 by 820 image needs. The dimensions are the assertion that matters - a shot that
+            // returned a blank bitmap of the wrong size would still decode - and the menu bar being
+            // drawn at the top is what says the picture is of this window.
+            ShotPayload.Read(client, $$"""{"id":51,"cmd":"shot","window":"{{mainId}}"}""", out JsonDocument shot, out byte[] png);
+
+            using (shot)
+            {
+                JsonElement result = shot.RootElement.GetProperty("result");
+
+                Assert.AreEqual("virtual", result.GetProperty("mode").GetString());
+                Assert.AreEqual(
+                    (int)Math.Round(mainSize.GetProperty("width").GetDouble()),
+                    result.GetProperty("width").GetInt32(),
+                    "a virtual shot is the control tree's own size, in logical pixels");
+                Assert.AreEqual(
+                    (int)Math.Round(mainSize.GetProperty("height").GetDouble()),
+                    result.GetProperty("height").GetInt32());
+
+                Assert.AreEqual(result.GetProperty("bytes").GetInt32(), png.Length);
+
+                using var image = SkiaSharp.SKBitmap.Decode(png);
+
+                Assert.IsNotNull(image, "the shot decoded as a PNG");
+                Assert.AreEqual(result.GetProperty("width").GetInt32(), image.Width);
+                Assert.AreEqual(result.GetProperty("height").GetInt32(), image.Height);
+            }
+
+            // `native` is refused here either way, and which refusal it is says something: on a build
+            // without a platform half it is `mode_not_supported`, and on Windows - where the package
+            // does have one - it is `native_unavailable`, because the sample's window is on the
+            // headless backend and has no native window to print. What must never happen is the
+            // virtual capture being answered to a native request. The code is the assertion; the
+            // sentence is only required to say something, because no client dispatches on prose.
+            using (JsonDocument native = ProtocolHarness.Json(
+                client.Send($$"""{"id":52,"cmd":"shot","window":"{{mainId}}","mode":"native"}""")))
+            {
+                JsonElement error = native.RootElement.GetProperty("error");
+                string code = error.GetProperty("code").GetString()!;
+
+                CollectionAssert.Contains(
+                    new[] { "mode_not_supported", "native_unavailable" },
+                    code,
+                    "a native screenshot is refused on this build, and refused rather than approximated");
+
+                Assert.IsFalse(
+                    string.IsNullOrWhiteSpace(error.GetProperty("message").GetString()),
+                    "and the refusal explains itself");
+
+                Assert.IsFalse(
+                    native.RootElement.TryGetProperty("result", out _),
+                    "a refused native request never carries the virtual capture in its place");
+            }
+
+            // A virtual shot paints the sample's control tree from the connection's thread, and the
+            // sample's own pump paints the same tree while it runs. Those two must not be concurrent -
+            // the second half of the assertion is that the application survived, which is what it did
+            // not do when the pump's backend ran a synchronous marshal inline on the caller's thread.
+            // A burst rather than one shot because the failure is a race: one is a coin toss, forty is
+            // the same coin tossed forty times, and this is the cheapest way to keep the contract tested.
+            for (int attempt = 0; attempt < 40; attempt++)
+            {
+                ShotPayload.Read(
+                    client,
+                    $$"""{"id":{{200 + attempt}},"cmd":"shot","window":"{{mainId}}"}""",
+                    out JsonDocument burst,
+                    out _);
+
+                burst.Dispose();
+            }
+
+            using (JsonDocument alive = ProtocolHarness.Json(
+                client.Send("""{"id":300,"cmd":"ping"}""")))
+            {
+                Assert.IsTrue(
+                    alive.RootElement.GetProperty("result").GetProperty("pong").GetBoolean(),
+                    "forty screenshots did not take the application down");
             }
 
             using (JsonDocument menu = ProtocolHarness.Json(
@@ -217,7 +303,14 @@ public sealed class HeadlessDemoAutomationTests
         }
         catch (Exception ex)
         {
-            Assert.Fail($"{ex.Message}{Environment.NewLine}demo output:{Environment.NewLine}{DemoProcess.Output(output)}");
+            // The sample often dies or stops at the moment a request goes unanswered, and its last words
+            // arrive asynchronously, so the output is flushed before it is quoted.
+            DemoProcess.Flush(process, TimeSpan.FromSeconds(3));
+
+            Assert.Fail(
+                $"{ex.Message}{Environment.NewLine}"
+                + $"{DemoProcess.Describe(process)}{Environment.NewLine}"
+                + $"demo output:{Environment.NewLine}{DemoProcess.Output(output)}");
         }
         finally
         {

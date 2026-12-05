@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Kolvir;
 using Kolvir.Backend.Headless;
 using Microsoft.Extensions.DependencyInjection;
@@ -23,6 +24,16 @@ namespace Kolvir.Demo.App;
 /// a long stop, so a run that nobody closes cannot hold a CI job until its timeout. Everything else -
 /// the windows, the host, the services, the frame clock - is the real headless backend's.
 /// </para>
+/// <para>
+/// <b>Synchronous work is marshalled onto this loop's thread, not run on the caller's.</b> The
+/// headless backend's own <c>Invoke</c> runs a synchronous action inline, which is right when nothing
+/// else is touching the tree - a render, a test - and wrong here, because this loop paints every
+/// dirty window while it runs. An automation request arrives on a socket thread; with this loop up,
+/// running its work inline would mean laying out and painting one control tree from two threads at
+/// once, which is a data race in the host rather than a theoretical one. So a caller from another
+/// thread queues its work and waits, the way a platform backend's <c>SendMessage</c> does, and the
+/// loop is the only thread that touches a window.
+/// </para>
 /// </remarks>
 internal sealed class PumpingHeadlessBackend : IApplicationBackend
 {
@@ -30,7 +41,15 @@ internal sealed class PumpingHeadlessBackend : IApplicationBackend
     private static readonly TimeSpan Budget = TimeSpan.FromMinutes(10);
 
     private readonly HeadlessApplicationBackend _inner = new();
+
+    // Work another thread asked for, waiting for the loop to run it. One consumer (this loop) and
+    // several producers (every connection), so it is a lock around a queue rather than a
+    // concurrent collection with no batch boundary.
+    private readonly object _workGate = new();
+    private readonly Queue<Action> _work = new();
     private Application? _application;
+    private volatile bool _pumping;
+    private volatile bool _pumped;
 
     public void Initialize(Application application)
     {
@@ -45,15 +64,30 @@ internal sealed class PumpingHeadlessBackend : IApplicationBackend
     {
         DateTime deadline = DateTime.UtcNow + Budget;
 
-        while (DateTime.UtcNow < deadline && !(_application?.IsExiting ?? false))
-        {
-            _inner.DrainPending();
-            PaintDirtyWindows();
+        _pumping = true;
 
-            // The queue is drained on this thread and filled by timers and by whatever a command
-            // queues, so a short wait is the difference between a busy spin and a loop. A headless
-            // session has no work to do between requests, which is why this is not a frame cadence.
-            Thread.Sleep(1);
+        try
+        {
+            while (DateTime.UtcNow < deadline && !(_application?.IsExiting ?? false))
+            {
+                _inner.DrainPending();
+                RunQueuedWork();
+                PaintDirtyWindows();
+
+                // The queue is drained on this thread and filled by timers and by whatever a command
+                // queues, so a short wait is the difference between a busy spin and a loop. A headless
+                // session has no work to do between requests, which is why this is not a frame cadence.
+                Thread.Sleep(1);
+            }
+        }
+        finally
+        {
+            _pumping = false;
+            _pumped = true;
+
+            // A caller that queued work in the instant before the loop ended is still waiting for it,
+            // and this thread is the last one that can run it.
+            RunQueuedWork();
         }
 
         // The final drain is the backend's own: it runs whatever the exit left behind and reports
@@ -119,7 +153,87 @@ internal sealed class PumpingHeadlessBackend : IApplicationBackend
 
     public void Quit(int exitCode) => _inner.Quit(exitCode);
 
-    public void Invoke(Action action, bool synchronous) => _inner.Invoke(action, synchronous);
+    /// <summary>
+    /// Runs work on the loop's thread, waiting for it when the caller asked synchronously.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Three callers are answered without a queue. Work raised <em>by</em> the loop is already on the
+    /// right thread. Work raised before the loop started, or after it finished, has no other thread to
+    /// race with - nothing is painting yet, or nothing will paint again - so the backend's own inline
+    /// execution is correct there and a queue would deadlock on a pump that is not running.
+    /// </para>
+    /// <para>
+    /// Everything else is queued and waited for. The wait is unbounded on purpose: the caller is a
+    /// socket thread whose request the pump answers within a turn, and every path that ends the loop
+    /// drains the queue first, so a waiter cannot be left behind by a clean exit. A bounded wait here
+    /// would turn a slow frame into a spurious protocol error.
+    /// </para>
+    /// </remarks>
+    public void Invoke(Action action, bool synchronous)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+
+        if (!synchronous || !_pumping || _pumped)
+        {
+            _inner.Invoke(action, synchronous);
+            return;
+        }
+
+        ExceptionDispatchInfo? failure = null;
+        using var finished = new ManualResetEventSlim(false);
+
+        lock (_workGate)
+        {
+            if (!_pumping)
+            {
+                // The loop ended between the check above and here; inline is right again.
+                _inner.Invoke(action, synchronous);
+                return;
+            }
+
+            _work.Enqueue(() =>
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    // The action's exception belongs to the caller that asked for it, not to the loop.
+                    failure = ExceptionDispatchInfo.Capture(ex);
+                }
+                finally
+                {
+                    finished.Set();
+                }
+            });
+        }
+
+        finished.Wait();
+        failure?.Throw();
+    }
+
+    /// <summary>Runs the work other threads queued, in the order they queued it.</summary>
+    private void RunQueuedWork()
+    {
+        while (true)
+        {
+            Action work;
+
+            lock (_workGate)
+            {
+                if (_work.Count == 0)
+                {
+                    return;
+                }
+
+                work = _work.Dequeue();
+            }
+
+            work();
+        }
+    }
 
     public IWindowBackend CreateWindow(Window window) => _inner.CreateWindow(window);
 

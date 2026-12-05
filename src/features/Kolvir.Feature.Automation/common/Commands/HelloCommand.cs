@@ -69,6 +69,11 @@ internal static class HelloCommand
 
         result.WriteEndArray();
 
+        // Which input and screenshot modes this build performs, and - when it does not perform one -
+        // why, in a sentence naming the platform. A client that has to send a request to discover that
+        // the mode it wanted is unavailable has already written the test that fails on it.
+        InputModes.WriteCapabilities(result, context.Options.DefaultMode);
+
         // Coverage, so that "this property does not exist" and "this build was generated without
         // accessors" are two facts a script can tell apart before it writes the request that would
         // confuse them. The count is the number of control types the generated set covers, the

@@ -49,7 +49,8 @@ internal sealed class CommandContext
         CommandRegistry registry,
         WindowRegistry windows,
         Func<IReadOnlyList<Screen>> screens,
-        ControlRegistry? controls = null)
+        ControlRegistry? controls = null,
+        WindowModeLedger? modes = null)
     {
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(options);
@@ -67,6 +68,7 @@ internal sealed class CommandContext
         Windows = windows;
         Screens = screens;
         Controls = controls ?? new ControlRegistry();
+        Modes = modes ?? new WindowModeLedger();
     }
 
     /// <summary>The application being driven. Every member of it is UI-thread only.</summary>
@@ -102,6 +104,17 @@ internal sealed class CommandContext
     public ControlRegistry Controls { get; }
 
     /// <summary>
+    /// Which input modes each window's interactions have arrived in, shared by every connection this
+    /// server serves.
+    /// </summary>
+    /// <remarks>
+    /// Shared for the reason the ids are: two clients driving one window are in the same world, so the
+    /// divergence a mixed run creates is a fact about the window rather than about either of them. D3
+    /// is the rule this carries.
+    /// </remarks>
+    public WindowModeLedger Modes { get; }
+
+    /// <summary>
     /// The generated accessor set this build was given, or null when the application attached
     /// automation without one.
     /// </summary>
@@ -126,4 +139,45 @@ internal sealed class CommandContext
 
     /// <summary>Cancelled when the server stops, so a waiting command ends instead of holding shutdown up.</summary>
     public CancellationToken Stopping { get; init; }
+
+    /// <summary>
+    /// Lines this request wants written after its own response, each with the request's id in it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>The continuation a large result needs, and the reason it lives here.</b> The protocol caps a
+    /// line at <see cref="AutomationProtocol.MaxLineLength"/> bytes, and a 1080p PNG base64-encoded is
+    /// past it; raising the cap would let one screenshot make the server hold megabytes for one client,
+    /// and truncating silently would hand back an image that decodes halfway. So a <c>shot</c> reply is
+    /// allowed to be more than one line: the first carries the header, and each continuation carries one
+    /// slice of the payload. Every line is an ordinary response with the request's id in it, so a client
+    /// dispatches on the id exactly as it already does.
+    /// </para>
+    /// <para>
+    /// The id is filled in by the session rather than by the command, because the id belongs to the
+    /// request and the session is what echoes it. A command adds the lines it wants and the session
+    /// writes them; nothing else in the protocol knows about continuations.
+    /// </para>
+    /// </remarks>
+    public void AddContinuation(Func<JsonElement, byte[]> line)
+    {
+        ArgumentNullException.ThrowIfNull(line);
+
+        _continuations.Add(line);
+    }
+
+    /// <summary>Takes the continuations this request added, and forgets them.</summary>
+    public IReadOnlyList<Func<JsonElement, byte[]>> TakeContinuations()
+    {
+        if (_continuations.Count == 0)
+        {
+            return [];
+        }
+
+        Func<JsonElement, byte[]>[] taken = [.. _continuations];
+        _continuations.Clear();
+        return taken;
+    }
+
+    private readonly List<Func<JsonElement, byte[]>> _continuations = [];
 }

@@ -129,6 +129,25 @@ public sealed class AutomationOptions
     /// </remarks>
     public Action<string>? Log { get; set; }
 
+    /// <summary>
+    /// True to trace each request as it reaches dispatch, and again when its answer is written.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Off by default: a client that sends hundreds of requests a second would drown its own log in
+    /// them, and the four lines a connection already writes are the ones an operator wants.
+    /// </para>
+    /// <para>
+    /// It exists for the failure that is hardest to diagnose from the outside - a client that is
+    /// connected and never answered. The first question there is whether the request ever reached
+    /// dispatch, and without a trace the log cannot tell "nothing was read" from "the request is stuck
+    /// in a command", because both look like silence. A scripted run that turns this on answers it:
+    /// the last line names the request that hung, or there is no line at all, which means the bytes
+    /// never arrived.
+    /// </para>
+    /// </remarks>
+    public bool LogRequests { get; set; }
+
     /// <summary>True when a token was configured, so a connection must authenticate first.</summary>
     internal bool RequiresAuthentication => !string.IsNullOrEmpty(Token);
 

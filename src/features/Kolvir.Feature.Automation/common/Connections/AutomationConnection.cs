@@ -37,6 +37,7 @@ internal sealed class AutomationConnection
     private readonly AutomationOutbox _outbox;
     private readonly ControlEventHub? _events;
     private readonly Action<string> _log;
+    private readonly bool _traceRequests;
     private readonly Action<AutomationConnection> _onClosed;
     private readonly ManualResetEventSlim _exited = new(initialState: false);
     private readonly LineFramer _framer = new();
@@ -53,7 +54,8 @@ internal sealed class AutomationConnection
         AutomationOutbox outbox,
         ControlEventHub? events,
         Action<string> log,
-        Action<AutomationConnection> onClosed)
+        Action<AutomationConnection> onClosed,
+        bool traceRequests = false)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(session);
@@ -66,6 +68,7 @@ internal sealed class AutomationConnection
         _outbox = outbox;
         _events = events;
         _log = log;
+        _traceRequests = traceRequests;
         _onClosed = onClosed;
         Remote = Format(client.Client.RemoteEndPoint);
     }
@@ -120,6 +123,10 @@ internal sealed class AutomationConnection
 
     private void Run()
     {
+        // Why this loop ended, which the disconnect line reports. "The client closed" and "a read
+        // failed" are different facts, and a scripted run that hangs is diagnosed by them.
+        string ending = "the client closed the connection";
+
         try
         {
             NetworkStream stream = _stream!;
@@ -135,6 +142,7 @@ internal sealed class AutomationConnection
                 }
                 catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
                 {
+                    ending = _stopRequested ? "the server stopped it" : $"reading failed: {ex.Message}";
                     break;
                 }
 
@@ -149,6 +157,11 @@ internal sealed class AutomationConnection
 
                 foreach (FramedLine line in _lines)
                 {
+                    if (_traceRequests)
+                    {
+                        _log($"automation: request {Trace(line)}");
+                    }
+
                     byte[]? response = _session.Handle(line);
 
                     if (response is null)
@@ -158,7 +171,13 @@ internal sealed class AutomationConnection
 
                     if (!Write(stream, response))
                     {
+                        ending = "writing the answer failed";
                         return;
+                    }
+
+                    if (_traceRequests)
+                    {
+                        _log($"automation: answered {Trace(line)}");
                     }
                 }
             }
@@ -166,12 +185,33 @@ internal sealed class AutomationConnection
         catch (Exception ex)
         {
             // A protocol bug must not take the process down, and the line is the only trace of it.
+            ending = $"the loop failed: {ex.Message}";
             _log($"automation: client {Remote} failed: {ex.Message}");
         }
         finally
         {
-            End();
+            End(ending);
         }
+    }
+
+    /// <summary>
+    /// A request line, shortened for the trace.
+    /// </summary>
+    /// <remarks>
+    /// The trace exists to say which request a connection reached, so its beginning is the informative
+    /// part - the id and the command - and a request carrying a megabyte of screenshot reply is not
+    /// quoted in full into a log.
+    /// </remarks>
+    private static string Trace(FramedLine line)
+    {
+        if (line.TooLong)
+        {
+            return "(an over-long line)";
+        }
+
+        string text = line.Text ?? string.Empty;
+
+        return text.Length <= 160 ? text : text[..160] + "...";
     }
 
     /// <summary>
@@ -251,7 +291,7 @@ internal sealed class AutomationConnection
     /// pushing events at a socket nobody reads. Closing the outbox first would be the other way round:
     /// a handler could fire between the two and post into a queue nothing drains.
     /// </remarks>
-    private void End()
+    private void End(string reason)
     {
         _stopRequested = true;
 
@@ -267,7 +307,7 @@ internal sealed class AutomationConnection
         _outbox.Close();
         Abort();
         _onClosed(this);
-        _log($"automation: client disconnected {Remote}");
+        _log($"automation: client disconnected {Remote} ({reason})");
         _exited.Set();
     }
 

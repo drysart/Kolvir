@@ -125,14 +125,37 @@ internal sealed class RawAutomationClient : IDisposable
     public void Write(byte[] bytes) => _stream.Write(bytes, 0, bytes.Length);
 
     /// <summary>Sends one request line and reads the response line back.</summary>
+    /// <remarks>
+    /// A request that is not answered and a request whose answer never came are different failures, and
+    /// the message says which one it was and what was being asked: a bare "no response" in a test log
+    /// names neither the request nor the cause.
+    /// </remarks>
     public string Send(string request)
     {
         Write(request + "\n");
-        return Receive() ?? throw new IOException("the connection was closed without a response");
+
+        try
+        {
+            return Receive(DefaultTimeout, tellTimeoutApart: true)
+                ?? throw new IOException($"the connection was closed without a response to: {request}");
+        }
+        catch (TimeoutException ex)
+        {
+            throw new TimeoutException($"{ex.Message} - waiting for an answer to: {request}", ex);
+        }
     }
 
-    /// <summary>Reads one newline-terminated line, or null at end of stream.</summary>
-    public string? Receive(TimeSpan? timeout = null)
+    /// <summary>Reads one newline-terminated line, or null when none arrived.</summary>
+    /// <remarks>
+    /// Null means "nothing arrived", covering both a closed connection and a wait that ran out, because
+    /// the probes above want one answer to "is there a line yet". <see cref="Send"/> asks the narrower
+    /// question - was the connection closed or merely silent - and passes
+    /// <c>tellTimeoutApart</c> to get a <see cref="TimeoutException"/> for the second case.
+    /// </remarks>
+    public string? Receive(TimeSpan? timeout = null) => Receive(timeout, tellTimeoutApart: false);
+
+    /// <summary>Reads one newline-terminated line, as <see cref="Receive(TimeSpan?)"/> does.</summary>
+    private string? Receive(TimeSpan? timeout, bool tellTimeoutApart)
     {
         _client.ReceiveTimeout = (int)(timeout ?? DefaultTimeout).TotalMilliseconds;
 
@@ -159,6 +182,15 @@ internal sealed class RawAutomationClient : IDisposable
             try
             {
                 read = _stream.Read(_pending, _pendingLength, _pending.Length - _pendingLength);
+            }
+            catch (IOException ex) when (
+                tellTimeoutApart
+                && ex.InnerException is SocketException { SocketErrorCode: SocketError.TimedOut or SocketError.WouldBlock })
+            {
+                // A receive timeout is not the end of the stream. Reporting it as one is how a server
+                // that is connected and silent gets diagnosed as a connection that closed.
+                throw new TimeoutException(
+                    $"no response within {timeout ?? DefaultTimeout}, and the connection is still open");
             }
             catch (IOException)
             {

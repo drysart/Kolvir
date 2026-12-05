@@ -5,9 +5,9 @@
        application that does not want to be scriptable must not carry a listener, a protocol or a
        per-platform input path, and neither core nor any backend references this project.
 
-       Everything in this layer is portable, so `common/` holds all of it, and `windows/`,
-       `linux/` and `macos/` exist for the layers above this one - input synthesis and screenshots
-       are the parts that have to be per platform - and are empty here. -->
+       The transport, the protocol, the window snapshot, the control tree and both commands are
+       portable, so `common/` holds them. Input synthesis and screen capture are the parts that cannot
+       be, and they are the whole of `windows/`, `macos/` and `linux/`. -->
   <PropertyGroup>
     <!-- The frameworks a package ships for: every platform, which is what `dotnet pack` needs and what
          the pack job asks for by name. Everything else gets the platform it is running on plus the
@@ -41,7 +41,7 @@
          the Control-level surface and reports property access as unavailable for that type.
          dev-docs/AUTOMATION.md records this posture. -->
     <IsAotCompatible>true</IsAotCompatible>
-    <Description>Application automation for Kolvir: an opt-in TCP socket speaking newline-delimited JSON that lets a script drive a running application - process and screen information, a frame-synchronisation primitive, and the application's windows: enumeration, description, subwindows, the menu bar and window management actions.</Description>
+    <Description>Application automation for Kolvir: an opt-in TCP socket speaking newline-delimited JSON that lets a script drive a running application - process and screen information, a frame-synchronisation primitive, input addressed to a control or a window, screenshots of either, and the application's windows and controls: enumeration, description, subwindows, the menu bar, window management, the control tree with source-generated property and event access, and waiting on conditions.</Description>
   </PropertyGroup>
 
   <ItemGroup>
@@ -91,10 +91,9 @@
   </ItemGroup>
 
   <!-- The four-folder layout: `common/` is compiled into every target framework by the default glob,
-       and each platform folder only into the one framework that can use it. All three platform
-       folders are empty in this layer - the transport, the protocol and the process snapshot are
-       portable - and they exist for the layers above this one, which is the same shape
-       Kolvir.Feature.VirtualDom has.
+       and each platform folder only into the one framework that can use it. The three platform
+       folders hold the per-platform half of input and screenshots and nothing else, which is the same
+       shape Kolvir.Feature.DragDrop has.
 
        The net10.0 platform guard FEATURE-COST-POLICY.md section 4 describes is deliberately *not*
        here, and the reason is this repository's test layout rather than a judgement about the guard:
@@ -110,8 +109,16 @@
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
     <Compile Include="windows\**\*.cs" />
-  </ItemGroup>
 
+    <!-- The Windows half of input and screenshots builds on the backend's public seam - the native
+         window handle, which is exactly the member FEATURE-COST-POLICY.md section 6 describes a feature
+         driving native code the backend owns as crossing the boundary through. One unconditional line
+         is not possible here, unlike the policy's usual advice, because this package also builds its
+         portable net10.0 asset and Kolvir.Backend.Win32 has no net10.0 target to offer it; the
+         reference is therefore in the same conditional group as the folder that uses it, which is what
+         Kolvir.Feature.DragDrop does for the same reason. -->
+    <ProjectReference Include="..\..\backends\Kolvir.Backend.Win32\Kolvir.Backend.Win32.csproj" />
+  </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-macos'">
     <Compile Include="macos\**\*.cs" />
   </ItemGroup>
