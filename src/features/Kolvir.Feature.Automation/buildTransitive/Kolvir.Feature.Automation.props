@@ -1,0 +1,23 @@
+<Project>
+
+  <!-- Build assets for anything that references Kolvir.Feature.Automation: the one MSBuild property
+       the generator reads.
+
+       `KolvirAutomationTypes` is a compile-time allowlist. Empty - the default - covers every control
+       type in the compilation and in every referenced assembly that can name `Kolvir.Control`. A
+       semicolon-separated list of namespaces limits generation to those namespaces and the ones
+       beneath them, trading coverage for the image size the generated accessors cost: an application
+       that only ever drives its own controls does not have to carry a descriptor table for the
+       library's.
+
+       It travels as a compiler-visible property rather than as an additional file because that is what
+       Roslyn reads from `AnalyzerConfigOptionsProvider`, and it has to arrive before `CoreCompile`
+       generates the editor config - which is why this half is a `.props` file and not a `.targets`
+       one. A NuGet consumer imports it automatically; this repository's projects reference the feature
+       by project, which imports no build assets at all, so Directory.Build.targets imports the same
+       file explicitly. -->
+  <ItemGroup>
+    <CompilerVisibleProperty Include="KolvirAutomationTypes" />
+  </ItemGroup>
+
+</Project>

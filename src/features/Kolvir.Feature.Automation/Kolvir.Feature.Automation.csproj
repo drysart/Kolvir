@@ -46,6 +46,40 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\core\Kolvir\Kolvir.csproj" />
+    <!-- The seam the generated code implements: the accessor contract lives here, and the generator
+         only names it. This project does not consume its own generator - it has no controls of its
+         own to describe - so the analyzer is packed rather than referenced; see the target below. -->
+  </ItemGroup>
+
+  <!-- The build-time half. It is packed into this package under `analyzers/dotnet/cs`, which is the
+       folder NuGet and the compiler look in, and its compiler-visible property is packed under
+       `buildTransitive/`, so an application that references the package gets both without naming a
+       generator or a property. This is Kolvir.Feature.VirtualDom's arrangement, deliberately: one
+       pattern in this repository rather than two.
+
+       It is *not* a project reference. This project does not use the analyzer to compile, so all it
+       needs is the dll at pack time, and a project reference would put a netstandard2.0 project in the
+       graph of everything that references this one - which `dotnet publish -p:PublishAot=true` then
+       fails on with NETSDK1207, in an application that never asked for a generator. A consumer of the
+       package is unaffected either way, because a package ships the dll.
+
+       Built with a separate `dotnet build` process rather than the `MSBuild` task, because the task
+       inherits this build's global properties and there is no reliable way to un-inherit all of them.
+       The project, its configuration and platform, and the dll it writes are constants in
+       Directory.Build.props, so this target and the item below cannot describe different directories. -->
+  <Target Name="BuildAutomationGenerator" BeforeTargets="GenerateNuspec">
+    <Exec Command="$(AutomationGeneratorBuildCommand)" />
+  </Target>
+
+  <ItemGroup>
+    <None Include="$(AutomationGeneratorDll)"
+          Pack="true"
+          PackagePath="analyzers/dotnet/cs"
+          Visible="false" />
+    <None Include="buildTransitive\Kolvir.Feature.Automation.props"
+          Pack="true"
+          PackagePath="buildTransitive\"
+          Visible="false" />
   </ItemGroup>
 
   <!-- The protocol is a wire format, so its framing and its dispatch are asserted as bytes and JSON

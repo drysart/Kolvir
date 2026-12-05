@@ -1,6 +1,6 @@
 # The automation protocol, version 1
 
-Status: **layers 1 and 2 built.** This document is the specification a client is written against: the
+Status: **layers 1, 2 and 3 built.** This document is the specification a client is written against: the
 framing, the envelope, the error codes, the commands that exist and how they behave. It describes
 the wire, and it changes only when the wire changes.
 
@@ -10,10 +10,10 @@ shape whenever a decision changes is a bad specification, and a plan that only l
 bad plan.
 
 **This document is not a changelog, and it does not describe what does not exist.** Everything in
-sections 3 to 7 is implemented in this build. Commands for the control tree, control properties,
-events, input and screenshots are named in section 9 as *not yet* because they are not in version 1 -
-not because they are forgotten. When a later layer adds one, the command joins section 5 and `hello`
-starts listing it; nothing else in this document needs to move.
+sections 3 to 7 is implemented in this build. Commands for input and screenshots are named in
+section 9 as *not yet* because they are not in version 1 - not because they are forgotten. When a
+later layer adds one, the command joins section 5 and `hello` starts listing it; nothing else in this
+document needs to move.
 
 `hello`'s `capabilities` list is the authority on what any given build supports. This document says
 what the protocol allows; the server says what it implements.
@@ -25,9 +25,9 @@ what the protocol allows; the server says what it implements.
 `Kolvir.Feature.Automation` makes a running application scriptable. An application that opts in
 opens a TCP socket at startup and speaks newline-delimited JSON on it; a client can then ask what
 the process is, wait for it to paint a frame, enumerate the application's windows and describe them,
-list what a window shows on top of itself, read its menu bar, and manage it - and, in the layers
-above this one, walk the control tree, read and write control properties, subscribe to events, drive
-input and take screenshots.
+list what a window shows on top of itself, read its menu bar, and manage it - walk the control tree,
+read and write control properties, subscribe to control events, and wait for a condition - and, in
+the layer above this one, drive input and take screenshots.
 
 The feature is a separate package and a deliberate opt-in: nothing in the core library and nothing
 in any backend references it, and an application that does not attach it carries none of it. Section
@@ -115,13 +115,14 @@ existing field, or the shape of an existing response, does.
 
 ## 5. Commands
 
-`hello` lists the commands a build implements, sorted. **This build implements exactly these ten.**
-The list is read from the dispatch table the commands are registered in, so a build cannot advertise
-a command it does not have, or have one it does not advertise.
+`hello` lists the commands a build implements, sorted. **This build implements exactly these
+sixteen.** The list is read from the dispatch table the commands are registered in, so a build cannot
+advertise a command it does not have, or have one it does not advertise.
 
 The five window commands - `window.list`, `window.get`, `window.subwindows`, `window.menu` and
 `window.action` - are in section 5.6 onwards, after the item that describes how any of them is
-addressed.
+addressed. The six control commands - `tree`, `control.props`, `control.action`, `events.subscribe`,
+`events.unsubscribe` and `wait` - are in section 5.12 onwards.
 
 ### 5.1 `hello`
 
@@ -140,7 +141,8 @@ The handshake. Everything a client needs to know before its first real request.
   "defaultMode":"virtual",
   "authenticationRequired":false,
   "authenticated":true,
-  "capabilities":["app","auth","hello","ping","sync","window.action","window.get","window.list","window.menu","window.subwindows"]
+  "capabilities":["app","auth","control.action","control.props","events.subscribe","events.unsubscribe","hello","ping","sync","tree","wait","window.action","window.get","window.list","window.menu","window.subwindows"],
+  "accessors":{"attached":true,"types":41}
 }}
 ```
 
@@ -154,6 +156,15 @@ The handshake. Everything a client needs to know before its first real request.
 | `authenticationRequired` | True when a token is configured and this connection has not presented it. |
 | `authenticated` | True when this connection may run commands. When no token is configured, every connection is authenticated. |
 | `capabilities` | The commands this build implements, sorted. **The authority on what works.** |
+| `accessors` | Whether generated control accessors are attached, and how many control types they cover. |
+
+**`accessors` is what tells "this property does not exist" from "this build cannot look".** It is
+`{"attached":true,"types":N}` when the application passed the generated accessor set to
+`UseAutomation`: `N` is the number of control types the generated set has a descriptor table for,
+`Control` itself included. When the application passed none it is
+`{"attached":false,"types":0,"reason":"â€¦"}`, and every property and event command answers
+`no_accessors` naming the same reason. A script that ignores this field will mistake a missing
+accessor set for a missing member.
 
 Optional request field: `protocol` (integer), the version the client wants. A different version is
 `unsupported_protocol`.
@@ -197,7 +208,7 @@ it has. This is the one command that touches the operating system on the server'
 |---|---|
 | `processId` | The process's id. |
 | `name` | The application's name. |
-| `privateBytes` | `Process.PrivateMemorySize64`: what the process has committed. The number a task manager shows. `null` where the platform does not report it — macOS answers zero, which is reported as `null` rather than as a measurement. |
+| `privateBytes` | `Process.PrivateMemorySize64`: what the process has committed. The number a task manager shows. `null` where the platform does not report it â€” macOS answers zero, which is reported as `null` rather than as a measurement. |
 | `workingSetBytes` | `Process.WorkingSet64`: what is resident. The number that moves when a surface is uploaded to the GPU. |
 | `managedHeapBytes` | `GC.GetTotalMemory(false)`: what the .NET heap is holding, before a collection. Always a number: it comes from the runtime, not from the operating system. |
 | `threadCount` | The process's threads, or `null` where the platform will not enumerate them. |
@@ -224,7 +235,7 @@ A screen's `bounds` and `workingArea` are in logical pixels, `scaleFactor` is lo
 `dpi` is `96 * scaleFactor`, and `refreshRate` is in Hz or `null` when the backend cannot say.
 
 The screen list is live while the application's loop is running: it is read from the backend, on the
-UI thread, when the command arrives — which also means an `app` request answers once the UI thread is
+UI thread, when the command arrives â€” which also means an `app` request answers once the UI thread is
 free, so a command issued while the application is inside a native modal dialog waits for it.
 Before the loop starts (a client may connect during startup) the list is the snapshot taken when the
 feature was attached, which is why a connection made very early can see the displays before the
@@ -367,7 +378,7 @@ Every window command takes the window it acts on in one of two ways, and never b
 
 | Request field | Meaning |
 |---|---|
-| `window` | A window id, as `window.list` reports it - `"w1"`, `"w2"`, … |
+| `window` | A window id, as `window.list` reports it - `"w1"`, `"w2"`, â€¦ |
 | `windowTitle` | The window's title, matched ordinally and exactly as the application wrote it. |
 
 ```json
@@ -379,7 +390,7 @@ Every window command takes the window it acts on in one of two ways, and never b
 application's window list is not an identity: opening a window shifts every index after it, so a
 script that read `"w1"` before a dialog appeared would silently be talking about a different window.
 Instead the first time any command mentions a window that window is given the next number - `w1`,
-`w2`, … - which it keeps for as long as it is open. Two properties follow, and a client may rely on
+`w2`, â€¦ - which it keeps for as long as it is open. Two properties follow, and a client may rely on
 both:
 
 - **An id survives other windows.** A window that opens later gets a new id; nobody else's changes.
@@ -488,7 +499,7 @@ window.
 | `captionButtons` | `platform` when the platform draws the window's caption buttons, `none` when the application does. |
 | `chromeCapabilities` | What the backend says it can honour: `borderless`, `captionButtons`, `windowColors`. Read before asking for chrome; a backend that cannot honour it refuses. |
 | `hostClientSize` | The size the control tree was laid out at. Normally the same as `clientSize`; different while a resize is deferred to the next loop turn. |
-| `focused`, `hovered` | The control with focus and the control under the pointer, each as `{"id":…,"name":…,"type":…}`, or `null`. **A name and a type, not a description**: layer 3 owns the control surface. |
+| `focused`, `hovered` | The control with focus and the control under the pointer, each as `{"id":â€¦,"name":â€¦,"type":â€¦}`, or `null`. **A name and a type, not a description**: layer 3 owns the control surface. |
 | `overlayCount` | How many controls are painted above the tree. `window.subwindows` lists them. |
 | `menu` | The menu bar's live state, or `null` when the window shows no bar. `presentation` is `kolvir` (the library draws it) or `native` (the platform does); `owner` is `window`, `application` or `none`; `open` and `openIndex` say whether a drop-down is showing, and are `null` when the bar is the platform's - an application cannot ask AppKit which menu is down, and reporting "closed" would be inventing an answer. |
 
@@ -628,7 +639,7 @@ properties and methods - `Window.State`, `Location`, `ClientSize`, `Title`, `Act
 The reply reports what the window looked like once the action had been applied, so a test asserts the
 change from the same line that made it; `closed` says whether the window is still open, and a close
 that a closing handler cancelled answers `false`. A closed window reports only
-`{"window":…,"action":"close","closed":true}` - there is nothing left to describe - and from that
+`{"window":â€¦,"action":"close","closed":true}` - there is nothing left to describe - and from that
 answer on it is gone: not in a listing, not anyone's child, and its id answers `unknown_window`.
 
 **`mode_not_supported` is the rule that keeps the two modes honest.** An optional `mode` field -
@@ -657,6 +668,394 @@ timeout. What does not change is the action itself: it still does not wait, beca
 waiting for a frame nobody promised, and the caller is better served by a frame that tells it exactly
 what it got.
 
+### 5.12 Addressing a control
+
+Every control command takes the control it acts on in one of two ways, and never both:
+
+| Request field | Meaning |
+|---|---|
+| `control` | A control id, as `tree` reports it - `"c1"`, `"c2"`, â€¦ |
+| `controlName` | The control's `Name`, matched ordinally and exactly as the application wrote it. A request that names a control this way must also say where to look: `window` or `windowTitle`. |
+
+```json
+{"id":20,"cmd":"control.props","control":"c2","action":"get"}
+{"id":21,"cmd":"control.props","window":"w1","controlName":"input","action":"get"}
+```
+
+The rules are the window layer's, for the same reasons. **An id is assigned by the server and never
+derived from a position**: it is `c1`, `c2`, â€¦ in the order controls are first sighted, it is kept
+for as long as the control is alive, and it is never handed to another one - so an id a script holds
+can never quietly come to mean a different control. Ids are per server, so a transcript from one
+connection is meaningful in another, and they outlive no process.
+
+A tree numbers its own root first, so the first `tree` of a window answers `c1` for the window's
+root and numbers the rest in a pre-order walk of that reply.
+
+`controlName` is refused with `ambiguous_control` when the tree holds two controls of that name,
+rather than resolved to the first: the application may give two controls the same `Name`, and driving
+the wrong one silently is the worst failure a UI test can have. The id is what to use instead.
+
+Layering on top of layer 2's rule: **a control whose type the generator did not cover still answers.**
+It reports the `Control`-level surface, and `control.props list` says `"covered":false` with a note
+saying why. That is the designed floor, not an error.
+
+#### A control that is not in a tree
+
+A control can be removed from its parent and added back later. While it is out, its **id still
+resolves** - the server is holding the object, so answering `unknown_control` would be a lie about
+something it can see - and what each command does with it is a single rule, applied by all four:
+
+| Command | For a control that is in no tree |
+|---|---|
+| `tree` | `control_detached`. A tree reports positions in window coordinates, and there is no window to be positioned against. |
+| `control.props` `list`, `get` | **Works.** The control exists, its type is what it is, and its properties are its own. |
+| `control.props` `set` | `control_detached`. A write returns the frame it settled at, and a control that is in no tree has nothing that paints one. |
+| `control.action` `focus`, `blur` | `control_detached`. There is no host to take focus. |
+| `events.subscribe`, `events.unsubscribe` | **Works**, and the subscription survives the detach. See 5.16. |
+
+`tree` of a *window* does not list a detached control, because it is not in that window's tree any
+more. A control addressed by `controlName` is found by searching a window's tree, so a detached
+control is not findable that way - an id is a handle the server gave out, a name is a search.
+
+**A control the application has collected is a different answer.** Ids are held weakly: when nothing
+holds a control any more it is collected, its id stops resolving, and the answer is `unknown_control` -
+whose message says what that means. Ids are taken from a counter that only goes up and are never
+reused, so an id that stops resolving never starts naming something else: a stale id fails permanently
+instead of silently retargeting.
+
+### 5.13 `tree`
+
+The control tree under a window or under a control.
+
+```json
+{"id":22,"cmd":"tree","window":"w1","depth":3}
+{"id":23,"cmd":"tree","control":"c4"}
+```
+
+```json
+{"id":22,"result":{
+  "window":"w1","depth":3,"nodes":3,"truncated":false,
+  "root":{
+    "id":"c1","name":"root","type":"Kolvir.Panel",
+    "bounds":{"x":0,"y":0,"width":480,"height":240},
+    "parentBounds":{"x":0,"y":0,"width":480,"height":240},
+    "visible":true,"enabled":true,"inert":false,"childCount":2,
+    "children":[
+      {"id":"c2","name":"greeting","type":"Kolvir.Label",
+       "bounds":{"x":0,"y":0,"width":72,"height":18},
+       "parentBounds":{"x":0,"y":0,"width":72,"height":18},
+       "visible":true,"enabled":true,"inert":false,"childCount":0,"children":[]}
+    ]
+  }
+}}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | The server-assigned control id. See 5.12. |
+| `name` | The control's `Name`, or `""` when the application assigned none. |
+| `type` | The control's full type name. |
+| `bounds` | The control's rectangle in the window's coordinates. |
+| `parentBounds` | The same rectangle in its parent's client coordinates - what the control actually stores. |
+| `visible`, `enabled`, `inert` | The **effective** flags: this control's own state combined with everything above it. A control inside a hidden panel reports `visible:false`, which is the question a script is asking. |
+| `childCount` | How many children the control has, whether or not they were walked. |
+| `children` | The children, walked as far as `depth` allows. |
+| `depth` | The depth the walk used, after the cap below. |
+| `nodes` | How many nodes the reply describes. |
+| `truncated` | True when a bound stopped the walk, so a partial tree never looks whole. |
+
+Optional request field: `depth`, a whole number of levels, zero or greater; it defaults to 3 and is
+capped at 64. A **node cap of 2,000** bounds the reply as well, so a tree whose size the application
+decides - a list with ten thousand rows - cannot produce a response large enough to exhaust a client.
+
+Only the control tree is walked. Overlays are a separate layer and `window.subwindows` reports them,
+so including them here would mean inventing a parent for controls that have none.
+
+`"control":"c4"` roots the walk at a control that is in a tree. A control that has been removed from
+its parent answers `control_detached`, because a report of positions in window coordinates needs a
+window (5.12).
+
+### 5.14 `control.props`
+
+The descriptor table for one control, its current values, and a write.
+
+```json
+{"id":24,"cmd":"control.props","control":"c2","action":"list"}
+{"id":25,"cmd":"control.props","control":"c2","action":"get","names":["Text","Dock"]}
+{"id":26,"cmd":"control.props","control":"c2","action":"set","property":"Text","value":"Set by a script"}
+```
+
+`list`:
+
+```json
+{"id":24,"result":{
+  "control":"c2","type":"Kolvir.Label","accessor":"Kolvir.Label","covered":true,
+  "properties":[
+    {"name":"AutoSize","type":"bool","readable":true,"writable":true,"kind":"boolean"},
+    {"name":"Dock","type":"DockStyle","readable":true,"writable":true,"kind":"enum"},
+    {"name":"Tag","type":"object?","readable":true,"writable":true,"kind":"unsupported"}
+  ],
+  "events":["click","mouseDown","textChanged"]
+}}
+```
+
+`get`:
+
+```json
+{"id":25,"result":{
+  "control":"c2","type":"Kolvir.Label","accessor":"Kolvir.Label","covered":true,
+  "values":{"Text":"Hello, Kolvir.","Dock":"Top"}
+}}
+```
+
+`set`:
+
+```json
+{"id":26,"result":{
+  "control":"c2","type":"Kolvir.Label","accessor":"Kolvir.Label","covered":true,
+  "property":"Text","value":"Set by a script","frame":2
+}}
+```
+
+| Field | Meaning |
+|---|---|
+| `type` | The control's own type. |
+| `accessor` | The generated accessor that answered. Equal to `type` when the type is covered, and `Kolvir.Control` when it is the floor. |
+| `covered` | False when the accessor is the floor, i.e. this build has no generated table for this control's type. |
+| `properties[].kind` | `boolean`, `number`, `string`, `enum`, `color`, `size`, `point`, `rect`, `union` or `unsupported`. |
+| `properties[].readable`, `writable` | Whether the property has a public getter / setter. A property with a private setter is readable and not writable, and a write is refused with `property_not_writable` rather than doing nothing. |
+| `events` | The event names `events.subscribe` accepts for this control. |
+| `names` | Optional, on `get`: the properties to read. Absent means every property. |
+| `frame` | On `set`: the frame the change settled at. |
+
+**`set` writes on the UI thread and then settles, exactly as `sync` does.** D4's rule survives here for
+the reason it does not survive `window.action`: a window that is written to stays on screen and paints,
+so settling is the difference between reading the model and reading the screen. It goes through the
+same settle `sync` uses, which means the forced path as well: a window the platform will not paint - a
+minimised one, say - is rendered rather than waited for, and the reply then carries `painted` and
+`forced` beside `frame`, so a script can tell a frame the application drew from one this feature
+rendered. A window that *could* paint and does not is still `sync_timeout`, with the write already
+done. Section 5.4 has the whole of that decision.
+
+**`list` and `get` work on a control that is not in a tree; `set` does not.** The control exists and
+its properties are its own, so reading it is honest. Writing it is not, because the write's contract is
+the frame it settled at and there is no window to paint one; it answers `control_detached` (5.12).
+
+**Values are converted by generated code, never reflected.** The families above are what can cross the
+wire:
+
+| Family | Read | Write |
+|---|---|---|
+| `boolean` | `true` / `false` | `true` / `false` |
+| `number` | a JSON number, or `null` for a non-finite float | a JSON number |
+| `string` | a string, or `null` | a string, or `null` |
+| `enum` | the member's name, or a number when no member holds the value | the member's name, or a number |
+| `color` (`SKColor`) | `{"r":â€¦,"g":â€¦,"b":â€¦,"a":â€¦}` | the same object with `a` optional, or `"#RRGGBB"` / `"#AARRGGBB"` |
+| `size` (`SKSize`) | `{"width":â€¦,"height":â€¦}` | the same |
+| `point` (`SKPoint`) | `{"x":â€¦,"y":â€¦}` | the same |
+| `rect` (`SKRect`) | `{"x":â€¦,"y":â€¦,"width":â€¦,"height":â€¦}` | the same |
+| `union` | `{"case":"SKColor","value":{â€¦}}`; the payload-less arm reports `"value":null` | the same, or the bare string `"inherit"` when the union has an `InheritedValue` case |
+| `unsupported` | `{"$unsupported":"TypeName"}` | refused with `unsupported_value` |
+
+**`$unsupported` is a fact, not a failure.** A property whose declared type has no generated
+conversion - `Control.Tag`, which is `object`, is the canonical one - is still listed, is still
+readable, and on read answers the object above rather than a guess or a missing key. On write it is
+refused with a typed error, because a property that quietly kept its old value is the worst answer a
+test can get.
+
+**A union reports its case and that case's value**, and accepts `"inherit"` on write wherever the
+union has an `InheritedValue` case - which is the union's own spelling of "nothing was assigned here",
+so a script can put a control back to inheriting the colour or font above it without knowing a
+sentinel type name.
+
+### 5.15 `control.action`
+
+The verbs a script can perform on one control that are not a property write.
+
+```json
+{"id":27,"cmd":"control.action","control":"c3","action":"focus"}
+{"id":28,"cmd":"control.action","control":"c3","action":"blur"}
+```
+
+```json
+{"id":27,"result":{"control":"c3","action":"focus","focused":true,"frame":4}}
+```
+
+| `action` | What it does |
+|---|---|
+| `focus` | Gives the control focus, through the host's own `SetFocus`. |
+| `blur` | Removes focus from the control if it has it, and does nothing otherwise. |
+
+**Clicking and typing are not here.** They are input, they arrive in layer 4, and they mean something
+different in each of its two modes; a `click` that meant "virtual click" in this layer would be a
+promise the native mode could not keep. Like a property write, both actions return the frame the
+change settled at.
+
+**Both need the control to be in a window.** A control that has been removed from its parent has no
+host to take focus from and nothing that paints the frame the reply reports, so it answers
+`control_detached` (5.12) rather than pretending either worked.
+
+**Both settle the same way as a property write does**, including the forced path: a focus change on a
+window the platform will not paint returns a rendered frame with `painted` and `forced` beside it,
+rather than a timeout that would say the application was slow when it was not.
+
+### 5.16 `events.subscribe` and `events.unsubscribe`
+
+Make a control's events arrive on this connection, and stop one.
+
+```json
+{"id":29,"cmd":"events.subscribe","control":"c2","event":"textChanged"}
+{"id":30,"cmd":"events.subscribe","control":"c2","event":"textChanged","subscriptionId":"mine"}
+{"id":31,"cmd":"events.unsubscribe","subscriptionId":"s1"}
+```
+
+```json
+{"id":29,"result":{"control":"c2","event":"textChanged","subscriptionId":"s1","subscribed":true,"subscriptions":1}}
+{"id":30,"result":{"control":"c2","event":"textChanged","subscriptionId":"mine","subscribed":true,"subscriptions":2}}
+{"id":31,"result":{"control":"c2","event":"textChanged","subscriptionId":"s1","unsubscribed":true,"subscriptions":1}}
+```
+
+| Field | Meaning |
+|---|---|
+| `subscriptionId` | Optional on subscribe: the id to know this subscription by. Absent, the server generates one. The reply **always** reports the id in force. |
+| `subscriptionId` | Required on unsubscribe, and the only thing it accepts. |
+
+**A `(control, event)` pair is not an address.** A client may hold several subscriptions on one pair,
+so the pair cannot name one of them: it has to pick, and picking is the silent choice this layer
+refuses to make. The id can.
+
+* **A client id that is already live on this connection is refused with `duplicate_subscription`**,
+  never silently substituted. Replacing the existing subscription would cancel one the client still
+  believes it holds, and the symptom would be events that stop arriving for no stated reason.
+* **A server-generated id is `s1`, `s2`, â€¦** from a counter that only goes up, and the generator steps
+  past any id a client happens to have chosen - so the two namespaces cannot meet, and a generated id
+  is never handed out twice.
+* **Unsubscribing an id that is not live is `unknown_subscription`**, not a success. A client that has
+  lost track needs to know. That includes an id whose subscription the server ended: see the terminal
+  notification below, whose whole value is that the server's state and the message agree.
+
+The accepted event names are the ones `control.props list` reports for that control - the
+`Addâ€¦Handler` pairs the generator found on its type - and a name that is not one is answered
+`unknown_event` with the list it could have asked for.
+
+A notification for an event is one line, with no `id`:
+
+```json
+{"event":"control","data":{"control":"c2","event":"textChanged","subscriptionId":"s1","args":{}}}
+{"event":"control","data":{"control":"c5","event":"mouseMove","subscriptionId":"mine","args":{
+  "location":{"x":12,"y":30},"button":"Left","modifiers":"None","clickCount":1,"delta":0,"handled":false}}}
+```
+
+| Field | Meaning |
+|---|---|
+| `data.control` | The control that raised the event, by its id. |
+| `data.event` | The event name, as it was subscribed to. |
+| `data.subscriptionId` | **The subscription this notification belongs to.** Two subscriptions on one control produce two notifications. |
+| `data.args` | The generated argument writer's output. An argument type the generator does not know is reported as `{"$unsupported":"TypeName"}` rather than guessed at. |
+
+#### When a subscription ends
+
+**There are exactly two ways: the client unsubscribes it, or the connection ends.** Nothing else ends
+one.
+
+* **A control leaving the tree does not end it.** A control can leave and come back - a row scrolled
+  out of view and back in, a panel swapped out and restored - and a client that subscribed before the
+  removal expects the events after it. The subscription, its handler and its id all survive; what
+  stops, while the control has no window, is delivery, because a detached control has no window
+  coordinates and no dispatch to report against.
+* **A control being collected does end it**, because there is no longer anything to observe. The
+  server says so (below) rather than letting events quietly stop.
+* **The connection ending ends all of them**, so a client that crashes mid-run does not leave the
+  application pushing events into a socket nobody reads.
+
+**Subscription ids are never reused either**, for the same reason control ids are not: a client that
+holds `s7` and receives nothing for it has a permanent fact, not a handle that may later mean a
+different subscription.
+
+#### A subscription the server ends
+
+When the control a subscription observes is collected - the application dropped it and nothing else
+held it - the subscription is retired and one line is queued for the client:
+
+```json
+{"event":"subscriptionEnded","data":{"subscriptionId":"s1","reason":"control_collected"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `data.subscriptionId` | Which subscription is no longer active. |
+| `data.reason` | Why it ended. `control_collected` is the only reason version 1 emits; the field exists so other endings can use this shape without a new message. |
+
+The message is about the *subscription*, not about the control, because the client's model is the set
+of subscriptions it holds. It is emitted **after** the subscription has been dropped from the
+connection's table, so an `events.unsubscribe` for that id afterwards answers `unknown_subscription`:
+the message and the server's state agree.
+
+It is delivered by two mechanisms, and their difference matters:
+
+* **The sweep is the reliable half.** Before answering any request, the connection checks each of its
+  subscriptions against the control it was made on. A client that is still scripting therefore always
+  finds out, within one request, with no dependence on garbage collection timing.
+* **The finalizer is the best-effort half**, for a client that has gone quiet. A tracker attached to the
+  control through a `ConditionalWeakTable` becomes collectible when the control does, and its finalizer
+  queues the notification. Finalizers may never run at process exit and their timing is unspecified, so
+  this is a courtesy and not a guarantee - which is exactly why the sweep exists and why the protocol
+  never presents a quiet timeout as sufficient evidence that nothing happened.
+
+A client with subscriptions on that control in another connection is told on that connection, about
+its own ids, and nothing else: the notification concerns only the subscriptions it is about.
+
+**A server never watches a control nobody subscribed to.** The tracker is created by the first
+subscription on a control and dropped when the last one on that connection ends, so an unfollowed
+control that is collected is collected silently, and a connection that stops watching a control stops
+keeping anything alive.
+
+**And nothing about a subscription keeps the control itself alive.** The subscription holds the
+control weakly: observing an application is not a reason to pin one of its objects. `tree` is where a
+control the application still holds is found; a subscription is not a place it is kept.
+
+**Pointer-position events are coalesced to one notification per frame, per subscription.** `mouseMove`
+is the event that qualifies: a drag produces far more moves than the application paints frames, and
+forwarding every one of them would fill the socket with positions the application has already replaced.
+The rule is per subscription and per frame - two subscriptions on one control produce two notifications
+per frame, one each, because coalescing across subscriptions would silently drop one client's interest
+in favour of another's. `mouseWheel` is deliberately **not** coalesced: its notification carries a
+delta, and dropping one would drop scroll distance the script asked for.
+### 5.17 `wait`
+
+Block until a predicate holds or a timeout expires, and answer with the predicate's final reading
+either way. This is the primitive that makes a script deterministic when the change it is waiting for
+is the application's rather than its own.
+
+```json
+{"id":31,"cmd":"wait","frame":10}
+{"id":32,"cmd":"wait","control":"c2","property":"Text","equals":"Settled"}
+{"id":33,"cmd":"wait","control":"c2","exists":false}
+{"id":34,"cmd":"wait","window":"w1","state":"maximized"}
+```
+
+```json
+{"id":32,"result":{"predicate":"property","satisfied":true,"frame":3,"elapsedMs":12,"value":"Settled"}}
+```
+
+| Predicate | Request fields | `value` when the wait ends |
+|---|---|---|
+| A frame has been painted | `frame`, the count | The frame count now. |
+| A control exists, or is gone | `control` (an id), or `controlName` and the window, plus `exists`: `true` or `false` | Whether it was there. |
+| A property equals a value | `control`, `property` and `equals` | The property's final value, whatever it was. |
+| A window is in a state | `window` or `windowTitle`, and `state` | The state, or `null` when the window is gone. |
+
+`equals` is compared structurally against the property's current value as the wire reports it, so
+`{"x":0,"y":0}` matches however it was written and `1` matches `1.0`.
+
+Optional request field: `timeoutMs`, as `sync` takes it; it defaults to the application's configured
+sync timeout and is capped at 30,000 ms.
+
+**A timeout is an answer, not an error.** The reply reports `satisfied:false` and the reading the
+predicate had when it gave up, so a script learns what it was looking at rather than only that it
+failed - "the value never became 5" and "the value was 4" are different facts, and the second one is
+usually the bug report. Exactly one predicate is named per request; two conditions are two waits.
+
 ## 6. Error codes
 
 `error.code` is the machine-readable half of an error and never changes meaning; `error.message` is
@@ -678,6 +1077,16 @@ the human-readable half and may. A client switches on the code.
 | `ambiguous_window` | A request named two or more open windows by one title. Ids are what to use instead. |
 | `mode_not_supported` | The request named an input mode this layer does not perform for that command - `native` for `window.action`. Answered rather than approximated. |
 | `unsupported_action` | `window.action` named an action this build has no public way to perform. The message says what to do instead. |
+| `unknown_control` | The request named a control id that does not currently name a live control - never issued, or its control has since been collected - or a name nothing in the named window's tree has. Ids are never reused, so such an id will never start naming a different control; a client whose control was collected learns it from `subscriptionEnded` on its subscriptions. |
+| `control_detached` | The command needed the control to be in a window's tree, and it is not: something removed it from its parent. `tree`, `control.props set` and `control.action` answer this; `list`, `get` and the event commands work. See 5.12. |
+| `duplicate_subscription` | `events.subscribe` was given a `subscriptionId` that is already live on this connection. Refused rather than replacing the subscription the client still believes it has. |
+| `unknown_subscription` | `events.unsubscribe` named an id that is not a live subscription on this connection. |
+| `ambiguous_control` | A request named two or more controls by one name in the same tree. Ids are what to use instead. |
+| `unknown_property` | `control.props` named a property the accessor set does not describe. The message lists the ones it does. |
+| `property_not_writable` | `control.props set` named a property whose setter is not public. |
+| `unsupported_value` | A write named a property whose declared type has no generated conversion - including one this build could not write for that particular value. The value is refused rather than guessed at. |
+| `unknown_event` | `events.subscribe` named an event the control's accessor set does not have. The message lists the ones it does. |
+| `no_accessors` | A property or event command arrived and the application attached no generated accessor set. The message gives the reason, and `hello`'s `accessors` block reported it before the first request. |
 | `internal_error` | A command threw. The message names the command and the exception; the connection stays open. |
 
 ## 7. The two input modes
@@ -717,13 +1126,14 @@ application says otherwise, and authenticated when an application configures a s
 
 ```csharp
 using Kolvir.Feature.Automation;
+using Kolvir.Feature.Automation.Generated;
 
 using var application = new Application(new Win32ApplicationBackend(), options);
 
 application.UseAutomation(new AutomationOptions(4711)
 {
     Token = Environment.GetEnvironmentVariable("AUTOMATION_TOKEN"),
-});
+}, ControlAccessors.All);
 
 window.Show();
 return application.Run();
@@ -733,11 +1143,45 @@ return application.Run();
 registers a startup hook that takes the display snapshot and starts counting painted frames, and an
 exit hook that stops the listener.
 
+**The second argument is the generated accessor set, and it is passed by name on purpose.** A source
+generator emits it, and naming it - `ControlAccessors.All` - is what puts it in the build: there is no
+module initialiser, no static constructor and no registration hook, so an application that does not
+name it does not contain it. The overload that takes no accessor set is equally legal, and then every
+`control.props` and `events.subscribe` answers `no_accessors` with the reason. That is the "I did not
+opt in to properties" build, and a script can tell it apart from "this property does not exist"
+because `hello` said so.
+
 - **No reference in core or in any backend.** The package is rung 3 in
   [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md); an application that does not call
   `UseAutomation` does not carry a listener, a protocol or a per-platform input path.
 - **Nothing opens by accident.** There is no environment variable, no default port and no
   configuration file: an application that did not call `UseAutomation` has no socket.
+
+### Which types get accessors
+
+By default the generator emits an accessor for **every type in the compilation that derives from
+`Kolvir.Control`, plus every such type in the assemblies the compilation references** - because
+`Panel`, `TextBox`, `VirtualList` and `ScrollBar` live in the `Kolvir` assembly, and a generator that
+only saw the application's own source would cover almost nothing worth scripting.
+
+An application that would rather not carry the surface of every control it links can narrow it with
+the **`KolvirAutomationTypes` MSBuild property**, a semicolon-separated list of namespaces and types:
+
+```xml
+<PropertyGroup>
+  <KolvirAutomationTypes>MyApp.Views;MyApp.Controls.Editor;Kolvir.TextBox</KolvirAutomationTypes>
+</PropertyGroup>
+```
+
+Untyped as it is, it applies from the project that sets it down into the project references, the way
+the rest of this repository's source generators are configured. A type outside the list still
+answers: it gets the `Control` floor, and `control.props list` reports `"covered":false`. **The floor
+is always kept**, so narrowing the allowlist trades coverage for image size - which is the whole point
+of the property - and never changes the shape of a reply. The measured cost of full coverage is in
+section 10.
+
+The generated set reports what it covers: `ControlAccessors.All.Types.Count` at the application's own
+call site, and `hello`'s `accessors.types` over the wire.
 
 ### What the defaults are, and why
 
@@ -786,9 +1230,6 @@ logged, and the exit proceeds.
 
 Named here so that a reader knows the difference between "not yet" and "not planned".
 
-- **The control tree** - walking it, addressing controls, reading and writing control properties.
-- **Control events** - subscribing, and the notifications that would carry them (`event`/`data`).
-- **`wait`** - blocking on a predicate with a timeout, rather than on a frame.
 - **Input** - pointer, keyboard and text, in both modes.
 - **Screenshots** - both modes.
 - **Native window actions** - `window.action` is virtual-only, so a request for `native` is refused
@@ -806,103 +1247,156 @@ asks rather than assumes works against every layer as it lands.
 
 ## 10. AOT posture
 
-The feature is trim- and AOT-clean, and `IsAotCompatible` is `true` on the package.
+The feature is trim- and AOT-clean, and `IsAotCompatible` is `true` on the package. This is not an
+assertion: **an AOT image was published and driven** - see the measurement below.
 
 - **No reflection anywhere, at any layer.** Nothing enumerates members, resolves a `MemberInfo`,
-  calls `Activator`, uses `dynamic` or does `Type.GetType(string)` for dispatch.
+  calls `Activator`, uses `dynamic` or does `Type.GetType(string)` for dispatch. The source generator
+  exists so that this does not need rethinking when the layers above arrive.
 - **JSON is written by hand.** Responses are written with `Utf8JsonWriter` and requests are read
   with `JsonDocument`; `System.Text.Json`'s reflection serializer is never used, and its source
   generator is not needed either because there is no serializer to generate.
 - **Dispatch is a dictionary of delegates.** Adding a command is one registration in one table.
-- **Property and event access, which the layers above this one add, is source-generated.** A source
-  generator emits, per control type reachable in the application's compilation, a descriptor table
-  and direct accessors that reference the properties and events themselves. Dispatch is a generated
-  switch over the instance, most-derived type first, merged up the base chain, with a `Control` arm
+- **Property and event access is source-generated.** For each control type reachable in the
+  application's compilation, the generator emits a descriptor table, direct `switch` arms that
+  reference the properties and events themselves, and a value converter per property family.
+  Dispatch is a generated `switch` over the instance, most-derived type first, with a `Control` arm
   as the floor - so a type the generator did not cover still answers with the `Control`-level
-  surface and reports property access as unavailable for that type, rather than failing. That is a
-  graceful floor and not an error case, and `hello` can state the coverage the build was generated
-  with.
-- **The cost is retention, not safety.** Generating accessors for a control type roots that type's
-  public surface, so an application that attaches automation keeps members it would otherwise have
-  trimmed. That is the price of universal access, and it is confined to applications that opt in -
-  which are test builds rather than shipping builds. [AUTOMATION-PLAN.md](AUTOMATION-PLAN.md) D8
-  records that this is measured as an image-size delta in layer 3 rather than asserted.
+  surface and reports `"covered":false`, rather than failing. The arm order is the correctness
+  mechanism: sorted the other way, every `Panel` would answer as a `Control`.
+- **The cost is retention, not safety**, and it is measured rather than described.
+
+### The measured cost
+
+`src/demo/Kolvir.Automation.Fixture` is a headless application with automation attached, published
+with `PublishAot=true` for `win-x64`, and driven over a socket by a script that connects, reads the
+control tree, gets and sets a property, and receives an event. All three images below come from the
+same source; the middle one sets `KolvirAutomationTypes` to a namespace that contains no control, so
+only the `Control` floor is generated.
+
+| Build | Image |
+|---|---|
+| Fixture, `KOLVIR_AUTOMATION_OFF` - no automation attached | 8,435 KiB |
+| Automation attached, accessors generated for the `Control` floor only | 9,504 KiB |
+| Automation attached, accessors generated for all 38 control types | 9,986 KiB |
+
+**Attaching automation costs about 1,552 KiB on this application, of which the generated accessors
+are about 483 KiB.** The remainder is the protocol, the listener, the JSON in both directions, the
+snapshot machinery and the settle - the forced render and the tick that layer 2 and layer 3 share. The
+accessor figure is the root cost of covering 38 types' public surface: it is what D8 accepted, and it
+is what `KolvirAutomationTypes` exists to buy back for an application that would rather not pay it.
+
+This is one application's measurement, not a law: an application with more control types pays more,
+and one that references fewer pays less. It is reported here so the tradeoff is a number a reader can
+argue with instead of an adjective.
+
+Generation itself is fast enough to be unremarkable. On this repository's demo the generator walks
+16 assemblies, sees 1,170 types, covers 41 control types and emits 92 value conversions; on the
+smaller AOT fixture the same walk covers 38. Emitting that - 2.4 MB of C# - takes between a few
+milliseconds and about 180 ms depending on how warm the compiler is. The generator writes all of it
+into the header of the file it emits, so the measurement travels with the build rather than with this
+document:
+
+```csharp
+// 16 assemblies walked, 1170 types seen, 41 control types covered, 92 value conversions.
+// Generation took 7 ms.
+// KolvirAutomationTypes was not set, so every namespace was covered.
+```
 
 ## 11. A session, on the wire
 
-Captured from `KolvirDemoApp --automation-headless 49472 --owned` on Windows, raw socket, one line per
-message: the sample's whole window tree on the headless backend, with no display anywhere, driven
-through every window command this layer has. The server's own console output is at the end.
+Captured from `KolvirDemoApp --automation-headless 4783 --owned` on Windows, raw socket, one line per
+message: the sample on the headless backend, with no display anywhere, driven through the control and
+window commands this build has. Three replies are elided where the sample's own content makes them
+very long - the control tree, the descriptor table, and the window's menu - because their shapes are
+section 5.13, 5.14 and 5.10 respectively and what matters here is the sequence. The server's own
+console output is at the end.
 
 ```
 > {"id":1,"cmd":"hello"}
-< {"id":1,"result":{"protocol":1,"server":"Kolvir.Feature.Automation","application":"Kolvir","processId":7808,"defaultMode":"virtual","authenticationRequired":false,"authenticated":true,"capabilities":["app","auth","hello","ping","sync","window.action","window.get","window.list","window.menu","window.subwindows"]}}
-> {"id":2,"cmd":"app"}
-< {"id":2,"result":{"processId":7808,"name":"Kolvir","privateBytes":35786752,"workingSetBytes":81432576,"managedHeapBytes":15016656,"threadCount":14,"uptimeMs":548.6478,"runtime":".NET 10.0.14","os":"Microsoft Windows 10.0.26300","backend":"Kolvir.Demo.App.PumpingHeadlessBackend","defaultMode":"virtual","screens":[{"bounds":{"x":0,"y":0,"width":1920,"height":1080},"workingArea":{"x":0,"y":0,"width":1920,"height":1080},"scaleFactor":1,"dpi":96,"isPrimary":true,"refreshRate":null}]}}
-> {"id":3,"cmd":"sync","timeoutMs":10000}
-< {"id":3,"result":{"frame":3}}
-> {"id":4,"cmd":"window.list"}
-< {"id":4,"result":{"windows":[{"id":"w1","title":"Kolvir - Win32","state":"normal","shown":true,"clientSize":{"width":1280,"height":820},"location":{"x":0,"y":0},"minimumClientSize":{"width":820,"height":716},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":true,"ownsWindows":true,"ownerId":null,"scaleFactor":1,"dpi":96},{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96}]}}
-> {"id":5,"cmd":"window.get","window":"w2"}
-< {"id":5,"result":{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96,"chrome":"system","captionButtons":"none","chromeCapabilities":{"borderless":false,"captionButtons":false,"windowColors":false},"hostClientSize":{"width":440,"height":170},"focused":null,"hovered":null,"overlayCount":0,"menu":null}}
-> {"id":6,"cmd":"window.subwindows","window":"w1"}
-< {"id":6,"result":{"window":"w1","overlays":[],"ownedWindows":[{"id":"w2","title":"Owned Window","shown":true,"overlayCount":0,"children":[]}],"menuBarPresentation":"kolvir","menuBarOwner":"window"}}
-> {"id":7,"cmd":"window.menu","window":"w1"}
-< {"id":7,"result":{"window":"w1","menuBar":{"presentation":"kolvir","owner":"window","menus":[{"path":"0","text":"&View","displayText":"View","mnemonic":"V","items":[{"path":"0.0","text":"&Theme","displayText":"Theme","enabled":true,"checked":false,"default":false,"separator":false,"submenu":true,"control":false,"shortcut":null,"items":[{"path":"0.0.0","text":"&Appearance","displayText":"Appearance","enabled":true,"checked":false,"default":false,"separator":false,"submenu":true,"control":false,"shortcut":null,"items":[{"path":"0.0.0.0","text":"&Dark Mode","displayText":"Dark Mode","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":"Ctrl+D","items":[]},{"path":"0.0.0.1","text":"&Light Mode","displayText":"Light Mode","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":"Ctrl+L","items":[]}]},{"path":"0.0.1","text":"","displayText":"","enabled":true,"checked":false,"default":false,"separator":true,"submenu":false,"control":false,"shortcut":null,"items":[]},{"path":"0.0.2","text":"&Reset colours","displayText":"Reset colours","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":null,"items":[]}]}]},{"path":"1","text":"&Window","displayText":"Window","mnemonic":"W","items":[{"path":"1.0","text":"&Topmost","displayText":"Topmost","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":"Ctrl+T","items":[]},{"path":"1.1","text":"&Owned Window","displayText":"Owned Window","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":"Ctrl+N","items":[]},{"path":"1.2","text":"","displayText":"","enabled":true,"checked":false,"default":false,"separator":true,"submenu":false,"control":false,"shortcut":null,"items":[]},{"path":"1.3","text":"&State","displayText":"State","enabled":true,"checked":false,"default":false,"separator":false,"submenu":true,"control":false,"shortcut":null,"items":[{"path":"1.3.0","text":"&Normal","displayText":"Normal","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":null,"items":[]},{"path":"1.3.1","text":"&Maximized","displayText":"Maximized","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":null,"items":[]},{"path":"1.3.2","text":"&Minimized","displayText":"Minimized","enabled":true,"checked":false,"default":false,"separator":false,"submenu":false,"control":false,"shortcut":null,"items":[]}]}]}]}}}
-> {"id":8,"cmd":"window.action","window":"w2","action":"set_title","title":"Renamed by a script"}
-< {"id":8,"result":{"window":"w2","action":"set_title","closed":false,"state":"normal","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":0,"y":0}}}
-> {"id":9,"cmd":"sync","timeoutMs":10000}
-< {"id":9,"result":{"frame":5}}
-> {"id":10,"cmd":"window.action","window":"w2","action":"move","x":120,"y":64}
-< {"id":10,"result":{"window":"w2","action":"move","closed":false,"state":"normal","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":120,"y":64}}}
-> {"id":11,"cmd":"window.action","window":"w2","action":"minimize"}
-< {"id":11,"result":{"window":"w2","action":"minimize","closed":false,"state":"minimized","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":120,"y":64}}}
-> {"id":12,"cmd":"sync","timeoutMs":10000,"force":true}
-< {"id":12,"result":{"frame":8,"painted":true,"forced":true}}
-> {"id":13,"cmd":"window.action","window":"w2","action":"restore"}
-< {"id":13,"result":{"window":"w2","action":"restore","closed":false,"state":"normal","shown":true,"title":"Renamed by a script","clientSize":{"width":440,"height":170},"location":{"x":120,"y":64}}}
-> {"id":14,"cmd":"window.action","window":"w2","action":"minimize","mode":"native"}
-< {"id":14,"error":{"code":"mode_not_supported","message":"`window.action` performs \"minimize\" in virtual mode only. Native window actions arrive in layer 4, and answering a virtual one here would give the script a different meaning than the one it asked for. Send \"mode\":\"virtual\" to accept the model-level action."}}
-> {"id":15,"cmd":"window.action","window":"w2","action":"deactivate"}
-< {"id":15,"error":{"code":"unsupported_action","message":"No public API deactivates a window: focus is moved by activating the window that should have it, so `activate` on that window is the action that expresses this. The gap is recorded rather than worked around, because a command that reached past the window's own surface into a backend would not be the virtual mode it claims to be."}}
-> {"id":16,"cmd":"window.get","window":"w9"}
-< {"id":16,"error":{"code":"unknown_window","message":"No open window has the id \"w9\". An id is issued by `window.list` and stops working when that window closes."}}
-> {"id":17,"cmd":"window.action","window":"w2","action":"close"}
-< {"id":17,"result":{"window":"w2","action":"close","closed":true}}
+< {"id":1,"result":{"protocol":1,"server":"Kolvir.Feature.Automation","application":"Kolvir","processId":16920,"defaultMode":"virtual","authenticationRequired":false,"authenticated":true,"capabilities":["app","auth","control.action","control.props","events.subscribe","events.unsubscribe","hello","ping","sync","tree","wait","window.action","window.get","window.list","window.menu","window.subwindows"],"accessors":{"attached":true,"types":41}}}
+> {"id":2,"cmd":"sync","timeoutMs":10000}
+< {"id":2,"result":{"frame":1}}
+> {"id":3,"cmd":"window.list"}
+< {"id":3,"result":{"windows":[{"id":"w1","title":"Kolvir - Win32","state":"normal","shown":true,"clientSize":{"width":1280,"height":820},"location":{"x":0,"y":0},"minimumClientSize":{"width":820,"height":716},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":true,"ownsWindows":true,"ownerId":null,"scaleFactor":1,"dpi":96},{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96}]}}
+> {"id":4,"cmd":"tree","window":"w1","depth":6}
+< (elided: 24 nodes, `truncated`:true - four of the sample's controls are still counted but not walked at depth 6)
+> {"id":5,"cmd":"control.props","control":"c16","action":"list"}
+< (elided: 82 properties and 25 events on Kolvir.TextBox, `"covered":true`)
+> {"id":6,"cmd":"control.props","control":"c16","action":"get","names":["Text","Dock","Tag"]}
+< {"id":6,"result":{"control":"c16","type":"Kolvir.TextBox","accessor":"Kolvir.TextBox","covered":true,"values":{"Text":"","Dock":"Top","Tag":{"$unsupported":"object?"}}}}
+> {"id":7,"cmd":"events.subscribe","control":"c16","event":"textChanged"}
+< {"id":7,"result":{"control":"c16","event":"textChanged","subscriptionId":"s1","subscribed":true,"subscriptions":1}}
+> {"id":8,"cmd":"events.subscribe","control":"c16","event":"textChanged","subscriptionId":"mine"}
+< {"id":8,"result":{"control":"c16","event":"textChanged","subscriptionId":"mine","subscribed":true,"subscriptions":2}}
+> {"id":9,"cmd":"control.props","control":"c16","action":"set","property":"Text","value":"typed by a script","timeoutMs":10000}
+< {"event":"control","data":{"control":"c16","event":"textChanged","subscriptionId":"s1","args":{}}}
+< {"event":"control","data":{"control":"c16","event":"textChanged","subscriptionId":"mine","args":{}}}
+< {"id":9,"result":{"control":"c16","type":"Kolvir.TextBox","accessor":"Kolvir.TextBox","covered":true,"property":"Text","value":"typed by a script","frame":3}}
+> {"id":10,"cmd":"control.action","control":"c16","action":"focus"}
+< {"id":10,"result":{"control":"c16","action":"focus","focused":true,"frame":5}}
+> {"id":11,"cmd":"wait","control":"c16","property":"Text","equals":"typed by a script","timeoutMs":5000}
+< {"id":11,"result":{"predicate":"property","satisfied":true,"frame":6,"elapsedMs":0,"value":"typed by a script"}}
+> {"id":12,"cmd":"control.props","control":"c16","action":"set","property":"Tag","value":"x"}
+< {"id":12,"error":{"code":"unsupported_value","message":"\"Tag\" is of type object?, and this build generated no conversion for that type, so it cannot be written. The value is never guessed at: `control.props list` marks it unsupported, and reading it answers {\"$unsupported\":\"...\"}."}}
+> {"id":13,"cmd":"control.props","control":"c16","action":"get","names":["NoSuchProperty"]}
+< {"id":13,"error":{"code":"unknown_property","message":"\"NoSuchProperty\" is not a property of Kolvir.TextBox. `control.props list` reports the ones that are."}}
+> {"id":14,"cmd":"control.props","control":"c99","action":"get"}
+< {"id":14,"error":{"code":"unknown_control","message":"The control id \"c99\" does not currently name a live control. An id is issued by `tree`, stops working when that control goes away, and is never given to another control - so this one will not start working again. `tree` reports the controls that are there."}}
+> {"id":15,"cmd":"events.unsubscribe","subscriptionId":"s1"}
+< {"id":15,"result":{"control":"c16","event":"textChanged","subscriptionId":"s1","unsubscribed":true,"subscriptions":1}}
+> {"id":16,"cmd":"events.unsubscribe","subscriptionId":"s1"}
+< {"id":16,"error":{"code":"unknown_subscription","message":"No live subscription on this connection has the id \"s1\". An id stops existing when its subscription ends - by this command, by its connection closing, or by the control leaving the tree."}}
+> {"id":17,"cmd":"wait","frame":20,"timeoutMs":2000}
+< {"id":17,"result":{"predicate":"frame","satisfied":false,"frame":9,"elapsedMs":2000,"value":9}}
 > {"id":18,"cmd":"window.get","window":"w2"}
-< {"id":18,"error":{"code":"unknown_window","message":"No open window has the id \"w2\". An id is issued by `window.list` and stops working when that window closes."}}
-> {"id":19,"cmd":"ping"}
-< {"id":19,"result":{"pong":true}}
+< {"id":18,"result":{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96,"chrome":"system","captionButtons":"none","chromeCapabilities":{"borderless":false,"captionButtons":false,"windowColors":false},"hostClientSize":{"width":440,"height":170},"focused":null,"hovered":null,"overlayCount":0,"menu":null}}
+> {"id":19,"cmd":"window.subwindows","window":"w1"}
+< {"id":19,"result":{"window":"w1","overlays":[],"ownedWindows":[{"id":"w2","title":"Owned Window","shown":true,"overlayCount":0,"children":[]}],"menuBarPresentation":"kolvir","menuBarOwner":"window"}}
+> {"id":20,"cmd":"window.menu","window":"w1"}
+< (elided: the sample's View and Window menus, three levels deep)
+> {"id":21,"cmd":"window.action","window":"w2","action":"minimize","mode":"native"}
+< {"id":21,"error":{"code":"mode_not_supported","message":"`window.action` performs \"minimize\" in virtual mode only. Native window actions arrive in layer 4, and answering a virtual one here would give the script a different meaning than the one it asked for. Send \"mode\":\"virtual\" to accept the model-level action."}}
+> {"id":22,"cmd":"window.action","window":"w2","action":"deactivate"}
+< {"id":22,"error":{"code":"unsupported_action","message":"No public API deactivates a window: focus is moved by activating the window that should have it, so `activate` on that window is the action that expresses this. The gap is recorded rather than worked around, because a command that reached past the window's own surface into a backend would not be the virtual mode it claims to be."}}
+> {"id":23,"cmd":"window.action","window":"w2","action":"close"}
+< {"id":23,"result":{"window":"w2","action":"close","closed":true}}
+> {"id":24,"cmd":"window.get","window":"w2"}
+< {"id":24,"error":{"code":"unknown_window","message":"No open window has the id \"w2\". An id is issued by `window.list` and stops working when that window closes."}}
+> {"id":25,"cmd":"window.action","window":"w1","action":"close"}
+< {"id":25,"result":{"window":"w1","action":"close","closed":true}}
+> {"id":26,"cmd":"ping"}
+< {"id":26,"result":{"pong":true}}
 ```
 
+Four things in that capture are worth pointing at.
+
+**Two notifications for one write, because two subscriptions.** `id:7` and `id:8` subscribed to the same
+control and event and got different ids, and `id:9` produced one notification per subscription - each
+naming the subscription it belongs to. That is the identity rule visible in one exchange: a client can
+hold both, tell them apart, and end one without touching the other.
+
+**The notifications arrived before the reply to `id:9`.** That is the design and not a race: the write
+happens on the UI thread, the control raises `textChanged` there, the handlers queue their
+notifications, and only then does the command wait for the frame it reports. A client that reads
+replies strictly in id order and ignores notification lines will read a notification as the answer to
+its set - so a client must dispatch on `event` versus `id`, which section 3 says anyway, and this is
+what makes that concrete.
+
+**`id:15` ends one subscription and `id:16` is told it is gone.** The same id, once: unsubscribing it
+again is `unknown_subscription` rather than a success, because the server's table and the client's
+belief have to agree.
+
+**`id:17` is a timeout, and it is an answer.** `satisfied:false` with `frame:9` says the sample painted
+nine frames in two seconds and never reached twenty. A test that turns that into a failure has a number
+to print; one that slept two seconds and looked would have had nothing.
+
 ```
-automation: listening on 127.0.0.1:49472 (default mode virtual, authentication off)
-automation: client connected 127.0.0.1:49473
-automation: client disconnected 127.0.0.1:49473
+automation: listening on 127.0.0.1:4783 (default mode virtual, authentication off)
+automation: client connected 127.0.0.1:59810
+automation: client disconnected 127.0.0.1:59810
+automation: stopped
 ```
-
-Worth reading twice. `capabilities` is the dispatch table, so the window commands are there because
-they are registered rather than because this document says so. `window.list` names two windows, one
-owned by the other, both `shown` - a message loop really ran. `window.get` on the owned one reports
-`ownerId: "w1"` and no menu of its own, and `window.subwindows` on `w1` reports that same window
-nested under it, one level down, beside the bar's presentation and who draws it. `window.menu` is
-the sample's whole bar as a tree - text, mnemonic, display text, shortcut, separator, nesting -
-because a script that wants to reach "Dark Mode" needs the path to it, not a description of it.
-
-`sync` settles on frame 3, and on frame 5 after `set_title`, so the change and the frame that shows
-it are two separate facts a script can wait between. `minimize` answers with `state: "minimized"` at
-once - an action does not wait for a frame a minimised window is never going to paint - and the
-`sync` after it answers `{"frame":8,"painted":true,"forced":true}`: the forced settle of section 5.4,
-ticked and then rendered, which is why the sequence a script is told to write costs it no timeout.
-`minimize` asked for `native` is refused rather than performed, `deactivate` is refused because the
-public API has no such call, `w9` is an id this connection never issued, and the id of the window
-the script closed stops resolving straight away. The connection answers `ping` at the end: a refused
-request is an answer, never a disconnection.
-
-`--automation-headless` is the sample's scriptable mode with no display: the same window tree, the
-same menu bar and the same pages, on `Kolvir.Backend.Headless`, with a loop that pumps instead of
-returning on its first frame. The pixels go nowhere, so the same run works on a CI runner with no
-desktop at all - which is what section 12's headless end-to-end test uses.
 
 ## 12. Running the tests
 
@@ -914,6 +1408,14 @@ The suite drives the wire format twice: the line framer and the protocol session
 and JSON, which is where the awkward framing cases live; and a real loopback socket, which is where
 several clients, a split request and a stop with a connection open live. Both need no display.
 
+The generated accessors are tested as behaviour of a build, not as generated text: the test project
+references the generator, so its own compilation carries a real accessor set for `Control` and for the
+two probe controls it declares. That is what lets the suite assert the things that would otherwise be
+silent - that a `Panel` is described by the `Panel` accessor and not by `Control`, that an inherited
+property set through a derived accessor reaches the base property, that a `new`-hidden member resolves
+to the derived one, that an uncovered type answers from the `Control` floor, and that each value
+family round-trips, including `$unsupported` on read and the refused write.
+
 Two tests go end to end against the real sample, and they exist because a suite that only drives its
 own objects proves nothing about an application:
 
@@ -922,7 +1424,7 @@ own objects proves nothing about an application:
   carries no `Platform` category, so it runs on Linux, macOS and Windows alike: the sample is on
   `Kolvir.Backend.Headless`, which needs no display.
 - **`DemoAutomationSessionTests`** spawns the sample as a windowed application - `--automation PORT`
-  - and round-trips `hello` → `app` → `sync` against a real window. It is Windows-only and carries
+  - and round-trips `hello` â†’ `app` â†’ `sync` against a real window. It is Windows-only and carries
   `Platform.Win32`, because it opens a real window; the CI matrix filters that category out, which is
   deliberate. It is the check to run on a desktop after touching the Win32 backend, not the check CI
   relies on.

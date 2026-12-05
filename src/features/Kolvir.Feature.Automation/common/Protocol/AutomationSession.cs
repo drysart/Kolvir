@@ -43,6 +43,12 @@ internal sealed class AutomationSession
     /// </remarks>
     public byte[]? Handle(FramedLine line)
     {
+        // Every request passes through here, so this is where a connection finds out that a control it
+        // subscribes to has been collected. Doing it per request rather than depending on a finalizer is
+        // what makes detection reliable for a client that is still scripting; the finalizer exists only
+        // for one that has gone quiet.
+        _context.Events?.Sweep();
+
         if (line.TooLong)
         {
             return ResponseWriter.Error(

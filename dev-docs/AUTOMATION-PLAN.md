@@ -1,8 +1,9 @@
 # The automation plan
 
-Status: **layer 2 of 4 built.** The transport, the protocol, the process-wide commands and the window
-commands exist. Layers 3 and 4 - the control tree, input and screenshots - do not, and nothing in
-this document should be read as describing them as if they did.
+Status: **layer 3 of 4 built.** The transport, the protocol, the process-wide commands, the window
+commands, the control tree, the generated property and event accessors and `wait` exist. Layer 4 -
+input and screenshots - does not, and nothing in this document should be read as describing it as if
+it did.
 
 This is the plan: why the feature exists, what it decided, and how it is being built in layers. The
 wire format itself - framing, envelope, error codes, the command catalog - is
@@ -77,7 +78,41 @@ Built and tested in this tree, on top of layer 1:
   left: its end-to-end test is `Platform.Win32`, so before this layer nothing in CI drove a real
   application at all.
 
-## Decisions
+## Layer 3, what is actually there
+
+Built and tested in this tree, on top of layer 2:
+
+- **A source generator**, `src/generators/Kolvir.Feature.Automation.Generators`, packaged exactly the
+  way `Kolvir.Feature.VirtualDom`'s generator is: built by its own `dotnet build` process, packed
+  under `analyzers/dotnet/cs`, shipped with a `buildTransitive` props file so a consumer project gets
+  it without configuring anything. The generator walks the application's compilation **and the
+  metadata of every assembly it references**, because the control types that matter - `Panel`,
+  `TextBox`, `VirtualList`, `ScrollBar` - live in the `Kolvir` assembly rather than in the
+  application. On the demo it walks 16 assemblies, considers 1,170 types, covers 41 control types,
+  emits 92 value conversions and takes between a few milliseconds and about 180 ms; on the smaller
+  AOT fixture the same walk covers 38. It writes those numbers, and the time, into the header of the
+  file it emits.
+- **`ControlAccessors.All`**, the generated set, passed by name to `UseAutomation(options,
+  ControlAccessors.All)`. Naming it is what puts it in the build; there is no module initialiser and
+  no static registration. Passing nothing is equally legal and makes every property and event
+  command answer `no_accessors`.
+- `tree`, `control.props` (`list` / `get` / `set`), `control.action` (`focus`, `blur`),
+  `events.subscribe`, `events.unsubscribe` and `wait`, all registered in the same command table as
+  everything else, so `hello` advertises them without a second list.
+- A **server-owned control registry**: `c1`, `c2`, … assigned on first sighting, stable while the
+  control is alive, never reused - layer 2's window-id rule, applied to controls - alongside `Name`
+  addressing that refuses an ambiguous name rather than picking one.
+- **A per-connection event outbox and a separate notification writer.** Subscriptions are per
+  connection, are removed when the connection ends, are removed when their control leaves the tree,
+  and never fire into a closed socket or keep a detached control alive.
+- `Kolvir.Automation.Fixture` - a headless application with automation attached, published with
+  `PublishAot=true` and driven over a socket. It is the evidence D8 asked for, and it is where the
+  measurement below comes from.
+- Tests: dispatch, inherited and `new`-hidden properties, the `Control` floor, every value family,
+  `$unsupported`, unknown property and control, `set` waiting for a frame, a subscription removed by
+  disconnect and by removal from the tree, coalescing, and `wait` succeeding, timing out and
+  reporting its final reading.
+
 
 Decisions are settled unless they say otherwise. A decision marked *open* is one this plan does not
 claim yet, and the layer that must settle it says so where it appears.
@@ -166,6 +201,7 @@ that request a `sync` against an idle application would wait for a frame nothing
 produce. That request is queued, never waited for: a synchronous call from the socket thread would be
 a deadlock against the very thread it is waiting on.
 
+
 **Amendment: a frame the platform will not paint is rendered, not waited for.** As first written, a
 `sync` against a minimised window spent its whole timeout and reported `sync_timeout` - even though
 the write the script had just made had succeeded. The window had stopped painting, and on Win32 its
@@ -233,8 +269,10 @@ by 1500 ms" an assertion about the feature rather than about how long the machin
 suite asserts the three edges: a forced settle with no frame manager still renders, every tick arrives
 on the UI thread, and a *visible* window is still left to paint and still times out when it does not.
 
-`wait` arrives in layer 3, when there is a predicate worth waiting on - a control property reaching a
-value, a window appearing.
+`wait` is layer 3's answer to the general case - a control property reaching a value, a control
+appearing or going away, a window reaching a state - and D15 has its shape. It uses the same settle:
+`control.props set` and `control.action` go through the forced path above, so a write to a minimised
+window returns a settled frame instead of a timeout, and says `forced` when it was rendered.
 
 **Amended by layer 2, for the window actions.** "Every mutating command above this layer returns the
 frame it settled at" does not survive a minimise, a deactivate or a close: those windows paint no
@@ -290,8 +328,26 @@ id you held is gone". Titles are accepted as a convenience beside the id and are
 windows share one - the application's titles are the application's, and guessing is the failure mode
 a UI test can least afford.
 
-The same rule is what layer 3 should adopt for control handles, and its item 1 - `Control.Id`, the
-application's own intent - remains the one a script should prefer when the application assigned one.
+**Amended by layer 3, for controls.** Controls adopted the same rule: `c1`, `c2`, … assigned on first
+sighting, stable while the control is alive, never reused, per server rather than per connection, so
+a transcript from one connection is meaningful in another. The registry holds controls **weakly**, so
+an id is not a reason for an object to stay in memory, and an entry whose control has gone is dropped -
+opportunistically on lookup, and by the connection's sweep. That makes `unknown_control` mean "this id
+does not currently name a live control" rather than "this id was never issued", which is safe only
+because the counter never goes backwards: a retired number is never handed out again, so an id that
+stops resolving fails permanently instead of later naming something else. What the layer added is that the generated
+path (item 3) was **not** built: a control's position in a tree shifts exactly the way a window's index
+does - inserting a control renumbers its siblings - so a path would be item 3's failure mode with more
+moving parts. `Name` addressing survives as item 2, is matched ordinally and exactly, and is refused
+with `ambiguous_control` when the application gave two controls the same name, because an application
+is allowed to do that and driving the wrong one silently is the worst failure a UI test can have.
+
+Item 1 - `Control.Id`, the application's own intent - is the one a script should still prefer when the
+application assigned one. The protocol's `controlName` field exists to make it reachable; the
+protocol's `control` field takes the server's handle. `Control.Id` is not exposed as a separate
+addressing field in this layer, and the reason is stated rather than hidden: the handle and the
+application's `Id` are two different strings for the same control, and offering both in one request
+without a precedence rule a reader can predict is worse than offering one plus `Name`.
 
 ### D7. No reflection anywhere. Accessors are source-generated.
 
@@ -325,9 +381,33 @@ it. It is given up anyway:
 
 What is lost is stated plainly: **a control whose type the generator did not cover gets the
 `Control`-level surface, not full coverage.** That is accepted, it is reported rather than silent,
-and `hello` can state the coverage a build was generated with.
+and `hello`'s `accessors` block states the coverage a build was generated with.
 
-*Settled; the generator and the accessors arrive in layer 3.*
+**Built in layer 3, and what the real surface changed.** Four things were decided against the actual
+code rather than in advance (D14 has the reasoning for the value encoding):
+
+- **The generator walks referenced assemblies, not just the application's source.** Almost every
+  useful control type lives in the `Kolvir` assembly, so a generator that only saw the compilation's
+  own syntax trees would emit a table for the application's three custom controls and the `Control`
+  floor - which is the same as having no generator. The walk is over `Control`-derived types in each
+  referenced assembly's metadata. It also has to include the assembly that *declares* `Control`,
+  because an assembly is not in its own reference list; missing that arm is what made the first
+  working build cover exactly one type.
+- **A compile-time allowlist exists**: the `KolvirAutomationTypes` MSBuild property, a
+  semicolon-separated list of namespaces and types, defaulting to everything. It is how an application
+  buys back the image size in D8 without losing the reply shape - an excluded type still answers from
+  the `Control` floor.
+- **Events are the `Action` family only.** The emitted subscription calls `Add…Handler`/`Remove…Handler`
+  pairs that take a `System.Action` of the event arguments and return `IDisposable`. Handlers that
+  take a `Func` - `ScrollRequest`-style filters, which answer "did I handle it" - are excluded,
+  because the generated argument writer has no way to supply a return value and inventing one would
+  be the guess this decision exists to refuse. A control with only `Func` events subscribes to none of
+  them and `control.props list` says so.
+- **Indexers and write-only properties are excluded**, and a property with a private setter is
+  described as readable and not writable, so a write is refused with `property_not_writable` instead
+  of doing nothing.
+
+*Settled and built.*
 
 ### D8. The package is AOT-compatible
 
@@ -344,20 +424,78 @@ publishes a small sample with `PublishAot=true`, automation attached, and report
 delta against the same sample without it. A claim of AOT support that was never published does not
 count.
 
+**Measured in layer 3.** `src/demo/Kolvir.Automation.Fixture` was published for `win-x64` with
+`PublishAot=true` three ways and each image was driven over a socket - `hello`, `tree`,
+`control.props list`/`get`/`set`, an `events.subscribe` followed by a `textChanged` notification, a
+`wait`, and `window.action close`. No warnings other than the AOT publish's own, no
+`[RequiresUnreferencedCode]`, `IsAotCompatible` still `true`.
+
+| Build | Image |
+|---|---|
+| No automation attached (`KOLVIR_AUTOMATION_OFF`) | 8,435 KiB |
+| Automation attached, accessors for the `Control` floor only | 9,504 KiB |
+| Automation attached, accessors for all 38 control types | 9,986 KiB |
+
+**Attaching automation costs about 1,552 KiB on this application; the generated accessors are about
+483 KiB of that**, the rest being the protocol, the listener, both directions of JSON, the snapshot
+machinery and the settle. Two things are worth reading into that: the accessor cost is the retention
+the decision accepted and is under a third of the total, and the parts that are not retention - the
+protocol and the settle - are the larger half, which is a fact about how much is being shipped rather
+than about whether it can be trimmed. The figures are measured on the merged tree, so the settle layer
+2 forced into `sync` is in them.
+
+This is one application's number. It is reported so the tradeoff is something a reader can argue with
+rather than an adjective, and `KolvirAutomationTypes` is the lever if the number is wrong for theirs.
+
 ### D9. Event stream discipline
 
-- **Subscriptions are per connection** and are removed when that connection ends. A test that crashes
+- **Subscriptions are per connection** and are ended when that connection ends. A test that crashes
   mid-run does not leave the application pushing events into a socket nobody reads.
-- **Pointer-move class events are coalesced to one per frame.** A mouse stream generates far more
-  moves than a frame; forwarding them all would fill the socket with information the application has
-  already overwritten, and would make the client's own processing the bottleneck rather than the
-  application.
+- **Pointer-move class events are coalesced to one per frame, per subscription.** A mouse stream
+  generates far more moves than a frame; forwarding them all would fill the socket with information the
+  application has already overwritten, and would make the client's own processing the bottleneck rather
+  than the application. Coalescing across subscriptions would be the wrong unit - one client's interest
+  would silently absorb another's - so it is per subscription, and two subscriptions on one control
+  produce two notifications.
 - **Argument writers are generated one level deep** and report `$unsupported` for a member they
   cannot write, rather than guessing. A property whose type is not representable is named in the
   event as unsupported, so the omission is visible in the data instead of being a key that silently
   is not there.
 
-*Settled; arrives in layer 3.*
+**Amended by layer 3, twice, for subscription identity and lifetime.** D9's "removed when the connection
+ends" turned out to be one of exactly two endings, and the pair of them needed an identity to be
+expressible at all (D16 has the model).
+
+- **A `(control, event)` pair is not an address.** A client may hold several subscriptions on one pair,
+  so each has an id - supplied by the client or generated as `s1`, `s2`, … - carried on the subscribe
+  reply and on every notification. A duplicate client id is refused, and unsubscribing an unknown id is
+  an error rather than a success.
+- **Tree removal does not end a subscription; collection does.** A control may leave the tree and come
+  back, so "the control left" is not "the subscription ended". While it is out, nothing is delivered
+  (it has no window and no dispatch) but nothing is forgotten. When it is *collected* there is nothing
+  left to observe, and the server says so with a `subscriptionEnded` notification carrying the id and a
+  reason - retired from the connection's table first, so the message and the server's state agree.
+- **Nothing keeps a control alive, and the server holds controls weakly** in the registry and in
+  subscriptions. The cost is that the truth about a collected control has to be *told*, which is why
+  the notification exists and why the detach/reattach case had to be a test rather than a claim.
+
+**Built in layer 3.** The two rules survived contact with the real surface, and the implementation
+added one thing they did not anticipate: **notifications are written on a thread of the connection's
+own, not on the UI thread.** The event handlers run on the UI thread, as the rules above require;
+they append to a per-connection outbox and nothing else, and that connection's notification thread
+writes and flushes. The alternative - writing to the socket from inside a control's handler - makes
+the UI thread's speed a function of the client's read rate, so a client that stops reading freezes
+the application. The outbox is also why a subscription removed at disconnect cannot fire into a
+closed socket: the writer is joined before the socket is disposed.
+
+Coalescing is narrow on purpose, and the narrowness is the decision worth recording: **only
+`mouseMove` is coalesced**, per `(control, event)` pair and per frame, keeping the latest position.
+The rule reads "pointer-move class" and it was tempting to apply it to `mouseWheel` as well; that
+would be wrong, because a wheel notification carries a delta and dropping one drops scroll distance
+the script asked for. A burst of moves inside one frame is information the application has already
+overwritten, which is why the first is droppable and the second is not.
+
+*Settled and built.*
 
 ### D10. Security posture
 
@@ -393,7 +531,7 @@ added.
 |---|---|---|
 | 1 | Transport, protocol, process-wide information (`hello`, `app`, `ping`, `sync`, `auth`), and the tick-then-render that makes `sync` work against a window nothing will paint | **Built** |
 | 2 | Windows: enumeration, description, subwindows, the menu bar, window actions | **Built** |
-| 3 | The control tree: addressing, generated property access, events, `wait`, the source generator | Not started |
+| 3 | The control tree: addressing, generated property access, events, `wait`, the source generator | **Built** |
 | 4 | Input and screenshots, in both `virtual` and `native` modes | Not started |
 
 The split is not only about review size. Each layer lands with the platform work it needs and the
@@ -424,6 +562,28 @@ Three kinds of evidence, because each covers what the others cannot:
 3. **A real `PublishAot=true` build** of a small sample with automation attached, exercised through
    the generated accessors, with its image-size delta reported against the same sample without the
    feature. This is layer 3's obligation, and it is the only evidence that counts for D8.
+
+**What layer 3 actually ran**, in place of the CI this stacked PR does not get - its base is not
+`develop`, so `tests.yml` does not trigger on it:
+
+- `dotnet build -c Release Kolvir.slnx`: **0 warnings, 0 errors** across the tree, the generator
+  project included.
+- The whole suite, project by project with CI's category filter: **2,721 passed, 0 failed, 3
+  skipped** across 19 test projects, on the tree merged with layer 2's forced settle.
+  `Kolvir.Feature.Automation.Tests` contributes 115 of those under the filter and 116 with it removed,
+  the extra one being the Windows-only sample session, which also passed. The one project that could
+  not run here is `Kolvir.Backend.AppKit.Tests`, which targets `net10.0-macos` and has no binary on
+  Windows; it builds cleanly, and CI runs it on macOS.
+- The AOT publish and drive described in D8, on the same machine.
+- The generator's own report, which is written to the generated file's header and read out of the
+  build log: assemblies walked, types seen, control types covered, conversions emitted, and the wall
+  time generation took.
+
+**What could not be run on this machine, and should be run on a machine that has it**: anything that
+needs a GPU driver - the Windows and Linux backends were not exercised here beyond the headless
+sample, because this VM has neither a GL nor a Vulkan driver, and it is an RDP session, so a real
+window's compositor path is not what a person at a desk would see. The headless backend and the AOT
+fixture both run fully in software, which is why the evidence above is headless evidence.
 
 ### D13. Windows, as layer 2 built them
 
@@ -456,6 +616,115 @@ one and got the other would find out from a screenshot that does not match. `dea
 further and is `unsupported_action`, because the API has no way to do it at all - activating the
 window that should take focus is what expresses it, and the reply says so.
 
+### D14. Controls, as layer 3 built them
+
+The decisions layer 3 made that this plan did not anticipate, recorded because each one could
+reasonably have gone the other way and a reader should be able to see why it did not.
+
+**A union is written as `{"case":…,"value":…}`, and `"inherit"` is accepted on write.** Kolvir's
+`Union<T…>` is how a control says "I have a value here" or "I take the one from above me", and the
+wire has to be able to express both, because setting a property back to inheriting is a thing a test
+does. Two alternatives were rejected: flattening the payload - which loses the case, and therefore
+loses the difference between `SKColor` and `InheritedValue` when both are present in the type - and
+writing the payload alone with the case inferred from its type, which cannot work when two cases
+share a type. The `InheritedValue` case is also accepted as the bare string `"inherit"` on write,
+because `{"case":"InheritedValue","value":null}` is a mouthful and a script reads the short form more
+honestly than it does a sentinel type name.
+
+**`$unsupported` is a read shape, not an absence.** A property whose declared type has no generated
+conversion - `Control.Tag`, typed `object`, is the canonical one, and it must be in that set rather
+than special-cased - is still described, is still listed, and answers `{"$unsupported":"object"}` on
+read. On write it is refused. The rejected alternative was to omit the property from the descriptor
+table, which would have made "this control has no `Tag`" and "this build cannot write `Tag`"
+indistinguishable - exactly the confusion `hello`'s coverage field exists to prevent one level up.
+
+**Every reply names the accessor that answered.** `control.props` carries `type`, `accessor` and
+`covered`, so a control falling back to the `Control` floor is visible in the reply that came back
+from it rather than only in `hello` an hour earlier. The floor is a design feature and it should be
+legible at the point of use.
+
+**The tree is bounded twice.** `depth` (default 3, cap 64) bounds how deep the walk goes, and a
+2,000-node cap bounds how wide it gets, so an application that puts ten thousand rows in a list
+cannot produce a reply large enough to exhaust the client. Both are reported: `depth` is the depth
+that was actually used and `truncated` says a bound stopped the walk, because a partial tree that
+looks whole is worse than an error.
+
+**Effective flags, not stored ones.** `visible`, `enabled` and `inert` in a node are the control's own
+state combined with everything above it. A control inside a hidden panel reports `visible:false`,
+because that is the question a script is asking; if it wanted the stored flag it would be asking
+about a control it cannot see anyway.
+
+**`set` settles and the window actions do not.** D4 says a mutating command returns the frame it
+settled at, and section D13 says window actions are the exception because a minimised or closed window
+paints nothing more. A property write is on D4's side of that line - a control that is on screen paints
+after being written to, and settling is the difference between reading the model and reading the
+screen - so `control.props set` and `control.action` go through the same settle `sync` does. That
+includes the forced path D4 gained in layer 2: writing to a minimised window returns a rendered frame
+with `forced` beside it rather than a timeout, which is the case a script actually writes, and it is
+tested against a real loop with a real minimised window.
+
+### D15. `wait`
+
+D4 left it open whether `wait` is a command or a parameter on the commands that already wait. It is a
+command, and the deciding argument is that the interesting waits are not waits for this feature's own
+work: "the value became 5", "the control went away", "the window is maximised" are conditions the
+*application* satisfies on its own schedule, possibly with no request outstanding at all. A
+per-command timeout covers only the case where the request and the condition are the same event.
+
+Four predicates: `frame`, `exists`, a property `equals` a value, and a window `state`. The shape is
+one predicate per request, and a timeout is an answer rather than an error - `satisfied:false` plus
+the final reading - because "the value never became 5" and "the value was 4" are different facts and
+the second one is usually the bug report. `equals` compares structurally against the value as the
+wire reports it, so `1` matches `1.0` and a rect matches however its members were written.
+
+### D16. Subscriptions have identity, and a lifetime of exactly two endings
+
+What layer 3 built after the first two attempts were corrected, recorded because the corrections are
+the decision.
+
+**The pair is not the identity.** Several subscriptions on one `(control, event)` pair are legal and
+each fires, so the pair cannot name one. Every subscription gets an id - the client's or a generated
+`s1`, `s2`, … - and the id is what `events.unsubscribe` takes and what every notification carries. A
+client id that is already live is `duplicate_subscription`; replacing it would cancel a subscription
+the client still believes it holds, and the symptom would arrive much later than the mistake. An id
+that is not live is `unknown_subscription`, because a client that has lost track needs to know rather
+than to be told "fine".
+
+**Exactly two things end a subscription: the client asking, and the connection ending.** The first
+attempt ended them when the control left the tree, which is wrong for a control that comes back - a row
+scrolled out of view, a panel swapped out and restored - and the second attempt inherited it. The
+correction cost a test that asserts the whole sequence: subscribe, detach, raise the event, re-attach,
+raise it again, and see one id throughout with nothing between.
+
+**Collection is the one ending the server initiates, and it is announced.** A control that nothing
+holds is gone; the subscription observing it cannot outlive it meaningfully, so it is retired and the
+client is told with `{"event":"subscriptionEnded","data":{"subscriptionId":…,"reason":"control_collected"}}`.
+Two independent mechanisms deliver it:
+
+- **The sweep, which is the guarantee.** Every request sweeps the connection's subscriptions, so a
+  client that is still scripting learns within one request. No finalizer involved, nothing
+  timing-dependent.
+- **A finalizer on a tracker in a `ConditionalWeakTable`**, for a client that has gone quiet. It is a
+  courtesy: finalizers need not run at process exit and their timing is unspecified. Writing it safely
+  is most of the work - no throwing (a throwing finalizer ends the process), no blocking, no touching
+  the control, no lock, and no dependence on the table entry still being there.
+
+**The tracker exists only where somebody is watching.** It is created by the first subscription on a
+control and dropped when the last one on that connection ends, so an unfollowed control is collected
+silently, and a connection that stops watching stops keeping anything alive.
+
+**The tracker holds its hub strongly, and that is not a mistake.** A report that cannot be delivered is
+worse than one that arrives late, and the hub is otherwise only reachable through the table's dependent
+edge - so holding it here keeps the reporter alive without making the tracker reachable, and the entry
+still dies with the control. A weak reference to the hub looked tidier and silently lost the
+notification in testing, which is exactly the class of failure the notification exists to remove.
+
+**Nothing keeps a control alive.** The registry holds controls weakly and drops the entry when one is
+collected, and subscriptions hold them weakly too. The consequence is that the id can no longer tell
+you anything: `unknown_control` means "not a live control right now", and the terminal notification is
+the only thing that says a control went away. That is why it exists, and why it is a message about the
+subscription rather than about the control.
+
 ## Non-goals
 
 Named so that a reader knows these were decided against rather than forgotten.
@@ -473,19 +742,25 @@ Named so that a reader knows these were decided against rather than forgotten.
 
 ## Open
 
-- **Whether `wait` is a command or a parameter on the commands that already wait.** D4 puts it in
-  layer 3; its shape is not settled.
 - **Whether the mode can be switched per request, per connection, or not at all.** The declaration
   says per request; the input layer is where that gets tested against the mixed-mode reporting in D3.
-- **The exact shape of a generated descriptor for an indexed property or an event with a custom
-  delegate.** Layer 3 decides it against the real control surface rather than in advance.
 - **Whether a window action should ever deactivate.** `deactivate` is answered `unsupported_action`
   in layer 2 because the public API has no such call: focus is moved by activating the window that
   should have it. Whether the library should grow a `Deactivate()` - or whether "activate the other
   window" is the honest whole of it - is a question for the core API rather than for this feature,
   and layer 4's native path is where a real answer would have to be checked against three
   window managers.
-- **Whether the menu bar should be addressable by path.** `window.menu` reports an index path for
-  every item and the model behind it, but layer 2 does not invoke a menu item: the index is what the
-  item would be addressed by, and clicking it belongs to layer 4's input. Layer 3 should decide
-  whether a menu item is a control-like address or a command of its own.
+- **Whether the menu bar should be addressable by path, and what invokes an item.** `window.menu`
+  reports an index path for every item and the model behind it. Layer 3 did not turn a menu item into
+  a control-like address or give it a `control.action` verb: invoking an item is input, input is
+  layer 4, and a `menu.invoke` written before the input layer would have to guess whether it meant a
+  virtual activation or a real click. The index path is already the address; layer 4 decides who
+  walks it.
+- **Whether `wait` should take more than one predicate.** One per request is enough for every wait a
+  script has wanted so far, and `satisfied:false` on the first condition is a clear answer. A
+  combinator would be a language rather than a command, and layer 4's input timed waits are where it
+  would first earn its keep.
+
+Settled since the last revision, and no longer open: **whether `wait` is a command or a parameter**
+(it is a command - D15), and **the exact shape of a generated descriptor for an indexed property or a
+custom-delegate event** (indexers are excluded and events are the `Action` family only - D7).

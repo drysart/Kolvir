@@ -21,7 +21,12 @@ namespace Kolvir.Feature.Automation.Tests;
 /// </remarks>
 internal sealed class ProtocolHarness : IDisposable
 {
-    private ProtocolHarness(Application application, AutomationOptions options, IReadOnlyList<Screen> screens)
+    private ProtocolHarness(
+        Application application,
+        AutomationOptions options,
+        IReadOnlyList<Screen> screens,
+        ControlAccessorSet? accessors,
+        AutomationOutbox? outbox)
     {
         Application = application;
         Options = options;
@@ -29,7 +34,17 @@ internal sealed class ProtocolHarness : IDisposable
         Registry = CommandRegistry.CreateDefault();
         Renderer = new ForcedRenderer(application);
         Windows = new WindowRegistry();
-        Context = new CommandContext(application, options, Frames, Renderer, Registry, Windows, () => screens);
+        Controls = new ControlRegistry();
+        Outbox = outbox;
+        Events = outbox is null ? null : new ControlEventHub(Controls, Frames, outbox);
+
+        // Layer 1's argument order, with each layer's addition appended: the renderer is layer 1's,
+        // the window registry layer 2's, and the control registry this layer's.
+        Context = new CommandContext(application, options, Frames, Renderer, Registry, Windows, () => screens, Controls)
+        {
+            Accessors = accessors,
+            Events = Events,
+        };
         Session = new AutomationSession(Context);
     }
 
@@ -45,6 +60,15 @@ internal sealed class ProtocolHarness : IDisposable
 
     /// <summary>The window ids, which a test reads to know what a listing handed out.</summary>
     public WindowRegistry Windows { get; }
+
+    /// <summary>The control ids, which a test reads to know what a tree handed out.</summary>
+    public ControlRegistry Controls { get; }
+
+    /// <summary>The queue a control event's notification lands in, or null when there are no accessors.</summary>
+    public AutomationOutbox? Outbox { get; }
+
+    /// <summary>This connection's subscriptions, or null when there are no accessors.</summary>
+    public ControlEventHub? Events { get; }
 
     public CommandContext Context { get; }
 
@@ -63,7 +87,8 @@ internal sealed class ProtocolHarness : IDisposable
 
     public static ProtocolHarness Create(
         Action<AutomationOptions>? configure = null,
-        ApplicationOptions? applicationOptions = null)
+        ApplicationOptions? applicationOptions = null,
+        ControlAccessorSet? accessors = null)
     {
         var options = new AutomationOptions(0) { Log = _ => { } };
 
@@ -73,7 +98,36 @@ internal sealed class ProtocolHarness : IDisposable
             new HeadlessApplicationBackend(),
             applicationOptions ?? new ApplicationOptions { ApplicationName = "Automation Test" });
 
-        return new ProtocolHarness(application, options, DefaultScreens);
+        // The outbox and the hub exist whenever there is an accessor set to subscribe through; a
+        // harness without one is how the "this build has no accessors" answer is exercised.
+        return new ProtocolHarness(
+            application,
+            options,
+            DefaultScreens,
+            accessors,
+            accessors is null ? null : new AutomationOutbox());
+    }
+
+    /// <summary>Sends a request and records frames until it answers, for the commands D4 makes wait.</summary>
+    /// <remarks>
+    /// Nothing paints in a harness - there is no message loop - so a command that waits for a frame
+    /// would time out on a condition the test itself has to produce. Recording a frame while the send
+    /// is in flight is what a real application's paint does, and it keeps the assertion about the
+    /// reply rather than about the timing.
+    /// </remarks>
+    public string SendWithFrame(string request)
+    {
+        Task<string?> sending = Task.Run(() => Send(request));
+        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+
+        while (!sending.IsCompleted && DateTime.UtcNow < deadline)
+        {
+            Frames.RecordFrame();
+            Thread.Sleep(2);
+        }
+
+        Assert.IsTrue(sending.IsCompleted, "the command did not answer");
+        return sending.Result ?? throw new IOException("the command answered nothing");
     }
 
     /// <summary>

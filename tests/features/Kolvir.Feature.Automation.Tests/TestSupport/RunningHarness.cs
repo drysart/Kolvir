@@ -283,7 +283,14 @@ internal sealed class RunningHarness : IDisposable
     /// </summary>
     /// <param name="window">Builds the window. It is created and shown before the loop starts.</param>
     /// <param name="withFrameRequests">Whether the backend registers a frame request manager.</param>
-    public static RunningHarness Start(Func<Window> window, bool withFrameRequests = true)
+    /// <param name="accessors">
+    /// The generated accessor set to attach, or null to attach automation without one. Layer 3's
+    /// commands need it; layer 2's do not.
+    /// </param>
+    public static RunningHarness Start(
+        Func<Window> window,
+        bool withFrameRequests = true,
+        ControlAccessorSet? accessors = null)
     {
         ArgumentNullException.ThrowIfNull(window);
 
@@ -298,7 +305,10 @@ internal sealed class RunningHarness : IDisposable
 
         backend.FrameRequests?.Application = application;
 
-        AutomationServer server = AutomationServer.Attach(application, new AutomationOptions(0) { Log = _ => { } });
+        AutomationServer server = AutomationServer.Attach(
+            application,
+            new AutomationOptions(0) { Log = _ => { } },
+            accessors);
 
         Window created = window();
         created.Show();

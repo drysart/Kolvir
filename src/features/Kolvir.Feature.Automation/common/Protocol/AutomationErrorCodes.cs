@@ -102,6 +102,88 @@ public static class AutomationErrorCodes
     /// </remarks>
     public const string UnsupportedAction = "unsupported_action";
 
+    /// <summary>
+    /// The build was generated without control accessors, so no property or event can be reached.
+    /// </summary>
+    /// <remarks>
+    /// This is the answer that makes the difference between "this property does not exist" and "this
+    /// build cannot look" a fact a script can read. An application that passes no accessor set to
+    /// <c>UseAutomation</c> gets this from every property command rather than an exception, and
+    /// <c>hello</c> says the same thing before a command is attempted.
+    /// </remarks>
+    public const string NoAccessors = "no_accessors";
+
+    /// <summary>
+    /// The request named a control id that does not currently name a live control, or a name nothing in
+    /// the tree has.
+    /// </summary>
+    /// <remarks>
+    /// "Does not currently name a live control" rather than "was never issued": the server drops an id
+    /// when its control is collected rather than keeping a record of every id that ever existed, so the
+    /// two are deliberately the same answer. What makes that safe is that ids are never reused - the
+    /// counter only goes up - so an id that stops resolving fails permanently instead of later pointing
+    /// at a different control. A client whose control was collected learns about it from the terminal
+    /// notification on its subscription, which is the signal that carries the detail.
+    /// </remarks>
+    public const string UnknownControl = "unknown_control";
+
+    /// <summary>A request named two or more controls by one name.</summary>
+    /// <remarks>
+    /// The same rule as <see cref="AmbiguousWindow"/>, for the same reason: the application may give
+    /// two controls the same <c>Name</c>, and driving the wrong one silently is the failure a UI test
+    /// can least afford.
+    /// </remarks>
+    public const string AmbiguousControl = "ambiguous_control";
+
+    /// <summary>The accessor set has no property of that name on this control.</summary>
+    public const string UnknownProperty = "unknown_property";
+
+    /// <summary>The property exists and has no public setter.</summary>
+    public const string PropertyNotWritable = "property_not_writable";
+
+    /// <summary>
+    /// The value cannot be converted to the property's type, or the property's type has no generated
+    /// conversion at all.
+    /// </summary>
+    /// <remarks>
+    /// A property whose type the generator cannot write is reported as <c>{"$unsupported":"TypeName"}</c>
+    /// when read and refused with this code when written. It is never guessed and never silently
+    /// dropped, because a property that quietly keeps its old value is the worst answer a test can get.
+    /// </remarks>
+    public const string UnsupportedValue = "unsupported_value";
+
+    /// <summary>The accessor set has no event of that name on this control.</summary>
+    public const string UnknownEvent = "unknown_event";
+
+    /// <summary>
+    /// A command that needs the control to be in a window's tree found that it is not.
+    /// </summary>
+    /// <remarks>
+    /// A control that has been removed from its parent is still alive, still addressable by the id a
+    /// client holds, and still holds its event subscriptions - so answering <c>unknown_control</c> would be
+    /// a lie about an object the server is holding. What it cannot do is report a position, take focus or
+    /// paint a frame, because it has no window; those commands answer this and say why.
+    /// </remarks>
+    public const string ControlDetached = "control_detached";
+
+    /// <summary>
+    /// A subscription id a client supplied is already live on this connection.
+    /// </summary>
+    /// <remarks>
+    /// Refused rather than replacing the existing subscription. Replacing it would cancel a
+    /// subscription the client still believes it holds, and the failure would surface later as events
+    /// that stopped arriving for no stated reason.
+    /// </remarks>
+    public const string DuplicateSubscription = "duplicate_subscription";
+
+    /// <summary><c>events.unsubscribe</c> named an id that is not a live subscription.</summary>
+    /// <remarks>
+    /// A client that has lost track needs to know, so an id that names nothing is an error rather than
+    /// a success. An id stops existing when its subscription ends, whichever of the three ways ended
+    /// it - and the server says which of those it chose with a terminal notification.
+    /// </remarks>
+    public const string UnknownSubscription = "unknown_subscription";
+
     /// <summary>The command failed in a way it did not describe itself.</summary>
     /// <remarks>
     /// The message carries the exception's message, and the connection stays open: a command that
