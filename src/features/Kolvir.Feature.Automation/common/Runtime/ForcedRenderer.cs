@@ -100,6 +100,28 @@ internal sealed class ForcedRenderer
         tracked?.Token?.Dispose();
     }
 
+    /// <summary>Stops tracking every window, which is what a server being disposed gets.</summary>
+    /// <remarks>
+    /// The tokens are released rather than left to the window backends: a size change after the
+    /// server has stopped is nothing the server needs to hear, and a live token would keep it alive
+    /// for as long as the window is.
+    /// </remarks>
+    public void ReleaseAll()
+    {
+        List<TrackedWindow> tracked;
+
+        lock (_gate)
+        {
+            tracked = [.. _windows.Values];
+            _windows.Clear();
+        }
+
+        foreach (TrackedWindow window in tracked)
+        {
+            window.Token?.Dispose();
+        }
+    }
+
     /// <summary>
     /// True when at least one window is in a state where the platform would paint it.
     /// </summary>

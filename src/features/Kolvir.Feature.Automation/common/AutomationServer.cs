@@ -257,5 +257,14 @@ public sealed class AutomationServer : IDisposable
                 _log($"automation: a frame handler could not be released: {ex.Message}");
             }
         }
+
+        try
+        {
+            _renderer.ReleaseAll();
+        }
+        catch (Exception ex)
+        {
+            _log($"automation: a size handler could not be released: {ex.Message}");
+        }
     }
 }
