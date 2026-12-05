@@ -14,16 +14,28 @@ namespace Kolvir.Feature.Automation;
 /// an empty success.
 /// </para>
 /// <para>
+/// <b>Every subscription has an id.</b> A client may hold several on the same control and event, so the
+/// pair is not an identity - the id is. <c>events.subscribe</c> takes an optional
+/// <c>subscriptionId</c> and otherwise generates one, and the reply always states the id in force;
+/// <c>events.unsubscribe</c> takes nothing else, because an id is the only thing that names exactly one
+/// subscription. A client id that is already live is refused rather than replacing the subscription the
+/// client still believes it has.
+/// </para>
+/// <para>
 /// <b>A subscription belongs to the connection that made it.</b> It is removed when that connection
 /// ends, when the control leaves the tree, and on an explicit unsubscribe - and every one of those is
 /// reachable more than once, so removal is a first-writer-wins dispose rather than a counter. A
 /// subscription that outlived either half would be a handler firing at a socket nobody reads, which is
-/// what D9's "per connection" rule exists to prevent.
+/// what D9's "per connection" rule exists to prevent. When the server is the one ending it, it says so
+/// with a terminal notification; see the hub.
 /// </para>
 /// </remarks>
 internal static class EventSubscribeCommand
 {
     internal const string Name = "events.subscribe";
+
+    /// <summary>The longest subscription id a client may ask for.</summary>
+    internal const int MaximumSubscriptionIdLength = 64;
 
     internal static void Handle(CommandContext context, JsonElement request, Utf8JsonWriter result)
     {
@@ -32,12 +44,16 @@ internal static class EventSubscribeCommand
         Control control = ControlAddress.Resolve(context, request, out string id);
         ControlAccessor accessor = ControlReader.Accessor(accessors, control);
         string eventName = ReadEventName(request, accessor);
+        string? requestedId = ReadSubscriptionId(request);
 
-        UiThread.Run(context.Application, () => hub.Subscribe(accessor, control, eventName));
+        string subscriptionId = UiThread.Read(
+            context.Application,
+            () => hub.Subscribe(accessor, control, eventName, requestedId));
 
         result.WriteStartObject();
         result.WriteString("control", id);
         result.WriteString("event", eventName);
+        result.WriteString("subscriptionId", subscriptionId);
         result.WriteBoolean("subscribed", true);
         result.WriteNumber("subscriptions", hub.SubscriptionCount);
         result.WriteEndObject();
@@ -68,27 +84,74 @@ internal static class EventSubscribeCommand
             AutomationErrorCodes.UnknownEvent,
             $"\"{name}\" is not an event of {accessor.TypeName}. This control has: {(available.Length == 0 ? "none" : available)}.");
     }
+
+    /// <summary>Reads the optional <c>subscriptionId</c>, or <c>null</c> when the request omits it.</summary>
+    internal static string? ReadSubscriptionId(JsonElement request)
+    {
+        if (!request.TryGetProperty("subscriptionId", out JsonElement element))
+        {
+            return null;
+        }
+
+        if (element.ValueKind != JsonValueKind.String || element.GetString() is not { Length: > 0 } id)
+        {
+            throw new AutomationCommandException(
+                AutomationErrorCodes.InvalidRequest,
+                "\"subscriptionId\" is the id to know this subscription by, as a non-empty string. Omit it "
+                + "and the server generates one.");
+        }
+
+        if (id.Length > MaximumSubscriptionIdLength)
+        {
+            throw new AutomationCommandException(
+                AutomationErrorCodes.InvalidRequest,
+                $"\"subscriptionId\" is at most {MaximumSubscriptionIdLength} characters, and this one is {id.Length}.");
+        }
+
+        return id;
+    }
 }
 
-/// <summary><c>events.unsubscribe</c>: stop one subscription on this connection.</summary>
+/// <summary><c>events.unsubscribe</c>: stop one subscription on this connection, by its id.</summary>
+/// <remarks>
+/// The id is required and is the only form this command accepts. Unsubscribing by control and event
+/// would be ambiguous the moment a client holds two subscriptions on one pair - it would have to pick
+/// one, and picking is exactly the silent choice this layer refuses to make.
+/// </remarks>
 internal static class EventUnsubscribeCommand
 {
     internal const string Name = "events.unsubscribe";
 
     internal static void Handle(CommandContext context, JsonElement request, Utf8JsonWriter result)
     {
-        ControlAccessorSet accessors = ControlReader.Require(context);
         ControlEventHub hub = ControlEvents.Require(context);
-        Control control = ControlAddress.Resolve(context, request, out string id);
-        ControlAccessor accessor = ControlReader.Accessor(accessors, control);
-        string eventName = EventSubscribeCommand.ReadEventName(request, accessor);
 
-        bool removed = UiThread.Read(context.Application, () => hub.Unsubscribe(id, eventName));
+        if (!request.TryGetProperty("subscriptionId", out JsonElement element) || element.ValueKind != JsonValueKind.String)
+        {
+            throw new AutomationCommandException(
+                AutomationErrorCodes.InvalidRequest,
+                "\"subscriptionId\" is the id the subscribe reply reported. It is the only way to name one "
+                + "subscription, because a control and an event can carry several.");
+        }
+
+        string subscriptionId = element.GetString() ?? string.Empty;
+
+        SubscriptionEnd? ended = UiThread.Read(context.Application, () => hub.Unsubscribe(subscriptionId));
+
+        if (ended is null)
+        {
+            throw new AutomationCommandException(
+                AutomationErrorCodes.UnknownSubscription,
+                $"No live subscription on this connection has the id \"{subscriptionId}\". An id stops existing " +
+                "when its subscription ends - by this command, by its connection closing, or because the control " +
+                "it observed was collected, which is announced as a `subscriptionEnded` notification.");
+        }
 
         result.WriteStartObject();
-        result.WriteString("control", id);
-        result.WriteString("event", eventName);
-        result.WriteBoolean("unsubscribed", removed);
+        result.WriteString("control", ended.Value.ControlId);
+        result.WriteString("event", ended.Value.EventName);
+        result.WriteString("subscriptionId", subscriptionId);
+        result.WriteBoolean("unsubscribed", true);
         result.WriteNumber("subscriptions", hub.SubscriptionCount);
         result.WriteEndObject();
     }

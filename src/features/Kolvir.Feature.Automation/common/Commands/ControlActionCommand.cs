@@ -40,8 +40,10 @@ internal static class ControlActionCommand
                 if (host is null)
                 {
                     throw new AutomationCommandException(
-                        AutomationErrorCodes.UnknownControl,
-                        $"The control \"{id}\" is not attached to a window, so it has nothing to focus.");
+                        AutomationErrorCodes.ControlDetached,
+                        $"Control \"{id}\" is not in a window's tree at the moment - something removed it from "
+                        + "its parent - so it has no host to give focus. It is still there: `control.props get` "
+                        + "answers for it, and its subscriptions keep running. Add it back and focus works again.");
                 }
 
                 switch (action)

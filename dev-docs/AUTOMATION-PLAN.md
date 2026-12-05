@@ -139,7 +139,7 @@ Built and tested in this tree, on top of layer 3:
   `Handle`; `macos/` and `linux/` answer `mode_not_supported` with a reason that names the platform,
   and the Linux one additionally says so when the *portable* assembly has been loaded on Windows.
 - **The large-result mechanism**: a `shot` reply is one or more response lines with the same id, which
-  is D16.
+  is D17.
 - Tests: click, click-on-disabled, wheel, typing at the caret, a key reaching the focused control, a
   drag selecting text, `leave` clearing the hover, a control's centre resolved, the two refusals, the
   modes block, the desync report, a virtual screenshot's dimensions and the colour at a control's
@@ -324,7 +324,12 @@ a UI test can least afford.
 
 **Amended by layer 3, for controls.** Controls adopted the same rule: `c1`, `c2`, … assigned on first
 sighting, stable while the control is alive, never reused, per server rather than per connection, so
-a transcript from one connection is meaningful in another. What the layer added is that the generated
+a transcript from one connection is meaningful in another. The registry holds controls **weakly**, so
+an id is not a reason for an object to stay in memory, and an entry whose control has gone is dropped -
+opportunistically on lookup, and by the connection's sweep. That makes `unknown_control` mean "this id
+does not currently name a live control" rather than "this id was never issued", which is safe only
+because the counter never goes backwards: a retired number is never handed out again, so an id that
+stops resolving fails permanently instead of later naming something else. What the layer added is that the generated
 path (item 3) was **not** built: a control's position in a tree shifts exactly the way a window's index
 does - inserting a control renumbers its siblings - so a path would be item 3's failure mode with more
 moving parts. `Name` addressing survives as item 2, is matched ordinally and exactly, and is refused
@@ -445,16 +450,35 @@ rather than an adjective, and `KolvirAutomationTypes` is the lever if the number
 
 ### D9. Event stream discipline
 
-- **Subscriptions are per connection** and are removed when that connection ends. A test that crashes
+- **Subscriptions are per connection** and are ended when that connection ends. A test that crashes
   mid-run does not leave the application pushing events into a socket nobody reads.
-- **Pointer-move class events are coalesced to one per frame.** A mouse stream generates far more
-  moves than a frame; forwarding them all would fill the socket with information the application has
-  already overwritten, and would make the client's own processing the bottleneck rather than the
-  application.
+- **Pointer-move class events are coalesced to one per frame, per subscription.** A mouse stream
+  generates far more moves than a frame; forwarding them all would fill the socket with information the
+  application has already overwritten, and would make the client's own processing the bottleneck rather
+  than the application. Coalescing across subscriptions would be the wrong unit - one client's interest
+  would silently absorb another's - so it is per subscription, and two subscriptions on one control
+  produce two notifications.
 - **Argument writers are generated one level deep** and report `$unsupported` for a member they
   cannot write, rather than guessing. A property whose type is not representable is named in the
   event as unsupported, so the omission is visible in the data instead of being a key that silently
   is not there.
+
+**Amended by layer 3, twice, for subscription identity and lifetime.** D9's "removed when the connection
+ends" turned out to be one of exactly two endings, and the pair of them needed an identity to be
+expressible at all (D16 has the model).
+
+- **A `(control, event)` pair is not an address.** A client may hold several subscriptions on one pair,
+  so each has an id - supplied by the client or generated as `s1`, `s2`, … - carried on the subscribe
+  reply and on every notification. A duplicate client id is refused, and unsubscribing an unknown id is
+  an error rather than a success.
+- **Tree removal does not end a subscription; collection does.** A control may leave the tree and come
+  back, so "the control left" is not "the subscription ended". While it is out, nothing is delivered
+  (it has no window and no dispatch) but nothing is forgotten. When it is *collected* there is nothing
+  left to observe, and the server says so with a `subscriptionEnded` notification carrying the id and a
+  reason - retired from the connection's table first, so the message and the server's state agree.
+- **Nothing keeps a control alive, and the server holds controls weakly** in the registry and in
+  subscriptions. The cost is that the truth about a collected control has to be *told*, which is why
+  the notification exists and why the detach/reattach case had to be a test rather than a claim.
 
 **Built in layer 3.** The two rules survived contact with the real surface, and the implementation
 added one thing they did not anticipate: **notifications are written on a thread of the connection's
@@ -706,7 +730,55 @@ the final reading - because "the value never became 5" and "the value was 4" are
 the second one is usually the bug report. `equals` compares structurally against the value as the
 wire reports it, so `1` matches `1.0` and a rect matches however its members were written.
 
-### D16. A large result is a continuation, not a bigger line
+### D16. Subscriptions have identity, and a lifetime of exactly two endings
+
+What layer 3 built after the first two attempts were corrected, recorded because the corrections are
+the decision.
+
+**The pair is not the identity.** Several subscriptions on one `(control, event)` pair are legal and
+each fires, so the pair cannot name one. Every subscription gets an id - the client's or a generated
+`s1`, `s2`, … - and the id is what `events.unsubscribe` takes and what every notification carries. A
+client id that is already live is `duplicate_subscription`; replacing it would cancel a subscription
+the client still believes it holds, and the symptom would arrive much later than the mistake. An id
+that is not live is `unknown_subscription`, because a client that has lost track needs to know rather
+than to be told "fine".
+
+**Exactly two things end a subscription: the client asking, and the connection ending.** The first
+attempt ended them when the control left the tree, which is wrong for a control that comes back - a row
+scrolled out of view, a panel swapped out and restored - and the second attempt inherited it. The
+correction cost a test that asserts the whole sequence: subscribe, detach, raise the event, re-attach,
+raise it again, and see one id throughout with nothing between.
+
+**Collection is the one ending the server initiates, and it is announced.** A control that nothing
+holds is gone; the subscription observing it cannot outlive it meaningfully, so it is retired and the
+client is told with `{"event":"subscriptionEnded","data":{"subscriptionId":…,"reason":"control_collected"}}`.
+Two independent mechanisms deliver it:
+
+- **The sweep, which is the guarantee.** Every request sweeps the connection's subscriptions, so a
+  client that is still scripting learns within one request. No finalizer involved, nothing
+  timing-dependent.
+- **A finalizer on a tracker in a `ConditionalWeakTable`**, for a client that has gone quiet. It is a
+  courtesy: finalizers need not run at process exit and their timing is unspecified. Writing it safely
+  is most of the work - no throwing (a throwing finalizer ends the process), no blocking, no touching
+  the control, no lock, and no dependence on the table entry still being there.
+
+**The tracker exists only where somebody is watching.** It is created by the first subscription on a
+control and dropped when the last one on that connection ends, so an unfollowed control is collected
+silently, and a connection that stops watching stops keeping anything alive.
+
+**The tracker holds its hub strongly, and that is not a mistake.** A report that cannot be delivered is
+worse than one that arrives late, and the hub is otherwise only reachable through the table's dependent
+edge - so holding it here keeps the reporter alive without making the tracker reachable, and the entry
+still dies with the control. A weak reference to the hub looked tidier and silently lost the
+notification in testing, which is exactly the class of failure the notification exists to remove.
+
+**Nothing keeps a control alive.** The registry holds controls weakly and drops the entry when one is
+collected, and subscriptions hold them weakly too. The consequence is that the id can no longer tell
+you anything: `unknown_control` means "not a live control right now", and the terminal notification is
+the only thing that says a control went away. That is why it exists, and why it is a message about the
+subscription rather than about the control.
+
+### D17. A large result is a continuation, not a bigger line
 
 The problem the layer had to solve rather than discover: **the protocol caps a line at 1,048,576
 bytes** (D2), and a 1080p PNG base64-encoded is past it. Three mechanisms were on the table, and the
@@ -772,7 +844,7 @@ custom-delegate event** (indexers are excluded and events are the `Action` famil
 settled three more: **the mode is per request** (D3, and `hello`'s `modes` block is how a client asks
 rather than guesses); **`window.action` has no native form and never will** (D3's amendment - the
 model-level call is the window-manager call on every backend); and **a result larger than a line is a
-continuation** (D16).
+continuation** (D17).
 
 One defect layer 4 found and did not fix, because it is layer 3's code and a layer-4 PR that rewrote
 it would make the stack read wrong: **`control.props` with `action:"get"` and no `names` fails with

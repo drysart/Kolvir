@@ -661,6 +661,30 @@ Layering on top of layer 2's rule: **a control whose type the generator did not 
 It reports the `Control`-level surface, and `control.props list` says `"covered":false` with a note
 saying why. That is the designed floor, not an error.
 
+#### A control that is not in a tree
+
+A control can be removed from its parent and added back later. While it is out, its **id still
+resolves** - the server is holding the object, so answering `unknown_control` would be a lie about
+something it can see - and what each command does with it is a single rule, applied by all four:
+
+| Command | For a control that is in no tree |
+|---|---|
+| `tree` | `control_detached`. A tree reports positions in window coordinates, and there is no window to be positioned against. |
+| `control.props` `list`, `get` | **Works.** The control exists, its type is what it is, and its properties are its own. |
+| `control.props` `set` | `control_detached`. A write returns the frame it settled at, and a control that is in no tree has nothing that paints one. |
+| `control.action` `focus`, `blur` | `control_detached`. There is no host to take focus. |
+| `events.subscribe`, `events.unsubscribe` | **Works**, and the subscription survives the detach. See 5.16. |
+
+`tree` of a *window* does not list a detached control, because it is not in that window's tree any
+more. A control addressed by `controlName` is found by searching a window's tree, so a detached
+control is not findable that way - an id is a handle the server gave out, a name is a search.
+
+**A control the application has collected is a different answer.** Ids are held weakly: when nothing
+holds a control any more it is collected, its id stops resolving, and the answer is `unknown_control` -
+whose message says what that means. Ids are taken from a counter that only goes up and are never
+reused, so an id that stops resolving never starts naming something else: a stale id fails permanently
+instead of silently retargeting.
+
 ### 5.13 `tree`
 
 The control tree under a window or under a control.
@@ -708,6 +732,10 @@ decides - a list with ten thousand rows - cannot produce a response large enough
 
 Only the control tree is walked. Overlays are a separate layer and `window.subwindows` reports them,
 so including them here would mean inventing a parent for controls that have none.
+
+`"control":"c4"` roots the walk at a control that is in a tree. A control that has been removed from
+its parent answers `control_detached`, because a report of positions in window coordinates needs a
+window (5.12).
 
 ### 5.14 `control.props`
 
@@ -768,6 +796,10 @@ for that frame is the difference between reading the model and reading the scree
 frame follows answers `sync_timeout` - the write happened, and the reply says the screen never caught
 up.
 
+**`list` and `get` work on a control that is not in a tree; `set` does not.** The control exists and
+its properties are its own, so reading it is honest. Writing it is not, because the write's contract is
+the frame it settled at and there is no window to paint one; it answers `control_detached` (5.12).
+
 **Values are converted by generated code, never reflected.** The families above are what can cross the
 wire:
 
@@ -818,30 +850,54 @@ different in each of its two modes; a `click` that meant "virtual click" in this
 promise the native mode could not keep. Like a property write, both actions return the frame the
 change settled at.
 
+**Both need the control to be in a window.** A control that has been removed from its parent has no
+host to take focus from and nothing that paints the frame the reply reports, so it answers
+`control_detached` (5.12) rather than pretending either worked.
+
 ### 5.16 `events.subscribe` and `events.unsubscribe`
 
-Make a control's events arrive on this connection, and stop them.
+Make a control's events arrive on this connection, and stop one.
 
 ```json
 {"id":29,"cmd":"events.subscribe","control":"c2","event":"textChanged"}
-{"id":30,"cmd":"events.unsubscribe","control":"c2","event":"textChanged"}
+{"id":30,"cmd":"events.subscribe","control":"c2","event":"textChanged","subscriptionId":"mine"}
+{"id":31,"cmd":"events.unsubscribe","subscriptionId":"s1"}
 ```
 
 ```json
-{"id":29,"result":{"control":"c2","event":"textChanged","subscribed":true,"subscriptions":1}}
-{"id":30,"result":{"control":"c2","event":"textChanged","unsubscribed":true,"subscriptions":0}}
+{"id":29,"result":{"control":"c2","event":"textChanged","subscriptionId":"s1","subscribed":true,"subscriptions":1}}
+{"id":30,"result":{"control":"c2","event":"textChanged","subscriptionId":"mine","subscribed":true,"subscriptions":2}}
+{"id":31,"result":{"control":"c2","event":"textChanged","subscriptionId":"s1","unsubscribed":true,"subscriptions":1}}
 ```
 
-The accepted names are the ones `control.props list` reports for that control - the `Add…Handler` pairs
-the generator found on its type - and a name that is not one is answered `unknown_event` with the
-list it could have asked for. `unsubscribed` is `false` for a subscription that was already gone,
-which is information rather than an error.
+| Field | Meaning |
+|---|---|
+| `subscriptionId` | Optional on subscribe: the id to know this subscription by. Absent, the server generates one. The reply **always** reports the id in force. |
+| `subscriptionId` | Required on unsubscribe, and the only thing it accepts. |
 
-A notification is one line, with no `id`:
+**A `(control, event)` pair is not an address.** A client may hold several subscriptions on one pair,
+so the pair cannot name one of them: it has to pick, and picking is the silent choice this layer
+refuses to make. The id can.
+
+* **A client id that is already live on this connection is refused with `duplicate_subscription`**,
+  never silently substituted. Replacing the existing subscription would cancel one the client still
+  believes it holds, and the symptom would be events that stop arriving for no stated reason.
+* **A server-generated id is `s1`, `s2`, …** from a counter that only goes up, and the generator steps
+  past any id a client happens to have chosen - so the two namespaces cannot meet, and a generated id
+  is never handed out twice.
+* **Unsubscribing an id that is not live is `unknown_subscription`**, not a success. A client that has
+  lost track needs to know. That includes an id whose subscription the server ended: see the terminal
+  notification below, whose whole value is that the server's state and the message agree.
+
+The accepted event names are the ones `control.props list` reports for that control - the
+`Add…Handler` pairs the generator found on its type - and a name that is not one is answered
+`unknown_event` with the list it could have asked for.
+
+A notification for an event is one line, with no `id`:
 
 ```json
-{"event":"control","data":{"control":"c2","event":"textChanged","args":{}}}
-{"event":"control","data":{"control":"c5","event":"mouseDown","args":{
+{"event":"control","data":{"control":"c2","event":"textChanged","subscriptionId":"s1","args":{}}}
+{"event":"control","data":{"control":"c5","event":"mouseMove","subscriptionId":"mine","args":{
   "location":{"x":12,"y":30},"button":"Left","modifiers":"None","clickCount":1,"delta":0,"handled":false}}}
 ```
 
@@ -849,21 +905,77 @@ A notification is one line, with no `id`:
 |---|---|
 | `data.control` | The control that raised the event, by its id. |
 | `data.event` | The event name, as it was subscribed to. |
+| `data.subscriptionId` | **The subscription this notification belongs to.** Two subscriptions on one control produce two notifications. |
 | `data.args` | The generated argument writer's output. An argument type the generator does not know is reported as `{"$unsupported":"TypeName"}` rather than guessed at. |
 
-**Subscriptions belong to a connection.** They are removed when that connection ends, when the control
-leaves the tree, and on an explicit `events.unsubscribe` - and each of those disposes the same
-subscription once, so a client that crashes mid-run does not leave the application pushing events into
-a socket nobody reads. A subscription that ends before its control does is not a leak: the handler it
-added is removed from the control, and nothing about automation keeps a detached control alive.
+#### When a subscription ends
 
-**Pointer-position events are coalesced to one notification per frame.** `mouseMove` is the event that
-qualifies: a drag produces far more moves than the application paints frames, and forwarding every one
-of them would fill the socket with positions the application has already replaced. The rule is per
-`(control, event)` pair and per frame - however many moves arrive inside one frame, a client receives
-one notification, carrying the latest of them. `mouseWheel` is deliberately **not** coalesced: its
-notification carries a delta, and dropping one would drop scroll distance the script asked for.
+**There are exactly two ways: the client unsubscribes it, or the connection ends.** Nothing else ends
+one.
 
+* **A control leaving the tree does not end it.** A control can leave and come back - a row scrolled
+  out of view and back in, a panel swapped out and restored - and a client that subscribed before the
+  removal expects the events after it. The subscription, its handler and its id all survive; what
+  stops, while the control has no window, is delivery, because a detached control has no window
+  coordinates and no dispatch to report against.
+* **A control being collected does end it**, because there is no longer anything to observe. The
+  server says so (below) rather than letting events quietly stop.
+* **The connection ending ends all of them**, so a client that crashes mid-run does not leave the
+  application pushing events into a socket nobody reads.
+
+**Subscription ids are never reused either**, for the same reason control ids are not: a client that
+holds `s7` and receives nothing for it has a permanent fact, not a handle that may later mean a
+different subscription.
+
+#### A subscription the server ends
+
+When the control a subscription observes is collected - the application dropped it and nothing else
+held it - the subscription is retired and one line is queued for the client:
+
+```json
+{"event":"subscriptionEnded","data":{"subscriptionId":"s1","reason":"control_collected"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `data.subscriptionId` | Which subscription is no longer active. |
+| `data.reason` | Why it ended. `control_collected` is the only reason version 1 emits; the field exists so other endings can use this shape without a new message. |
+
+The message is about the *subscription*, not about the control, because the client's model is the set
+of subscriptions it holds. It is emitted **after** the subscription has been dropped from the
+connection's table, so an `events.unsubscribe` for that id afterwards answers `unknown_subscription`:
+the message and the server's state agree.
+
+It is delivered by two mechanisms, and their difference matters:
+
+* **The sweep is the reliable half.** Before answering any request, the connection checks each of its
+  subscriptions against the control it was made on. A client that is still scripting therefore always
+  finds out, within one request, with no dependence on garbage collection timing.
+* **The finalizer is the best-effort half**, for a client that has gone quiet. A tracker attached to the
+  control through a `ConditionalWeakTable` becomes collectible when the control does, and its finalizer
+  queues the notification. Finalizers may never run at process exit and their timing is unspecified, so
+  this is a courtesy and not a guarantee - which is exactly why the sweep exists and why the protocol
+  never presents a quiet timeout as sufficient evidence that nothing happened.
+
+A client with subscriptions on that control in another connection is told on that connection, about
+its own ids, and nothing else: the notification concerns only the subscriptions it is about.
+
+**A server never watches a control nobody subscribed to.** The tracker is created by the first
+subscription on a control and dropped when the last one on that connection ends, so an unfollowed
+control that is collected is collected silently, and a connection that stops watching a control stops
+keeping anything alive.
+
+**And nothing about a subscription keeps the control itself alive.** The subscription holds the
+control weakly: observing an application is not a reason to pin one of its objects. `tree` is where a
+control the application still holds is found; a subscription is not a place it is kept.
+
+**Pointer-position events are coalesced to one notification per frame, per subscription.** `mouseMove`
+is the event that qualifies: a drag produces far more moves than the application paints frames, and
+forwarding every one of them would fill the socket with positions the application has already replaced.
+The rule is per subscription and per frame - two subscriptions on one control produce two notifications
+per frame, one each, because coalescing across subscriptions would silently drop one client's interest
+in favour of another's. `mouseWheel` is deliberately **not** coalesced: its notification carries a
+delta, and dropping one would drop scroll distance the script asked for.
 ### 5.17 `wait`
 
 Block until a predicate holds or a timeout expires, and answer with the predicate's final reading
@@ -1095,7 +1207,10 @@ the human-readable half and may. A client switches on the code.
 | `mode_not_supported` | The request named a mode this build does not perform: `native` for `input` or `shot` on a build with no platform input path, or `native` for `window.action` on any build. Answered rather than approximated. |
 | `native_unavailable` | This build does perform the mode, but this window cannot be driven or captured natively: no platform window (a headless backend), a minimised window, or a control in a popup whose origin is not public. The message names which. |
 | `unsupported_action` | `window.action` named an action this build has no public way to perform. The message says what to do instead. |
-| `unknown_control` | A control command named a control that is not in the tree: an id that was never issued, an id whose control was removed, or a name nothing has. |
+| `unknown_control` | The request named a control id that does not currently name a live control - never issued, or its control has since been collected - or a name nothing in the named window's tree has. Ids are never reused, so such an id will never start naming a different control; a client whose control was collected learns it from `subscriptionEnded` on its subscriptions. |
+| `control_detached` | The command needed the control to be in a window's tree, and it is not: something removed it from its parent. `tree`, `control.props set` and `control.action` answer this; `list`, `get` and the event commands work. See 5.12. |
+| `duplicate_subscription` | `events.subscribe` was given a `subscriptionId` that is already live on this connection. Refused rather than replacing the subscription the client still believes it has. |
+| `unknown_subscription` | `events.unsubscribe` named an id that is not a live subscription on this connection. |
 | `ambiguous_control` | A request named two or more controls by one name in the same tree. Ids are what to use instead. |
 | `unknown_property` | `control.props` named a property the accessor set does not describe. The message lists the ones it does. |
 | `property_not_writable` | `control.props set` named a property whose setter is not public. |
@@ -1376,7 +1491,7 @@ console output is at the end.
 > {"id":1,"cmd":"hello"}
 < {"id":1,"result":{"protocol":1,"server":"Kolvir.Feature.Automation","application":"Kolvir","processId":19304,"defaultMode":"virtual","authenticationRequired":false,"authenticated":true,"capabilities":["app","auth","control.action","control.props","events.subscribe","events.unsubscribe","hello","input","ping","shot","sync","tree","wait","window.action","window.get","window.list","window.menu","window.subwindows"],"modes":{"default":"virtual","available":["native","virtual"],"native":{"available":true,"platform":"windows","mechanism":"SendInput and PrintWindow (Win32)","reason":null}},"accessors":{"attached":true,"types":41}}}
 > {"id":2,"cmd":"sync","timeoutMs":10000}
-< {"id":2,"result":{"frame":3}}
+< {"id":2,"result":{"frame":1}}
 > {"id":3,"cmd":"window.list"}
 < {"id":3,"result":{"windows":[{"id":"w1","title":"Kolvir - Win32","state":"normal","shown":true,"clientSize":{"width":1280,"height":820},"location":{"x":0,"y":0},"minimumClientSize":{"width":820,"height":716},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":true,"ownsWindows":true,"ownerId":null,"scaleFactor":1,"dpi":96},{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96}]}}
 > {"id":4,"cmd":"tree","window":"w1","depth":6}
@@ -1386,69 +1501,78 @@ console output is at the end.
 > {"id":6,"cmd":"control.props","control":"c16","action":"get","names":["Text","Dock","Tag"]}
 < {"id":6,"result":{"control":"c16","type":"Kolvir.TextBox","accessor":"Kolvir.TextBox","covered":true,"values":{"Text":"","Dock":"Top","Tag":{"$unsupported":"object?"}}}}
 > {"id":7,"cmd":"events.subscribe","control":"c16","event":"textChanged"}
-< {"id":7,"result":{"control":"c16","event":"textChanged","subscribed":true,"subscriptions":1}}
-> {"id":8,"cmd":"control.props","control":"c16","action":"set","property":"Text","value":"typed by a script","timeoutMs":10000}
-< {"event":"control","data":{"control":"c16","event":"textChanged","args":{}}}
-< {"id":8,"result":{"control":"c16","type":"Kolvir.TextBox","accessor":"Kolvir.TextBox","covered":true,"property":"Text","value":"typed by a script","frame":5}}
-> {"id":9,"cmd":"control.action","control":"c16","action":"focus"}
-< {"id":9,"result":{"control":"c16","action":"focus","focused":true,"frame":7}}
-> {"id":10,"cmd":"wait","control":"c16","property":"Text","equals":"typed by a script","timeoutMs":5000}
-< {"id":10,"result":{"predicate":"property","satisfied":true,"frame":8,"elapsedMs":0,"value":"typed by a script"}}
-> {"id":11,"cmd":"control.props","control":"c16","action":"set","property":"Tag","value":"x"}
-< {"id":11,"error":{"code":"unsupported_value","message":"\"Tag\" is of type object?, and this build generated no conversion for that type, so it cannot be written. The value is never guessed at: `control.props list` marks it unsupported, and reading it answers {\"$unsupported\":\"...\"}."}}
-> {"id":12,"cmd":"control.props","control":"c16","action":"get","names":["NoSuchProperty"]}
-< {"id":12,"error":{"code":"unknown_property","message":"\"NoSuchProperty\" is not a property of Kolvir.TextBox. `control.props list` reports the ones that are."}}
-> {"id":13,"cmd":"control.props","control":"c99","action":"get"}
-< {"id":13,"error":{"code":"unknown_control","message":"No live control has the id \"c99\". An id is issued by `tree` and stops working when that control goes away."}}
-> {"id":14,"cmd":"events.unsubscribe","control":"c16","event":"textChanged"}
-< {"id":14,"result":{"control":"c16","event":"textChanged","unsubscribed":true,"subscriptions":0}}
-> {"id":15,"cmd":"wait","frame":20,"timeoutMs":2000}
-< {"id":15,"result":{"predicate":"frame","satisfied":false,"frame":11,"elapsedMs":2000,"value":11}}
-> {"id":16,"cmd":"window.get","window":"w2"}
-< {"id":16,"result":{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96,"chrome":"system","captionButtons":"none","chromeCapabilities":{"borderless":false,"captionButtons":false,"windowColors":false},"hostClientSize":{"width":440,"height":170},"focused":null,"hovered":null,"overlayCount":0,"desync":{"mixed":false,"modes":[]},"menu":null}}
-> {"id":17,"cmd":"window.subwindows","window":"w1"}
-< {"id":17,"result":{"window":"w1","overlays":[],"ownedWindows":[{"id":"w2","title":"Owned Window","shown":true,"overlayCount":0,"children":[]}],"menuBarPresentation":"kolvir","menuBarOwner":"window"}}
-> {"id":18,"cmd":"window.menu","window":"w1"}
+< {"id":7,"result":{"control":"c16","event":"textChanged","subscriptionId":"s1","subscribed":true,"subscriptions":1}}
+> {"id":8,"cmd":"events.subscribe","control":"c16","event":"textChanged","subscriptionId":"mine"}
+< {"id":8,"result":{"control":"c16","event":"textChanged","subscriptionId":"mine","subscribed":true,"subscriptions":2}}
+> {"id":9,"cmd":"control.props","control":"c16","action":"set","property":"Text","value":"typed by a script","timeoutMs":10000}
+< {"event":"control","data":{"control":"c16","event":"textChanged","subscriptionId":"s1","args":{}}}
+< {"event":"control","data":{"control":"c16","event":"textChanged","subscriptionId":"mine","args":{}}}
+< {"id":9,"result":{"control":"c16","type":"Kolvir.TextBox","accessor":"Kolvir.TextBox","covered":true,"property":"Text","value":"typed by a script","frame":3}}
+> {"id":10,"cmd":"control.action","control":"c16","action":"focus"}
+< {"id":10,"result":{"control":"c16","action":"focus","focused":true,"frame":5}}
+> {"id":11,"cmd":"wait","control":"c16","property":"Text","equals":"typed by a script","timeoutMs":5000}
+< {"id":11,"result":{"predicate":"property","satisfied":true,"frame":6,"elapsedMs":0,"value":"typed by a script"}}
+> {"id":12,"cmd":"control.props","control":"c16","action":"set","property":"Tag","value":"x"}
+< {"id":12,"error":{"code":"unsupported_value","message":"\"Tag\" is of type object?, and this build generated no conversion for that type, so it cannot be written. The value is never guessed at: `control.props list` marks it unsupported, and reading it answers {\"$unsupported\":\"...\"}."}}
+> {"id":13,"cmd":"control.props","control":"c16","action":"get","names":["NoSuchProperty"]}
+< {"id":13,"error":{"code":"unknown_property","message":"\"NoSuchProperty\" is not a property of Kolvir.TextBox. `control.props list` reports the ones that are."}}
+> {"id":14,"cmd":"control.props","control":"c99","action":"get"}
+< {"id":14,"error":{"code":"unknown_control","message":"The control id \"c99\" does not currently name a live control. An id is issued by `tree`, stops working when that control goes away, and is never given to another control - so this one will not start working again. `tree` reports the controls that are there."}}
+> {"id":15,"cmd":"events.unsubscribe","subscriptionId":"s1"}
+< {"id":15,"result":{"control":"c16","event":"textChanged","subscriptionId":"s1","unsubscribed":true,"subscriptions":1}}
+> {"id":16,"cmd":"events.unsubscribe","subscriptionId":"s1"}
+< {"id":16,"error":{"code":"unknown_subscription","message":"No live subscription on this connection has the id \"s1\". An id stops existing when its subscription ends - by this command, by its connection closing, or by the control leaving the tree."}}
+> {"id":17,"cmd":"wait","frame":20,"timeoutMs":2000}
+< {"id":17,"result":{"predicate":"frame","satisfied":false,"frame":9,"elapsedMs":2000,"value":9}}
+> {"id":18,"cmd":"window.get","window":"w2"}
+< {"id":18,"result":{"id":"w2","title":"Owned Window","state":"normal","shown":true,"clientSize":{"width":440,"height":170},"location":{"x":0,"y":0},"minimumClientSize":{"width":300,"height":130},"maximumClientSize":null,"resizable":true,"topMost":false,"hasMenuBar":false,"ownsWindows":false,"ownerId":"w1","scaleFactor":1,"dpi":96,"chrome":"system","captionButtons":"none","chromeCapabilities":{"borderless":false,"captionButtons":false,"windowColors":false},"hostClientSize":{"width":440,"height":170},"focused":null,"hovered":null,"overlayCount":0,"desync":{"mixed":false,"modes":[]},"menu":null}}
+> {"id":19,"cmd":"window.subwindows","window":"w1"}
+< {"id":19,"result":{"window":"w1","overlays":[],"ownedWindows":[{"id":"w2","title":"Owned Window","shown":true,"overlayCount":0,"children":[]}],"menuBarPresentation":"kolvir","menuBarOwner":"window"}}
+> {"id":20,"cmd":"window.menu","window":"w1"}
 < (elided: the sample's View and Window menus, three levels deep)
-> {"id":19,"cmd":"window.action","window":"w2","action":"minimize","mode":"native"}
-< {"id":19,"error":{"code":"mode_not_supported","message":"`window.action` has no native form of \"minimize\" to offer, so it is refused rather than answered with the model-level one. The two are not interchangeable here because there is no second, lower path: Window.State, Location, ClientSize, Title, Activate and Close are already the backend's own platform calls - State is ShowWindow on Win32 - so the virtual action IS the window-manager action on a real backend, and the only thing reaching past it with WM_SYSCOMMAND would change is which layer owns the bookkeeping. Input and screenshots do have two modes (see `input` and `shot`); window management does not. Send \"mode\":\"virtual\" to accept the action."}}
-> {"id":20,"cmd":"window.action","window":"w2","action":"deactivate"}
-< {"id":20,"error":{"code":"unsupported_action","message":"No public API deactivates a window: focus is moved by activating the window that should have it, so `activate` on that window is the action that expresses this. The gap is recorded rather than worked around, because a command that reached past the window's own surface into a backend would not be the virtual mode it claims to be."}}
-> {"id":21,"cmd":"window.action","window":"w2","action":"close"}
-< {"id":21,"result":{"window":"w2","action":"close","closed":true}}
-> {"id":22,"cmd":"window.get","window":"w2"}
-< {"id":22,"error":{"code":"unknown_window","message":"No open window has the id \"w2\". An id is issued by `window.list` and stops working when that window closes."}}
-> {"id":23,"cmd":"window.action","window":"w1","action":"close"}
-< {"id":23,"result":{"window":"w1","action":"close","closed":true}}
-> {"id":24,"cmd":"ping"}
-< {"id":24,"result":{"pong":true}}
+> {"id":21,"cmd":"window.action","window":"w2","action":"minimize","mode":"native"}
+< {"id":21,"error":{"code":"mode_not_supported","message":"`window.action` has no native form of \"minimize\" to offer, so it is refused rather than answered with the model-level one. The two are not interchangeable here because there is no second, lower path: Window.State, Location, ClientSize, Title, Activate and Close are already the backend's own platform calls - State is ShowWindow on Win32 - so the virtual action IS the window-manager action on a real backend, and the only thing reaching past it with WM_SYSCOMMAND would change is which layer owns the bookkeeping. Input and screenshots do have two modes (see `input` and `shot`); window management does not. Send \"mode\":\"virtual\" to accept the action."}}
+> {"id":22,"cmd":"window.action","window":"w2","action":"deactivate"}
+< {"id":22,"error":{"code":"unsupported_action","message":"No public API deactivates a window: focus is moved by activating the window that should have it, so `activate` on that window is the action that expresses this. The gap is recorded rather than worked around, because a command that reached past the window's own surface into a backend would not be the virtual mode it claims to be."}}
+> {"id":23,"cmd":"window.action","window":"w2","action":"close"}
+< {"id":23,"result":{"window":"w2","action":"close","closed":true}}
+> {"id":24,"cmd":"window.get","window":"w2"}
+< {"id":24,"error":{"code":"unknown_window","message":"No open window has the id \"w2\". An id is issued by `window.list` and stops working when that window closes."}}
+> {"id":25,"cmd":"window.action","window":"w1","action":"close"}
+< {"id":25,"result":{"window":"w1","action":"close","closed":true}}
+> {"id":26,"cmd":"ping"}
+< {"id":26,"result":{"pong":true}}
 ```
 
-Four things in that capture are worth pointing at.
+Five things in that capture are worth pointing at.
 
-**The notification on `id:8` arrived before the reply to `id:8`.** That is the design and not a race:
-the write happens on the UI thread, the control raises `textChanged` there, the handler queues the
-notification, and only then does the command wait for the frame it reports. A client that reads
-replies strictly in id order and ignores notification lines will read the notification as the answer
-to its set - so a client must dispatch on `event` versus `id`, which section 3 says anyway, and this
-is what makes that concrete.
+**Two notifications for one write, because two subscriptions.** `id:7` and `id:8` subscribed to the same
+control and event and got different ids, and `id:9` produced one notification per subscription - each
+naming the subscription it belongs to. That is the identity rule visible in one exchange: a client can
+hold both, tell them apart, and end one without touching the other.
 
-**`Tag` is readable and not writable, and both halves say so.** `id:6` answers
-`{"$unsupported":"object?"}` rather than omitting the key, and `id:11` refuses the write with
-`unsupported_value` naming the type. There is no state in which a script sets `Tag` and believes it
-worked.
+**The notifications arrived before the reply to `id:9`.** That is the design and not a race: the write
+happens on the UI thread, the control raises `textChanged` there, the handlers queue their
+notifications, and only then does the command wait for the frame it reports. A client that reads
+replies strictly in id order and ignores notification lines will read a notification as the answer to
+its set - so a client must dispatch on `event` versus `id`, which section 3 says anyway, and this is
+what makes that concrete.
 
-**`id:15` is a timeout, and it is an answer.** `satisfied:false` with `frame:11` says the sample
-painted eleven frames in two seconds and never reached twenty. A test that turns that into a failure
-has a number to print; one that slept two seconds and looked would have had nothing.
+**`id:15` ends one subscription and `id:16` is told it is gone.** The same id, once: unsubscribing it
+again is `unknown_subscription` rather than a success, because the server's table and the client's
+belief have to agree.
 
 **The capability list on `id:1` is the eighteen in section 5, and `accessors` says this build covers
 41 control types.** Neither is aspirational: both are read out of the tables that answer the requests.
 
+**`id:17` is a timeout, and it is an answer.** `satisfied:false` with `frame:9` says the sample painted
+nine frames in two seconds and never reached twenty. A test that turns that into a failure has a number
+to print; one that slept two seconds and looked would have had nothing.
+
 ```
 automation: listening on 127.0.0.1:4783 (default mode virtual, authentication off)
 automation: client connected 127.0.0.1:59810
-automation: client disconnected 127.0.0.1:59810
+automation: client disconnected 127.0.0.1:59810 (the client closed the connection)
 automation: stopped
 ```
 
