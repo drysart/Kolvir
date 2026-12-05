@@ -9,6 +9,7 @@ using Kolvir.Feature.Audio;
 using Kolvir.Feature.Badges;
 using Kolvir.Demo;
 using Kolvir.Feature.Automation;
+using Kolvir.Feature.Automation.Generated;
 using Kolvir.Feature.DragDrop;
 using Kolvir.Feature.Svg;
 using Kolvir.Feature.WoffFonts;
@@ -272,7 +273,7 @@ internal static class Program
         {
             if (AutomationOptionsFrom(args) is { } automation)
             {
-                application.UseAutomation(automation);
+                application.UseAutomation(automation, ControlAccessors.All);
             }
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
@@ -1017,7 +1018,7 @@ internal static class Program
 
         try
         {
-            application.UseAutomation(automation);
+            application.UseAutomation(automation, ControlAccessors.All);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {

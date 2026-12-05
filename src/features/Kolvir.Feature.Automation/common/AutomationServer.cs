@@ -9,7 +9,7 @@ namespace Kolvir.Feature.Automation;
 /// <remarks>
 /// <para>
 /// <b>This is the opt-in.</b> An application is scriptable because it calls
-/// <see cref="Attach"/> - or the <c>UseAutomation</c> extension beside it - and for no other reason:
+/// <see cref="Attach(Application, AutomationOptions)"/> - or the <c>UseAutomation</c> extension beside it - and for no other reason:
 /// nothing in the core library or in any backend references this assembly, so an application that
 /// does not attach it does not carry it.
 /// </para>
@@ -32,9 +32,11 @@ public sealed class AutomationServer : IDisposable
 {
     private readonly Application _application;
     private readonly AutomationOptions _options;
+    private readonly ControlAccessorSet? _accessors;
     private readonly Action<string> _log;
     private readonly CommandRegistry _registry;
     private readonly WindowRegistry _windows = new();
+    private readonly ControlRegistry _controls = new();
     private readonly FrameClock _frames = new();
     private readonly object _gate = new();
     private readonly List<IDisposable> _hooks = [];
@@ -43,16 +45,21 @@ public sealed class AutomationServer : IDisposable
     private IReadOnlyList<Screen> _screens = [];
     private int _stopped;
 
-    private AutomationServer(Application application, AutomationOptions options, Action<string> log)
+    private AutomationServer(
+        Application application,
+        AutomationOptions options,
+        ControlAccessorSet? accessors,
+        Action<string> log)
     {
         _application = application;
         _options = options;
+        _accessors = accessors;
         _log = log;
         _registry = CommandRegistry.CreateDefault();
     }
 
     /// <summary>
-    /// Attaches the automation surface to <paramref name="application"/>.
+    /// Attaches the automation surface to <paramref name="application"/>, without control accessors.
     /// </summary>
     /// <param name="application">The application to drive. It is not started by this call.</param>
     /// <param name="options">Where to listen, and under what terms.</param>
@@ -63,11 +70,46 @@ public sealed class AutomationServer : IDisposable
     /// <see cref="AutomationOptions.AllowRemote"/> is false, or the port cannot be bound.
     /// </exception>
     /// <remarks>
+    /// <para>
     /// Safe to call before <see cref="Application.Run()"/> and nowhere else: the server keeps the
     /// application for its lifetime, so attaching twice to one application would double every log
     /// line and every frame count.
+    /// </para>
+    /// <para>
+    /// <b>No accessors is a supported state.</b> The window commands and <c>sync</c> work; every
+    /// property and event command answers <see cref="AutomationErrorCodes.NoAccessors"/> naming the
+    /// reason, and <c>hello</c> says so before one is attempted. That is the honest answer for a build
+    /// whose application has not run the generator, and it is why <c>hello</c> reports coverage at all.
+    /// </para>
     /// </remarks>
-    public static AutomationServer Attach(Application application, AutomationOptions options)
+    public static AutomationServer Attach(Application application, AutomationOptions options) =>
+        Attach(application, options, accessors: null);
+
+    /// <summary>
+    /// Attaches the automation surface to <paramref name="application"/>, with a generated accessor set.
+    /// </summary>
+    /// <param name="application">The application to drive. It is not started by this call.</param>
+    /// <param name="options">Where to listen, and under what terms.</param>
+    /// <param name="accessors">
+    /// The set the <c>Kolvir.Feature.Automation.Generators</c> generator emitted for this application's
+    /// compilation - <c>ControlAccessors.All</c> - or null to attach without property and event access.
+    /// </param>
+    /// <returns>The server, which stops the listener when disposed.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="application"/> or <paramref name="options"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The bind address is not an IP literal or <c>localhost</c>, or it is not loopback and
+    /// <see cref="AutomationOptions.AllowRemote"/> is false, or the port cannot be bound.
+    /// </exception>
+    /// <remarks>
+    /// <b>Registration is explicit and there is no static magic.</b> Nothing here discovers an accessor
+    /// set, and there is no module initializer that could attach one: the application names the
+    /// generated type, and an application that names nothing gets no property access rather than a
+    /// reflective one. D7 has the reasoning.
+    /// </remarks>
+    public static AutomationServer Attach(
+        Application application,
+        AutomationOptions options,
+        ControlAccessorSet? accessors)
     {
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(options);
@@ -77,7 +119,7 @@ public sealed class AutomationServer : IDisposable
         // listener that quietly exists on every interface.
         IPEndPoint endpoint = options.CreateEndpoint();
 
-        var server = new AutomationServer(application, options, options.Log ?? Console.WriteLine);
+        var server = new AutomationServer(application, options, accessors, options.Log ?? Console.WriteLine);
         server.Start(endpoint);
         return server;
     }
@@ -128,6 +170,8 @@ public sealed class AutomationServer : IDisposable
             _options,
             _registry,
             _windows,
+            _controls,
+            _accessors,
             _application,
             _frames,
             () => _screens,

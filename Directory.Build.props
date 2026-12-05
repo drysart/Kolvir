@@ -31,6 +31,7 @@
   <PropertyGroup>
     <ShipsToConsumers>true</ShipsToConsumers>
     <ShipsToConsumers Condition="'$(MSBuildProjectName)' == 'Kolvir.Minimal'
+                               or '$(MSBuildProjectName)' == 'Kolvir.Automation.Fixture'
                                or '$(MSBuildProjectName)' == 'Kolvir.Demo.App'
                                or '$(MSBuildProjectName)' == 'Kolvir.Demo.VirtualDom'
                                or '$(MSBuildProjectName)' == 'Kolvir.Docs'
@@ -103,11 +104,29 @@
     <VirtualDomGeneratorDll>$(MSBuildThisFileDirectory)src\generators\Kolvir.Feature.VirtualDom.Generators\bin\$(VirtualDomGeneratorConfiguration)\netstandard2.0\Kolvir.Feature.VirtualDom.Generators.dll</VirtualDomGeneratorDll>
   </PropertyGroup>
 
+  <!-- The automation feature's generator, the platform and configuration the child `dotnet build` that
+       produces it is pinned to, and the dll that results. It follows the virtual DOM's half of the same
+       contract, for the same reasons: a separate process that starts from the environment is the only
+       way a netstandard2.0 generator project can be built during a publish that passes PublishAot as a
+       global property, and every input to the output path is a constant so a target and an item cannot
+       describe different directories. -->
+  <PropertyGroup>
+    <AutomationGeneratorProject>$(MSBuildThisFileDirectory)src\generators\Kolvir.Feature.Automation.Generators\Kolvir.Feature.Automation.Generators.csproj</AutomationGeneratorProject>
+    <AutomationGeneratorPlatform>AnyCPU</AutomationGeneratorPlatform>
+    <AutomationGeneratorConfiguration>Release</AutomationGeneratorConfiguration>
+    <AutomationGeneratorBuildCommand>dotnet build "$(AutomationGeneratorProject)" -c $(AutomationGeneratorConfiguration) -p:Platform=$(AutomationGeneratorPlatform) --nologo</AutomationGeneratorBuildCommand>
+    <AutomationGeneratorDll>$(MSBuildThisFileDirectory)src\generators\Kolvir.Feature.Automation.Generators\bin\$(AutomationGeneratorConfiguration)\netstandard2.0\Kolvir.Feature.Automation.Generators.dll</AutomationGeneratorDll>
+  </PropertyGroup>
+
   <!-- A NuGet consumer imports buildTransitive/Kolvir.props from the package automatically. This
 	   repository's projects reference Kolvir by project instead, and a ProjectReference imports no
 	   build assets at all, so the same file is imported here. Keeping the two routes identical is
 	   what makes the demo app a valid stand-in for an application that installs the package. -->
 
   <Import Project="$(MSBuildThisFileDirectory)src\core\Kolvir\buildTransitive\Kolvir.props" />
+
+  <!-- The automation feature's compiler-visible property, for the same reason: a consumer gets it from
+       the package, and the projects here get it from this line. -->
+  <Import Project="$(MSBuildThisFileDirectory)src\features\Kolvir.Feature.Automation\buildTransitive\Kolvir.Feature.Automation.props" />
 
 </Project>

@@ -47,7 +47,8 @@ internal sealed class CommandContext
         FrameClock frames,
         CommandRegistry registry,
         WindowRegistry windows,
-        Func<IReadOnlyList<Screen>> screens)
+        Func<IReadOnlyList<Screen>> screens,
+        ControlRegistry? controls = null)
     {
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(options);
@@ -62,6 +63,7 @@ internal sealed class CommandContext
         Registry = registry;
         Windows = windows;
         Screens = screens;
+        Controls = controls ?? new ControlRegistry();
     }
 
     /// <summary>The application being driven. Every member of it is UI-thread only.</summary>
@@ -80,6 +82,30 @@ internal sealed class CommandContext
     /// The ids the window commands address windows by, shared by every connection this server serves.
     /// </summary>
     public WindowRegistry Windows { get; }
+
+    /// <summary>
+    /// The ids the control commands address controls by, shared by every connection this server serves.
+    /// </summary>
+    /// <remarks>
+    /// Shared for the same reason the window ids are: an id from one transcript has to mean the same
+    /// control in another, or it is not an id.
+    /// </remarks>
+    public ControlRegistry Controls { get; }
+
+    /// <summary>
+    /// The generated accessor set this build was given, or null when the application attached
+    /// automation without one.
+    /// </summary>
+    /// <remarks>
+    /// Null is a supported state rather than a bug: every property and event command then answers
+    /// <see cref="AutomationErrorCodes.NoAccessors"/> naming the reason, and <c>hello</c> says the same
+    /// thing before one is attempted. That is what lets a script tell "this property does not exist"
+    /// from "this build was generated without accessors".
+    /// </remarks>
+    public ControlAccessorSet? Accessors { get; init; }
+
+    /// <summary>This connection's event subscriptions, or null when the build has no accessors.</summary>
+    public ControlEventHub? Events { get; init; }
 
     /// <summary>
     /// The displays to report when the application is not running, and therefore cannot be asked.

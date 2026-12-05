@@ -44,7 +44,13 @@ internal sealed class CommandRegistry
         .Add(WindowGetCommand.Name, WindowGetCommand.Handle)
         .Add(WindowSubwindowsCommand.Name, WindowSubwindowsCommand.Handle)
         .Add(WindowMenuCommand.Name, WindowMenuCommand.Handle)
-        .Add(WindowActionCommand.Name, WindowActionCommand.Handle);
+        .Add(WindowActionCommand.Name, WindowActionCommand.Handle)
+        .Add(ControlTreeCommand.Name, ControlTreeCommand.Handle)
+        .Add(ControlPropsCommand.Name, ControlPropsCommand.Handle)
+        .Add(ControlActionCommand.Name, ControlActionCommand.Handle)
+        .Add(EventSubscribeCommand.Name, EventSubscribeCommand.Handle)
+        .Add(EventUnsubscribeCommand.Name, EventUnsubscribeCommand.Handle)
+        .Add(WaitCommand.Name, WaitCommand.Handle);
 
     /// <summary>Registers <paramref name="handler"/> under <paramref name="name"/>, keeping the list sorted.</summary>
     /// <exception cref="ArgumentException"><paramref name="name"/> is empty or already registered.</exception>

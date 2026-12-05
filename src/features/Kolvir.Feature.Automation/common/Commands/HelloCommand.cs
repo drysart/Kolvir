@@ -68,6 +68,29 @@ internal static class HelloCommand
         }
 
         result.WriteEndArray();
+
+        // Coverage, so that "this property does not exist" and "this build was generated without
+        // accessors" are two facts a script can tell apart before it writes the request that would
+        // confuse them. The count is the number of control types the generated set covers, the
+        // Control floor included.
+        result.WriteStartObject("accessors");
+
+        if (context.Accessors is { } accessors)
+        {
+            result.WriteBoolean("attached", true);
+            result.WriteNumber("types", accessors.CoveredTypeCount);
+        }
+        else
+        {
+            result.WriteBoolean("attached", false);
+            result.WriteNumber("types", 0);
+            result.WriteString(
+                "reason",
+                "This application attached automation without a generated accessor set, so control "
+                + "properties and events are unreachable. Pass ControlAccessors.All to UseAutomation.");
+        }
+
+        result.WriteEndObject();
         result.WriteEndObject();
     }
 }

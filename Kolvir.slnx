@@ -18,9 +18,11 @@
   </Folder>
   <Folder Name="/src/generators/">
     <Project Path="src/generators/Kolvir.Analyzers/Kolvir.Analyzers.csproj" />
+    <Project Path="src/generators/Kolvir.Feature.Automation.Generators/Kolvir.Feature.Automation.Generators.csproj" />
     <Project Path="src/generators/Kolvir.Feature.VirtualDom.Generators/Kolvir.Feature.VirtualDom.Generators.csproj" />
   </Folder>
   <Folder Name="/src/demo/">
+    <Project Path="src/demo/Kolvir.Automation.Fixture/Kolvir.Automation.Fixture.csproj" />
     <Project Path="src/demo/Kolvir.Demo.App/Kolvir.Demo.App.csproj" />
     <Project Path="src/demo/Kolvir.Demo.VirtualDom/Kolvir.Demo.VirtualDom.csproj" />
     <Project Path="src/demo/Kolvir.Minimal/Kolvir.Minimal.csproj" />

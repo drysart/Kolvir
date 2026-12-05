@@ -34,7 +34,9 @@ internal sealed class ServerHarness : IDisposable
     /// <summary>Everything the server has logged so far, oldest first.</summary>
     public IReadOnlyList<string> Log => [.. _log];
 
-    public static ServerHarness Start(Action<AutomationOptions>? configure = null)
+    public static ServerHarness Start(
+        Action<AutomationOptions>? configure = null,
+        ControlAccessorSet? accessors = null)
     {
         // The log sink is the harness's own queue, so a test asserts what the server reported rather
         // than watching a console.
@@ -46,7 +48,7 @@ internal sealed class ServerHarness : IDisposable
             new HeadlessApplicationBackend(),
             new ApplicationOptions { ApplicationName = "Automation Server Test" });
 
-        return new ServerHarness(application, AutomationServer.Attach(application, options), log);
+        return new ServerHarness(application, AutomationServer.Attach(application, options, accessors), log);
     }
 
     public void Dispose()

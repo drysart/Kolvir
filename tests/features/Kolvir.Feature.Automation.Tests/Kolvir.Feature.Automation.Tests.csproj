@@ -55,4 +55,10 @@
     <ProjectReference Include="..\..\..\src\backends\Kolvir.Backend.Headless\Kolvir.Backend.Headless.csproj" />
   </ItemGroup>
 
+  <!-- The suite drives the generated accessors, so it has to be generated for. A `ProjectReference`
+       imports no package assets, so the analyzer is named here; the accessor set is emitted over this
+       compilation, which is exactly what an application gets - every control in Kolvir plus whatever
+       this assembly declares, which is where the test-only controls come from. -->
+  <Import Project="..\..\..\src\features\Kolvir.Feature.Automation\build\Kolvir.Feature.Automation.Generator.targets" />
+
 </Project>

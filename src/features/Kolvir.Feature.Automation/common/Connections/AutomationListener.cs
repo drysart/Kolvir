@@ -34,6 +34,8 @@ internal sealed class AutomationListener
     private readonly AutomationOptions _options;
     private readonly CommandRegistry _registry;
     private readonly WindowRegistry _windows;
+    private readonly ControlRegistry _controls;
+    private readonly ControlAccessorSet? _accessors;
     private readonly Application _application;
     private readonly FrameClock _frames;
     private readonly Func<IReadOnlyList<Screen>> _screens;
@@ -54,6 +56,8 @@ internal sealed class AutomationListener
         AutomationOptions options,
         CommandRegistry registry,
         WindowRegistry windows,
+        ControlRegistry controls,
+        ControlAccessorSet? accessors,
         Application application,
         FrameClock frames,
         Func<IReadOnlyList<Screen>> screens,
@@ -63,6 +67,7 @@ internal sealed class AutomationListener
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(windows);
+        ArgumentNullException.ThrowIfNull(controls);
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(frames);
         ArgumentNullException.ThrowIfNull(screens);
@@ -72,6 +77,8 @@ internal sealed class AutomationListener
         _options = options;
         _registry = registry;
         _windows = windows;
+        _controls = controls;
+        _accessors = accessors;
         _application = application;
         _frames = frames;
         _screens = screens;
@@ -246,14 +253,21 @@ internal sealed class AutomationListener
             // would be paid on every command.
             client.NoDelay = true;
 
-            var context = new CommandContext(_application, _options, _frames, _registry, _windows, _screens)
+            var outbox = new AutomationOutbox();
+            var events = _accessors is null ? null : new ControlEventHub(_controls, _frames, outbox);
+
+            var context = new CommandContext(_application, _options, _frames, _registry, _windows, _screens, _controls)
             {
                 Stopping = _stopping.Token,
+                Accessors = _accessors,
+                Events = events,
             };
 
             var connection = new AutomationConnection(
                 client,
                 new AutomationSession(context),
+                outbox,
+                events,
                 _log,
                 this.Remove);
 

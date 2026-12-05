@@ -87,7 +87,6 @@
 
   <!-- Built before the compiler runs, because the manifest in this assembly is what turns into node
        classes: without the dll there is no analyzer and the page would not compile.
-
        A separate `dotnet build` process rather than a project reference or the `MSBuild` task. A
        project reference inherits global properties and cannot remove them, and `dotnet publish
        -p:PublishAot=true` passes PublishAot globally, which a netstandard2.0 project cannot satisfy
@@ -154,4 +153,10 @@
        EmbedSkiaSharpNative to false to keep the library as a loose file beside the executable. The
        SVG feature's HarfBuzz native is embedded by its own build assets the same way, and needs no
        switch here at all: an application that publishes with AOT gets both folded in. -->
+
+  <!-- The accessor generator, so the sample can pass ControlAccessors.All when it is started with the
+       automation switch. A NuGet consumer gets this from the package; this repository's projects
+       reference the feature by project, which imports no package assets. -->
+  <Import Project="..\..\features\Kolvir.Feature.Automation\build\Kolvir.Feature.Automation.Generator.targets" />
+
 </Project>

@@ -1,0 +1,61 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The fixture that answers D8's question with a measurement rather than an adjective: an
+       application that attaches automation, with the generated accessors wired in, published with
+       NativeAOT and then driven over its own socket.
+
+       It is a *fixture*, not a sample. `Kolvir.Minimal` is the floor every feature is measured
+       against and must not grow options, so this project is the same shape - one window, a panel and
+       two controls - with the one thing being measured added and nothing else.
+
+       Publishing the same project twice is what makes the delta a measurement rather than a guess:
+       `-p:AutomationFixtureAttach=false` drops the feature reference, the generator and the
+       `UseAutomation` call, so the difference between the two images is exactly what attaching
+       automation costs - the runtime package and the public surface the generated accessors root. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Kolvir.Automation.Fixture</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+
+    <!-- Whether this image is the "with automation" or the "without" half of the measurement. -->
+    <AutomationFixtureAttach Condition="'$(AutomationFixtureAttach)' == ''">true</AutomationFixtureAttach>
+    <DefineConstants Condition="'$(AutomationFixtureAttach)' != 'true'">$(DefineConstants);KOLVIR_AUTOMATION_OFF</DefineConstants>
+  </PropertyGroup>
+
+  <!-- The publish settings live here rather than in a profile, so the measurement cannot drift: both
+       halves are published with the same properties by the same command. IsAotCompatible arrives
+       with the library from Kolvir/buildTransitive/Kolvir.props, and the SkiaSharp native library is
+       embedded by Kolvir/buildTransitive/Kolvir.targets. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <PublishAot>true</PublishAot>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>full</TrimMode>
+    <PublishReadyToRun>false</PublishReadyToRun>
+    <EmbedSkiaSharpNative>true</EmbedSkiaSharpNative>
+    <!-- NativeAOT links with the MSVC toolset; when the environment is already initialized for x64
+         use it directly rather than rediscovering it, which is the same rule Kolvir.Minimal uses. -->
+    <IlcUseEnvironmentalTools Condition="'$(VSCMD_ARG_TGT_ARCH)' == 'x64' and ('$(VCToolsInstallDir)' != '' or '$(VCINSTALLDIR)' != '')">true</IlcUseEnvironmentalTools>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\core\Kolvir\Kolvir.csproj" />
+    <!-- The headless backend rather than the platform one: the fixture has to be *runnable* on a
+         build machine, and a NativeAOT image that needs a Vulkan driver is one this measurement
+         cannot drive. What is being proved is the generated accessors in an AOT image, and which
+         backend draws the window is not part of that question. -->
+    <ProjectReference Include="..\..\backends\Kolvir.Backend.Headless\Kolvir.Backend.Headless.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(AutomationFixtureAttach)' == 'true'">
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Automation\Kolvir.Feature.Automation.csproj" />
+  </ItemGroup>
+
+  <!-- The accessor generator. Dropped along with the reference in the "without" half, because the
+       generated file is part of what the delta is measuring. -->
+  <Import Project="..\..\features\Kolvir.Feature.Automation\build\Kolvir.Feature.Automation.Generator.targets"
+          Condition="'$(AutomationFixtureAttach)' == 'true'" />
+
+</Project>
