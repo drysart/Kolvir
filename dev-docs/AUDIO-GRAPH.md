@@ -129,6 +129,8 @@ stereo is the same arithmetic here as in a browser.
 | `StereoPannerNode` | Equal-power panning, with the specification's two laws: one for a mono input, one for a stereo one. |
 | `ChannelSplitterNode` / `ChannelMergerNode` | The routing pair. Both ignore `ChannelCountMode` and `ChannelCount`, because their width is their port count. |
 | `DynamicsCompressorNode` | Threshold, knee, ratio, attack and release, with `Reduction` readable. The one node whose sound is ours rather than the specification's. |
+| `ConvolverNode` | Partitioned convolution with an impulse response, up to ten seconds. Zero added latency, because the partition is the quantum. |
+| `AnalyserNode` | A pass-through that keeps the last `FftSize` frames and transforms them when a meter asks, on the asking thread. |
 
 `AudioBufferSourceNode` is the whole of clip playback: `Voice` is one of these and a `GainNode`, which
 is why `playbackRate` is the pitch control and `loop` is the same loop the clip API has.
