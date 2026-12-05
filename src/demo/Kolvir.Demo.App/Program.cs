@@ -8,6 +8,7 @@ using Kolvir.Feature.AssetLoading;
 using Kolvir.Feature.Audio;
 using Kolvir.Feature.Badges;
 using Kolvir.Demo;
+using Kolvir.Feature.Automation;
 using Kolvir.Feature.DragDrop;
 using Kolvir.Feature.Svg;
 using Kolvir.Feature.WoffFonts;
@@ -245,6 +246,28 @@ internal static class Program
         };
 
         using var application = new Application(CreateBackend(args), options);
+
+        // --automation makes the sample scriptable over TCP:
+        //   KolvirDemoApp --automation 4711
+        //   KolvirDemoApp --automation 4711 --automation-token secret --automation-mode native
+        //   KolvirDemoApp --automation 4711 --automation-bind 0.0.0.0 --automation-allow-remote
+        // The socket is the protocol dev-docs/AUTOMATION.md specifies. It is attached here, before
+        // the window exists and before Run, so a script can connect during startup; the server takes
+        // its display snapshot at the startup hook and counts frames from the first one painted. An
+        // argument this refuses - a bad port, an address that is not loopback without the explicit
+        // flag - is reported as a line and exit code 2 rather than a stack trace.
+        try
+        {
+            if (AutomationOptionsFrom(args) is { } automation)
+            {
+                application.UseAutomation(automation);
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            DiagnosticOutput.WriteLine($"automation: {ex.Message}");
+            return 2;
+        }
 
         // --embedded-font makes the face the sample carries its own application-wide font. It is
         // called here, in application code, rather than exposed as an application option: an option
@@ -919,6 +942,57 @@ internal static class Program
     /// position in the navigation list such as <c>59</c>.
     /// </summary>
     private static int PageArgument(string[] args) => DemoUi.PageIndex(ArgumentValue(args, "--page"));
+
+    /// <summary>
+    /// The automation listener <c>--automation PORT</c> asks for, or null when the switch is absent.
+    /// </summary>
+    /// <remarks>
+    /// <c>--automation-token</c>, <c>--automation-bind</c>, <c>--automation-allow-remote</c> and
+    /// <c>--automation-mode</c> (<c>virtual</c> or <c>native</c>) are the rest of it; each is
+    /// optional, and leaving one out leaves the feature's own default in place. A value that does
+    /// not parse throws, and the caller turns that into one line and exit code 2.
+    /// </remarks>
+    private static AutomationOptions? AutomationOptionsFrom(string[] args)
+    {
+        int at = Array.IndexOf(args, "--automation");
+
+        if (at < 0)
+        {
+            return null;
+        }
+
+        if (at + 1 >= args.Length || !int.TryParse(args[at + 1], out int port))
+        {
+            throw new ArgumentException("--automation needs a TCP port, as in --automation 4711.");
+        }
+
+        var automation = new AutomationOptions(port);
+
+        if (ArgumentValue(args, "--automation-token") is { } token)
+        {
+            automation.Token = token;
+        }
+
+        if (ArgumentValue(args, "--automation-bind") is { } bind)
+        {
+            automation.BindAddress = bind;
+        }
+
+        automation.AllowRemote = Array.IndexOf(args, "--automation-allow-remote") >= 0;
+
+        if (ArgumentValue(args, "--automation-mode") is { } mode)
+        {
+            automation.DefaultMode = mode.ToLowerInvariant() switch
+            {
+                "virtual" => AutomationInputMode.Virtual,
+                "native" => AutomationInputMode.Native,
+                _ => throw new ArgumentException(
+                    $"--automation-mode \"{mode}\" is neither virtual nor native."),
+            };
+        }
+
+        return automation;
+    }
 
     /// <summary>An integer that follows the switch at <paramref name="index"/>, or a default.</summary>
     private static int Option(string[] args, int index, int fallback) =>

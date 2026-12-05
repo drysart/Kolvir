@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The automation feature's own suite, in an assembly of its own because the feature is a package
+       of its own: a rung-3 feature is not part of the core library, so its tests are not part of the
+       core suite either.
+
+       The feature is split by platform - `common/` plus one of windows, macos or linux compiled per
+       target framework - but everything in this layer is portable, so the project takes one portable
+       target framework and the reference resolves the `net10.0` (linux) inner build of the feature
+       on every machine.
+
+       What the wire format is asserted through matters, and it is asserted twice on purpose: the
+       line framer and the protocol session are driven directly, as bytes and JSON, which is what
+       makes "two objects on one line" and "a line split across reads" ordinary test cases; and the
+       transport is driven over a real loopback socket, which is the only way to assert what a
+       client actually sees. Nothing here needs a display: a socket, a headless application and a
+       frame the test paints itself. -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Kolvir.Feature.Automation.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <IsAotCompatible>false</IsAotCompatible>
+    <EnableMSTestRunner>false</EnableMSTestRunner>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="MSTest.TestAdapter" Version="3.11.1" />
+    <PackageReference Include="MSTest.TestFramework" Version="3.11.1" />
+    <PackageReference Include="coverlet.collector" Version="6.0.4">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <!-- SkiaSharp's main package carries the Win32 native library only, so the other two platforms
+       need their own. The window test paints a frame - a frame counter with no frame in it proves
+       nothing - and a paint needs a surface. -->
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Linux'))">
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.154.0" />
+  </ItemGroup>
+
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('osx'))">
+    <PackageReference Include="SkiaSharp.NativeAssets.macOS" Version="4.154.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\core\Kolvir\Kolvir.csproj" />
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.Automation\Kolvir.Feature.Automation.csproj" />
+    <ProjectReference Include="..\..\..\src\backends\Kolvir.Backend.Headless\Kolvir.Backend.Headless.csproj" />
+  </ItemGroup>
+
+</Project>

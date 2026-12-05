@@ -1,0 +1,89 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A feature package, in the four-folder layout of FEATURE-COST-POLICY.md section 4, and rung 3
+       because a remote-control socket is something an application opts into at startup: an
+       application that does not want to be scriptable must not carry a listener, a protocol or a
+       per-platform input path, and neither core nor any backend references this project.
+
+       Everything in this layer is portable, so `common/` holds all of it, and `windows/`,
+       `linux/` and `macos/` exist for the layers above this one - input synthesis and screenshots
+       are the parts that have to be per platform - and are empty here. -->
+  <PropertyGroup>
+    <!-- The frameworks a package ships for: every platform, which is what `dotnet pack` needs and what
+         the pack job asks for by name. Everything else gets the platform it is running on plus the
+         portable framework, from KolvirTargetFrameworks in Directory.Build.props, so a build only
+         needs the workload of the platform it is on. -->
+    <TargetFrameworks>$(KolvirTargetFrameworks)</TargetFrameworks>
+    <RootNamespace>Kolvir.Feature.Automation</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- True, and it has to stay true: nothing in this package may reach a type by reflection.
+
+         Everything this layer does is AOT- and trim-safe by construction - TcpListener,
+         Utf8JsonWriter/JsonDocument and Interlocked - and that is deliberate rather than
+         incidental. The JSON is written property by property and read with JsonDocument, so the
+         reflection serializer is never involved and `System.Text.Json`'s source generator is not
+         needed either; there is no Activator, no `dynamic`, no `Type.GetType(string)` and no
+         `MemberInfo` anywhere, and the command table is a dictionary of delegates.
+
+         Access to arbitrary control properties and events - which the layers above this one add -
+         is source-generated, the same way Kolvir.Feature.VirtualDom generates its node classes.
+         Nothing there enumerates members at run time either: the generated accessor set references
+         the properties and events directly, which is why it is trim-safe and why this flag can
+         cover it.
+
+         The cost is retention rather than safety, and it is worth stating because it is paid in
+         image size: generating accessors for a control type roots that type's public surface, so an
+         application that attaches automation keeps members it would otherwise have trimmed. That is
+         the price of universal access, and it is confined to applications that opt in - a test
+         build rather than a shipping build. A control whose type the generator did not cover, which
+         only a JIT application that loaded an assembly dynamically can produce, still answers with
+         the Control-level surface and reports property access as unavailable for that type.
+         dev-docs/AUTOMATION.md records this posture. -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Application automation for Kolvir: an opt-in TCP socket speaking newline-delimited JSON that lets a script drive a running application - process and screen information, and a frame-synchronisation primitive the window, control and input layers build on.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\core\Kolvir\Kolvir.csproj" />
+  </ItemGroup>
+
+  <!-- The protocol is a wire format, so its framing and its dispatch are asserted as bytes and JSON
+       rather than through the public surface: the suite drives the line framer and the session
+       directly, which is what makes two objects on one line and a line split across reads ordinary
+       test cases rather than things only a socket can produce. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kolvir.Feature.Automation.Tests" />
+  </ItemGroup>
+
+  <!-- The four-folder layout: `common/` is compiled into every target framework by the default glob,
+       and each platform folder only into the one framework that can use it. All three platform
+       folders are empty in this layer - the transport, the protocol and the process snapshot are
+       portable - and they exist for the layers above this one, which is the same shape
+       Kolvir.Feature.VirtualDom has.
+
+       The net10.0 platform guard FEATURE-COST-POLICY.md section 4 describes is deliberately *not*
+       here, and the reason is this repository's test layout rather than a judgement about the guard:
+       every portable suite targets net10.0, so it binds the net10.0 inner build on every operating
+       system, this feature's own suite included. A guard that fails the process when that assembly
+       loads on Windows would therefore kill the suite on Windows and macOS, which is the opposite of
+       what it is for. What protects the package here is the same thing that protects every other
+       feature: each platform gets its own lib/ folder and its own dependency group, and the pack job
+       fails a package whose folders and groups disagree. -->
+  <ItemGroup>
+    <Compile Remove="windows\**;linux\**;macos\**" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Include="windows\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-macos'">
+    <Compile Include="macos\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="linux\**\*.cs" />
+  </ItemGroup>
+
+</Project>

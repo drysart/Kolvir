@@ -1,0 +1,328 @@
+# The automation plan
+
+Status: **layer 1 of 4 built.** The transport, the protocol and the process-wide commands exist.
+Layers 2 to 4 - windows, the control tree, input and screenshots - do not, and nothing in this
+document should be read as describing them as if they did.
+
+This is the plan: why the feature exists, what it decided, and how it is being built in layers. The
+wire format itself - framing, envelope, error codes, the command catalog - is
+[AUTOMATION.md](AUTOMATION.md), which is a **specification** and changes only when the wire changes.
+This document is where a decision changes, and it will change again as the layers above land.
+
+The split is deliberate. A specification that moves whenever a plan does cannot be written against;
+a plan that only lists commands cannot explain why any of them exist.
+
+## What the feature is for
+
+An application built on Kolvir can be driven by a script: enumerate its windows, walk its control
+tree, read and write control properties, subscribe to its events, drive its input and take its
+pictures. That is what automated UI testing needs, and it is also what a person needs when a bug only
+happens after four interactions and they would rather not perform them again by hand.
+
+Two facts shape every decision below.
+
+**The first is that the application is the thing being tested, so the harness must not have to change
+it.** No test-only build flavour, no compile-time switch that changes behaviour, no injecting a fake
+input device into core. The feature is attached from the application's own startup code, like any
+other feature, and everything it does goes through the public API an application already uses.
+
+**The second is that waiting is the hard part.** A UI test that sleeps is a UI test that fails on a
+slow machine and passes on a fast one, and the failure has nothing to say about the application.
+Everything in this plan that looks like over-engineering is there to make "do this, then look" mean
+something.
+
+Paths below are relative to `src/` unless stated; `core/Kolvir/` is the library, `backends/` holds
+the three backends, and `features/Kolvir.Feature.Automation/` is this feature.
+
+## Layer 1, what is actually there
+
+Built and tested in this tree:
+
+- `features/Kolvir.Feature.Automation/` - a rung-3 package in the four-folder layout of
+  [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) section 4. `common/` holds the transport, the
+  protocol and the commands; `windows/`, `linux/` and `macos/` are empty and exist for layer 4.
+- `AutomationServer.Attach` / `application.UseAutomation(...)` - the opt-in, registering a startup
+  hook (`AddStartupHandler`) and an exit hook (`AddExitingHandler`).
+- The socket, the NDJSON framing, the envelope, the error codes, and `hello`, `app`, `ping`, `sync`
+  and `auth`.
+- `tests/features/Kolvir.Feature.Automation.Tests/` - the protocol as bytes and JSON, the transport
+  over a real loopback socket, and one end-to-end session against the real sample.
+- `dev-docs/AUTOMATION.md` - the specification a client is written against.
+
+The sample application opts in from its command line: `KolvirDemoApp --automation 4711`, with
+`--automation-token`, `--automation-bind`, `--automation-allow-remote` and `--automation-mode`
+beside it. Without the switch the sample behaves exactly as it did before the package was
+referenced: nothing is attached, no socket is bound, no frame handler is installed.
+
+## Decisions
+
+Decisions are settled unless they say otherwise. A decision marked *open* is one this plan does not
+claim yet, and the layer that must settle it says so where it appears.
+
+### D1. Rung 3, opt-in, zero cost when absent
+
+`Kolvir.Feature.Automation` is its own package, and nothing in core or in any backend references it.
+An application that does not attach it carries no listener, no protocol, no per-platform input path
+and no frame handler - because none of them exist outside the package and the package is only in the
+deliverable when the application references it.
+
+This is [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md) section 4 applied rather than argued: the
+feature is rare (most applications are never scripted), it is large (a socket, a protocol, three
+platform input paths), and it is reached from application code rather than from a control, so rung 3
+is the only rung that fits. The policy's cost is paid knowingly: a project to version and publish,
+and a package whose per-platform layout has to stay correct.
+
+The one thing this decision costs the design is that the feature's surface must be extension members
+and static entry points - rung 3 cannot add a member to `Core`. `UseAutomation` is an extension
+method on `Application` for that reason, and any future "this control is scriptable" surface will be
+the same shape.
+
+### D2. NDJSON over TCP
+
+One UTF-8 JSON object per line, `\n` terminated, in both directions. Requests carry an `id`; every
+response echoes it; unsolicited notifications carry `event` and `data` and no `id`.
+
+Rejected: **JSON-RPC 2.0 over HTTP or a WebSocket.** It brings a web server - routing, headers,
+chunked encoding, an upgrade handshake, origin policy - to a socket that is only ever spoken to by a
+script the application's owner wrote. It also brings a standard's version of things this protocol
+wants to say differently: JSON-RPC has no notion of a capability list, and its error objects carry a
+numeric code that means nothing to the feature.
+
+TCP rather than a named pipe or a Unix socket is the same argument from the other end: one transport
+that exists on all three platforms, that a client can speak from any language in about twenty lines,
+and that a developer can drive by hand with `nc`.
+
+The cost of NDJSON is that framing is a line: a request cannot contain a literal newline outside a
+string, and the maximum line length has to be enforced or a client can make the server allocate. Both
+are answered in the specification (section 2 there), and both are tested as bytes.
+
+### D3. Two modes, per request, `virtual` by default
+
+`virtual` synthesizes input at the Kolvir level, through the host's own `Process*` entry points, so
+the control tree reacts exactly as it does to a real device and nothing has to be on screen, visible
+or focused. `native` goes through the operating system - `SendInput`, `PrintWindow` with
+`PW_RENDERFULLCONTENT`, `WM_SYSCOMMAND` - so the window manager, focus and hotkey handling all see
+what a person would produce.
+
+`virtual` is the default because it is the mode that works on a build machine.
+
+The mode is **per request rather than per session**, because the two are not interchangeable on every
+operation. A test that wants to prove a keyboard shortcut reaches the application may need the real
+input queue; the same test's earlier step - clicking into a text box so the shortcut has a focus to
+reach - is faster and more reliable virtually, and does not depend on where the pointer happens to
+be.
+
+**The reason this needs care is a silent divergence, not a philosophical one.** A virtual click does
+not move the real pointer. A window whose interactions arrived that way can therefore have a
+`Hovered` control that disagrees with where the operating system thinks the pointer is, and the next
+`native` screenshot shows a tooltip that a `virtual` one would not. That is not a bug in either mode;
+it is what happens when a test mixes a fiction with a fact. The server therefore tracks and reports
+when a window's interactions mixed modes, so a script author sees the inconsistency named rather than
+debugging a screenshot that looks wrong for no reason.
+
+*Settled as design; acted on in layer 4.*
+
+### D4. Synchronisation is part of the protocol, not the client
+
+`sync` blocks until the application has painted one more frame and reports the frame count it settled
+at. `wait` blocks on a predicate with a timeout. Every mutating command in the layers above returns
+the frame it settled at.
+
+The rationale is the second premise at the top of this document: **without a synchronisation primitive
+in the protocol, every script sleeps, and every failure is a race.** A sleep is a guess about how long
+a layout pass, a paint and a present take on this machine with this content; too short and the script
+reads the frame from before its change, too long and every run pays for the worst machine it will
+ever run on. What a script actually wants to say is "after the next frame", and only the application
+can tell it when that was.
+
+`sync` is implemented over `UiHost.AddFramePaintedHandler`, which the library already raises once a
+frame has been painted - so the counter counts frames rather than time, and the feature invents no
+clock. The command also asks the UI thread to repaint before it waits, because a script that changed
+something and an application that has nothing to do are indistinguishable from a socket, and without
+that request a `sync` against an idle application would wait for a frame nothing was going to
+produce. That request is queued, never waited for: a synchronous call from the socket thread would be
+a deadlock against the very thread it is waiting on.
+
+`wait` arrives in layer 3, when there is a predicate worth waiting on - a control property reaching a
+value, a window appearing.
+
+### D5. Capabilities are derived, not aspirational
+
+`hello` reports the commands this build actually implements, read from the dispatch table, and the
+protocol version. A partial build says so; a version mismatch is a clean `unsupported_protocol` error
+rather than a puzzling behaviour three requests later.
+
+The command table is a dictionary of delegates with one registration per command, and the capability
+list is that table's keys. There is no second list to keep in step, which is what makes this hold as
+the layers land: layer 2 adds its registration and `hello` starts listing window commands, with no
+edit anywhere else and no chance of advertising a command the build does not have.
+
+### D6. Addressing
+
+A control is addressed by, in order of preference:
+
+1. `Control.Id`, if the application assigned one. The application's own intent, and the only stable
+   identity a script should rely on when it can.
+2. `Name`, if the control has one.
+3. A generated path of control type and index from the window root, which always exists and survives
+   nothing - it is what a script uses when the application assigned nothing, and it is recorded in
+   the reply so a script can hard-code it knowingly.
+4. Server-assigned handles, stable for the life of a connection, for scripts that would rather not
+   care: take a handle from an enumeration and use it until the connection ends.
+
+Handles are per connection and deliberately not durable. A handle that outlived its control would be
+a dangling reference with a friendly name, and the failure would arrive much later than the mistake.
+
+*Settled; implemented in layer 3.*
+
+### D7. No reflection anywhere. Accessors are source-generated.
+
+This is the decision that shapes the whole feature, and it is a rejection rather than a preference.
+
+A source generator emits, per control type reachable in the application's compilation:
+
+- a property descriptor table - name, type, read/write capability, documentation;
+- direct get and set accessors, with the value conversion the JSON layer needs;
+- typed event subscriptions, with generated argument writers.
+
+Dispatch is a generated `switch` over the instance, **most-derived type first**, merged up the base
+chain, with a `Control` arm as the floor. The merge is what makes an inherited property answer for a
+derived type, and the floor is what makes an uncovered type answer at all: it reports the
+`Control`-level surface and says property access is unavailable for that type rather than failing.
+
+Rejected: **reflection, with a JIT fallback.** A JIT application that loads an assembly dynamically
+can hold a control type that was not in the compilation the generator ran in. Reflection would cover
+it. It is given up anyway:
+
+- Coverage for dynamically loaded types is a capability **that does not exist in an AOT build at
+  all** - a NativeAOT image links every type in at build time, so there is no assembly it could fail
+  to have seen. Trading the flag and the trimming story for a capability that exists only in one kind
+  of build is a bad trade for a feature that is supposed to work in every kind.
+- A generated accessor set plus a compile-time allowlist gives full control over both coverage and
+  image size. Reflection gives up both, and returns unknown-size retention as a side effect of what
+  the trimmer cannot see.
+- Reflection is the one thing that would make the package unable to claim AOT compatibility at all,
+  and that claim is worth more to the applications that ship on it than full coverage is to the
+  scripts that do not.
+
+What is lost is stated plainly: **a control whose type the generator did not cover gets the
+`Control`-level surface, not full coverage.** That is accepted, it is reported rather than silent,
+and `hello` can state the coverage a build was generated with.
+
+*Settled; the generator and the accessors arrive in layer 3.*
+
+### D8. The package is AOT-compatible
+
+`IsAotCompatible` is `true`. There are no `[RequiresUnreferencedCode]` or `[RequiresDynamicCode]`
+annotations on anything, because there is nothing in the feature that needs them: the accessors are
+generated code that references properties and events directly, and the JSON layer writes with
+`Utf8JsonWriter` and reads with `JsonDocument` rather than with the reflection serializer.
+
+The cost is **retention**, and it is honest to state it: generating accessors for a control type
+roots that type's public surface, so an application that attaches automation keeps members it would
+otherwise have trimmed. That is the price of universal access, it is confined to applications that
+opted in - test builds rather than shipping builds - and it is measured rather than asserted: layer 3
+publishes a small sample with `PublishAot=true`, automation attached, and reports the image-size
+delta against the same sample without it. A claim of AOT support that was never published does not
+count.
+
+### D9. Event stream discipline
+
+- **Subscriptions are per connection** and are removed when that connection ends. A test that crashes
+  mid-run does not leave the application pushing events into a socket nobody reads.
+- **Pointer-move class events are coalesced to one per frame.** A mouse stream generates far more
+  moves than a frame; forwarding them all would fill the socket with information the application has
+  already overwritten, and would make the client's own processing the bottleneck rather than the
+  application.
+- **Argument writers are generated one level deep** and report `$unsupported` for a member they
+  cannot write, rather than guessing. A property whose type is not representable is named in the
+  event as unsupported, so the omission is visible in the data instead of being a key that silently
+  is not there.
+
+*Settled; arrives in layer 3.*
+
+### D10. Security posture
+
+This is a remote-control socket, and it is treated as one:
+
+- **Loopback by default**, and a non-loopback bind fails at startup unless it is explicitly enabled.
+- **An optional shared token**, presented as the first line, compared in constant time; every command
+  before it is refused with `not_authenticated`.
+- **Every connection logged** with its remote endpoint, and the server's start and stop logged.
+- **Deliberate opt-in at startup.** No environment variable, no default port, no configuration file:
+  an application that did not call `UseAutomation` has no socket.
+
+The bind default is load-bearing for a **second, practical reason that is not about security at all**:
+on Windows, binding anything but loopback makes the system raise a firewall prompt for the process,
+and that prompt is modal. During an automated run nothing can dismiss it, so the run hangs rather
+than failing with a reason - which makes `127.0.0.1` the only address a pipelined test can safely use,
+and makes "the listener is created from an explicit `IPEndPoint`" a rule rather than a style choice.
+Binding every interface is what `new TcpListener(port)` does by accident, so the address form is used
+deliberately and a test asserts the bound endpoint is loopback.
+
+The non-loopback opt-in is therefore the one action in this feature that may stop and ask a human for
+permission at the operating-system level, and the documentation says so where an application author
+will read it.
+
+*Settled and implemented in layer 1.*
+
+### D11. Layers
+
+Four layers, each its own pull request with its own tests, each leaving `hello` truthful about what it
+added.
+
+| Layer | Contents | State |
+|---|---|---|
+| 1 | Transport, protocol, process-wide information (`hello`, `app`, `ping`, `sync`, `auth`) | **Built** |
+| 2 | Windows: enumeration, description, subwindows, the menu bar, window actions | Not started |
+| 3 | The control tree: addressing, generated property access, events, `wait`, the source generator | Not started |
+| 4 | Input and screenshots, in both `virtual` and `native` modes | Not started |
+
+The split is not only about review size. Each layer lands with the platform work it needs and the
+tests that can prove it, and each is independently useful: layer 2 alone answers "what windows does
+this application have", which is worth having before any property can be read.
+
+The one requirement the ordering imposes on this layer is already met: capabilities come from the
+command table and the protocol has a version, so layers 2 to 4 add registrations rather than
+rewriting the transport.
+
+### D12. How this gets proven
+
+Three kinds of evidence, because each covers what the others cannot:
+
+1. **Protocol unit tests.** Framing as bytes - two objects on one line, a line split across reads, a
+   blank line, an oversized line, CRLF - and the envelope and every error code as JSON. These are
+   fast, deterministic, and need no display.
+2. **A transport test over a real loopback socket**, and **an end-to-end test** that spawns the
+   sample with `--automation` on a free port and round-trips `hello` → `app` → `sync`. Neither can be
+   faked: the first proves several clients, a split request and a stop with a connection open; the
+   second proves the feature works in an application with a window and a real message loop. The
+   end-to-end test is Windows-only, because it opens a real window, and the CI matrix filters its
+   category out deliberately.
+3. **A real `PublishAot=true` build** of a small sample with automation attached, exercised through
+   the generated accessors, with its image-size delta reported against the same sample without the
+   feature. This is layer 3's obligation, and it is the only evidence that counts for D8.
+
+## Non-goals
+
+Named so that a reader knows these were decided against rather than forgotten.
+
+- **No browser or WebSocket client.** The protocol is a socket and a line of JSON. A browser client
+  would need an origin story, a WebSocket upgrade, and a reason to exist that this one does not have.
+- **No record/replay DSL.** Layer 1 records nothing and plays nothing. A format for driving an
+  application is a project of its own, and inventing one before the commands are complete would
+  freeze the wrong shape.
+- **No coverage of dynamically loaded control types.** D7's accepted loss.
+- **No virtual clock or time control in version 1.** The obvious next thing a test harness wants -
+  "make this animation take ten seconds", "tell the application it is Tuesday" - is deliberately
+  deferred rather than forgotten: it wants a seam the library does not have yet, and a half-seam
+  would be worse than none. It is the first candidate for a version 2.
+
+## Open
+
+- **Whether `wait` is a command or a parameter on the commands that already wait.** D4 puts it in
+  layer 3; its shape is not settled.
+- **Whether the mode can be switched per request, per connection, or not at all.** The declaration
+  says per request; the input layer is where that gets tested against the mixed-mode reporting in D3.
+- **The exact shape of a generated descriptor for an indexed property or an event with a custom
+  delegate.** Layer 3 decides it against the real control surface rather than in advance.
