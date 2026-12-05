@@ -202,8 +202,10 @@ Three things keep the run deterministic, and a test that breaks one of them is a
 than a flake to retry:
 
 - **Time is driven, not waited for.** `UndoClock.Current` is a `TimeProvider`, and
-  `HeadlessScene`-based tests install a clock that only moves when the test calls `Advance`. There
-  is no `Thread.Sleep` in the suite and no assertion that depends on wall-clock time.
+  `HeadlessScene`-based tests install a clock that only moves when the test calls `Advance`. A
+  control that measures a gap - the spinner and the marquee bar behind their frame floors - takes a
+  `TimeProvider` too, which a test replaces so the gap is the one it chose. There is no
+  `Thread.Sleep` in the suite and no assertion that depends on wall-clock time.
 - **The font is pinned.** `TestFont` loads the demo application's embedded IBM Plex Sans from
   `../src/demo/Kolvir.Demo.App/Fonts`, so a measured width, a wrap point or a caret position is the same
   number on every platform. Tests that assert a metric pin it; tests that assert the default

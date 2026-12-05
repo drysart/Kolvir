@@ -22,8 +22,8 @@ public sealed class Win32FrameClockTests
         var interop = new FakeWin32FrameInterop();
         using var clock = new Win32FrameClock(interop);
 
-        Thread.Sleep(50);
-
+        // No subscription has been made, so no thread exists to make a later wait: Subscribe is the
+        // only thing that starts one, and it starts it synchronously. There is no window to wait out.
         Assert.AreEqual(0, interop.Waits, "nothing has asked for a frame, so nothing is waiting for one");
     }
 
@@ -79,6 +79,10 @@ public sealed class Win32FrameClockTests
 
         var first = clock.Subscribe(static () => { });
         var second = clock.Subscribe(static () => { });
+        var loop = clock.FrameThread;
+
+        Assert.IsNotNull(loop, "the first registration started the loop's thread");
+        Assert.IsTrue(loop.IsAlive, "and it is running, not a reference to a thread that already exited");
 
         first.Dispose();
 
@@ -89,12 +93,12 @@ public sealed class Win32FrameClockTests
             SpinWait.SpinUntil(() => interop.Waits > waitsAfterFirst, TimeSpan.FromSeconds(2)),
             "the thread keeps running while one window still has a handler");
 
+        Assert.IsTrue(loop.IsAlive, "and that thread is the one the last release has to join");
+
         second.Dispose();
 
-        var waits = interop.Waits;
-        Thread.Sleep(100);
-
-        Assert.AreEqual(waits, interop.Waits, "the last release ended the loop before it returned");
+        // Join is a fact, not a window: after the last release returns, the loop's thread is gone.
+        Assert.IsFalse(loop.IsAlive, "the last release ended the loop's thread before it returned");
     }
 
     [TestMethod]
@@ -106,13 +110,15 @@ public sealed class Win32FrameClockTests
 
         for (var i = 0; i < 200; i++)
         {
-            using var subscription = clock.Subscribe(static () => { });
+            var subscription = clock.Subscribe(static () => { });
+            var loop = clock.FrameThread;
+
+            Assert.IsNotNull(loop, $"cycle {i + 1} started the thread");
+
+            subscription.Dispose();
+
+            Assert.IsFalse(loop.IsAlive, $"cycle {i + 1} released the thread it started");
         }
-
-        var waits = interop.Waits;
-        Thread.Sleep(100);
-
-        Assert.AreEqual(waits, interop.Waits, "every cycle released the thread it started");
     }
 
     /// <summary>
@@ -120,10 +126,20 @@ public sealed class Win32FrameClockTests
     /// leave nothing spinning, no thread behind, and no CPU after the last release.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// The claim is asserted as what a joined thread looks like from outside - the fake's wait count
     /// stops growing - rather than as a duration, which is the same rule the two-hundred-cycle test
     /// follows. The thread and processor figures are printed rather than asserted so a later reader
     /// can see the numbers this ran at without the test depending on the machine it runs on.
+    /// </para>
+    /// <para>
+    /// The processor-time comparison is deliberately the one measurement in this family that stays
+    /// wall-clock. It asks a rate question about the whole process over an interval - is anything
+    /// still being scheduled - and no injected clock can answer that, because the thing being
+    /// measured is the operating system's accounting of a thread rather than time passing in the
+    /// code under test. The joined-thread checks above and in the other tests are the deterministic
+    /// half; this one is the sampled half, and the pair is the point.
+    /// </para>
     /// </remarks>
     [TestMethod]
     [Timeout(300000)]
