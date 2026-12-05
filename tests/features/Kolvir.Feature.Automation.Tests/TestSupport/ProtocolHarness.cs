@@ -27,7 +27,8 @@ internal sealed class ProtocolHarness : IDisposable
         Options = options;
         Frames = new FrameClock();
         Registry = CommandRegistry.CreateDefault();
-        Context = new CommandContext(application, options, Frames, Registry, () => screens);
+        Renderer = new ForcedRenderer(application);
+        Context = new CommandContext(application, options, Frames, Renderer, Registry, () => screens);
         Session = new AutomationSession(Context);
     }
 
@@ -36,6 +37,8 @@ internal sealed class ProtocolHarness : IDisposable
     public AutomationOptions Options { get; }
 
     public FrameClock Frames { get; }
+
+    public ForcedRenderer Renderer { get; }
 
     public CommandRegistry Registry { get; }
 
@@ -68,8 +71,24 @@ internal sealed class ProtocolHarness : IDisposable
     }
 
     /// <summary>
-    /// Sends one request line, terminated, and returns the response line with its newline removed.
+    /// Registers a window the way the server does: its painted frames feed the clock, and its client
+    /// size is what a forced frame renders at.
     /// </summary>
+    /// <remarks>
+    /// The server does this from its startup and window-opened hooks, which a test never reaches -
+    /// there is no loop to start - so a test that cares about frames or about forced renders asks
+    /// for the same wiring by hand.
+    /// </remarks>
+    public IDisposable Observe(Window window)
+    {
+        ArgumentNullException.ThrowIfNull(window);
+
+        Renderer.Observe(window);
+
+        return window.Host.AddFramePaintedHandler(_ => Frames.RecordFrame());
+    }
+
+    /// <summary>Sends one request line, terminated, and returns the response line with its newline removed.</summary>
     /// <returns>The response, or null when the protocol answered nothing.</returns>
     public string? Send(string request)
     {

@@ -294,9 +294,18 @@ public sealed class ProtocolSessionTests
 
         using JsonDocument document = ProtocolHarness.Json(response.Result);
         Assert.AreEqual(12, document.RootElement.GetProperty("id").GetInt32());
+
+        JsonElement result = document.RootElement.GetProperty("result");
+
         Assert.IsTrue(
-            document.RootElement.GetProperty("result").GetProperty("frame").GetInt64() >= 1,
+            result.GetProperty("frame").GetInt64() >= 1,
             "the answer in the result names the frame it settled at");
+
+        // No window, so there was nothing to render: this is the waited frame, and its answer is the
+        // plain one. A client reads `forced` to tell the two apart, so its absence has to mean
+        // something.
+        Assert.IsFalse(result.TryGetProperty("forced", out _), "a frame the application painted is not forced");
+        Assert.IsFalse(result.TryGetProperty("painted", out _), "and the plain answer carries no flags");
     }
 
     [TestMethod]

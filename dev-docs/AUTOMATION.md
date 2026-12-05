@@ -257,10 +257,15 @@ Blocks until the application has painted one more frame, and reports the frame c
 |---|---|
 | `frame` | The frame counter's value when the frame that woke the wait finished painting. |
 
-Optional request field: `timeoutMs`, a whole number of milliseconds, zero or greater. It defaults to
-the application's configured sync timeout (5 seconds) and is capped at 30,000 ms whatever it says.
+Optional request fields:
 
-Failure: `sync_timeout` when no frame arrived in time. This is an error code rather than a hung
+| Field | Meaning |
+|---|---|
+| `timeoutMs` | A whole number of milliseconds, zero or greater. It defaults to the application's configured sync timeout (5 seconds) and is capped at 30,000 ms whatever it says. |
+| `force` | True to render whether or not a window could have painted. Defaults to false. It is not needed to make a minimised window work - that is what `sync` does on its own - but a client that wants a frame from a *visible* window without waiting for the application to paint one asks for it this way. |
+
+Failure: `sync_timeout` when no frame arrived in time, and `no_render_size` when a frame was asked
+for explicitly and no window has a size to render at. Both are error codes rather than a hung
 connection, by design: a script that waits forever has to be killed, and one that gets an error can
 report which step was slow.
 
@@ -274,9 +279,52 @@ wait would be for a frame nothing was going to produce.
 Because the repaint request is queued rather than waited for, a `sync` cannot deadlock against the
 UI thread it is waiting on. Several clients may wait at once and are woken by the same frame.
 
-A window that is not being painted - minimised, on a display the compositor is not presenting - does
-not produce frames, and `sync` against such a window reports `sync_timeout`. That is information
-rather than a defect.
+#### A window the platform will not paint is rendered instead
+
+A minimised, hidden or otherwise unpaintable window gets no paint at all, and a platform whose frame
+clock stops with it - Win32's stops on `IsIconic` and on a cloaked window - produces no frame either.
+Waiting there would spend the whole timeout to report that a write which succeeded had not finished,
+which is the worst of both answers.
+
+So when no window is in a state where the platform would paint it, `sync` renders the tree itself,
+through the same public `UiHost` entry points a backend uses, into a bitmap the feature owns. The
+answer says so:
+
+```json
+{"id":4,"result":{"frame":7,"painted":true,"forced":true}}
+```
+
+| Field | Meaning |
+|---|---|
+| `painted` | The frame was painted, whether by the application or by the feature. |
+| `forced` | The feature rendered it, because nothing was going to. A client that needs to know whether the run was really on screen reads this; its **absence** means the application painted its own frame. |
+
+- **The size is the window's last non-empty client size.** A minimised Win32 window can report no
+  client size at all, and rendering at zero pixels produces a blank image that looks like a defect in
+  the application rather than in the request. The feature remembers the last size the window had and
+  renders at that. A window that has never had a size is not rendered, and a request that forced one
+  is answered `no_render_size` instead of an empty picture.
+- **A visible window that does not paint is still `sync_timeout`.** It means something is wrong, and
+  keeping that distinct from "the platform was never going to paint this" is the value of having two
+  paths.
+- **An application with no window at all waits**, because a window may yet be created.
+
+#### What a forced frame is not
+
+- **It is not presented.** The pixels go into a bitmap the feature owns and are never given to the
+  platform: nothing appears on a display and nothing reaches the compositor.
+- **It does not advance animation time.** Animations advance on frame-clock ticks, and the clock is
+  deliberately paused while a window is minimised. A forced frame therefore paints an animation at
+  whatever phase it was frozen at.
+- **It is not a tick.** A *forced tick* - dispatching the application's frame-request handlers once,
+  out of band, so an animation progresses with no window on screen - is a different operation with a
+  different effect: a render shows the current state, while a tick advances the animation by however
+  much real time has passed, which after a pause is one large jump rather than one frame interval.
+  Ticks are not part of this layer.
+- **It does pass through the application's own paint path.** `UiHost.Paint` is the one entry point a
+  backend uses, and it counts the frame and raises the host's frame-painted handlers from any canvas,
+  this one included. A forced frame therefore does advance `frame` and does reach handlers watching
+  for one. Only the present is absent.
 
 ### 5.5 `auth`
 
@@ -312,7 +360,8 @@ the human-readable half and may. A client switches on the code.
 | `not_authenticated` | A token is configured and this connection has not presented it. |
 | `authentication_failed` | `auth` carried the wrong token, or none. |
 | `invalid_request` | The request is a well-formed object but its `cmd` or an argument is unusable. |
-| `sync_timeout` | No frame was painted within the timeout `sync` asked for. |
+| `sync_timeout` | No frame was painted within the timeout `sync` asked for. A window that is visible and still did not paint is this, and it means something is wrong. |
+| `no_render_size` | A forced frame was asked for and no window has a client size to render at. A forced frame uses the last non-empty size a window had; a window that has never been shown at one has nothing to render. |
 | `unsupported_protocol` | `hello` asked for a protocol version this build does not speak. |
 | `internal_error` | A command threw. The message names the command and the exception; the connection stays open. |
 
@@ -424,6 +473,9 @@ Named here so that a reader knows the difference between "not yet" and "not plan
 - **`wait`** - blocking on a predicate with a timeout, rather than on a frame.
 - **Input** - pointer, keyboard and text, in both modes.
 - **Screenshots** - both modes.
+- **A forced frame tick** - advancing an animation whose clock is paused. `sync` can force a *render*
+  (section 5.4), which paints the current state; moving the animation on is a tick, which needs the
+  frame-request manager and is not part of this layer.
 
 None of these are in the dispatch table, so none of them is in `hello`'s `capabilities`, and this
 build answers each with `unknown_command` and a message pointing at `hello`. That is the designed
@@ -499,3 +551,11 @@ One test is an end-to-end session against the real sample - it spawns
 `Kolvir.Demo.App --automation PORT`, waits for the socket and round-trips `hello` → `app` → `sync`.
 It is Windows-only and carries `Platform.Win32`, because it opens a real window; the CI matrix
 filters that category out, which is deliberate and is why the other suites run everywhere.
+
+The forced frame of section 5.4 is covered by behaviour rather than by a screenshot: a `sync` against
+a window that cannot paint answers `forced: true` inside a timeout too short to have waited for one,
+a window that has never had a size is refused with `no_render_size`, the bitmap is the remembered
+size rather than zero pixels, and a change made between two forced renders changes the pixels. A
+real minimised Win32 window is the one case no portable test can build - a headless window is never
+shown - so the end-to-end session covers the other half, a visible window answering with no `forced`
+field at all.

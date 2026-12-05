@@ -143,6 +143,45 @@ that request a `sync` against an idle application would wait for a frame nothing
 produce. That request is queued, never waited for: a synchronous call from the socket thread would be
 a deadlock against the very thread it is waiting on.
 
+**Amendment: a frame the platform will not paint is rendered, not waited for.** As first written, a
+`sync` against a minimised window spent its whole timeout and reported `sync_timeout` - even though
+the write the script had just made had succeeded. The window had stopped painting, and on Win32 its
+frame clock had stopped with it (`IsIconic`, and `DWMWA_CLOAKED` for an occluded one), so no frame
+was ever going to arrive. The answer was true and useless: a script cannot tell "your change did not
+finish" from "the platform was never going to paint this", and the first is the one worth failing on.
+
+So when no window is in a state where the platform would paint it, `sync` renders the tree itself -
+`UiHost.PerformLayout()` and `UiHost.Paint(canvas, full: true)` into an `SKBitmap` the feature owns -
+and answers with `painted` and `forced` beside `frame`, so a client can tell a rendered frame from
+one the application drew. `"force": true` asks for that render directly, whatever the window is doing.
+
+Four things are part of the decision rather than details of it:
+
+- **The size is remembered, not read.** A minimised Win32 window can report no client size at all,
+  and a zero-pixel render is a blank image that looks like a defect in the application. The feature
+  remembers the last non-empty size the window had and arranges and paints at that. A window that has
+  never had one is not rendered; a request that forced one is answered `no_render_size` rather than
+  with an empty picture.
+- **A visible window that does not paint is still `sync_timeout`.** Keeping that distinct from "the
+  platform was never going to paint" is the point of having two paths. A blanket "render if the wait
+  was slow" would have hidden the failures this primitive exists to report.
+- **No second frame counter was needed, which was not obvious in advance.** The intent was to count
+  forced frames separately and wait on either counter. `UiHost.Paint` turned out to increment
+  `FrameCount` and raise the frame-painted handlers from any canvas, including one the feature owns -
+  it is the single entry point a backend uses and it has no notion of who is calling. So a forced
+  render already advances the very counter `sync` waits on, and the honest thing to add was the
+  `forced` flag on the answer rather than a second number that would disagree with the first.
+  **The consequence is stated in [AUTOMATION.md](AUTOMATION.md): a forced frame does reach the
+  application's own frame-painted handlers.** Only the present is absent; the document does not claim
+  otherwise, because a handler attached to "a frame was painted" cannot distinguish the two.
+- **A render is not a tick.** A forced render paints the current state of an animation whose clock is
+  paused. Advancing the animation is a *forced tick* - dispatching the application's frame-request
+  handlers out of band - which only the frame-request manager can do, so it is a core capability
+  rather than part of this feature, with its own change. `SyncCommand`'s forced-render path leaves the
+  place it goes and a comment saying so; the two are documented apart because conflating them is the
+  mistake a reader makes, and because a tick advances by the real time that passed, which after a
+  pause is one large jump rather than one frame interval.
+
 `wait` arrives in layer 3, when there is a predicate worth waiting on - a control property reaching a
 value, a window appearing.
 
@@ -273,7 +312,7 @@ added.
 
 | Layer | Contents | State |
 |---|---|---|
-| 1 | Transport, protocol, process-wide information (`hello`, `app`, `ping`, `sync`, `auth`) | **Built** |
+| 1 | Transport, protocol, process-wide information (`hello`, `app`, `ping`, `sync`, `auth`), and the forced frame that makes `sync` work against a window nothing will paint | **Built** |
 | 2 | Windows: enumeration, description, subwindows, the menu bar, window actions | Not started |
 | 3 | The control tree: addressing, generated property access, events, `wait`, the source generator | Not started |
 | 4 | Input and screenshots, in both `virtual` and `native` modes | Not started |
@@ -302,6 +341,14 @@ Three kinds of evidence, because each covers what the others cannot:
 3. **A real `PublishAot=true` build** of a small sample with automation attached, exercised through
    the generated accessors, with its image-size delta reported against the same sample without the
    feature. This is layer 3's obligation, and it is the only evidence that counts for D8.
+
+The forced frame of D4 is proven by behaviour rather than by a screenshot: a `sync` against a window
+that cannot paint answers `forced: true` inside a timeout too short to have waited for one, a window
+that has never had a size is refused with `no_render_size`, the rendered bitmap is the remembered
+size rather than zero pixels, and a change made between two forced renders changes the pixels. What
+those tests cannot cover is a *real* minimised Win32 window, because a headless window can never be
+shown and a shown one needs a desktop; the end-to-end demo test covers the other half - a visible
+window answering with no `forced` field at all.
 
 ## Non-goals
 

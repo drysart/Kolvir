@@ -15,17 +15,28 @@ namespace Kolvir.Feature.Automation;
 /// costs exactly as long as the frame does.
 /// </para>
 /// <para>
-/// The wait is on <see cref="FrameClock"/>, which counts the frames the application's own
-/// windows painted. The request first asks the UI thread to repaint, because a script that has just
-/// changed something and an application that has gone idle both look the same from here: without
-/// that request, a `sync` against a quiescent window would wait for a frame nothing was going to
+/// The wait is on <see cref="FrameClock"/>, which counts the frames the application's own windows
+/// painted. The request first asks the UI thread to repaint, because a script that has just changed
+/// something and an application that has gone idle both look the same from here: without that
+/// request, a `sync` against a quiescent window would wait for a frame nothing was going to
 /// produce. The repaint request is queued rather than waited for, so the UI thread is never blocked
 /// by the very client that is waiting on it.
 /// </para>
 /// <para>
-/// A frame that does not arrive is an error, not a hang: the answer is
-/// <see cref="AutomationErrorCodes.SyncTimeout"/> after the timeout the request asked for, capped by
-/// <see cref="AutomationProtocol.MaxSyncTimeoutMs"/>.
+/// <b>A window the platform will not paint is rendered instead of waited for.</b> A minimised,
+/// hidden or otherwise unpaintable window produces no frame at all, so waiting would spend the whole
+/// timeout to report that a write which succeeded had not finished. When no window is in a state
+/// where the platform would paint it, this renders the tree itself - see
+/// <see cref="ForcedRenderer"/> - and answers with <c>painted</c> and <c>forced</c> so a client can
+/// tell a real frame from a rendered one. A client may also ask for that with <c>"force": true</c>,
+/// which renders whether or not a window could have painted. An application with no window at all
+/// still waits rather than rendering nothing, because a window may yet be created.
+/// </para>
+/// <para>
+/// <b>A timeout that is genuine is still a timeout.</b> A window that is visible, unminimised and
+/// simply not painting is something going wrong, and that answers
+/// <see cref="AutomationErrorCodes.SyncTimeout"/> - the distinction between "the platform was never
+/// going to paint" and "the application did not paint" is the point of having two paths.
 /// </para>
 /// </remarks>
 internal static class SyncCommand
@@ -34,21 +45,25 @@ internal static class SyncCommand
 
     internal static void Handle(CommandContext context, JsonElement request, Utf8JsonWriter result)
     {
-        TimeSpan timeout = context.Options.SyncTimeout;
+        TimeSpan timeout = ReadTimeout(context, request);
+        bool force = ReadForce(request);
 
-        if (request.TryGetProperty("timeoutMs", out JsonElement timeoutElement)
-            && timeoutElement.ValueKind != JsonValueKind.Null)
+        int painted = Settle(context, force);
+
+        if (painted > 0)
         {
-            if (timeoutElement.ValueKind != JsonValueKind.Number
-                || !timeoutElement.TryGetInt32(out int milliseconds)
-                || milliseconds < 0)
-            {
-                throw new AutomationCommandException(
-                    AutomationErrorCodes.InvalidRequest,
-                    "\"timeoutMs\" is a whole number of milliseconds, zero or greater.");
-            }
+            WriteForced(result, context.Frames.Count);
+            return;
+        }
 
-            timeout = TimeSpan.FromMilliseconds(Math.Min(milliseconds, AutomationProtocol.MaxSyncTimeoutMs));
+        // Asked to render and there was nothing to render at. A client that asked explicitly is
+        // owed the reason rather than a timeout that says the application was slow, which it was not.
+        if (force)
+        {
+            throw new AutomationCommandException(
+                AutomationErrorCodes.NoRenderSize,
+                "No window has a client size to render at. A forced frame uses the last non-empty "
+                + "size a window had, and no window has been shown at one yet.");
         }
 
         RequestRepaint(context.Application);
@@ -66,6 +81,145 @@ internal static class SyncCommand
 
         result.WriteStartObject();
         result.WriteNumber("frame", frame);
+        result.WriteEndObject();
+    }
+
+    /// <summary>
+    /// Renders instead of waiting when a window the platform will not paint has asked for a settle,
+    /// and returns how many windows it produced a frame for.
+    /// </summary>
+    /// <param name="context">The session's context.</param>
+    /// <param name="force">True when the request asked to render regardless of visibility.</param>
+    /// <returns>The number of forced frames, which is zero when the caller should wait instead.</returns>
+    /// <remarks>
+    /// <para>
+    /// The decision and the render are one call on the UI thread rather than two, because both read
+    /// the window tree and the tree is only safe to read there. It also keeps the common case - a
+    /// visible window waiting for its own paint - at one marshalled round trip.
+    /// </para>
+    /// <para>
+    /// An application that is not running has no loop, so there is no UI thread to marshal to and
+    /// nothing else touching the tree: the calling thread is the only reader, and settles in place.
+    /// That is a test harness or a client that connected during startup, and waiting out a timeout
+    /// there would report a slow application that does not exist.
+    /// </para>
+    /// </remarks>
+    private static int Settle(CommandContext context, bool force)
+    {
+        Application application = context.Application;
+
+        if (application.IsRunning)
+        {
+            int rendered = 0;
+
+            application.Backend.Invoke(
+                () =>
+                {
+                    if (force || !context.Renderer.AnyWindowCanPaint())
+                    {
+                        rendered = Render(context);
+                    }
+                },
+                synchronous: true);
+
+            return rendered;
+        }
+
+        if (force || !context.Renderer.AnyWindowCanPaint())
+        {
+            return Render(context);
+        }
+
+        return 0;
+    }
+
+    /// <summary>Renders every window that can be rendered, and disposes the pixels it did not need.</summary>
+    private static int Render(CommandContext context)
+    {
+        // A forced *tick* belongs here, before the render: dispatch the frame-request handlers the
+        // application's windows hold, once, out of band, so an animation whose clock has paused
+        // advances before the pixels are taken. It is deliberately not written yet. Only the
+        // IFrameRequestManager a window's scope provides can dispatch the handlers it holds, and the
+        // member that does it is a core capability with its own change; this feature must not reach
+        // into the manager by any other route, reflection least of all. When it exists, the call is:
+        //
+        //     foreach (Window window in context.Application.Windows)
+        //     {
+        //         if (window.Services.GetService(typeof(IFrameRequestManager)) is IFrameRequestManager manager)
+        //         {
+        //             manager.ForceFrame();   // the name the core change settles on
+        //         }
+        //     }
+        //
+        // A window with no manager - the headless backend registers none, and a backend may decline
+        // - means no tick is available for it, which is not an error: the render below still draws
+        // the current state. A tick is not a render: a tick advances the animation by the real time
+        // that has passed, and a render only shows where it got to.
+        List<ForcedFrame> frames = context.Renderer.RenderAll();
+
+        try
+        {
+            return frames.Count;
+        }
+        finally
+        {
+            foreach (ForcedFrame frame in frames)
+            {
+                frame.Dispose();
+            }
+        }
+    }
+
+    private static TimeSpan ReadTimeout(CommandContext context, JsonElement request)
+    {
+        TimeSpan timeout = context.Options.SyncTimeout;
+
+        if (!request.TryGetProperty("timeoutMs", out JsonElement timeoutElement)
+            || timeoutElement.ValueKind == JsonValueKind.Null)
+        {
+            return timeout;
+        }
+
+        if (timeoutElement.ValueKind != JsonValueKind.Number
+            || !timeoutElement.TryGetInt32(out int milliseconds)
+            || milliseconds < 0)
+        {
+            throw new AutomationCommandException(
+                AutomationErrorCodes.InvalidRequest,
+                "\"timeoutMs\" is a whole number of milliseconds, zero or greater.");
+        }
+
+        return TimeSpan.FromMilliseconds(Math.Min(milliseconds, AutomationProtocol.MaxSyncTimeoutMs));
+    }
+
+    private static bool ReadForce(JsonElement request)
+    {
+        if (!request.TryGetProperty("force", out JsonElement force) || force.ValueKind == JsonValueKind.Null)
+        {
+            return false;
+        }
+
+        return force.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => throw new AutomationCommandException(
+                AutomationErrorCodes.InvalidRequest,
+                "\"force\" is true or false."),
+        };
+    }
+
+    /// <summary>
+    /// The answer to a request this command rendered for, which says so: a client that cannot tell a
+    /// real frame from a rendered one cannot tell a run that happened on screen from one that did
+    /// not.
+    /// </summary>
+    private static void WriteForced(Utf8JsonWriter result, long frame)
+    {
+        result.WriteStartObject();
+        result.WriteNumber("frame", frame);
+        result.WriteBoolean("painted", true);
+        result.WriteBoolean("forced", true);
         result.WriteEndObject();
     }
 

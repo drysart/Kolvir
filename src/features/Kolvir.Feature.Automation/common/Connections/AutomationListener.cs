@@ -35,6 +35,7 @@ internal sealed class AutomationListener
     private readonly CommandRegistry _registry;
     private readonly Application _application;
     private readonly FrameClock _frames;
+    private readonly ForcedRenderer _renderer;
     private readonly Func<IReadOnlyList<Screen>> _screens;
     private readonly Action<string> _log;
     private readonly ConcurrentDictionary<AutomationConnection, byte> _connections = new();
@@ -54,6 +55,7 @@ internal sealed class AutomationListener
         CommandRegistry registry,
         Application application,
         FrameClock frames,
+        ForcedRenderer renderer,
         Func<IReadOnlyList<Screen>> screens,
         Action<string> log)
     {
@@ -62,6 +64,7 @@ internal sealed class AutomationListener
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(application);
         ArgumentNullException.ThrowIfNull(frames);
+        ArgumentNullException.ThrowIfNull(renderer);
         ArgumentNullException.ThrowIfNull(screens);
         ArgumentNullException.ThrowIfNull(log);
 
@@ -70,6 +73,7 @@ internal sealed class AutomationListener
         _registry = registry;
         _application = application;
         _frames = frames;
+        _renderer = renderer;
         _screens = screens;
         _log = log;
     }
@@ -242,7 +246,7 @@ internal sealed class AutomationListener
             // would be paid on every command.
             client.NoDelay = true;
 
-            var context = new CommandContext(_application, _options, _frames, _registry, _screens)
+            var context = new CommandContext(_application, _options, _frames, _renderer, _registry, _screens)
             {
                 Stopping = _stopping.Token,
             };
