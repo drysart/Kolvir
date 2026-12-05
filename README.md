@@ -110,6 +110,9 @@ position in the list; `--light` and `--dark` force an appearance.
 - [`dev-docs/APPLICATION-MODEL.md`](dev-docs/APPLICATION-MODEL.md) - how an application is put
   together, and the decisions behind the API.
 - [`dev-docs/DOCS-PLAN.md`](dev-docs/DOCS-PLAN.md) - how the guide is organised and how it is built.
+- [`dev-docs/AUTOMATION.md`](dev-docs/AUTOMATION.md) - the automation protocol, version 1: the
+  specification a scripting client is written against, and the recipe for making an application
+  scriptable.
 
 ## Working on Kolvir
 

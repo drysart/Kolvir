@@ -70,6 +70,10 @@ src/
     Kolvir.Feature.Observables/ observable model state, as a separate package: all portable, and the
       common/                 one package that references nothing from Kolvir at all: values,
                               expressions, named dependencies, the collectors, the raise depth
+    Kolvir.Feature.Automation/ a scriptable application, as a separate package: layer 1 of a
+                              four-layer feature, the transport and the protocol
+      common/                 the socket, the NDJSON protocol, the command table and the commands
+      windows/ macos/ linux/  empty in layer 1: input synthesis and screenshots are per platform
   generators/
     Kolvir.Feature.VirtualDom.Generators/ the virtual DOM's build-time half: the source generator that
       turns a manifest into node classes, and the analyzer that ships inside the feature package
@@ -247,9 +251,21 @@ dotnet test tests/features/Kolvir.Feature.AnimatedGif.Tests/Kolvir.Feature.Anima
 dotnet test tests/features/Kolvir.Feature.AnimatedWebp.Tests/Kolvir.Feature.AnimatedWebp.Tests.csproj
 dotnet test tests/features/Kolvir.Feature.Audio.Tests/Kolvir.Feature.Audio.Tests.csproj
 dotnet test tests/features/Kolvir.Feature.WoffFonts.Tests/Kolvir.Feature.WoffFonts.Tests.csproj
+dotnet test tests/features/Kolvir.Feature.Automation.Tests/Kolvir.Feature.Automation.Tests.csproj
 ```
 
-All eight portable suites are what the `Tests` workflow dispatches, on all three platforms.
+All nine portable suites are what the `Tests` workflow dispatches, on all three platforms.
+
+`Kolvir.Feature.Automation.Tests` is the exception to "no test needs a desktop", and it is a
+deliberate one: everything it runs by default is headless - the protocol as bytes and JSON, and the
+transport over a loopback socket - but it also holds one end-to-end test that spawns the sample with
+`--automation` on a free port and drives it over a real socket. That test carries `Platform.Win32`
+because it opens a real window, so the workflow's filter skips it on every leg; run the project
+unfiltered on a Windows desktop to exercise it. Nothing in the suite waits for a fixed period: a
+condition that only another thread can produce is polled against a deadline and fails with its own
+message, and the only frame a test waits for is one it paints itself. The wire format it asserts is
+[`AUTOMATION.md`](AUTOMATION.md), and the four layers it is the first of are
+[`AUTOMATION-PLAN.md`](AUTOMATION-PLAN.md).
 
 The sample has one suite of its own, for the one part of it that is a pure function: the markup parser
 the rich-label page runs on every keystroke. The project links that source file rather than referencing

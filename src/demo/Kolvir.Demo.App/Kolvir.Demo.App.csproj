@@ -73,6 +73,11 @@
          Kolvir.Feature.VirtualDom's ObservableComponent, so the sample names the package itself rather
          than leaning on the reference VirtualDom already carries. -->
     <ProjectReference Include="..\..\features\Kolvir.Feature.Observables\Kolvir.Feature.Observables.csproj" />
+    <!-- The automation surface, so the sample can be made scriptable from the command line. It is an
+         opt-in at startup rather than a page: without the switch nothing is attached, no socket is
+         bound and no frame handler is installed, so an ordinary launch behaves exactly as it did
+         before the package was referenced. -->
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Automation\Kolvir.Feature.Automation.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.WoffFonts\Kolvir.Feature.WoffFonts.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.EffectiveInView\Kolvir.Feature.EffectiveInView.csproj" />
     <!-- The asset-loading page is the end-to-end demonstration of the manager and the Image
