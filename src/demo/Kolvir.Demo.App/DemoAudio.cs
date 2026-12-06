@@ -4,18 +4,20 @@ using System.Text;
 namespace Kolvir.Demo;
 
 /// <summary>
-/// The sounds the audio page plays, built as WAV files in memory.
+/// The sounds the audio page plays: WAV files built in memory, and one committed MPEG file.
 /// </summary>
 /// <remarks>
 /// <para>
-/// The page needs something to play and the repository carries no audio assets, so the sounds are
-/// generated: a tone, a sweep and a click are three lines of arithmetic, and a generated sound also
-/// proves the WAV reader against a file whose every byte is known rather than against whatever a
-/// sound editor wrote.
+/// The short sounds are generated: a tone, a sweep and a click are three lines of arithmetic, and a
+/// generated sound also proves the WAV reader against a file whose every byte is known rather than
+/// against whatever a sound editor wrote.
 /// </para>
 /// <para>
-/// All of them are 44.1 kHz, stereo and 16-bit, which is what an application shipping a real sound
-/// effect would use and what the decoder normalises everything to.
+/// <b>They are all 44.1 kHz, stereo and 16-bit</b>, which is what an application shipping a real sound
+/// effect would use and what the decoder normalises everything to - and that is exactly why the MP3
+/// cannot be built here. A Layer III frame is a Huffman-coded granule rather than a waveform, so
+/// generating one is writing an encoder; <see cref="Mp3"/> is a real file, committed as an asset and
+/// read out of the assembly.
 /// </para>
 /// </remarks>
 internal static class DemoAudio
@@ -141,47 +143,41 @@ internal static class DemoAudio
         return wav;
     }
     /// <summary>
-    /// An MPEG file this application can stream: a tag with a title, an artist and a cover, followed by
-    /// frames of silence.
+    /// The demonstration's MPEG file: the assembly's 440 Hz tone behind an <c>ID3v2.3</c> tag that names
+    /// it and carries a cover.
     /// </summary>
     /// <returns>The bytes of the file.</returns>
     /// <remarks>
     /// <para>
-    /// <b>The audio is silence, and that is the honest fixture.</b> Encoding MPEG audio needs an
-    /// encoder, and this repository does not ship one: a frame of Layer III is a Huffman-coded granule,
-    /// not a waveform, so a fixture built by hand is silence whatever is written into it. What the file
-    /// still demonstrates is everything the <em>stream</em> path owns - a tag read before a sample, a
-    /// duration from the file's own frame count, a decoder behind a ring, a seek that lands on a frame
-    /// boundary - and the <c>MP3 (streamed)</c> button on the Audio page shows all of it.
+    /// <b>This is real audio, and it was not always.</b> The file used to be forty hand-built frames of
+    /// silence, which demonstrated the stream path and sounded like nothing - a button that proved
+    /// silence streams. <c>Audio/tone440.mp3</c> is one second of a 440 Hz sine, encoded once by Media
+    /// Foundation (the only encoder this repository can reach) and committed: 17,111 bytes, carrying
+    /// enough of a signal that a decoder's Huffman, scalefactor and side-information work has to be
+    /// right for it to come out as a tone. The tag in front is still built here, so the page's cover
+    /// and its title come from a tag this code wrote.
     /// </para>
     /// <para>
-    /// A real track plays through the same call: the page's button passes these bytes, and a file
-    /// dropped on the page would pass its own.
+    /// It travels as an embedded resource rather than a loose file for the same reason the demo's font
+    /// does: a trimmed single-file publish can carry it. The MP3 package's own test project keeps a
+    /// copy, because a sample must not depend on a test assembly and a test must not depend on a
+    /// sample.
     /// </para>
     /// </remarks>
-    public static byte[] SilentMp3() => WithTag(Frames(), "A Silent Track");
+    public static byte[] Mp3() => WithTag(ToneMp3(), "A Four Forty Tone");
 
-    /// <summary>Forty silent MPEG-1 Layer III frames at 44.1 kHz mono, which is about a second.</summary>
-    private static byte[] Frames()
+    /// <summary>The committed MPEG file, read out of this assembly.</summary>
+    private static byte[] ToneMp3()
     {
-        // 128 kbit/s at 44.1 kHz is 417 bytes a frame, and the eleven sync bits plus a legal version,
-        // layer, bitrate and sample rate are what make a decoder accept it.
-        const int frameBytes = 417;
-        const int frames = 40;
+        using var resource = typeof(DemoAudio).Assembly
+            .GetManifestResourceStream("Kolvir.Demo.App.Audio.tone440.mp3")
+            ?? throw new InvalidOperationException(
+                "The demo's MPEG asset is missing from the assembly; the EmbeddedResource in the project file is what puts it there.");
 
-        var bytes = new byte[frameBytes * frames];
+        using var bytes = new MemoryStream();
+        resource.CopyTo(bytes);
 
-        for (int frame = 0; frame < frames; frame++)
-        {
-            int at = frame * frameBytes;
-
-            bytes[at] = 0xFF;
-            bytes[at + 1] = 0xFB;
-            bytes[at + 2] = 0x90;
-            bytes[at + 3] = 0xC4;
-        }
-
-        return bytes;
+        return bytes.ToArray();
     }
 
     /// <summary>The audio behind an <c>ID3v2.3</c> tag that names it and carries a cover.</summary>

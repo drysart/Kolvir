@@ -119,6 +119,15 @@
                       LogicalName="Kolvir.Demo.App.Fonts.IBMPlexSans-Regular.woff2" />
   </ItemGroup>
 
+  <!-- The demo's MPEG file, which is the one real audio asset in this repository. It travels inside
+       the assembly for the same reason the font does - a trimmed publish carries it - and it is what
+       makes the `MP3 (streamed)` button audible rather than a demonstration of silence. The test
+       project keeps its own copy: the sample must not depend on a test assembly, and a test must not
+       depend on the sample. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Audio\tone440.mp3"
+                      LogicalName="Kolvir.Demo.App.Audio.tone440.mp3" />
+  </ItemGroup>
   <!-- Exactly one backend and one feature per TFM, and only the ones that TFM can actually use. The
        feature is a package like any other: leaving it out still compiles, and the window simply
        never becomes a drop target. -->
@@ -132,6 +141,15 @@
     <ProjectReference Include="..\..\features\Kolvir.Feature.DragDrop\Kolvir.Feature.DragDrop.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.Badges\Kolvir.Feature.Badges.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
+    <!-- Every format package the Audio page can reach: the MPEG button and the file picker both
+         hand bytes to the engine, and the audio feature names no decoder of its own. A package
+         that is not referenced and registered is a format the page cannot open, and the failure
+         lands in the readout as "no provider claimed these bytes" - which is what made one button
+         look like a silent file. Registering all three costs nothing: a provider is only asked
+         about bytes it might claim. -->
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Audio.Mp3\Kolvir.Feature.Audio.Mp3.csproj" />
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Audio.Flac\Kolvir.Feature.Audio.Flac.csproj" />
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Audio.Ogg\Kolvir.Feature.Audio.Ogg.csproj" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-macos'">
@@ -139,6 +157,15 @@
     <ProjectReference Include="..\..\features\Kolvir.Feature.DragDrop\Kolvir.Feature.DragDrop.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.Badges\Kolvir.Feature.Badges.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
+    <!-- Every format package the Audio page can reach: the MPEG button and the file picker both
+         hand bytes to the engine, and the audio feature names no decoder of its own. A package
+         that is not referenced and registered is a format the page cannot open, and the failure
+         lands in the readout as "no provider claimed these bytes" - which is what made one button
+         look like a silent file. Registering all three costs nothing: a provider is only asked
+         about bytes it might claim. -->
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Audio.Mp3\Kolvir.Feature.Audio.Mp3.csproj" />
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Audio.Flac\Kolvir.Feature.Audio.Flac.csproj" />
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Audio.Ogg\Kolvir.Feature.Audio.Ogg.csproj" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
@@ -146,6 +173,15 @@
     <ProjectReference Include="..\..\features\Kolvir.Feature.DragDrop\Kolvir.Feature.DragDrop.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.Badges\Kolvir.Feature.Badges.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
+    <!-- Every format package the Audio page can reach: the MPEG button and the file picker both
+         hand bytes to the engine, and the audio feature names no decoder of its own. A package
+         that is not referenced and registered is a format the page cannot open, and the failure
+         lands in the readout as "no provider claimed these bytes" - which is what made one button
+         look like a silent file. Registering all three costs nothing: a provider is only asked
+         about bytes it might claim. -->
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Audio.Mp3\Kolvir.Feature.Audio.Mp3.csproj" />
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Audio.Flac\Kolvir.Feature.Audio.Flac.csproj" />
+    <ProjectReference Include="..\..\features\Kolvir.Feature.Audio.Ogg\Kolvir.Feature.Audio.Ogg.csproj" />
   </ItemGroup>
 
   <!-- The SkiaSharp native library is embedded in an AOT publish by Kolvir's own build assets

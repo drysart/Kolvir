@@ -49,6 +49,16 @@ internal sealed class AudioPage : DemoPage
     /// </remarks>
     private Timer? _audioPositionTimer;
 
+    /// <summary>
+    /// What the last failed action said, or null when nothing has failed.
+    /// </summary>
+    /// <remarks>
+    /// Held rather than written straight into the readout, because the readout is refreshed every 50
+    /// ms while a voice plays and would overwrite a message within one tick. Cleared by the next thing
+    /// that plays, so an error is as persistent as the click that caused it and no longer.
+    /// </remarks>
+    private string? _audioStatus;
+
     private Voice? AudioVoice => _audioVoice is { IsFinished: false, IsLost: false } ? _audioVoice : null;
 
     /// <summary>
@@ -64,11 +74,18 @@ internal sealed class AudioPage : DemoPage
     /// reports while it plays.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// The page exists to make three things visible that no test can. Which devices this machine
     /// offers and which one is the default, because that list comes from a live sound server. Whether
     /// a sound is actually heard, since a working call and an audible one are different claims. And
     /// what the position does while it plays, which is the promise an application builds a progress
     /// bar or a synchronised animation on.
+    /// </para>
+    /// <para>
+    /// The second button row is the compressed format: it streams a committed 440 Hz MPEG file out of
+    /// the assembly rather than decoding it into a buffer first, which is what an application playing a
+    /// track rather than a sound effect looks like.
+    /// </para>
     /// </remarks>
     private Panel Build()
     {
@@ -90,7 +107,7 @@ internal sealed class AudioPage : DemoPage
         card.Controls.Add(buttons);
 
         var player = Row(34f);
-        player.Controls.Add(AudioButton("MP3 (streamed)", () => { _ = PlayMp3Async(); }));
+        player.Controls.Add(AudioButton("MP3 (streamed)", () => RunAudioAction(PlayMp3Async)));
         player.Controls.Add(AudioButton("Back 5 s", () => SeekBy(-5)));
         player.Controls.Add(AudioButton("Forward 5 s", () => SeekBy(5)));
         card.Controls.Add(player);
@@ -244,12 +261,82 @@ internal sealed class AudioPage : DemoPage
             return;
         }
 
-        // One voice at a time: the page is a demonstration, and a second sound under the first makes
-        // the readout ambiguous rather than the demonstration richer.
-        _audioVoice?.Dispose();
-        _audioClip?.Dispose();
+        ReleaseCurrent();
 
         var clip = engine.Load(new MemoryStream(wav));
+
+        Play(clip, loop);
+    }
+
+    /// <summary>
+    /// Opens the demonstration's MPEG file without holding it, and plays it.
+    /// </summary>
+    /// <remarks>
+    /// This is the page's whole point after streaming arrived: the clip is decoded as it plays, its
+    /// cover came out of a tag that was read before the first sample, and the scrubber moves the
+    /// decoder rather than restarting a buffer. The file is a committed 440 Hz tone, so the button is
+    /// audible proof that the stream path decodes rather than proof that it does not.
+    /// </remarks>
+    private async Task PlayMp3Async()
+    {
+        if (Shell.AudioEngine is not { } engine)
+        {
+            RefreshAudioReadout();
+            return;
+        }
+
+        ReleaseCurrent();
+
+        Play(await engine.OpenAsync(new MemoryStream(DemoAudio.Mp3())), loop: false);
+    }
+
+    /// <summary>
+    /// Runs a button's asynchronous work and puts whatever it throws somewhere the user can see.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>This is the fix for "the button plays nothing".</b> The MPEG button used to discard its task
+    /// - <c>_ = PlayMp3Async()</c> - and the load it performed threw, because no format package was
+    /// registered to claim the bytes. A discarded task's exception goes nowhere: no dialog, no line in
+    /// the readout, no console. The button simply did nothing, and looked like a silent file rather
+    /// than a missing registration.
+    /// </para>
+    /// <para>
+    /// Everything a button's async work throws now lands in <see cref="ShowAudioStatus"/>, which the
+    /// readout keeps showing until the next thing is played. A local function rather than an
+    /// <c>async void</c> handler, so the task exists and its failure is caught by name.
+    /// </para>
+    /// </remarks>
+    private void RunAudioAction(Func<Task> action)
+    {
+        _ = Observe();
+
+        async Task Observe()
+        {
+            try
+            {
+                await action();
+            }
+            catch (Exception error)
+            {
+                ShowAudioStatus(error.Message);
+            }
+        }
+    }
+
+    /// <summary>Plays a clip that has already been opened or loaded, replacing what was playing.</summary>
+    private void Play(AudioClip clip, bool loop)
+    {
+        // Something is playing again, so the last failure is no longer what the user is looking at.
+        _audioStatus = null;
+
+        if (Shell.AudioEngine is not { } engine)
+        {
+            clip.Dispose();
+            RefreshAudioReadout();
+            return;
+        }
+
         var voice = clip.Start(SelectedAudioDevice() ?? engine.DefaultDevice, loop);
         voice.AddFinishedHandler(_ => RefreshAudioReadout());
 
@@ -262,40 +349,41 @@ internal sealed class AudioPage : DemoPage
     }
 
     /// <summary>
-    /// Opens the demonstration's MPEG file without holding it, and plays it.
+    /// Stops the voice and disposes the clip, which is what releases a streamed clip's file.
     /// </summary>
     /// <remarks>
-    /// This is the page's whole point after streaming arrived: the clip is decoded as it plays, its
-    /// duration comes from the file rather than from a decode, its cover came out of a tag that was
-    /// read before the first sample, and the scrubber moves the decoder rather than restarting a
-    /// buffer. The file the demo builds is silence - this repository has no encoder - so what is
-    /// audible here is nothing, and what is visible is everything the path owns.
+    /// Both, in this order: a voice keeps its clip alive, and a streamed clip holds the stream it reads
+    /// from. Leaving the clip undisposed leaks a buffer for a loaded file and a file handle and a feeder
+    /// thread for a streamed one, and picking files is a loop a user will run many times.
     /// </remarks>
-    private async Task PlayMp3Async()
+    private void ReleaseCurrent()
     {
-        if (Shell.AudioEngine is not { } engine)
-        {
-            RefreshAudioReadout();
-            return;
-        }
-
         _audioVoice?.Dispose();
         _audioVoice = null;
 
         var previous = _audioClip;
         _audioClip = null;
         previous?.Dispose();
+    }
 
-        var clip = await engine.OpenAsync(new MemoryStream(DemoAudio.SilentMp3()));
+    /// <summary>
+    /// Puts a message in the readout and keeps it there until something else is played.
+    /// </summary>
+    /// <remarks>
+    /// The readout is refreshed every 50 ms while a voice plays, so an error written straight to
+    /// <see cref="Label.Text"/> was replaced within one tick - visible for a frame, gone. The status
+    /// field is what <see cref="RefreshAudioReadout"/> prints instead of its usual line while it is
+    /// set, and playing anything clears it.
+    /// </remarks>
+    private void ShowAudioStatus(string message)
+    {
+        _audioStatus = message;
 
-        var voice = clip.Start(SelectedAudioDevice() ?? engine.DefaultDevice, loop: false);
-        voice.AddFinishedHandler(_ => RefreshAudioReadout());
+        if (_audioPositionTimer is { } timer)
+        {
+            timer.Stop();
+        }
 
-        _audioClip = clip;
-        _audioVoice = voice;
-        ShowCover(clip);
-        _audioPositionTimer ??= CreateAudioPositionTimer();
-        _audioPositionTimer.Start();
         RefreshAudioReadout();
     }
 
@@ -380,6 +468,15 @@ internal sealed class AudioPage : DemoPage
     {
         if (_audioReadout is null)
         {
+            return;
+        }
+
+        // A failed action outranks the live readout: it is the answer to the click the user just made,
+        // and it stays until something plays. Without this the 50 ms position timer replaced it on the
+        // next tick, which is how a thrown load looked like a button that did nothing.
+        if (_audioStatus is { } status)
+        {
+            _audioReadout.Text = status;
             return;
         }
 

@@ -207,4 +207,53 @@ public sealed class AudioClipFactoryTests
         Assert.AreEqual(2, pcm.Frames);
         Assert.AreEqual(0x10 / 32768f, pcm.Buffer!.GetChannelData(0)[0], 1e-7);
     }
+
+    [TestMethod]
+    public async Task OpeningMpegBytesWithNoMpegRegisteredThrowsRatherThanReturningNothing()
+    {
+        // The regression behind "the MP3 button played nothing". An engine composed from AddAudio()
+        // alone knows WAV and raw PCM, so an MPEG file has no provider to claim it - and that has to
+        // be an exception the caller sees. The demo called `_ = PlayMp3Async()` and had no handler on
+        // the task, so this exact failure looked like a silent file rather than a missing package.
+        var engine = new AudioEngine(platform: null, manual: true);
+
+        try
+        {
+            var error = await Assert.ThrowsExactlyAsync<AudioFormatException>(
+                () => engine.OpenAsync(new MemoryStream(Mpeg())).AsTask());
+
+            Assert.AreEqual(string.Empty, error.ProviderName, "nobody claimed the bytes, so nobody is named");
+            StringAssert.StartsWith(error.Message, "No audio format provider recognised");
+
+            // The load path makes the same promise, because a button that loads rather than opens is
+            // the same one-click-one-failure if it stays quiet.
+            Assert.ThrowsExactly<AudioFormatException>(() => engine.Load(new MemoryStream(Mpeg())));
+        }
+        finally
+        {
+            engine.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The start of an MPEG file: a legal Layer III frame header and the padding behind it, which is
+    /// enough for the claim search and not enough for anything else.
+    /// </summary>
+    private static byte[] Mpeg()
+    {
+        const int frameBytes = 417;
+        var bytes = new byte[frameBytes * 4];
+
+        for (int frame = 0; frame < 4; frame++)
+        {
+            int at = frame * frameBytes;
+
+            bytes[at] = 0xFF;
+            bytes[at + 1] = 0xFB;
+            bytes[at + 2] = 0x90;
+            bytes[at + 3] = 0xC4;
+        }
+
+        return bytes;
+    }
 }
