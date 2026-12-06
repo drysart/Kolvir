@@ -82,9 +82,10 @@ internal sealed class AudioPage : DemoPage
     /// bar or a synchronised animation on.
     /// </para>
     /// <para>
-    /// The second button row is the compressed format: it streams a committed 440 Hz MPEG file out of
-    /// the assembly rather than decoding it into a buffer first, which is what an application playing a
-    /// track rather than a sound effect looks like.
+    /// The two buttons on the second row are the compressed formats: one streams a committed 440 Hz
+    /// MPEG file out of the assembly, and one asks for a file and streams whatever is chosen. Neither
+    /// decodes into a buffer first, so both are what an application playing a track rather than a
+    /// sound effect looks like.
     /// </para>
     /// </remarks>
     private Panel Build()
@@ -108,6 +109,7 @@ internal sealed class AudioPage : DemoPage
 
         var player = Row(34f);
         player.Controls.Add(AudioButton("MP3 (streamed)", () => RunAudioAction(PlayMp3Async)));
+        player.Controls.Add(AudioButton("Open audio file\u2026", () => RunAudioAction(PlayPickedFileAsync)));
         player.Controls.Add(AudioButton("Back 5 s", () => SeekBy(-5)));
         player.Controls.Add(AudioButton("Forward 5 s", () => SeekBy(5)));
         card.Controls.Add(player);
@@ -162,7 +164,10 @@ internal sealed class AudioPage : DemoPage
             "where it has one - XAudio2 repeats the buffer, AudioQueue re-enqueues it, PulseAudio " +
             "rewinds - so a loop costs nothing per pass. The position is computed from the clock " +
             "rather than counted by the audio thread, which is why it stays right when a callback " +
-            "is late, and why pausing it freezes it.")
+            "is late, and why pausing it freezes it. Open audio file... streams the file you choose " +
+            "without decoding it first, so the scrubber, the buffering readout and the cover art " +
+            "are all the stream path showing its work - and a file no provider claims says so in " +
+            "the line above instead of doing nothing.")
         {
             Dock = XDock.Top,
             AutoSize = false,
@@ -288,6 +293,73 @@ internal sealed class AudioPage : DemoPage
         ReleaseCurrent();
 
         Play(await engine.OpenAsync(new MemoryStream(DemoAudio.Mp3())), loop: false);
+    }
+
+    /// <summary>
+    /// Asks for an audio file and streams the one the user picks.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>The dialog is modal, so nothing is captured across it.</b>
+    /// <see cref="IDialogService.OpenFile"/> re-enters the platform loop and returns only when the user
+    /// has finished with it, which means the page can be shown, hidden, resized or closed while the
+    /// call is on the stack. Everything this needs - the engine, the device - is therefore read again
+    /// after the dialog returns, and nothing is held in a local that could have gone stale.
+    /// </para>
+    /// <para>
+    /// <b>It streams the file rather than loading it</b>, through <c>OpenFromPathAsync</c>, because a
+    /// picked file is the case streaming exists for: a five-minute track opens at once instead of
+    /// being decoded into a buffer first, and the page then shows what the stream path owns - the
+    /// duration from the container when it declares one, the scrubber moving the decoder, the
+    /// buffering readout, and <c>CanSeek</c> deciding whether Back and Forward 5 s do anything.
+    /// A file small enough that loading would be harmless still tells the truth about the seam.
+    /// </para>
+    /// <para>
+    /// <b>A file nobody claims is a message, not an exception.</b> The seam's own failure - unclaimed
+    /// bytes, a truncated file, a container holding the wrong codec - arrives as
+    /// <see cref="AudioFormatException"/>, which <see cref="RunAudioAction"/> puts in the readout. The
+    /// page stays usable, so picking a text file is a way to read the error rather than a way to break
+    /// the sample.
+    /// </para>
+    /// </remarks>
+    private async Task PlayPickedFileAsync()
+    {
+        if (OwnerWindow is not { } owner || Shell.AudioEngine is not { } engine)
+        {
+            RefreshAudioReadout();
+            return;
+        }
+
+        var path = owner.Application.Dialogs.OpenFile(
+            new FileDialogOptions
+            {
+                Title = "Play an audio file",
+                Filters =
+                {
+                    // MPEG first, because that is what this button is for; the rest are here because
+                    // the seam knows them, and a WAV, FLAC or Ogg picked by hand is a legitimate way
+                    // to prove that the same call reads all of them.
+                    new FileFilter("Audio files", "*.mp3", "*.flac", "*.ogg", "*.oga", "*.wav"),
+                    new FileFilter("MPEG audio", "*.mp3"),
+                    new FileFilter("FLAC", "*.flac"),
+                    new FileFilter("Ogg Vorbis", "*.ogg", "*.oga"),
+                    new FileFilter("WAV", "*.wav"),
+                    new FileFilter("All files", "*.*"),
+                },
+            },
+            owner);
+
+        if (path is null)
+        {
+            // A cancelled dialog is not a failure: it adds no message and clears none, so the readout
+            // goes back to showing whatever was true before the dialog opened.
+            RefreshAudioReadout();
+            return;
+        }
+
+        ReleaseCurrent();
+
+        Play(await engine.OpenFromPathAsync(path), loop: false);
     }
 
     /// <summary>
