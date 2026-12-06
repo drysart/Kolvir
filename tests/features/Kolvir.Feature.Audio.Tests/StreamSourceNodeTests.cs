@@ -177,6 +177,54 @@ public sealed class StreamSourceNodeTests
     }
 
     [TestMethod]
+    public void ASeekBackwardsPlaysTheFrameItAskedForRatherThanTheOneItLeft()
+    {
+        // The same command as a forward seek, in the direction that has a ring position to renumber
+        // downwards: the decoder moves back, the ring is renumbered at the target, and the quantum after
+        // the refill is the frame the seek asked for. A node that renumbered forwards only would play
+        // silence here, which a decoder-level test cannot see.
+        var (context, sink) = TestGraph.Realtime(Rate);
+        using (context)
+        {
+            var samples = Ramp(8_192);
+            var decoder = new SyntheticDecoder(samples, rate: Rate);
+            var node = new StreamSourceNode(context, decoder, thread: false);
+            node.Connect(context.Destination);
+            node.Start();
+
+            context.ResumeAsync().GetAwaiter().GetResult();
+
+            // Play a while first, so the read position is well ahead of where the seek lands.
+            for (int at = 0; at < 6; at++)
+            {
+                node.Fill();
+                TestGraph.Pump(context, 1);
+            }
+
+            const int target = 700;
+            node.Seek(TimeSpan.FromSeconds((double)target / Rate));
+
+            node.Fill();
+            TestGraph.Pump(context, 1);
+
+            node.Fill();
+            TestGraph.Pump(context, 1);
+
+            var played = sink.Floats();
+            int last = played.Length - 256;
+
+            for (int frame = last; frame < played.Length; frame++)
+            {
+                int expected = target + (frame - last);
+
+                Assert.AreEqual(samples[expected], played[frame], 0f, $"frame {frame} follows the backwards seek");
+            }
+
+            Assert.AreEqual(1, decoder.Seeks, "the decoder was asked once, by the feeder");
+        }
+    }
+
+    [TestMethod]
     public void AStreamEndsAtItsLastFrameAndRaisesEndedOnce()
     {
         var (context, sink) = TestGraph.Realtime(Rate);

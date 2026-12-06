@@ -36,6 +36,7 @@ internal sealed class AudioPage : DemoPage
 
     /// <summary>Whether the page is moving the scrubber itself, so a programmatic move is not a seek.</summary>
     private bool _audioScrubbing;
+    private TimeSpan? _audioPending;
 
     /// <summary>The clip the page loaded last, kept because a clip is a resource the page must release.</summary>
     private AudioClip? _audioClip;
@@ -141,6 +142,7 @@ internal sealed class AudioPage : DemoPage
         };
 
         scrub.AddValueChangedHandler(_ => OnScrub());
+        scrub.AddDragEndedHandler(_ => OnScrubEnded());
         _audioScrub = scrub;
         card.Controls.Add(scrub);
 
@@ -432,6 +434,7 @@ internal sealed class AudioPage : DemoPage
     {
         _audioVoice?.Dispose();
         _audioVoice = null;
+        _audioPending = null;
 
         var previous = _audioClip;
         _audioClip = null;
@@ -503,7 +506,13 @@ internal sealed class AudioPage : DemoPage
         RefreshAudioReadout();
     }
 
-    /// <summary>A drag of the scrubber, which is a seek to that fraction of the clip.</summary>
+    /// <summary>A drag of the scrubber, which is continuous: it records where the drag is heading.</summary>
+    /// <remarks>
+    /// While the knob is held the thumb is the user's, so nothing here moves the voice: a seek per
+    /// pointer move is dozens a second, and on a stream each one throws away the ring and rebuilds a
+    /// decoder. The value is remembered and the seek happens once, in <see cref="OnScrubEnded"/>,
+    /// which is what the committed value of a drag means.
+    /// </remarks>
     private void OnScrub()
     {
         if (_audioScrubbing || _audioScrub is not { } scrub || AudioVoice is not { } voice || !voice.CanSeek)
@@ -516,7 +525,39 @@ internal sealed class AudioPage : DemoPage
             return;
         }
 
-        voice.Seek(TimeSpan.FromSeconds(duration.TotalSeconds * (scrub.Value / scrub.Maximum)));
+        var target = TimeSpan.FromSeconds(duration.TotalSeconds * (scrub.Value / scrub.Maximum));
+
+        if (!scrub.IsDragging)
+        {
+            // The wheel, the keyboard and a press on the track are discrete: each is already a commit.
+            voice.Seek(target);
+            RefreshAudioReadout();
+
+            return;
+        }
+
+        _audioPending = target;
+        RefreshAudioReadout();
+    }
+
+    /// <summary>The end of a drag, which is when the thumb's value is acted on.</summary>
+    private void OnScrubEnded()
+    {
+        var pending = _audioPending;
+
+        _audioPending = null;
+
+        if (pending is not { } target)
+        {
+            return;
+        }
+
+        if (AudioVoice is { CanSeek: true } voice)
+        {
+            voice.Seek(target);
+        }
+
+        RefreshAudioReadout();
     }
 
     /// <summary>Refreshes the readout while a voice is playing, and stops when nothing is moving.</summary>
@@ -561,7 +602,11 @@ internal sealed class AudioPage : DemoPage
         var silent = engine.Devices.Count(device => device.IsNull) == engine.Devices.Count;
         var voice = _audioVoice;
 
-        var state = voice switch
+        // A drag in progress says where it is heading rather than where the sound is, which is what the
+        // readout is for while the thumb is held and the voice has not been asked to move yet.
+        var state = _audioPending is { } pending && voice is not null
+            ? $"seeking to {Seconds(pending)} {Of(voice.Duration)}"
+            : voice switch
         {
             null => "nothing playing",
             { IsPaused: true } paused =>
@@ -627,6 +672,13 @@ internal sealed class AudioPage : DemoPage
         }
 
         if (voice is not { } playing || playing.Duration is not { } duration || duration <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        // The thumb belongs to the user while it is held: following the voice would drag it back out
+        // from under the pointer, which on a stream is also what a seek per tick looks like.
+        if (scrub.IsDragging)
         {
             return;
         }

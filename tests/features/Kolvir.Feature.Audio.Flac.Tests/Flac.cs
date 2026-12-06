@@ -81,6 +81,31 @@ internal static class Flac
     }
 
     /// <summary>
+    /// A fixture whose sample bytes look like compressed audio rather than like an arithmetic ramp.
+    /// </summary>
+    /// <param name="frames">How many 512-sample frames to write.</param>
+    /// <remarks>
+    /// <b>Why the fixture is noisy.</b> A ramp never contains the bit patterns of a frame sync, so a
+    /// search that only validates frame boundaries correctly on tidy data passes every test built on
+    /// one. Compressed frames contain sync-like patterns by accident, which is the condition a real
+    /// file puts a seek in, so this generates them deterministically: a linear congruential sequence,
+    /// the same every run, with no clock and no randomness.
+    /// </remarks>
+    public static short[] Noise(int frames = 44)
+    {
+        var samples = new short[frames * BlockSize];
+        uint state = 12_345;
+
+        for (int at = 0; at < samples.Length; at++)
+        {
+            state = (state * 1_103_515_245u) + 12_345u;
+            samples[at] = (short)(state >> 16);
+        }
+
+        return samples;
+    }
+
+    /// <summary>
     /// A ramp long enough to have a half second in it, with every sample a value of its own so a seek
     /// can be asserted exactly.
     /// </summary>

@@ -262,6 +262,52 @@ public sealed class FlacSeekTests
             $"and it does not allocate the tail either ({allocated} bytes)");
     }
 
+    [TestMethod]
+    public void AFileStreamSeeksBothWaysRepeatedlyAndStaysExact()
+    {
+        // The app's conditions rather than the tidiest ones: a FileStream instead of a MemoryStream,
+        // frame bodies that look like compressed audio, no seek table, and the sequence a scrubber
+        // actually makes - seeks in both directions with reads in between - because "one forward seek
+        // then one backward one" is the case that already worked.
+        var samples = Flac.Noise(400);
+        var path = Path.Combine(Path.GetTempPath(), $"kolvir-seek-{Environment.ProcessId}.flac");
+
+        File.WriteAllBytes(path, Flac.Build(samples));
+
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var decoder = Provider.OpenAsync(stream, null, null, CancellationToken.None)
+                .AsTask()
+                .GetAwaiter()
+                .GetResult();
+
+            foreach (double seconds in new[] { 2.0, 0.5, 3.0, 0.1, 4.0, 0.25, 1.5 })
+            {
+                decoder.Seek(TimeSpan.FromSeconds(seconds));
+
+                var block = new float[64];
+
+                Assert.AreEqual(64, decoder.Read(block), $"the seek to {seconds}s leaves it reading");
+
+                int target = (int)Math.Round(seconds * Rate);
+
+                for (int at = 0; at < block.Length; at++)
+                {
+                    Assert.AreEqual(
+                        samples[target + at] / 32768f,
+                        block[at],
+                        0f,
+                        $"sample {target + at} after seeking to {seconds}s");
+                }
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     /// <summary>A stream that counts what is read from it, and refuses to be read past a budget.</summary>
     private sealed class CountingStream(byte[] data) : MemoryStream(data, writable: false)
     {

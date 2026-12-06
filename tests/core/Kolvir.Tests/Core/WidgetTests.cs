@@ -242,6 +242,60 @@ public sealed class WidgetTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void ATrackBarRaisesItsDragEndedHandlerOnceWhenTheKnobIsReleased()
+    {
+        // A drag is continuous and a committed value is not: the value handler fires for every position
+        // the knob passes, and a consumer that seeks or filters wants one event per gesture. The knob of
+        // a 200x32 bar with the value at its maximum sits at x 188-198, which is where the press goes.
+        var bar = new TrackBar
+        {
+            Padding = Thickness.Empty,
+            Bounds = new SKRect(0f, 0f, 200f, 32f),
+            Value = 10f,
+        };
+
+        var root = new Panel { Padding = Thickness.Empty };
+        root.Controls.Add(bar);
+
+        using var scene = HeadlessScene.Create(root, 200f, 32f);
+
+        int changes = 0;
+        int ended = 0;
+
+        bar.AddValueChangedHandler(_ => changes++);
+        bar.AddDragEndedHandler(_ => ended++);
+
+        Assert.IsFalse(bar.IsDragging, "a bar nobody is touching is not being dragged");
+
+        scene.Host.ProcessMouseDown(new SKPoint(193f, 16f), MouseButtons.Left);
+
+        Assert.IsTrue(bar.IsDragging, "a press on the knob begins a drag");
+
+        scene.MoveTo(new SKPoint(50f, 16f));
+
+        Assert.AreEqual(1, changes, "the drag raised the value change it should");
+        Assert.AreEqual(0, ended, "but the gesture has not ended, so nothing is committed");
+
+        // The wheel is not a drag either: it moves the value and commits nothing.
+        bar.PerformLargeChange();
+        Assert.AreEqual(2, changes);
+        Assert.AreEqual(0, ended, "a page step is not a drag");
+
+        scene.Host.ProcessMouseUp(new SKPoint(50f, 16f), MouseButtons.Left);
+
+        Assert.AreEqual(1, ended, "the release ends the drag once");
+        Assert.IsFalse(bar.IsDragging);
+
+        scene.Host.ProcessMouseUp(new SKPoint(50f, 16f), MouseButtons.Left);
+
+        Assert.AreEqual(1, ended, "and a second release is not a second gesture");
+
+        bar.Value = 1f;
+
+        Assert.AreEqual(1, ended, "assigning the value is not a drag");
+    }
+
+    [TestMethod]
     public void TheTrackBarKeysUseTheSmallAndLargeChanges()
     {
         using var bar = new TrackBar { Value = 5f, SmallChange = 1f, LargeChange = 5f };

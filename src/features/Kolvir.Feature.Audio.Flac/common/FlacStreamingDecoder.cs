@@ -167,9 +167,12 @@ internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
             target = _declared - 1;
         }
 
-        if (_index is null || !_index.TryLocate(_stream, target, out long offset, out long start))
+        if (_index is null || !_index.TryLocate(_stream, target, out long offset, out long start) || start > target)
         {
-            // No usable metadata: the only place left is the beginning, which is correct and slow.
+            // No boundary at or before the target: the only place left is the beginning, which is
+            // correct and slow. The index promises a boundary at or before the target, and this is
+            // where that promise is kept rather than assumed - a boundary past the target would make
+            // the skip below negative, and a negative skip is not a small error, it is the wrong place.
             offset = 0;
             start = 0;
         }
@@ -254,8 +257,13 @@ internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
     }
 
     /// <summary>Decodes and drops frames, which is what reaches the exact sample asked for.</summary>
+    /// <param name="frames">How many frames to drop, which is what the boundary was short by.</param>
     private void Skip(long frames)
     {
+        // A negative skip would be a boundary past the target, which <see cref="Seek"/> refuses to
+        // reach. Silently doing nothing would leave the decoder ahead of where it was asked to be.
+        ArgumentOutOfRangeException.ThrowIfNegative(frames);
+
         var block = new float[4096 * _channels];
         long remaining = frames * _channels;
 
