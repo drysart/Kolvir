@@ -3081,11 +3081,20 @@ public sealed class UiHost
 
     /// <summary>Moves keyboard focus to the given control (null clears focus).</summary>
     /// <remarks>
+    /// <para>
     /// A control that cannot be reached - disabled, not focusable, or inside a container that has
     /// stopped showing its content, such as the section of a collapsed expander - is not focused.
     /// The Tab order already leaves such a control out; this is what stops anything else, a
     /// programmatic <see cref="Control.Focus"/> included, from putting the focus where the
     /// user cannot see it.
+    /// </para>
+    /// <para>
+    /// Only the controls that gained and lost the focus are repainted: each of them invalidates its
+    /// own client area from <see cref="Control"/>'s focus notifications, and every focus cue this
+    /// library draws - a ring, a state border, a list row's accent - is painted inside the control
+    /// that draws it. No container paints on behalf of a focused descendant, so there is nothing a
+    /// window-wide repaint would add.
+    /// </para>
     /// </remarks>
     public void SetFocus(Control? control)
     {
@@ -3114,9 +3123,12 @@ public sealed class UiHost
             ReleaseSelectionOwner();
         }
 
+        // No invalidation here: each control that shows a focus cue invalidates itself from
+        // RaiseLostFocus/RaiseGotFocus, and every ring this library draws is inside the control
+        // that draws it. A blanket whole-window repaint here made every Tab and every click into a
+        // field a full frame, which is exactly the cost partial updates exist to avoid.
         _focused = control;
         _focused?.RaiseGotFocus();
-        Invalidate();
     }
 
     /// <summary>

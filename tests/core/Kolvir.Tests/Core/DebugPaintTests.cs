@@ -1,4 +1,4 @@
-﻿using SkiaSharp;
+using SkiaSharp;
 using Kolvir;
 using Kolvir.Backend.Headless;
 using Kolvir.Undo;
@@ -212,6 +212,159 @@ public sealed class DebugPaintTests : HeadlessTestBase
         Assert.AreEqual(SKColors.Red, PixelAt(surface, 20, 20), "the invalidated area is red");
         Assert.AreEqual(host.EffectiveClearColor, PixelAt(surface, 2, 2), "the page beside it is not");
         Assert.AreEqual(host.EffectiveClearColor, PixelAt(surface, 50, 35), "nor the far corner");
+    }
+
+    /// <summary>
+    /// A focus move between two radio buttons damages exactly the two rectangles, not the window.
+    /// </summary>
+    /// <remarks>
+    /// This is the reported case, and the proof that removing <see cref="UiHost.SetFocus"/>'s
+    /// blanket <c>Invalidate()</c> did what it claims: a move used to be a whole-window repaint, and
+    /// a whole-window repaint used to show no red at all. Now it is two control rects, and both
+    /// flash.
+    /// </remarks>
+    [TestMethod]
+    public void AFocusMoveBetweenRadioButtonsFlashesOnlyTheTwoControls()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+
+        var first = new RadioButton("First")
+        {
+            Bounds = new SKRect(8f, 6f, 48f, 24f),
+        };
+        var second = new RadioButton("Second")
+        {
+            Bounds = new SKRect(8f, 30f, 48f, 48f),
+        };
+        var page = new Panel();
+        page.Controls.Add(first);
+        page.Controls.Add(second);
+
+        var (backend, scene) = NewTimerScene(page, 160f, 60f);
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface(160f, 60f);
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        SKRectI firstRect = RectOf(first);
+        SKRectI secondRect = RectOf(second);
+
+        // Into the first: only the control that gained the focus is damaged.
+        host.SetFocus(first);
+
+        Assert.AreEqual(firstRect, host.PendingUpdateBounds, "gaining focus damages only that control");
+        Paint(host, surface);
+
+        Assert.AreEqual(firstRect, host.LastFrameArea, "and only that rectangle is presented");
+        Assert.AreEqual(
+            SKColors.Red,
+            PixelAt(surface, CentreX(firstRect), CentreY(firstRect)),
+            "the control that gained the ring is red");
+        Assert.AreNotEqual(
+            SKColors.Red,
+            PixelAt(surface, CentreX(secondRect), CentreY(secondRect)),
+            "the control beside it is content");
+
+        // Let that hold run out so the move below starts from content.
+        _clock.Advance(5_000);
+        backend.Timer.Fire();
+        backend.Drain();
+        Paint(host, surface);
+
+        SKRectI union = SKRectI.Union(firstRect, secondRect);
+
+        // A move: the loser raises LostFocus and the winner GotFocus, so the two rects are damaged
+        // and nothing else is.
+        host.SetFocus(second);
+
+        Assert.AreEqual(union, host.PendingUpdateBounds, "a move damages exactly the two controls");
+        Assert.AreNotEqual(
+            new SKRectI(0, 0, 160, 60),
+            host.PendingUpdateBounds,
+            "and not the whole surface");
+
+        Paint(host, surface);
+
+        Assert.AreEqual(union, host.LastFrameArea, "the presented area is the union of the two rects");
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, CentreX(firstRect), CentreY(firstRect)), "the control that lost the ring");
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, CentreX(secondRect), CentreY(secondRect)), "and the one that gained it");
+    }
+
+    /// <summary>
+    /// A control that draws a focus ring damages its own rectangle, into and out of focus, and the
+    /// control beside it is untouched.
+    /// </summary>
+    /// <remarks>
+    /// The ring is drawn inside the control's rectangle (<c>Painter.DrawFocusRing</c> deflates the
+    /// rect), and the control invalidates that rectangle from RaiseGotFocus/RaiseLostFocus. This is
+    /// the case the removed blanket repaint was covering.
+    /// </remarks>
+    [TestMethod]
+    public void AFocusRingDamagesItsOwnRectAndNotItsNeighbour()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+
+        var focused = new Button("Save") { Bounds = new SKRect(6f, 8f, 66f, 32f) };
+        var neighbour = new Button("Cancel") { Bounds = new SKRect(80f, 8f, 140f, 32f) };
+        var page = new Panel();
+        page.Controls.Add(focused);
+        page.Controls.Add(neighbour);
+
+        var (backend, scene) = NewTimerScene(page, 160f, 60f);
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface(160f, 60f);
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        SKRectI focusedRect = RectOf(focused);
+        SKRectI neighbourRect = RectOf(neighbour);
+
+        // Into the control: the ring's rectangle is a subset of the control's, so the damage is the
+        // control's rectangle and the neighbour's rect is not in it.
+        host.SetFocus(focused);
+
+        Assert.AreEqual(focusedRect, host.PendingUpdateBounds, "the ring's control damages only itself");
+        Paint(host, surface);
+
+        Assert.AreEqual(
+            SKColors.Red,
+            PixelAt(surface, focusedRect.Left + 4, CentreY(focusedRect)),
+            "the ring's edge is inside the damage, and red");
+        Assert.AreNotEqual(
+            SKColors.Red,
+            PixelAt(surface, CentreX(neighbourRect), CentreY(neighbourRect)),
+            "the neighbour keeps its content");
+
+        // Out of it again: losing the focus repaints the same rectangle.
+        _clock.Advance(5_000);
+        backend.Timer.Fire();
+        backend.Drain();
+        Paint(host, surface);
+
+        // The control still has the focus, so the content that comes back is the ring itself; the
+        // claim is that it is no longer flat red.
+        Assert.AreNotEqual(
+            SKColors.Red,
+            PixelAt(surface, focusedRect.Left + 4, CentreY(focusedRect)),
+            "the first hold expires back to the ring's own colour");
+
+        host.SetFocus(null);
+
+        Assert.AreEqual(focusedRect, host.PendingUpdateBounds, "losing the focus damages the same rectangle");
+        Paint(host, surface);
+
+        Assert.AreEqual(
+            SKColors.Red,
+            PixelAt(surface, focusedRect.Left + 4, CentreY(focusedRect)),
+            "and the ring's area flashes again");
+        Assert.AreNotEqual(
+            SKColors.Red,
+            PixelAt(surface, CentreX(neighbourRect), CentreY(neighbourRect)),
+            "while the neighbour is still content");
     }
 
     /// <summary>
@@ -525,6 +678,22 @@ public sealed class DebugPaintTests : HeadlessTestBase
         scene.Host.PartialUpdates = true;
         return (backend, scene);
     }
+
+    /// <summary>A control's rectangle in host coordinates, rounded out the way damage is.</summary>
+    private static SKRectI RectOf(Control control)
+    {
+        SKPoint origin = control.GetPositionInHost();
+
+        return new SKRectI(
+            (int)MathF.Floor(origin.X),
+            (int)MathF.Floor(origin.Y),
+            (int)MathF.Ceiling(origin.X + control.Width),
+            (int)MathF.Ceiling(origin.Y + control.Height));
+    }
+
+    private static int CentreX(SKRectI rect) => (rect.Left + rect.Right) / 2;
+
+    private static int CentreY(SKRectI rect) => (rect.Top + rect.Bottom) / 2;
 
     /// <summary>A still picture, for the case that assigns <see cref="Image.Source"/> on arrival.</summary>
     private static ImageData StillPicture()
