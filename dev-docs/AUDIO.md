@@ -240,6 +240,19 @@ and a channel count that takes interleaved float blocks. That is a smaller inter
 replaces, and every behaviour a voice has - looping, volume, pause, position, the end of a clip - is
 written once against it, in the graph.
 
+Three format packages exist, each with one managed dependency and one `Add...Audio()` extension:
+
+| Package | Dependency | Claims | Streams | Seeks a stream |
+|---|---|---|---|---|
+| `Kolvir.Feature.Audio.Mp3` | NLayer | an MPEG frame header or an ID3v2 tag | yes | yes, to a frame |
+| `Kolvir.Feature.Audio.Flac` | PureFlac | the `fLaC` marker | yes | no - its decoder only goes forwards |
+| `Kolvir.Feature.Audio.Ogg` | NVorbis | the `OggS` capture pattern | yes | yes, to a granule position |
+
+The last two columns are facts about the formats rather than about the seam, and they are why
+`AudioClip.CanSeek` is asked rather than assumed. A package is registered like
+`services.AddAudio().AddOggAudio()`, in either order, and an application that plays only a WAV
+restores none of the three.
+
 Three shapes inside the seam are worth naming, because they decide the platform halves:
 
 - **One stream per device.** The graph mixes every node into the destination's stereo (or mono)
@@ -323,6 +336,12 @@ target only, and nothing else.
 | 11 | The port: `AudioBufferSourceNode`, one sink per platform, `Voice` over the graph, and `IPlatformVoice` deleted | **done** |
 | 12 | The node inventory: oscillator and waves, delay and filters, the routing pair, panner and compressor, convolver and analyser, and the worklet | **done** |
 | 13 | The graph reference (`AUDIO-GRAPH.md`), `DEVELOPER-GUIDE.md`'s graph section and the sample's Graph page | **done** |
+| 14 | `common/Formats`: the format provider seam (`IAudioFormatProvider`, `AudioFormatProvider`, `AudioClipFactory`, `AudioFormatException`), WAV ported onto it, raw PCM, and `Load(Stream, options)` | **done** |
+| 15 | The clip as a resource: `Format`, nullable `Duration`, `CanSeek`, `IsStreamed`, `Codec`, `Tags`, `IDisposable` with its ownership rules, and `Voice.EndReason` | **done** |
+| 16 | `Kolvir.Feature.Audio.Mp3`: NLayer, `Mp3AudioFormatProvider`, `AddMp3Audio()`, `AudioLoadOptions.ScanForDuration`; then ID3v2 and ID3v1 tags, and WAV `LIST/INFO` | **done** |
+| 17 | Streaming: `IAudioStreamDecoder`, `IAudioStreamProvider`, `StreamSourceNode` over a bounded ring and a feeder thread, `OpenAsync`, streamed seek, `IsBuffering` and `Underruns` | **done** |
+| 18 | The demo's MP3, streamed clip, scrubber, cover art and buffering indicator | **done** |
+| 19 | `Kolvir.Feature.Audio.Flac` on PureFlac and `Kolvir.Feature.Audio.Ogg` on NVorbis, each a package and a registration and nothing else | **done** |
 
 ### Spike runs
 
