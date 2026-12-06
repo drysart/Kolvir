@@ -123,6 +123,51 @@ public sealed class StreamSourceNodeTests
     }
 
     [TestMethod]
+    public void AStereoStreamKeepsBothChannelsAtTheDestinationAtEitherRate()
+    {
+        // The same assertion as the buffer source's, through the node the demo plays, and at the rate
+        // where a resampler that read interleaved frames as contiguous per-channel samples would mix
+        // L into R: one fractional position, one plane at a time. A constant per plane therefore
+        // survives 48 kHz -> 44.1 kHz exactly, which no interleaved-as-contiguous read can do.
+        foreach (int contextRate in new[] { 48_000, 44_100 })
+        {
+            var (context, sink) = TestGraph.Realtime(contextRate, channels: 2);
+            using (context)
+            {
+                const int sourceRate = 48_000;
+                var interleaved = new float[4_096 * 2];
+
+                for (int sample = 0; sample < interleaved.Length; sample += 2)
+                {
+                    interleaved[sample] = 0.5f;
+                    interleaved[sample + 1] = -0.25f;
+                }
+
+                var decoder = new SyntheticDecoder(interleaved, channels: 2, rate: sourceRate);
+                var node = new StreamSourceNode(context, decoder, thread: false);
+
+                node.Connect(context.Destination);
+                node.Start();
+                context.ResumeAsync().GetAwaiter().GetResult();
+
+                for (int block = 0; block < 4; block++)
+                {
+                    node.Fill();
+                    TestGraph.Pump(context, 1);
+                }
+
+                var left = sink.Channel(0);
+                var right = sink.Channel(1);
+
+                Assert.AreEqual(0.5f, left[^1], 1e-6f, $"the left plane stays left at {contextRate} Hz");
+                Assert.AreEqual(-0.25f, right[^1], 1e-6f, $"and the right plane stays right at {contextRate} Hz");
+
+                node.Dispose();
+            }
+        }
+    }
+
+    [TestMethod]
     public void ASeekPlaysSilenceUntilTheRefillAndThenTheFrameItAskedFor()
     {
         // The command the plan describes: the render thread plays silence while the feeder seeks and

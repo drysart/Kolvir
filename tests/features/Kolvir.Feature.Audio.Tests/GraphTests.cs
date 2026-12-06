@@ -101,6 +101,29 @@ public sealed class GraphTests
     }
 
     [TestMethod]
+    public void AStereoBufferKeepsBothChannelsAtTheDestination()
+    {
+        // The destination is where a one-channel source becomes two identical channels, which is what
+        // makes this a stereo test rather than a volume one: before a buffer source declared the
+        // width of its own content, its output port was mono, only the left plane left it, and the
+        // destination spread that plane across both speakers - so every stereo file played mono.
+        using var context = new OfflineAudioContext(2, 128, Rate);
+        using var buffer = new AudioBuffer(2, 128, Rate);
+
+        buffer.GetChannelData(0).Fill(0.5f);
+        buffer.GetChannelData(1).Fill(-0.25f);
+
+        var source = new AudioBufferSourceNode(context, buffer);
+        source.Start();
+        source.Connect(context.Destination);
+
+        using var rendered = context.RenderToBuffer();
+
+        Assert.AreEqual(0.5f, rendered.GetChannelData(0)[64], 0f, "the left plane is the left channel");
+        Assert.AreEqual(-0.25f, rendered.GetChannelData(1)[64], 0f, "and the right plane is the right channel");
+    }
+
+    [TestMethod]
     public void FanInIsSummedBeforeTheNodeThatReceivesIt()
     {
         using var context = new OfflineAudioContext(1, 128, Rate);

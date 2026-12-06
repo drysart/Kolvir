@@ -50,7 +50,12 @@ public sealed class AudioBufferSourceNode : IAudioNode, IAudioNodeInternal, IEnd
             _processor,
             [PlaybackRate, Detune],
             ChannelCountMode.Max,
-            channelCount: Math.Max(1, buffer.NumberOfChannels));
+            channelCount: Math.Max(1, buffer.NumberOfChannels),
+            // The buffer decides the width: a stereo clip is a stereo output port. Without this the
+            // port is mono (a source node has no input to take a width from), the processor writes
+            // only the left plane, and the destination spreads that plane across both speakers - so
+            // every stereo file plays mono.
+            fixedOutputChannels: [Math.Max(1, buffer.NumberOfChannels)]);
     }
 
     /// <summary>The buffer being played.</summary>

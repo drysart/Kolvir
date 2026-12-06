@@ -353,7 +353,8 @@ internal sealed unsafe class GraphRenderer
         }
 
         // A source node produces mono until something else is asked for, and everything else takes
-        // its input's channel count: a gain is as wide as what arrives at it.
+        // its input's channel count: a gain is as wide as what arrives at it. A node whose content
+        // decides its width - a buffer, a stream - says so with FixedOutputChannels instead.
         return node.InputCount == 0 ? 1 : node.InputChannelCounts[0];
     }
 
