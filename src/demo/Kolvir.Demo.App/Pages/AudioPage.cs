@@ -565,12 +565,18 @@ internal sealed class AudioPage : DemoPage
         {
             null => "nothing playing",
             { IsPaused: true } paused =>
-                $"paused at {Seconds(paused.Position)} of {Seconds(paused.Duration)}",
-            { IsFinished: true } finished => $"finished after {Seconds(finished.Duration)}",
+                $"paused at {Seconds(paused.Position)} {Of(paused.Duration)}",
+
+            // A finished voice whose length is unknown is described by where it stopped rather than by
+            // a length it never had.
+            { IsFinished: true } finished => finished.Duration is { } length
+                ? $"finished after {Seconds(length)}"
+                : $"finished at {Seconds(finished.Position)}",
+
             { IsLost: true } => "stopped: the device went away",
             { Loops: true } looping =>
-                $"looping, {Seconds(looping.Position)} into {Seconds(looping.Duration)}",
-            _ => $"playing {Seconds(voice.Position)} of {Seconds(voice.Duration)}",
+                $"looping, {Seconds(looping.Position)} {Into(looping.Duration)}",
+            _ => $"playing {Seconds(voice.Position)} {Of(voice.Duration)}",
         };
 
         // A streamed voice says what its stream is doing: buffering is the ring running dry, and the
@@ -595,8 +601,20 @@ internal sealed class AudioPage : DemoPage
 
         UpdateScrubber(voice);
 
-        static string Seconds(TimeSpan? value) =>
-            (value?.TotalSeconds ?? 0).ToString("0.00", CultureInfo.CurrentCulture) + " s";
+        static string Seconds(TimeSpan value) =>
+            value.TotalSeconds.ToString("0.00", CultureInfo.CurrentCulture) + " s";
+
+        // A length a file does not state is unknown, not zero. A streamed clip reports the length its
+        // container declares and null when it declares none - the MPEG stream decoder refuses to pass
+        // over the frames at open, so a file with no Xing/Info/VBRI count has no length until its last
+        // frame arrives. Rendering that as "0.00 s" asserted the clip was empty, which is a different
+        // and false claim. There is deliberately no size-over-bitrate estimate either: a
+        // variable-bitrate file would then show a confident wrong number.
+        static string Of(TimeSpan? length) =>
+            length is { } known ? $"of {Seconds(known)}" : "of unknown length";
+
+        static string Into(TimeSpan? length) =>
+            length is { } known ? $"into {Seconds(known)}" : "into an unknown length";
     }
 
     /// <summary>Moves the scrubber to the voice's position, without the move being read as a seek.</summary>

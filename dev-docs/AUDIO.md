@@ -159,6 +159,12 @@ The rules, each one already the rule somewhere else in the library:
   duration, and null when the source did not say and cannot be asked: a progress bar with no maximum
   is honest and one with a guessed maximum is not. A caller that does not want to think about it
   writes `clip.Duration ?? TimeSpan.Zero`.
+- **A streamed clip reports the length its container declares, and null otherwise.** `OpenAsync` reads
+  a tag, a header or a container index and stops there: an MP3 with no Xing/Info/VBRI frame count has
+  no length until its last frame arrives, and the stream decoder will not pass over the frames to find
+  one, because that pass is the cost streaming exists to avoid. So a streamed clip's duration is null
+  far more often than a decoded one's, and a UI showing it must say "unknown" rather than `0.00 s` -
+  the second is a claim that the clip is empty.
 - **A voice says why it ended.** `Voice.EndReason` is `Completed` for a sound that played out and
   `Stopped` for one the application stopped - and a stop still raises no finished handler, because
   the caller who stopped already knows. `Voice.Seek` moves a voice to a position and keeps playing
