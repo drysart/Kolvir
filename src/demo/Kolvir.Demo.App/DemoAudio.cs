@@ -4,18 +4,20 @@ using System.Text;
 namespace Kolvir.Demo;
 
 /// <summary>
-/// The sounds the audio page plays, built as WAV files in memory.
+/// The sounds the audio page plays: WAV files built in memory, and one committed MPEG file.
 /// </summary>
 /// <remarks>
 /// <para>
-/// The page needs something to play and the repository carries no audio assets, so the sounds are
-/// generated: a tone, a sweep and a click are three lines of arithmetic, and a generated sound also
-/// proves the WAV reader against a file whose every byte is known rather than against whatever a
-/// sound editor wrote.
+/// The short sounds are generated: a tone, a sweep and a click are three lines of arithmetic, and a
+/// generated sound also proves the WAV reader against a file whose every byte is known rather than
+/// against whatever a sound editor wrote.
 /// </para>
 /// <para>
-/// All of them are 44.1 kHz, stereo and 16-bit, which is what an application shipping a real sound
-/// effect would use and what the decoder normalises everything to.
+/// <b>They are all 44.1 kHz, stereo and 16-bit</b>, which is what an application shipping a real sound
+/// effect would use and what the decoder normalises everything to - and that is exactly why the MP3
+/// cannot be built here. A Layer III frame is a Huffman-coded granule rather than a waveform, so
+/// generating one is writing an encoder; <see cref="Mp3"/> is a real file, committed as an asset and
+/// read out of the assembly.
 /// </para>
 /// </remarks>
 internal static class DemoAudio
@@ -139,5 +141,120 @@ internal static class DemoAudio
         }
 
         return wav;
+    }
+    /// <summary>
+    /// The demonstration's MPEG file: the assembly's 440 Hz tone behind an <c>ID3v2.3</c> tag that names
+    /// it and carries a cover.
+    /// </summary>
+    /// <returns>The bytes of the file.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>This is real audio, and it was not always.</b> The file used to be forty hand-built frames of
+    /// silence, which demonstrated the stream path and sounded like nothing - a button that proved
+    /// silence streams. <c>Audio/tone440.mp3</c> is one second of a 440 Hz sine, encoded once by Media
+    /// Foundation (the only encoder this repository can reach) and committed: 17,111 bytes, carrying
+    /// enough of a signal that a decoder's Huffman, scalefactor and side-information work has to be
+    /// right for it to come out as a tone. The tag in front is still built here, so the page's cover
+    /// and its title come from a tag this code wrote.
+    /// </para>
+    /// <para>
+    /// It travels as an embedded resource rather than a loose file for the same reason the demo's font
+    /// does: a trimmed single-file publish can carry it. The MP3 package's own test project keeps a
+    /// copy, because a sample must not depend on a test assembly and a test must not depend on a
+    /// sample.
+    /// </para>
+    /// </remarks>
+    public static byte[] Mp3() => WithTag(ToneMp3(), "A Four Forty Tone");
+
+    /// <summary>The committed MPEG file, read out of this assembly.</summary>
+    private static byte[] ToneMp3()
+    {
+        using var resource = typeof(DemoAudio).Assembly
+            .GetManifestResourceStream("Kolvir.Demo.App.Audio.tone440.mp3")
+            ?? throw new InvalidOperationException(
+                "The demo's MPEG asset is missing from the assembly; the EmbeddedResource in the project file is what puts it there.");
+
+        using var bytes = new MemoryStream();
+        resource.CopyTo(bytes);
+
+        return bytes.ToArray();
+    }
+
+    /// <summary>The audio behind an <c>ID3v2.3</c> tag that names it and carries a cover.</summary>
+    private static byte[] WithTag(byte[] audio, string title)
+    {
+        var body = new List<byte>();
+
+        body.AddRange(TextFrame("TIT2", title));
+        body.AddRange(TextFrame("TPE1", "Kolvir"));
+        body.AddRange(TextFrame("TALB", "Demonstrations"));
+        body.AddRange(PictureFrame());
+
+        var tag = new byte[10 + body.Count];
+
+        tag[0] = (byte)'I';
+        tag[1] = (byte)'D';
+        tag[2] = (byte)'3';
+        tag[3] = 3;
+        tag[6] = (byte)((body.Count >> 21) & 0x7F);
+        tag[7] = (byte)((body.Count >> 14) & 0x7F);
+        tag[8] = (byte)((body.Count >> 7) & 0x7F);
+        tag[9] = (byte)(body.Count & 0x7F);
+
+        body.CopyTo(tag, 10);
+
+        return [.. tag, .. audio];
+    }
+
+    /// <summary>One Latin-1 text frame, which is the simplest encoding a tag may declare.</summary>
+    private static byte[] TextFrame(string id, string value)
+    {
+        var text = Encoding.Latin1.GetBytes(value);
+        var frame = new byte[10 + 1 + text.Length];
+
+        Encoding.ASCII.GetBytes(id).CopyTo(frame, 0);
+        BinaryPrimitives.WriteInt32BigEndian(frame.AsSpan(4, 4), 1 + text.Length);
+        frame[10] = 0;
+        text.CopyTo(frame, 11);
+
+        return frame;
+    }
+
+    /// <summary>One <c>APIC</c> frame holding a one-pixel GIF, which the image package can draw.</summary>
+    private static byte[] PictureFrame()
+    {
+        // A real 1x1 transparent GIF: an image decoder accepts the artwork because it is artwork, not
+        // because the audio package understands images.
+        byte[] gif =
+        [
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02,
+            0x44, 0x01, 0x00, 0x3B,
+        ];
+
+        var mime = Encoding.ASCII.GetBytes("image/gif");
+        var description = Encoding.Latin1.GetBytes("cover");
+        int size = 1 + mime.Length + 1 + 1 + description.Length + 1 + gif.Length;
+        var frame = new byte[10 + size];
+
+        Encoding.ASCII.GetBytes("APIC").CopyTo(frame, 0);
+        BinaryPrimitives.WriteInt32BigEndian(frame.AsSpan(4, 4), size);
+
+        int at = 10;
+
+        frame[at++] = 0;
+        mime.CopyTo(frame, at);
+        at += mime.Length;
+        frame[at++] = 0;
+        frame[at++] = 3;
+
+        description.CopyTo(frame, at);
+        at += description.Length;
+        frame[at++] = 0;
+
+        gif.CopyTo(frame, at);
+
+        return frame;
     }
 }

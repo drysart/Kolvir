@@ -1,5 +1,8 @@
 using System.Globalization;
+using Kolvir.Feature.AnimatedGif;
+using Kolvir.Feature.AnimatedWebp;
 using Kolvir.Feature.Audio;
+using Kolvir.Feature.Svg;
 using XDock = Kolvir.DockStyle;
 
 namespace Kolvir.Demo;
@@ -25,6 +28,19 @@ internal sealed class AudioPage : DemoPage
     /// <summary>The voice the page last started, which is what its readout follows.</summary>
     private Voice? _audioVoice;
 
+    /// <summary>The cover art of the clip that is playing, which a streamed file brings with it.</summary>
+    private Image? _audioCover;
+
+    /// <summary>The scrubber, which is only enabled while the voice can seek.</summary>
+    private TrackBar? _audioScrub;
+
+    /// <summary>Whether the page is moving the scrubber itself, so a programmatic move is not a seek.</summary>
+    private bool _audioScrubbing;
+    private TimeSpan? _audioPending;
+
+    /// <summary>The clip the page loaded last, kept because a clip is a resource the page must release.</summary>
+    private AudioClip? _audioClip;
+
     /// <summary>
     /// The timer that refreshes the audio readout while a voice plays.
     /// </summary>
@@ -33,6 +49,16 @@ internal sealed class AudioPage : DemoPage
     /// page that keeps a timer running to say so would be a page that keeps the loop awake.
     /// </remarks>
     private Timer? _audioPositionTimer;
+
+    /// <summary>
+    /// What the last failed action said, or null when nothing has failed.
+    /// </summary>
+    /// <remarks>
+    /// Held rather than written straight into the readout, because the readout is refreshed every 50
+    /// ms while a voice plays and would overwrite a message within one tick. Cleared by the next thing
+    /// that plays, so an error is as persistent as the click that caused it and no longer.
+    /// </remarks>
+    private string? _audioStatus;
 
     private Voice? AudioVoice => _audioVoice is { IsFinished: false, IsLost: false } ? _audioVoice : null;
 
@@ -49,11 +75,19 @@ internal sealed class AudioPage : DemoPage
     /// reports while it plays.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// The page exists to make three things visible that no test can. Which devices this machine
     /// offers and which one is the default, because that list comes from a live sound server. Whether
     /// a sound is actually heard, since a working call and an audible one are different claims. And
     /// what the position does while it plays, which is the promise an application builds a progress
     /// bar or a synchronised animation on.
+    /// </para>
+    /// <para>
+    /// The two buttons on the second row are the compressed formats: one streams a committed 440 Hz
+    /// MPEG file out of the assembly, and one asks for a file and streams whatever is chosen. Neither
+    /// decodes into a buffer first, so both are what an application playing a track rather than a
+    /// sound effect looks like.
+    /// </para>
     /// </remarks>
     private Panel Build()
     {
@@ -73,6 +107,44 @@ internal sealed class AudioPage : DemoPage
         buttons.Controls.Add(AudioButton("Stop", () => AudioVoice?.Stop()));
         buttons.Controls.Add(AudioButton("Refresh devices", RefreshAudioDevices));
         card.Controls.Add(buttons);
+
+        var player = Row(34f);
+        player.Controls.Add(AudioButton("MP3 (streamed)", () => RunAudioAction(PlayMp3Async)));
+        player.Controls.Add(AudioButton("Open audio file\u2026", () => RunAudioAction(PlayPickedFileAsync)));
+        player.Controls.Add(AudioButton("Back 5 s", () => SeekBy(-5)));
+        player.Controls.Add(AudioButton("Forward 5 s", () => SeekBy(5)));
+        card.Controls.Add(player);
+
+        var cover = new Image
+        {
+            AutoSize = false,
+            SizeMode = SizeMode.Zoom,
+            ImageAlign = ContentAlignment.MiddleCenter,
+            Border = SimpleBorder.Rounded(6f),
+            Height = 96f,
+            Width = 96f,
+            Margin = new Thickness(0f, 0f, 0f, 10f),
+        };
+        _audioCover = cover;
+        card.Controls.Add(cover);
+
+        var scrub = new TrackBar
+        {
+            Minimum = 0f,
+            Maximum = 1000f,
+            Value = 0f,
+            SmallChange = 10f,
+            LargeChange = 100f,
+            TickFrequency = 100f,
+            Dock = XDock.Top,
+            Height = 28f,
+            Margin = new Thickness(0f, 0f, 0f, 10f),
+        };
+
+        scrub.AddValueChangedHandler(_ => OnScrub());
+        scrub.AddDragEndedHandler(_ => OnScrubEnded());
+        _audioScrub = scrub;
+        card.Controls.Add(scrub);
 
         var readout = new Label(string.Empty)
         {
@@ -94,7 +166,10 @@ internal sealed class AudioPage : DemoPage
             "where it has one - XAudio2 repeats the buffer, AudioQueue re-enqueues it, PulseAudio " +
             "rewinds - so a loop costs nothing per pass. The position is computed from the clock " +
             "rather than counted by the audio thread, which is why it stays right when a callback " +
-            "is late, and why pausing it freezes it.")
+            "is late, and why pausing it freezes it. Open audio file... streams the file you choose " +
+            "without decoding it first, so the scrubber, the buffering readout and the cover art " +
+            "are all the stream path showing its work - and a file no provider claims says so in " +
+            "the line above instead of doing nothing.")
         {
             Dock = XDock.Top,
             AutoSize = false,
@@ -193,17 +268,295 @@ internal sealed class AudioPage : DemoPage
             return;
         }
 
-        // One voice at a time: the page is a demonstration, and a second sound under the first makes
-        // the readout ambiguous rather than the demonstration richer.
-        _audioVoice?.Dispose();
+        ReleaseCurrent();
 
         var clip = engine.Load(new MemoryStream(wav));
+
+        Play(clip, loop);
+    }
+
+    /// <summary>
+    /// Opens the demonstration's MPEG file without holding it, and plays it.
+    /// </summary>
+    /// <remarks>
+    /// This is the page's whole point after streaming arrived: the clip is decoded as it plays, its
+    /// cover came out of a tag that was read before the first sample, and the scrubber moves the
+    /// decoder rather than restarting a buffer. The file is a committed 440 Hz tone, so the button is
+    /// audible proof that the stream path decodes rather than proof that it does not.
+    /// </remarks>
+    private async Task PlayMp3Async()
+    {
+        if (Shell.AudioEngine is not { } engine)
+        {
+            RefreshAudioReadout();
+            return;
+        }
+
+        ReleaseCurrent();
+
+        Play(await engine.OpenAsync(new MemoryStream(DemoAudio.Mp3())), loop: false);
+    }
+
+    /// <summary>
+    /// Asks for an audio file and streams the one the user picks.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>The dialog is modal, so nothing is captured across it.</b>
+    /// <see cref="IDialogService.OpenFile"/> re-enters the platform loop and returns only when the user
+    /// has finished with it, which means the page can be shown, hidden, resized or closed while the
+    /// call is on the stack. Everything this needs - the engine, the device - is therefore read again
+    /// after the dialog returns, and nothing is held in a local that could have gone stale.
+    /// </para>
+    /// <para>
+    /// <b>It streams the file rather than loading it</b>, through <c>OpenFromPathAsync</c>, because a
+    /// picked file is the case streaming exists for: a five-minute track opens at once instead of
+    /// being decoded into a buffer first, and the page then shows what the stream path owns - the
+    /// duration from the container when it declares one, the scrubber moving the decoder, the
+    /// buffering readout, and <c>CanSeek</c> deciding whether Back and Forward 5 s do anything.
+    /// A file small enough that loading would be harmless still tells the truth about the seam.
+    /// </para>
+    /// <para>
+    /// <b>A file nobody claims is a message, not an exception.</b> The seam's own failure - unclaimed
+    /// bytes, a truncated file, a container holding the wrong codec - arrives as
+    /// <see cref="AudioFormatException"/>, which <see cref="RunAudioAction"/> puts in the readout. The
+    /// page stays usable, so picking a text file is a way to read the error rather than a way to break
+    /// the sample.
+    /// </para>
+    /// </remarks>
+    private async Task PlayPickedFileAsync()
+    {
+        if (OwnerWindow is not { } owner || Shell.AudioEngine is not { } engine)
+        {
+            RefreshAudioReadout();
+            return;
+        }
+
+        var path = owner.Application.Dialogs.OpenFile(
+            new FileDialogOptions
+            {
+                Title = "Play an audio file",
+                Filters =
+                {
+                    // MPEG first, because that is what this button is for; the rest are here because
+                    // the seam knows them, and a WAV, FLAC or Ogg picked by hand is a legitimate way
+                    // to prove that the same call reads all of them.
+                    new FileFilter("Audio files", "*.mp3", "*.flac", "*.ogg", "*.oga", "*.wav"),
+                    new FileFilter("MPEG audio", "*.mp3"),
+                    new FileFilter("FLAC", "*.flac"),
+                    new FileFilter("Ogg Vorbis", "*.ogg", "*.oga"),
+                    new FileFilter("WAV", "*.wav"),
+                    new FileFilter("All files", "*.*"),
+                },
+            },
+            owner);
+
+        if (path is null)
+        {
+            // A cancelled dialog is not a failure: it adds no message and clears none, so the readout
+            // goes back to showing whatever was true before the dialog opened.
+            RefreshAudioReadout();
+            return;
+        }
+
+        ReleaseCurrent();
+
+        Play(await engine.OpenFromPathAsync(path), loop: false);
+    }
+
+    /// <summary>
+    /// Runs a button's asynchronous work and puts whatever it throws somewhere the user can see.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>This is the fix for "the button plays nothing".</b> The MPEG button used to discard its task
+    /// - <c>_ = PlayMp3Async()</c> - and the load it performed threw, because no format package was
+    /// registered to claim the bytes. A discarded task's exception goes nowhere: no dialog, no line in
+    /// the readout, no console. The button simply did nothing, and looked like a silent file rather
+    /// than a missing registration.
+    /// </para>
+    /// <para>
+    /// Everything a button's async work throws now lands in <see cref="ShowAudioStatus"/>, which the
+    /// readout keeps showing until the next thing is played. A local function rather than an
+    /// <c>async void</c> handler, so the task exists and its failure is caught by name.
+    /// </para>
+    /// </remarks>
+    private void RunAudioAction(Func<Task> action)
+    {
+        _ = Observe();
+
+        async Task Observe()
+        {
+            try
+            {
+                await action();
+            }
+            catch (Exception error)
+            {
+                ShowAudioStatus(error.Message);
+            }
+        }
+    }
+
+    /// <summary>Plays a clip that has already been opened or loaded, replacing what was playing.</summary>
+    private void Play(AudioClip clip, bool loop)
+    {
+        // Something is playing again, so the last failure is no longer what the user is looking at.
+        _audioStatus = null;
+
+        if (Shell.AudioEngine is not { } engine)
+        {
+            clip.Dispose();
+            RefreshAudioReadout();
+            return;
+        }
+
         var voice = clip.Start(SelectedAudioDevice() ?? engine.DefaultDevice, loop);
         voice.AddFinishedHandler(_ => RefreshAudioReadout());
 
+        _audioClip = clip;
         _audioVoice = voice;
+        ShowCover(clip);
         _audioPositionTimer ??= CreateAudioPositionTimer();
         _audioPositionTimer.Start();
+        RefreshAudioReadout();
+    }
+
+    /// <summary>
+    /// Stops the voice and disposes the clip, which is what releases a streamed clip's file.
+    /// </summary>
+    /// <remarks>
+    /// Both, in this order: a voice keeps its clip alive, and a streamed clip holds the stream it reads
+    /// from. Leaving the clip undisposed leaks a buffer for a loaded file and a file handle and a feeder
+    /// thread for a streamed one, and picking files is a loop a user will run many times.
+    /// </remarks>
+    private void ReleaseCurrent()
+    {
+        _audioVoice?.Dispose();
+        _audioVoice = null;
+        _audioPending = null;
+
+        var previous = _audioClip;
+        _audioClip = null;
+        previous?.Dispose();
+    }
+
+    /// <summary>
+    /// Puts a message in the readout and keeps it there until something else is played.
+    /// </summary>
+    /// <remarks>
+    /// The readout is refreshed every 50 ms while a voice plays, so an error written straight to
+    /// <see cref="Label.Text"/> was replaced within one tick - visible for a frame, gone. The status
+    /// field is what <see cref="RefreshAudioReadout"/> prints instead of its usual line while it is
+    /// set, and playing anything clears it.
+    /// </remarks>
+    private void ShowAudioStatus(string message)
+    {
+        _audioStatus = message;
+
+        if (_audioPositionTimer is { } timer)
+        {
+            timer.Stop();
+        }
+
+        RefreshAudioReadout();
+    }
+
+    /// <summary>Shows the artwork a clip carries, which is a tag's bytes handed to the image package.</summary>
+    private void ShowCover(AudioClip clip)
+    {
+        if (_audioCover is null)
+        {
+            return;
+        }
+
+        if (clip.Tags.Artwork is not { } artwork)
+        {
+            _audioCover.Source = null;
+            return;
+        }
+
+        try
+        {
+            var factory = new ImageDataFactory(
+                [GifImageFormatProvider.Shared, WebpImageFormatProvider.Shared, SvgImageFormatProvider.Shared]);
+
+            _audioCover.Source = factory.LoadFromBytes(artwork.Data.Span);
+        }
+        catch (ImageFormatException)
+        {
+            // A cover nobody can decode is a cover a player shows nothing for, which is not a reason
+            // to fail the sound.
+            _audioCover.Source = null;
+        }
+    }
+
+    /// <summary>Moves the playing voice, which is a no-op - politely - on a clip that cannot seek.</summary>
+    /// <param name="seconds">How far to move, negative for backwards.</param>
+    private void SeekBy(double seconds)
+    {
+        if (_audioVoice is not { } voice || !voice.CanSeek)
+        {
+            return;
+        }
+
+        var target = voice.Position + TimeSpan.FromSeconds(seconds);
+
+        voice.Seek(target < TimeSpan.Zero ? TimeSpan.Zero : target);
+        RefreshAudioReadout();
+    }
+
+    /// <summary>A drag of the scrubber, which is continuous: it records where the drag is heading.</summary>
+    /// <remarks>
+    /// While the knob is held the thumb is the user's, so nothing here moves the voice: a seek per
+    /// pointer move is dozens a second, and on a stream each one throws away the ring and rebuilds a
+    /// decoder. The value is remembered and the seek happens once, in <see cref="OnScrubEnded"/>,
+    /// which is what the committed value of a drag means.
+    /// </remarks>
+    private void OnScrub()
+    {
+        if (_audioScrubbing || _audioScrub is not { } scrub || AudioVoice is not { } voice || !voice.CanSeek)
+        {
+            return;
+        }
+
+        if (voice.Duration is not { } duration || duration <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        var target = TimeSpan.FromSeconds(duration.TotalSeconds * (scrub.Value / scrub.Maximum));
+
+        if (!scrub.IsDragging)
+        {
+            // The wheel, the keyboard and a press on the track are discrete: each is already a commit.
+            voice.Seek(target);
+            RefreshAudioReadout();
+
+            return;
+        }
+
+        _audioPending = target;
+        RefreshAudioReadout();
+    }
+
+    /// <summary>The end of a drag, which is when the thumb's value is acted on.</summary>
+    private void OnScrubEnded()
+    {
+        var pending = _audioPending;
+
+        _audioPending = null;
+
+        if (pending is not { } target)
+        {
+            return;
+        }
+
+        if (AudioVoice is { CanSeek: true } voice)
+        {
+            voice.Seek(target);
+        }
+
         RefreshAudioReadout();
     }
 
@@ -231,6 +584,15 @@ internal sealed class AudioPage : DemoPage
             return;
         }
 
+        // A failed action outranks the live readout: it is the answer to the click the user just made,
+        // and it stays until something plays. Without this the 50 ms position timer replaced it on the
+        // next tick, which is how a thrown load looked like a button that did nothing.
+        if (_audioStatus is { } status)
+        {
+            _audioReadout.Text = status;
+            return;
+        }
+
         if (Shell.AudioEngine is not { } engine)
         {
             _audioReadout.Text = "This application did not call AddAudio, so there is no engine to report.";
@@ -240,17 +602,39 @@ internal sealed class AudioPage : DemoPage
         var silent = engine.Devices.Count(device => device.IsNull) == engine.Devices.Count;
         var voice = _audioVoice;
 
-        var state = voice switch
+        // A drag in progress says where it is heading rather than where the sound is, which is what the
+        // readout is for while the thumb is held and the voice has not been asked to move yet.
+        var state = _audioPending is { } pending && voice is not null
+            ? $"seeking to {Seconds(pending)} {Of(voice.Duration)}"
+            : voice switch
         {
             null => "nothing playing",
             { IsPaused: true } paused =>
-                $"paused at {Seconds(paused.Position)} of {Seconds(paused.Duration)}",
-            { IsFinished: true } finished => $"finished after {Seconds(finished.Duration)}",
+                $"paused at {Seconds(paused.Position)} {Of(paused.Duration)}",
+
+            // A finished voice whose length is unknown is described by where it stopped rather than by
+            // a length it never had.
+            { IsFinished: true } finished => finished.Duration is { } length
+                ? $"finished after {Seconds(length)}"
+                : $"finished at {Seconds(finished.Position)}",
+
             { IsLost: true } => "stopped: the device went away",
             { Loops: true } looping =>
-                $"looping, {Seconds(looping.Position)} into {Seconds(looping.Duration)}",
-            _ => $"playing {Seconds(voice.Position)} of {Seconds(voice.Duration)}",
+                $"looping, {Seconds(looping.Position)} {Into(looping.Duration)}",
+            _ => $"playing {Seconds(voice.Position)} {Of(voice.Duration)}",
         };
+
+        // A streamed voice says what its stream is doing: buffering is the ring running dry, and the
+        // count is how often it has - both polled, because a spinner is already redrawing.
+        if (voice is { IsBuffering: true } buffering)
+        {
+            state += $" - buffering ({buffering.Underruns} underruns so far)";
+        }
+
+        if (voice is { } streamed && streamed.Clip.IsStreamed)
+        {
+            state += streamed.CanSeek ? " - streamed, seekable" : " - streamed, cannot seek";
+        }
 
         _audioReadout.Text =
             $"{engine.Path} \u00b7 {engine.Devices.Count} device" +
@@ -260,8 +644,55 @@ internal sealed class AudioPage : DemoPage
             $"{(engine.DefaultDevice.IsNull && engine.DefaultDevice.Reason is { Length: > 0 } reason ? $" - {reason}" : string.Empty)}\n" +
             $"Voice: {state}";
 
+        UpdateScrubber(voice);
+
         static string Seconds(TimeSpan value) =>
             value.TotalSeconds.ToString("0.00", CultureInfo.CurrentCulture) + " s";
+
+        // A length a file does not state is unknown, not zero. A streamed clip reports the length its
+        // container declares and null when it declares none - the MPEG stream decoder refuses to pass
+        // over the frames at open, so a file with no Xing/Info/VBRI count has no length until its last
+        // frame arrives. Rendering that as "0.00 s" asserted the clip was empty, which is a different
+        // and false claim. There is deliberately no size-over-bitrate estimate either: a
+        // variable-bitrate file would then show a confident wrong number.
+        static string Of(TimeSpan? length) =>
+            length is { } known ? $"of {Seconds(known)}" : "of unknown length";
+
+        static string Into(TimeSpan? length) =>
+            length is { } known ? $"into {Seconds(known)}" : "into an unknown length";
+    }
+
+    /// <summary>Moves the scrubber to the voice's position, without the move being read as a seek.</summary>
+    /// <param name="voice">The voice to follow, or null when nothing is playing.</param>
+    private void UpdateScrubber(Voice? voice)
+    {
+        if (_audioScrub is not { } scrub)
+        {
+            return;
+        }
+
+        if (voice is not { } playing || playing.Duration is not { } duration || duration <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        // The thumb belongs to the user while it is held: following the voice would drag it back out
+        // from under the pointer, which on a stream is also what a seek per tick looks like.
+        if (scrub.IsDragging)
+        {
+            return;
+        }
+
+        _audioScrubbing = true;
+
+        try
+        {
+            scrub.Value = (float)(playing.Position.TotalSeconds / duration.TotalSeconds) * scrub.Maximum;
+        }
+        finally
+        {
+            _audioScrubbing = false;
+        }
     }
 
     /// <summary>One row of the picker: the name, and what makes this device worth choosing or not.</summary>

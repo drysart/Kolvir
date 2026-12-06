@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The Ogg package's own suite, in an assembly of its own because the package is one: the audio
+       feature's tests cannot reference NVorbis, and this package's tests are the only place the
+       decoder's output is asserted.
+
+       It targets the portable framework for the same reason the audio suite does: the provider is
+       `common/` code, so one inner build of the feature is the whole of it on every machine, and the
+       assembly stays runnable wherever a build runs. -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Kolvir.Feature.Audio.Ogg.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <IsAotCompatible>false</IsAotCompatible>
+    <EnableMSTestRunner>false</EnableMSTestRunner>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="MSTest.TestAdapter" Version="3.11.1" />
+    <PackageReference Include="MSTest.TestFramework" Version="3.11.1" />
+    <PackageReference Include="coverlet.collector" Version="6.0.4">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\core\Kolvir\Kolvir.csproj" />
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.Audio.Ogg\Kolvir.Feature.Audio.Ogg.csproj" />
+
+    <!-- Test-only: the encoder exists to build a fixture with real audio in it, and it is never
+         referenced by the package or shipped with it. It is a separate package from the decoder, so a
+         fixture made here is one decoder reading bytes another wrote from the specification. -->
+    <PackageReference Include="OggVorbisEncoder" Version="1.2.2" />
+
+  </ItemGroup>
+
+</Project>

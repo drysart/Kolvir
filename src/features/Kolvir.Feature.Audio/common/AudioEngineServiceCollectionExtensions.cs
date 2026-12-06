@@ -30,10 +30,23 @@ internal static class AudioEngineServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
 
+        // The two formats this package ships, registered here rather than in each platform half:
+        // there is one place a provider can be forgotten, and it is not three. A format package
+        // registers its own (`AddMp3Audio()` and the like), because it is a separate assembly and has
+        // to; the list the engine sees is whatever both of them contributed.
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IAudioFormatProvider>(WavAudioFormatProvider.Shared));
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IAudioFormatProvider>(RawPcmFormatProvider.Shared));
+
         // One engine per application, because a device and the stream it carries belong to a process
-        // rather than to a window, and because the null device's timeline is one timer.
+        // rather than to a window, and because the null device's timeline is one timer. The provider
+        // list is resolved here, so the order an application declared its packages in cannot matter:
+        // the factory sorts by priority and breaks ties by registration, not by declaration order.
         services.TryAddSingleton(static provider =>
-            new AudioEngine(provider.GetService<IPlatformAudio>()) as IAudioEngine);
+            new AudioEngine(
+                provider.GetService<IPlatformAudio>(),
+                provider.GetServices<IAudioFormatProvider>()) as IAudioEngine);
 
         return services;
     }

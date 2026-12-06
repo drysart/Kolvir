@@ -82,19 +82,91 @@ public interface IAudioEngine
     bool HasContext(AudioDeviceInfo? device = null);
 
     /// <summary>
-    /// Decodes a WAV stream into a clip the application can play as often as it likes.
+    /// Decodes a stream into a clip the application can play as often as it likes.
     /// </summary>
-    /// <param name="stream">The stream to read, which is not disposed.</param>
+    /// <param name="stream">
+    /// The stream to read from its beginning, which is not disposed and whose seekability is its own
+    /// business: a stream that cannot seek is read once, forwards, and decodes identically.
+    /// </param>
+    /// <param name="options">
+    /// What the caller knows that the bytes do not say - a headerless capture's rate, channel count and
+    /// sample encoding - or null to recognise the format from the start of the stream.
+    /// </param>
     /// <returns>The decoded clip.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> is null.</exception>
-    /// <exception cref="InvalidDataException">The stream is not a WAV file, or is truncated.</exception>
-    /// <exception cref="NotSupportedException">The WAV file holds a format this version cannot decode.</exception>
+    /// <exception cref="AudioFormatException">
+    /// No registered provider recognised the stream or the declared format; the provider that claimed
+    /// it could not decode it; or the decoded audio was too large for a clip.
+    /// </exception>
     /// <remarks>
+    /// <para>
     /// <b>Decoding is validation.</b> Loading throws on a stream it cannot read, on every machine,
     /// whether or not there is anything to play it through: a machine with no audio must not be a
     /// machine where bad files go unnoticed.
+    /// </para>
+    /// <para>
+    /// <b>What can be read is the provider list</b>, which <c>AddAudio()</c> composed: this package's
+    /// WAV and raw PCM providers, plus whatever a format package registered. There is no built-in
+    /// decoder behind the list, so a format nobody registered is an error that says so.
+    /// </para>
     /// </remarks>
-    AudioClip Load(Stream stream);
+    AudioClip Load(Stream stream, IAudioFormatOptions? options = null);
+
+    /// <summary>Decodes a whole file into a clip the application can play as often as it likes.</summary>
+    /// <param name="path">The file to read, which is opened and closed by this call.</param>
+    /// <param name="options">What the caller declared, or null to recognise the format from the bytes.</param>
+    /// <returns>The decoded clip.</returns>
+    /// <exception cref="AudioFormatException">The file could not be read as audio.</exception>
+    /// <remarks>
+    /// The file's own failures are its own: a missing file is not a format problem, so
+    /// <see cref="IOException"/> and <see cref="UnauthorizedAccessException"/> are left as they are.
+    /// </remarks>
+    AudioClip LoadFromPath(string path, IAudioFormatOptions? options = null);
+
+    /// <summary>Decodes encoded audio the caller already holds in memory into a clip.</summary>
+    /// <param name="bytes">The encoded file.</param>
+    /// <param name="options">What the caller declared, or null to recognise the format from the bytes.</param>
+    /// <returns>The decoded clip.</returns>
+    /// <exception cref="AudioFormatException">The bytes could not be read as audio.</exception>
+    AudioClip LoadFromBytes(ReadOnlySpan<byte> bytes, IAudioFormatOptions? options = null);
+
+    /// <summary>
+    /// Opens a stream as a clip that decodes as it plays, which is how a sound longer than
+    /// <see cref="AudioClipFactory.DefaultBufferLimit"/> - or one of no known length - is played.
+    /// </summary>
+    /// <param name="stream">
+    /// The stream to read from its beginning. <b>This call takes ownership of it</b>: the clip disposes
+    /// it, unless <c>AudioLoadOptions.LeaveOpen</c> says otherwise.
+    /// </param>
+    /// <param name="options">What the caller declared, or null to recognise the format from the bytes.</param>
+    /// <param name="cancellationToken">Cancels the open, which is checked before the first byte is read.</param>
+    /// <returns>
+    /// The clip, whose <see cref="AudioClip.IsStreamed"/> says whether it is decoded on demand or was
+    /// decoded whole because its format cannot stream.
+    /// </returns>
+    /// <exception cref="OperationCanceledException">The open was cancelled before it finished.</exception>
+    /// <exception cref="AudioFormatException">No registered provider could read the stream.</exception>
+    /// <remarks>
+    /// A format that cannot stream is decoded whole by this call rather than refused, so an application
+    /// that opens a WAV gets a clip whose <see cref="AudioClip.IsStreamed"/> is false and whose
+    /// <see cref="AudioClip.CanSeek"/> is true. The bound on a decoded clip still applies.
+    /// </remarks>
+    ValueTask<AudioClip> OpenAsync(
+        Stream stream,
+        IAudioFormatOptions? options = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Opens a file as a clip that decodes as it plays.</summary>
+    /// <param name="path">The file to read, which the clip keeps open until it is disposed.</param>
+    /// <param name="options">What the caller declared, or null to recognise the format from the bytes.</param>
+    /// <param name="cancellationToken">Cancels the open, which is checked before the first byte is read.</param>
+    /// <returns>The clip, which owns the file.</returns>
+    /// <exception cref="OperationCanceledException">The open was cancelled before it finished.</exception>
+    /// <exception cref="AudioFormatException">The file could not be read as audio.</exception>
+    ValueTask<AudioClip> OpenFromPathAsync(
+        string path,
+        IAudioFormatOptions? options = null,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -105,6 +177,7 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
 {
     private readonly IPlatformAudio? _platform;
     private readonly bool _manual;
+    private readonly AudioClipFactory _factory;
     private readonly List<AudioDeviceInfo> _devices = [];
     private readonly Dictionary<string, AudioContext> _contexts = [];
 
@@ -116,14 +189,23 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
     /// into on a platform whose half is missing, in which case every device is the null device.
     /// </summary>
     /// <param name="platform">The platform half, or null for a machine with no audio at all.</param>
+    /// <param name="providers">
+    /// The formats this engine's factory knows, or null for the two this package ships. The container
+    /// passes what was registered, so a format package's provider arrives here without this class
+    /// naming it; the default exists for a test that builds an engine without one.
+    /// </param>
     /// <param name="manual">
     /// True to drive every context by hand rather than on its own thread, which is how a test renders
     /// a voice deterministically. Nothing else changes: same graph, same sink, same blocks.
     /// </param>
-    internal AudioEngine(IPlatformAudio? platform, bool manual = false)
+    internal AudioEngine(
+        IPlatformAudio? platform,
+        IEnumerable<IAudioFormatProvider>? providers = null,
+        bool manual = false)
     {
         _platform = platform;
         _manual = manual;
+        _factory = new AudioClipFactory(this, providers ?? AudioClipFactory.BuiltInProviders);
         _nullDevice = AudioDeviceInfo.Null(string.Empty);
         Refresh();
     }
@@ -167,12 +249,49 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
     }
 
     /// <inheritdoc/>
-    public AudioClip Load(Stream stream)
+    public AudioClip Load(Stream stream, IAudioFormatOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        return WavAudioClipReader.Read(this, stream);
+        return _factory.Load(stream, options);
     }
+
+    /// <inheritdoc/>
+    public AudioClip LoadFromPath(string path, IAudioFormatOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        return _factory.LoadFromPath(path, options);
+    }
+
+    /// <inheritdoc/>
+    public AudioClip LoadFromBytes(ReadOnlySpan<byte> bytes, IAudioFormatOptions? options = null) =>
+        _factory.LoadFromBytes(bytes, options);
+
+    /// <inheritdoc/>
+    public ValueTask<AudioClip> OpenAsync(
+        Stream stream,
+        IAudioFormatOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+
+        return _factory.OpenAsync(stream, options, cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<AudioClip> OpenFromPathAsync(
+        string path,
+        IAudioFormatOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        return _factory.OpenFromPathAsync(path, options, cancellationToken);
+    }
+
+    /// <summary>The factory this engine loads clips through, which holds the registered formats.</summary>
+    internal AudioClipFactory Factory => _factory;
 
     /// <inheritdoc/>
     public bool HasContext(AudioDeviceInfo? device = null)
@@ -219,15 +338,57 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
         var target = Resolve(device);
         var context = GetContext(target);
         var gain = new GainNode(context);
-        var source = new AudioBufferSourceNode(context, clip.Buffer) { Loop = loop };
 
         gain.Gain.Value = volume;
+
+        if (clip.IsStreamed)
+        {
+            var streaming = StartStreamed(clip, context, loop);
+
+            streaming.Connect(gain).Connect(context.Destination);
+            streaming.Start();
+
+            _ = context.ResumeAsync();
+
+            return new Voice(clip, target, context, streaming, gain, loop, volume);
+        }
+
+        var source = new AudioBufferSourceNode(context, clip.Buffer!) { Loop = loop };
+
         source.Connect(gain).Connect(context.Destination);
         source.Start();
 
         _ = context.ResumeAsync();
 
         return new Voice(clip, target, context, source, gain, loop, volume);
+    }
+
+    /// <summary>
+    /// Takes the clip for a streamed voice and builds the source over its decoder, refusing the
+    /// second voice a one-position decoder cannot serve.
+    /// </summary>
+    /// <remarks>
+    /// Looping a stream is refused rather than approximated: the decoder has one pass in it, and a
+    /// loop would have to seek to zero at every wrap - which is a seek for a format that may not
+    /// support one, and a stream that cannot seek is exactly the case streaming exists for.
+    /// </remarks>
+    private StreamSourceNode StartStreamed(AudioClip clip, AudioContext context, bool loop)
+    {
+        if (loop)
+        {
+            throw new NotSupportedException(
+                "A streamed clip cannot loop: it is decoded on demand and a decoder makes one pass. "
+                + "Use Start with loop: false, or a decoded clip for a sound that repeats.");
+        }
+
+        // A manual engine renders only when a test asks it to, so its streamed voice feeds the same
+        // way: no thread exists that the test did not ask for.
+        var node = new StreamSourceNode(context, clip.Decoder!, thread: !_manual);
+
+        // Throws when a voice is already streaming this clip, before the node joins the graph.
+        clip.BeginStream(node);
+
+        return node;
     }
 
     /// <summary>Releases every context, and with them every thread and stream this engine opened.</summary>

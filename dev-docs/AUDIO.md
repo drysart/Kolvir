@@ -10,8 +10,9 @@ drive a progress bar, and a list of devices to choose between, and underneath th
 graph of nodes - oscillators, filters, delays, a worklet for the application's own DSP - that renders
 on its own thread at the context's own rate. The graph is additive: every clip behaviour below is
 unchanged except where section 8 records otherwise. Not in this feature, and not planned on the
-strength of it: recording and capture, MIDI, and streaming music with seek. If music playback arrives
-it arrives as playback of whole decoded clips first, because that is what the rest of this document
+strength of it: recording and capture, and MIDI. Streaming music with seek **is** in scope, as the second
+call on the same API: Load decodes a file into memory and OpenAsync plays it as it arrives, so whole-file
+playback is still the default and streaming is the choice a track that does not fit makes. That is what the rest of this document
 already has to solve.
 
 ## 1. The rung: 3
@@ -116,9 +117,15 @@ foreach (var device in audio.Devices)                      // real devices, then
     Console.WriteLine($"{device.Name} ({(device.IsDefault ? "default" : "available")})");
 }
 
-var clip = audio.Load(stream);                             // AudioClip: duration, channels, rate
+var clip = audio.Load(stream);                             // AudioClip: format, duration?, codec, tags
 clip.Play();                                               // default device, fire and forget
 clip.Play(volume: 0.4f);
+
+// A format with no header has nothing to recognise, so the caller declares it.
+var pcm = audio.Load(File.OpenRead("voice-memo.raw"), new RawPcmOptions
+{
+    SampleRate = 16_000, Channels = 1, Encoding = RawPcmEncoding.Int16,
+});
 
 using var voice = clip.Start(device: device, loop: true);
 voice.Volume = 0.6f;
@@ -142,18 +149,39 @@ The rules, each one already the rule somewhere else in the library:
   nothing, takes no lock the UI thread holds, and never touches the control tree. That now includes a
   worklet: an `AudioProcessor` runs on the render thread, so its per-quantum work allocates nothing
   and its notifications to the application go through the same channel.
-- **The application owns the clip; the engine owns the voices.** Assigning a clip to two voices is
-  ordinary, and the thing to be careful with is the voice rather than the clip: disposing a `Voice`
-  that is still playing is what stops the sound. A clip is not disposable, because it owns nothing:
-  the memory behind it belongs to the `AudioBuffer` the decoder filled, and the clip `Load` returns is
-  the only handle on that buffer. A later version makes a clip disposable for the streaming case,
-  where it would own a stream rather than a buffer.
+- **The application owns the clip and disposes it; the engine owns the voices.** Assigning a clip to
+  two voices is ordinary, and the thing to be careful with is the voice rather than the clip:
+  disposing a `Voice` that is still playing is what stops the sound. A clip is `IDisposable` and owns
+  its decoded samples, so disposing it releases them - which also means a clip must outlive every
+  voice playing it. It never closes the stream it was loaded from: `Load` reads a stream and retains
+  nothing.
+- **A clip's duration is `TimeSpan?`.** Exact for a decoded clip, because the frame count is the
+  duration, and null when the source did not say and cannot be asked: a progress bar with no maximum
+  is honest and one with a guessed maximum is not. A caller that does not want to think about it
+  writes `clip.Duration ?? TimeSpan.Zero`.
+- **A streamed clip reports what the file states about itself, and null when it states nothing
+  measurable.** `OpenAsync` reads a tag, a header or a container index and stops there. For MPEG audio
+  that means a frame count from a Xing, Info or VBRI tag, or - for a file whose frames are all one
+  length - the arithmetic that a constant-bitrate file allows: its length over one frame's length is
+  its frame count and its bits over its bitrate is its duration. The file has to prove it first, by
+  dividing evenly and by having the same frame at its end and at a few points inside, which a
+  variable-bitrate file does not do by accident. See `Mp3ConstantBitRate`. What it never does is scan:
+  decoding the file to count the frames is the cost streaming exists to avoid, so a tagless
+  variable-bitrate MP3 is null. A UI showing a null must say "unknown" rather than `0.00 s` - the
+  second is a claim that the clip is empty.
+- **A voice says why it ended.** `Voice.EndReason` is `Completed` for a sound that played out and
+  `Stopped` for one the application stopped - and a stop still raises no finished handler, because
+  the caller who stopped already knows. `Voice.Seek` moves a voice to a position and keeps playing
+  from there; `Voice.CanSeek` is what a UI asks before it enables a scrubber.
 - **A voice belongs to the device it started on.** If that endpoint disappears the voice goes `Lost`
   and stops; it does not migrate to the new default. `Play()` with no device resolves the default at
   the moment of the call.
 - **Decoding is validation.** `Load` throws on a stream it cannot read, on every machine, whether or
   not there is anything to play it through. A machine with no audio must not be a machine where bad
-  files go unnoticed.
+  files go unnoticed. The failure is an `AudioFormatException`, which names the provider that claimed
+  the bytes and could not read them - or says that no registered provider claimed them at all, which
+  is the different bug report. Formats come from a list the application composed: `AddAudio()`
+  registers the two this package ships, and a format package registers its own.
 - **`audio.Path` is the diagnostic**, in the same form as `GraphicsPath`: `XAudio2`, `CoreAudio`,
   `PulseAudio`, or the reason it bound to nothing - `audio (libpulse is not installed)`,
   `audio (no platform)`. One line, because when a machine makes no noise the first question is what
@@ -206,18 +234,43 @@ Stated in the feature's own terms, the way the badge feature states its own:
 
 ```
 ../src/features/Kolvir.Feature.Audio/
-    common/     the processing graph, IAudioEngine, AudioDeviceInfo, AudioClip, Voice, WAV decoding
+    common/     the processing graph, IAudioEngine, AudioDeviceInfo, AudioClip, Voice, the format seam,
+                and the WAV and raw PCM providers
     windows/    MMDevice enumeration, one XAudio2 mastering voice per device
     macos/      CoreAudio enumeration, one AudioQueue per device
     linux/      libpulse enumeration, one pa_stream per device
 ```
 
 `common/` holds everything that is not a platform call, including the whole processing graph, the null
-sink and the WAV decoder, because all three are ordinary code. The platform folders hold
+sink and the format seam - the providers included, because all three are ordinary code. A compressed
+format is a package of its own rather than a file here, because its dependency is the reason it
+exists. The platform folders hold
 `IPlatformAudio`: enumerate, and open one `IPlatformSink` for one device - an open stream at a rate
 and a channel count that takes interleaved float blocks. That is a smaller interface than the one it
 replaces, and every behaviour a voice has - looping, volume, pause, position, the end of a clip - is
 written once against it, in the graph.
+
+Three format packages exist, each with one managed dependency and one `Add...Audio()` extension:
+
+| Package | Dependency | Claims | Streams | Seeks a stream |
+|---|---|---|---|---|
+| `Kolvir.Feature.Audio.Mp3` | NLayer | an MPEG frame header or an ID3v2 tag | yes | yes, to a frame |
+| `Kolvir.Feature.Audio.Flac` | PureFlac | the `fLaC` marker | yes | yes, by rebuilding the decoder at a frame |
+| `Kolvir.Feature.Audio.Ogg` | NVorbis | the `OggS` capture pattern | yes | yes, to a granule position |
+
+The last two columns are facts about the formats rather than about the seam, and they are why
+`AudioClip.CanSeek` is asked rather than assumed. A package is registered like
+`services.AddAudio().AddOggAudio()`, in either order, and an application that plays only a WAV
+restores none of the three.
+
+**A streamed FLAC seeks by being rebuilt, not repositioned.** PureFlac's decoder has no `Seek`, no
+`Reset`, and a read-only `SamplesDecoded`, but it can be *constructed* anywhere - so a seek writes a
+fresh `fLaC` marker and `STREAMINFO` ahead of the bytes from a frame boundary and hands that to a new
+decoder. The boundary comes from the file's `SEEKTABLE` when it has one, which costs no probing at
+all, and otherwise from validated frame headers: a sync code, its CRC-8, and the following frame
+beginning where this one's block size puts it. Those pairs are monotone in the file's byte offsets, so
+the search estimates from the file's proportions, corrects, and bisects only when the estimate misses -
+and it keeps the pairs it validated, so a scrubber drag converges in one or two probes per seek.
 
 Three shapes inside the seam are worth naming, because they decide the platform halves:
 
@@ -225,7 +278,7 @@ Three shapes inside the seam are worth naming, because they decide the platform 
   output, so a device has a stream and a voice is two nodes in it. Nothing loops natively any more: a
   loop is a `AudioBufferSourceNode` reading its own buffer again, which costs nothing and behaves the
   same on all three platforms.
-- **Clips are float32 planes.** The WAV reader scales 8-, 16-, 24- and 32-bit integers and passes
+- **Clips are float32 planes.** The providers scale 8-, 16-, 24- and 32-bit integers and pass
   32-bit floats through, and the sinks take interleaved float, so between the decoder and the device
   nothing is converted - and a clip is a `Span<float>` per channel rather than a byte buffer.
 - **The graph is pulled, not pushed.** A render thread asks the graph for a fixed quantum of 128
@@ -275,9 +328,9 @@ target only, and nothing else.
 | UI sounds, and then the graph they needed | One-shot, loop, volume, position, pause/stop, and beneath them a Web Audio shaped node graph that renders on its own thread. Rejected for now: streaming music with seek, capture, MIDI. See [AUDIO-GRAPH.md](AUDIO-GRAPH.md). |
 | Devices are enumerable and selectable | Requested, and it is cheaper to do now than to retrofit: it decides the API shape (`Start(device:)`), and on Linux it forces the asynchronous `pa_context` for enumeration rather than the simple API alone. |
 | A `NullAudioDevice`, always present and the default when nothing else is | Never-empty `Devices`, never-null `DefaultDevice`, no `if` at every call site, and a silent machine is the common case on Linux VMs and CI. It is clock-driven so timing-dependent application logic keeps working, and it carries a `Reason` so silence is explainable. |
-| No third-party audio library | Rejected SDL2 (brings a competing window and event loop), miniaudio (a native blob in the deliverable), NAudio (Windows only, and a wrapper over WASAPI anyway). Everything used is in-box except `libpulse`, a system library rather than a shipped one - and `Vortice.XAudio2`, see the next row. |
+| No third-party audio **engine** | Unchanged for engines and native code. A managed *decoder* is a format package's dependency - Kolvir.Feature.Audio.Mp3 carries NLayer and nothing else does - which is D12 of AUDIO-FORMAT-PLAN.md. Rejected SDL2 (brings a competing window and event loop), miniaudio (a native blob in the deliverable), NAudio (Windows only, and a wrapper over WASAPI anyway). Everything used is in-box except `libpulse`, a system library rather than a shipped one - and `Vortice.XAudio2`, see the next row. |
 | Windows playback is XAudio2 through `Vortice.XAudio2` | XAudio2 enumerates nothing in 2.9, so MMDevice was needed regardless, and its voice interfaces cannot be hand-declared from .NET (measured: garbage from `GetVoiceDetails`, fast-fail in `GetState`). The wrapper is MIT, 65 KB itself, and was measured doing every v1 behaviour - device selection, callbacks, volume, native loop, pause/resume. What it buys is that the package stays a thin shim on all three platforms: XAudio2 mixes, resamples and loops, so there is no Windows-only mixer here. Rejected: hand-rolled WASAPI (works, was spiked, but XAudio2 gives no volume, no loop and no mixing, so Windows alone would need a mixer and a render thread), XAudio2 behind our own vtable interop (the measurement above), and WASAPI exclusive mode (section 10 on latency). |
-| WAV in managed code first | Zero native cost and it covers UI sounds. Vorbis/MP3 later, as vendored single-file decoders in this package rather than by dragging in Media Foundation or GStreamer for a beep. |
+| WAV in managed code first, and a compressed format as a package of its own | WAV is a *provider* in the list, not a reader in front of it, and a compressed format is its own package with one managed dependency rather than a vendored single file. Zero native cost, and WAV covers UI sounds. Vorbis/MP3 arrive as packages with one *managed* dependency each - MIT, no native code - rather than as a vendored copy or as Media Foundation and GStreamer for a beep. `Kolvir.Feature.Audio.Mp3` is the first: the audio feature names no decoder, and an application that plays only WAV restores nothing extra. |
 | Clips are normalised to float32 planes on load | One format for the graph to render in, the format all three sinks take, and the only format in which a mix can be summed without clipping at an intermediate step. Rejected: 16-bit PCM, which was right when a platform played the samples and wrong the moment the package recorded them; and keeping each file's own width, which would make a 24-bit file sound wrong wherever nobody converted it. |
 | Position computed from a clock | Section 3. Rejected: a frame counter incremented by the audio callback, which is wrong the moment a callback is late and wrong in a different way when the clock is a test's. |
 | No hotplug events in v1 | A snapshot list and `Refresh()`. The change notifications exist on all three platforms and are a follow-up, not a v1 requirement. |
@@ -302,6 +355,12 @@ target only, and nothing else.
 | 11 | The port: `AudioBufferSourceNode`, one sink per platform, `Voice` over the graph, and `IPlatformVoice` deleted | **done** |
 | 12 | The node inventory: oscillator and waves, delay and filters, the routing pair, panner and compressor, convolver and analyser, and the worklet | **done** |
 | 13 | The graph reference (`AUDIO-GRAPH.md`), `DEVELOPER-GUIDE.md`'s graph section and the sample's Graph page | **done** |
+| 14 | `common/Formats`: the format provider seam (`IAudioFormatProvider`, `AudioFormatProvider`, `AudioClipFactory`, `AudioFormatException`), WAV ported onto it, raw PCM, and `Load(Stream, options)` | **done** |
+| 15 | The clip as a resource: `Format`, nullable `Duration`, `CanSeek`, `IsStreamed`, `Codec`, `Tags`, `IDisposable` with its ownership rules, and `Voice.EndReason` | **done** |
+| 16 | `Kolvir.Feature.Audio.Mp3`: NLayer, `Mp3AudioFormatProvider`, `AddMp3Audio()`, `AudioLoadOptions.ScanForDuration`; then ID3v2 and ID3v1 tags, and WAV `LIST/INFO` | **done** |
+| 17 | Streaming: `IAudioStreamDecoder`, `IAudioStreamProvider`, `StreamSourceNode` over a bounded ring and a feeder thread, `OpenAsync`, streamed seek, `IsBuffering` and `Underruns` | **done** |
+| 18 | The demo's MP3, streamed clip, scrubber, cover art and buffering indicator | **done** |
+| 19 | `Kolvir.Feature.Audio.Flac` on PureFlac and `Kolvir.Feature.Audio.Ogg` on NVorbis, each a package and a registration and nothing else | **done** |
 
 ### Spike runs
 

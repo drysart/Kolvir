@@ -31,6 +31,7 @@ public class TrackBar : Control
     private const float MinimumTickSpacing = 4f;
 
     private Action<object>? _valueChanged;
+    private Action<object>? _dragEnded;
 
     private Orientation _orientation = Orientation.Horizontal;
     private float _minimum;
@@ -70,6 +71,37 @@ public class TrackBar : Control
     {
         ArgumentNullException.ThrowIfNull(handler);
         _valueChanged -= handler;
+    }
+
+    /// <summary>Adds a handler that runs once when a drag of the knob ends.</summary>
+    /// <param name="handler">The handler, which is given this bar.</param>
+    /// <returns>A token that removes the handler when it is disposed.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>A drag is continuous; the value it settles on is not.</b> <see cref="AddValueChangedHandler"/>
+    /// fires for every value the knob passes, which is what a label wants and what a consumer that
+    /// acts on the value does not: a slow drag across a bar with a thousand values is a thousand acts.
+    /// This fires once, at the end of the gesture, so the committed value is the one a consumer sees.
+    /// </para>
+    /// <para>
+    /// A press on the track, the wheel, the keyboard and <see cref="Value"/> itself do not begin a
+    /// drag, so they do not end one: those are discrete already, and the value change is the event.
+    /// The drag ends when the button is released, and also when the bar loses the focus or is
+    /// disabled mid-drag, because a knob the pointer no longer holds has still stopped moving.
+    /// </para>
+    /// </remarks>
+    public IDisposable AddDragEndedHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _dragEnded += handler;
+        return new HandlerToken<Action<object>>(RemoveDragEndedHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddDragEndedHandler"/> added.</summary>
+    public void RemoveDragEndedHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _dragEnded -= handler;
     }
 
     /// <summary>Whether the knob travels left and right or up and down. Defaults to horizontal.</summary>
@@ -265,13 +297,7 @@ public class TrackBar : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
-
-        if (_dragging)
-        {
-            _dragging = false;
-            ReleaseMouseCapture();
-            Invalidate();
-        }
+        EndDrag();
     }
 
     /// <summary>
@@ -357,6 +383,15 @@ public class TrackBar : Control
         base.OnEnabledChanged();
     }
 
+    /// <summary>Whether a drag of the knob is in progress, so a consumer can hold off until it ends.</summary>
+    /// <remarks>
+    /// <see cref="AddValueChangedHandler"/> fires continuously while the pointer moves; this is how a
+    /// consumer that acts on the value knows the difference between a value on the way and a value
+    /// that has been chosen. It is true between the press that starts a drag and the release - or the
+    /// lost focus - that ends it, and false for every other way the value changes.
+    /// </remarks>
+    public bool IsDragging => _dragging;
+
     private void EndDrag()
     {
         if (!_dragging)
@@ -367,6 +402,9 @@ public class TrackBar : Control
         _dragging = false;
         ReleaseMouseCapture();
         Invalidate();
+
+        // Once per gesture, and only for a gesture: the flag is what makes both true.
+        _dragEnded?.Invoke(this);
     }
 
     private bool IsVertical => _orientation == Orientation.Vertical;

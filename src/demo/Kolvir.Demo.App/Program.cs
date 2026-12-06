@@ -6,6 +6,9 @@ using Kolvir.Feature.AnimatedWebp;
 using Kolvir.Feature.Animations;
 using Kolvir.Feature.AssetLoading;
 using Kolvir.Feature.Audio;
+using Kolvir.Feature.Audio.Flac;
+using Kolvir.Feature.Audio.Mp3;
+using Kolvir.Feature.Audio.Ogg;
 using Kolvir.Feature.Badges;
 using Kolvir.Demo;
 using Kolvir.Feature.Automation;
@@ -249,6 +252,13 @@ internal static class Program
                 .AddAnimatedWebpImages()
                 .AddAppBadges()
                 .AddAudio()
+                // The three format packages, because the Audio page both streams a committed MPEG file
+                // and opens whatever the file picker returns. The audio feature names no decoder of
+                // its own, so a format that is not registered here is a format the page cannot play -
+                // and the picker's filter offers all four of these on purpose.
+                .AddMp3Audio()
+                .AddFlacAudio()
+                .AddOggAudio()
                 .AddWoffFonts()
                 .AddAssetLoading()
                 .AddAssetLoaderFactory(new DemoAssetLoaderFactory()),

@@ -1,0 +1,60 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A format package, in the four-folder layout of FEATURE-COST-POLICY.md section 4: `common/`
+       compiles into every target framework and a platform folder into the one framework that can use
+       it. A format package exists to hold a decoder's dependency - that is the whole reason the Ogg
+       decoder is here and not in Kolvir.Feature.Audio - so an application that plays only WAV UI
+       sounds restores the audio feature and nothing else. Nothing in this assembly runs unless an
+       application calls AddOggAudio(). -->
+  <PropertyGroup>
+    <TargetFrameworks>$(KolvirTargetFrameworks)</TargetFrameworks>
+    <RootNamespace>Kolvir.Feature.Audio.Ogg</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- The package is AOT compatible because its decoder is: NVorbis is pure managed with no
+         reflection, so the trimmer can see the whole reachability graph from the provider. -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Ogg Vorbis audio for Kolvir: a format provider for Kolvir.Feature.Audio, so an application that registers it loads an Ogg Vorbis file through the same call it loads a WAV.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
+  </ItemGroup>
+
+  <!-- NVorbis is the package's one dependency, and it is scoped to this project and no other: MIT,
+       fully managed, the reference C# Vorbis decoder, and it decodes from the format's own
+       specification. That is what makes "a compressed format arrives as a package" true rather than
+       a slogan. There is no central package management here, so the version is explicit. -->
+  <ItemGroup>
+    <PackageReference Include="NVorbis" Version="0.10.5" />
+  </ItemGroup>
+
+  <!-- The provider is public where an application names it, and the pieces beneath it are internal;
+       the tests drive them directly, because "the count came from the stream and not from a pass over
+       it" is a claim that needs the fixture builder to prove. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kolvir.Feature.Audio.Ogg.Tests" />
+  </ItemGroup>
+
+  <!-- The four-folder layout: `common/` is compiled into every target framework by the default glob,
+       and each platform folder only into the one framework that can use it. -->
+  <ItemGroup>
+    <Compile Remove="windows\**;linux\**;macos\**" />
+  </ItemGroup>
+
+  <!-- The three platform folders are empty, and that is the finding rather than an oversight: Vorbis
+       is decoded from the specification by managed code, so there is nothing platform-specific to put
+       in one. The folders stay because the layout is the package's shape. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Include="windows\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-macos'">
+    <Compile Include="macos\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="linux\**\*.cs" />
+  </ItemGroup>
+
+</Project>

@@ -120,7 +120,8 @@ stereo is the same arithmetic here as in a browser.
 | `AudioDestinationNode` | The end of the graph and the source of the device's block. |
 | `GainNode` | One a-rate `AudioParam` multiplying its input: volume, fades, and the envelope of a `Voice`. |
 | `ConstantSourceNode` | A constant offset with an a-rate `AudioParam`, so a parameter can be driven by a signal. `Start(when)` and `Stop(when)` are scheduled like any other source's, and it is the fixture every DSP test is built on. |
-| `AudioBufferSourceNode` | Plays an `AudioBuffer` once or in a loop, with `PlaybackRate` and `Detune` as a-rate parameters and `Start(when, offset, duration)` / `Stop(when)` scheduling. Raises `Ended`. |
+| `AudioBufferSourceNode` | Plays an `AudioBuffer` once or in a loop, with `PlaybackRate` and `Detune` as a-rate parameters and `Start(when, offset, duration)` / `Stop(when)` scheduling. Raises `Ended`. |
+| `StreamSourceNode` | Plays an `IAudioStreamDecoder` - a sound decoded as it plays. A bounded ring of interleaved frames, a dedicated feeder thread that starts on play, the same interpolation `AudioBufferSourceNode` applies, and `Start(when)`/`Stop(when)`/`Pause`/`Resume`/`Seek`. `FramesPlayed`, `Underruns` and `IsBuffering` are polled; `Ended` is raised on the render thread exactly as the buffer source raises it, for the end of the input. A decode failure is `Faulted` with the decoder's message rather than an end. |
 | `OscillatorNode` and `PeriodicWave` | Sine, square, sawtooth, triangle or a custom wave, from band-limited tables. `Frequency` and `Detune` are a-rate. |
 | `DelayNode` | A delay line whose maximum length is fixed at construction; the only node that can make a cycle legal. |
 | `BiquadFilterNode` | Eight responses from the specification's coefficients. `GetFrequencyResponse` reads the filter out on the caller's thread. |
