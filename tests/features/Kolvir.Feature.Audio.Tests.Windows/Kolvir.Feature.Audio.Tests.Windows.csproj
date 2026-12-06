@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The Windows half of the audio feature, tested where it can run. `windows/` holds the XAudio2
+       sink, and Kolvir binds it only from a `net10.0-windows` project - the portable suite resolves
+       the `net10.0` inner build, where none of this code exists.
+
+       What is asserted here is what a machine without an output device can still exercise: a sink
+       that cannot open one is a sink whose engine may be half built, and its teardown is the same
+       native release path a working sink takes on the way out. The callback ordering that a live
+       device makes dangerous needs a live device; the remarks on `XAudio2Sink.Release` say so. -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Kolvir.Feature.Audio.Tests.Windows</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <IsAotCompatible>false</IsAotCompatible>
+    <EnableMSTestRunner>false</EnableMSTestRunner>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="MSTest.TestAdapter" Version="3.11.1" />
+    <PackageReference Include="MSTest.TestFramework" Version="3.11.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\core\Kolvir\Kolvir.csproj" />
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
+  </ItemGroup>
+
+</Project>

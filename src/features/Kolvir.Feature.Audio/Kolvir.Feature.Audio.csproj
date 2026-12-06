@@ -35,6 +35,7 @@
        that regresses silently if nothing watches it. -->
   <ItemGroup>
     <InternalsVisibleTo Include="Kolvir.Feature.Audio.Tests" />
+    <InternalsVisibleTo Include="Kolvir.Feature.Audio.Tests.Windows" />
   </ItemGroup>
 
   <!-- The four-folder layout: `common/` is compiled into every target framework by the default glob,
