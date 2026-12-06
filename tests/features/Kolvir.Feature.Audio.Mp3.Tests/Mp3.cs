@@ -36,13 +36,17 @@ internal static class Mp3
     /// <param name="frames">How many frames to write.</param>
     /// <param name="sampleRate">44100 or 48000.</param>
     /// <param name="stereo">True for two channels.</param>
-    public static byte[] Cbr(int frames, int sampleRate = 44_100, bool stereo = false)
+    /// <param name="bitrateIndex">
+    /// The header's four-bit bitrate field, which is index 9 - 128 kbit/s - by default. 14 is 320
+    /// kbit/s, the top of MPEG-1's ladder.
+    /// </param>
+    public static byte[] Cbr(int frames, int sampleRate = 44_100, bool stereo = false, int bitrateIndex = 9)
     {
         var bytes = new List<byte>(frames * 420);
 
         for (int frame = 0; frame < frames; frame++)
         {
-            bytes.AddRange(Frame(sampleRate, stereo, bitrateIndex: 9));
+            bytes.AddRange(Frame(sampleRate, stereo, bitrateIndex));
         }
 
         return [.. bytes];

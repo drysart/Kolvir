@@ -159,12 +159,16 @@ The rules, each one already the rule somewhere else in the library:
   duration, and null when the source did not say and cannot be asked: a progress bar with no maximum
   is honest and one with a guessed maximum is not. A caller that does not want to think about it
   writes `clip.Duration ?? TimeSpan.Zero`.
-- **A streamed clip reports the length its container declares, and null otherwise.** `OpenAsync` reads
-  a tag, a header or a container index and stops there: an MP3 with no Xing/Info/VBRI frame count has
-  no length until its last frame arrives, and the stream decoder will not pass over the frames to find
-  one, because that pass is the cost streaming exists to avoid. So a streamed clip's duration is null
-  far more often than a decoded one's, and a UI showing it must say "unknown" rather than `0.00 s` -
-  the second is a claim that the clip is empty.
+- **A streamed clip reports what the file states about itself, and null when it states nothing
+  measurable.** `OpenAsync` reads a tag, a header or a container index and stops there. For MPEG audio
+  that means a frame count from a Xing, Info or VBRI tag, or - for a file whose frames are all one
+  length - the arithmetic that a constant-bitrate file allows: its length over one frame's length is
+  its frame count and its bits over its bitrate is its duration. The file has to prove it first, by
+  dividing evenly and by having the same frame at its end and at a few points inside, which a
+  variable-bitrate file does not do by accident. See `Mp3ConstantBitRate`. What it never does is scan:
+  decoding the file to count the frames is the cost streaming exists to avoid, so a tagless
+  variable-bitrate MP3 is null. A UI showing a null must say "unknown" rather than `0.00 s` - the
+  second is a claim that the clip is empty.
 - **A voice says why it ended.** `Voice.EndReason` is `Completed` for a sound that played out and
   `Stopped` for one the application stopped - and a stop still raises no finished handler, because
   the caller who stopped already knows. `Voice.Seek` moves a voice to a position and keeps playing

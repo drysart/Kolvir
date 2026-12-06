@@ -12,11 +12,13 @@ namespace Kolvir.Feature.Audio.Mp3;
 /// the same samples: NLayer reads the same frames either way.
 /// </para>
 /// <para>
-/// <b>Its duration is the tag's claim, or null.</b> The frame count comes from the Xing, Info or VBRI
-/// tag written into the first frame, minus the encoder delay and padding that are not audio. When
-/// there is no such tag the answer is null rather than a scan: decoding the file to count its frames
-/// is the work streaming exists to avoid, and a guessed length is worse than an honest absence. That
-/// is why <see cref="AudioClip.Duration"/> is nullable.
+/// <b>Its duration is what the file states, and null when it states nothing measurable.</b> A frame
+/// count comes from the Xing, Info or VBRI tag written into the first frame, minus the encoder delay
+/// and padding that are not audio. A file with no such tag is measured only when it can prove it is
+/// constant-bitrate, where its length over one frame's length is arithmetic rather than a guess - see
+/// <see cref="Mp3ConstantBitRate"/>. Anything else is null rather than a scan, because decoding the
+/// file to count its frames is the work streaming exists to avoid, and a guessed length is worse than
+/// an honest absence. That is why <see cref="AudioClip.Duration"/> is nullable.
 /// </para>
 /// <para>
 /// <b>One thread touches this.</b> The feeder calls <see cref="Read"/> and <see cref="Seek"/>; the
@@ -49,17 +51,26 @@ internal sealed class Mp3StreamDecoder : IAudioStreamDecoder
     /// <param name="format">The frame header parsed from the peeked bytes.</param>
     /// <param name="tag">The variable-bitrate tag, when the first frame carried one.</param>
     /// <param name="tags">The fields the file states about itself, read from the tag in front of the audio.</param>
+    /// <param name="firstFrameOffset">Where the audio starts, past any tag in front of it.</param>
     public Mp3StreamDecoder(
         Stream source,
         Stream stream,
         Mp3FrameHeader.Frame format,
         Mp3FrameHeader.VbrTag? tag,
-        AudioTags tags)
+        AudioTags tags,
+        int firstFrameOffset)
     {
         _stream = stream;
         Tags = tags;
         _channels = format.Channels;
         _sampleRate = format.SampleRate;
+
+        // Measured before the decoder is built, because measuring seeks the stream and the decoder is
+        // about to read from it. A tag's count, when there is one, is still what wins below: this is
+        // for the files that declare nothing.
+        TimeSpan? measured = Mp3ConstantBitRate.TryMeasure(stream, format, firstFrameOffset, out var constant)
+            ? constant
+            : null;
 
         // NLayer's stream constructor leaves the stream open, which is the ownership rule here: the
         // clip closes it, and the decoder never does.
@@ -71,6 +82,7 @@ internal sealed class Mp3StreamDecoder : IAudioStreamDecoder
             // the peek did not hold the first frame. The decoder's reading of the stream is the
             // authority; a duration from a different frame would be a different file's.
             tag = null;
+            measured = null;
         }
 
         _channels = _file.Channels;
@@ -78,7 +90,7 @@ internal sealed class Mp3StreamDecoder : IAudioStreamDecoder
 
         _duration = tag is { } value && _sampleRate > 0
             ? TimeSpan.FromSeconds((double)value.Samples(format.SamplesPerFrame) / _sampleRate)
-            : null;
+            : measured;
 
         Format = new AudioFormat(_sampleRate, _channels);
     }

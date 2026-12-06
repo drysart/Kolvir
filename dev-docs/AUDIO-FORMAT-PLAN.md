@@ -566,7 +566,7 @@ Two kinds of entry point, and the rule that decides which is which is stated onc
 |---|---|---|
 | Result | `IsStreamed == false` | `IsStreamed` is whatever the provider could do |
 | Samples | decoded, in an `AudioBuffer` | decoded on demand, by a feeder thread |
-| `Duration` | exact | from the header, or null |
+| `Duration` | exact | from the header, or a constant-bitrate file's length, or null |
 | Input seekable | not required: a non-seekable stream is handed over as a prefix | not required: a non-seekable stream is first-class |
 | Input retained | never | the decoder holds it for the clip's lifetime |
 | Input size bound | `BufferLimit` of **decoded float32** (64 MiB) | none: the ring is the bound |
@@ -959,9 +959,12 @@ decoder has already read. That is why `Tags` is on `IAudioStreamDecoder` and not
 - **A decoded clip's duration is exact**, because the buffer's frame count is the duration. No
   scanning, no estimate.
 - **A streamed clip's duration comes from the header**: the Xing/VBRI frame count where there is one,
-  minus encoder delay and padding. When there is none, NLayer's frame scan would answer - and that is
-  exactly the work `OpenAsync` exists to avoid, so `OpenAsync` does **not** scan and the duration is
-  `null`.
+  minus encoder delay and padding. A file with no such tag is measured from its own length when it can
+  prove it is constant-bitrate - every frame the same size, checked by dividing evenly and by parsing
+  the first, the last and a few frames between - because then the file's length over one frame's
+  length *is* the frame count rather than an estimate. That is what a browser shows for such a file.
+  Anything else and NLayer's frame scan would answer, which is exactly the work `OpenAsync` exists to
+  avoid, so `OpenAsync` does **not** scan and the duration is `null`.
 - **A live stream's duration is null and its `CanSeek` is false, and both are facts about the source**
   rather than limitations of the decoder: a source that never ends has no length, and one that cannot
   rewind cannot be seeked. That is the honest answer, not a degraded one, and it is why `Duration` is

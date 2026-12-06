@@ -335,8 +335,9 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
     /// <remarks>
     /// The peek is what makes the duration possible without the scan: an MPEG file states its frame
     /// count in a tag inside its first frame, so reading a few kilobytes is enough to answer, and the
-    /// bytes read are replayed in front of the decoder so nothing is lost. A file with no such tag
-    /// reports no duration, and the audio plays either way.
+    /// bytes read are replayed in front of the decoder so nothing is lost. A file with no such tag is
+    /// measured from its length when it can prove its frames are all one size, and otherwise reports no
+    /// duration - the audio plays either way.
     /// </remarks>
     public async ValueTask<IAudioStreamDecoder> OpenAsync(
         Stream stream,
@@ -402,7 +403,7 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
             source = new PrefixedStream(peek.AsMemory(0, read), stream);
         }
 
-        return new Mp3StreamDecoder(source, stream, frame, tag, tags);
+        return new Mp3StreamDecoder(source, stream, frame, tag, tags, offset);
     }
 
     /// <summary>

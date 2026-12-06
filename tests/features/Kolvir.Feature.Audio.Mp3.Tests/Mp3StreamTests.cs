@@ -69,16 +69,94 @@ public sealed class Mp3StreamTests
     }
 
     [TestMethod]
-    public async Task AStreamWithNoDeclaredLengthReportsNoneRatherThanScanning()
+    public async Task ATaglessCbrStreamReportsTheLengthItsFramesAdd()
     {
-        var file = Mp3.Cbr(40);
+        // 48 kHz, where every bitrate in the table divides into a whole frame: a frame of 128 kbit/s at
+        // 48 kHz is 384 bytes with no padding, so the file's length over a frame's length is its frame
+        // count and the arithmetic lands exactly on the sample count. This is what a browser shows for
+        // a tagless constant-bitrate file, and it is not a scan: four frame headers are read.
+        const int frames = 40;
+        var file = Mp3.Cbr(frames, sampleRate: 48_000);
         var decoder = await Open(file);
 
-        Assert.IsNull(decoder.Duration, "no tag, no length - and no scan either");
+        Assert.AreEqual(
+            TimeSpan.FromSeconds((double)(frames * Mp3.SamplesPerFrame) / 48_000),
+            decoder.Duration,
+            "no tag, but the file is constant-bitrate, so its length is its duration");
 
         var streamed = await ReadAll(decoder);
 
-        Assert.AreEqual(40 * Mp3.SamplesPerFrame, streamed.Length, "the audio is all there, whatever the length");
+        Assert.AreEqual(frames * Mp3.SamplesPerFrame, streamed.Length, "and the audio is all there");
+
+        decoder.Dispose();
+    }
+
+    [TestMethod]
+    public async Task TheShapeOfFileThatPromptedThisIsMeasuredExactly()
+    {
+        // 320 kbit/s, 48 kHz, stereo, no tag: a frame of 960 bytes and 1152 samples, 6169 of them. That
+        // is 5,922,240 bytes, and the two routes to the length agree exactly - 5,922,240 bytes times
+        // eight over 320,000 bits a second, and 6169 frames of 1152 samples at 48 kHz, both 148.056 s.
+        // This is the file a browser shows a duration for and this package used to report as unknown.
+        const int frames = 6_169;
+        var file = Mp3.Cbr(frames, sampleRate: 48_000, stereo: true, bitrateIndex: 14);
+
+        Assert.AreEqual(5_922_240, file.Length, "6169 frames of 960 bytes");
+
+        var decoder = await Open(file);
+
+        Assert.AreEqual(148.056, decoder.Duration!.Value.TotalSeconds, 1e-9);
+        Assert.AreEqual(
+            TimeSpan.FromSeconds((double)(frames * Mp3.SamplesPerFrame) / 48_000),
+            decoder.Duration,
+            "the arithmetic lands on the sample count, not near it");
+
+        decoder.Dispose();
+    }
+
+    [TestMethod]
+    public async Task ATaglessVbrStreamReportsNoLengthRatherThanScanning()
+    {
+        // The frames alternate between two bitrates, so their total is not a whole number of frames of
+        // the first one's length and the last frame is a different size - the two checks that make the
+        // constant-bitrate arithmetic arithmetic rather than a guess about file size.
+        var file = Mp3.VbrWithoutXing(25);
+        var decoder = await Open(file);
+
+        Assert.IsNull(decoder.Duration, "a variable-bitrate file with no tag has no length to divide");
+
+        var streamed = await ReadAll(decoder);
+
+        Assert.AreEqual(25 * Mp3.SamplesPerFrame, streamed.Length, "the audio is all there, whatever the length");
+
+        decoder.Dispose();
+    }
+
+    [TestMethod]
+    public async Task AStreamThatCannotSeekReportsNoLengthBecauseThereIsNothingToDivide()
+    {
+        // The same constant-bitrate bytes through a stream with no length and no way back: the
+        // measurement needs both, so the answer is null rather than a different one.
+        var file = Mp3.Cbr(20, sampleRate: 48_000);
+        var decoder = await Open(file, forwardOnly: true);
+
+        Assert.IsFalse(decoder.CanSeek);
+        Assert.IsNull(decoder.Duration, "a stream that cannot be measured is not measured");
+
+        Assert.AreEqual(20 * Mp3.SamplesPerFrame, (await ReadAll(decoder)).Length);
+
+        decoder.Dispose();
+    }
+
+    [TestMethod]
+    public async Task ACbrStreamThatIsNotAWholeNumberOfFramesReportsNoLength()
+    {
+        // Three bytes past the last frame: a length that is not a multiple of the frame length is the
+        // divisibility check failing, and the honest answer is that this cannot be measured.
+        var file = Mp3.Cbr(20, sampleRate: 48_000);
+        var decoder = await Open([.. file, 0x00, 0x00, 0x00]);
+
+        Assert.IsNull(decoder.Duration, "the audio region is not a whole number of frames");
 
         decoder.Dispose();
     }

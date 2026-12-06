@@ -23,18 +23,57 @@ internal static class Mp3FrameHeader
     /// <summary>The sample rates of the three MPEG versions, indexed by the header's two bits.</summary>
     private static readonly int[] Mpeg1Rates = [44100, 48000, 32000];
 
+    /// <summary>
+    /// The bitrates of MPEG-1 Layer III in bits per second, indexed by the header's four bits.
+    /// </summary>
+    /// <remarks>
+    /// Layer I and II have their own tables and this package decodes neither, so index 0 - "free
+    /// format", which has no rate to divide by - is the only entry that stays zero.
+    /// </remarks>
+    private static readonly int[] Mpeg1Layer3Bitrates =
+        [0, 32000, 40000, 48000, 56000, 64000, 80000, 96000, 112000, 128000, 160000, 192000, 224000, 256000, 320000];
+
+    /// <summary>The bitrates of MPEG-2 and 2.5 Layer III, which are half MPEG-1's ladder.</summary>
+    private static readonly int[] Mpeg2Layer3Bitrates =
+        [0, 8000, 16000, 24000, 32000, 40000, 48000, 56000, 64000, 80000, 96000, 112000, 128000, 144000, 160000];
+
     private static readonly int[] Mpeg2Rates = [22050, 24000, 16000];
 
     private static readonly int[] Mpeg25Rates = [11025, 12000, 8000];
 
     /// <summary>What one frame header says, in the terms the rest of the package uses.</summary>
+    /// <param name="Version">1, 2 or 25, which is how the format numbers them.</param>
+    /// <param name="Layer">1, 2 or 3.</param>
+    /// <param name="SampleRate">Samples per second, from the version's table.</param>
+    /// <param name="Channels">One for a single-channel mode, two otherwise.</param>
+    /// <param name="SamplesPerFrame">How many samples one frame decodes to.</param>
+    /// <param name="SideInfoBytes">The header and side information, which is what a tag sits behind.</param>
+    /// <param name="BitRate">Bits per second, which with the rate decides how long the frame is.</param>
+    /// <param name="Padded">Whether this frame carries its one extra byte, which is how a CBR stream
+    /// keeps its average rate exact at a rate the frame length cannot divide evenly.</param>
     internal readonly record struct Frame(
         int Version,
         int Layer,
         int SampleRate,
         int Channels,
         int SamplesPerFrame,
-        int SideInfoBytes);
+        int SideInfoBytes,
+        int BitRate,
+        bool Padded)
+    {
+        /// <summary>
+        /// How many bytes this frame occupies, padding included.
+        /// </summary>
+        /// <remarks>
+        /// A Layer III frame is eight samples a byte, so its length is
+        /// <c>samplesPerFrame / 8 * bitRate / sampleRate</c> - the familiar <c>144 * bitRate /
+        /// sampleRate</c> at MPEG-1 and <c>72 * ...</c> at MPEG-2 - plus the padding bit, which carries
+        /// the fraction that division drops. At 48 kHz every table bitrate divides exactly; at 44.1 kHz
+        /// almost none of them do, which is why a real CBR file pads some frames and why the arithmetic
+        /// below only holds a whole file when its length is a whole number of frames.
+        /// </remarks>
+        public int FrameLength => ((SamplesPerFrame / 8) * BitRate / SampleRate) + (Padded ? 1 : 0);
+    }
 
     /// <summary>Reads the frame header at <paramref name="offset"/>, or reports that there is not one.</summary>
     /// <param name="data">The bytes to read from, which may be a truncated prefix.</param>
@@ -85,6 +124,14 @@ internal static class Mp3FrameHeader
 
         int channels = channelMode == 3 ? 1 : 2;
 
+        // The bitrate ladder depends on the version as well as the layer: MPEG-2 and 2.5 Layer III top
+        // out at 160 kbit/s, which is MPEG-1's eighth rung.
+        int bitRate = version == 1
+            ? Mpeg1Layer3Bitrates[bitRateIndex]
+            : Mpeg2Layer3Bitrates[bitRateIndex];
+
+        bool padded = ((data[offset + 2] >> 1) & 0x01) != 0;
+
         // Layer III splits Layer III frame length into "samples" differently by version, and its side
         // information - which is what the Xing tag sits behind - depends on both version and channels.
         int samplesPerFrame = layer switch
@@ -103,7 +150,15 @@ internal static class Mp3FrameHeader
                 : (channels == 1 ? 9 : 17),
         };
 
-        frame = new Frame(version, layer, sampleRate, channels, samplesPerFrame, 4 + (hasCrc ? 2 : 0) + sideInfo);
+        frame = new Frame(
+            version,
+            layer,
+            sampleRate,
+            channels,
+            samplesPerFrame,
+            4 + (hasCrc ? 2 : 0) + sideInfo,
+            bitRate,
+            padded);
 
         return true;
     }
