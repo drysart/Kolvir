@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The asset-loading audio decoder's suite, in an assembly of its own for the same reason the
+       decoder is a package of its own.
+
+       There is no network and no audio device: a fake HttpMessageHandler is the transport and the
+       engine is built over no platform at all, which is how the audio package's own suite drives a
+       clip without opening an output. Everything asserted here is ownership - which half closes a
+       stream, and when - because that failure shows up as a stuck connection rather than as a wrong
+       value. -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Kolvir.Feature.AssetLoading.Audio.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <IsAotCompatible>false</IsAotCompatible>
+    <EnableMSTestRunner>false</EnableMSTestRunner>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="MSTest.TestAdapter" Version="3.11.1" />
+    <PackageReference Include="MSTest.TestFramework" Version="3.11.1" />
+    <PackageReference Include="coverlet.collector" Version="6.0.4">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The MPEG provider is what streams: the two formats this feature ships read a stream whole, so
+         an MP3 is the only way to prove the detach branch without inventing a decoder. -->
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.Audio.Mp3\Kolvir.Feature.Audio.Mp3.csproj" />
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.AssetLoading\Kolvir.Feature.AssetLoading.csproj" />
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.AssetLoading.Http\Kolvir.Feature.AssetLoading.Http.csproj" />
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.AssetLoading.Audio\Kolvir.Feature.AssetLoading.Audio.csproj" />
+    <!-- One criterion is about the two conveniences composing: AddHttpAssetLoading() and
+         AddHttpAudioLoading() in either order must leave one transport and both decoders. That needs
+         the image decoder next to the audio one. -->
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.AssetLoading.Imaging\Kolvir.Feature.AssetLoading.Imaging.csproj" />
+  </ItemGroup>
+
+</Project>

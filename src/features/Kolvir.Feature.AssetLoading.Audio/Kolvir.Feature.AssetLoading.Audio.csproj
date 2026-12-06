@@ -1,0 +1,64 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A feature package, in the four-folder layout of FEATURE-COST-POLICY.md section 4: `common/`
+       compiles into every target framework and each platform folder into the one framework that can
+       use it, so a single `dotnet pack` writes one `lib/` folder and one dependency group per
+       platform. Nothing in this assembly runs unless an application calls AddHttpAudioLoading() or
+       AddAudioAssetDecoding(). -->
+  <PropertyGroup>
+    <!-- The frameworks a package ships for: every platform, which is what `dotnet pack` needs and what
+         the pack job asks for by name. Everything else gets the platform it is running on plus the
+         portable framework, from KolvirTargetFrameworks in Directory.Build.props, so a build only
+         needs the workload of the platform it is on. -->
+    <TargetFrameworks>$(KolvirTargetFrameworks)</TargetFrameworks>
+    <RootNamespace>Kolvir.Feature.AssetLoading.Audio</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- AOT compatible for the same reason the library is: an application that opts in publishes the
+         same way whether it did or not. The decoder calls one interface method and asks the clip it
+         got back whether it streams, so there is nothing for the trimmer to give up on. -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Audio decoding for Kolvir's asset loading: turns a transport's bytes into an AudioClip, keeping the stream for a clip that streams and closing it for one that does not.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The decoder produces AudioClip, so this package names audio and therefore references it - the
+         same rule the imaging package follows (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D11).
+         The HTTP reference is here for AddHttpAudioLoading(), which names an audio decoder and a
+         transport, and for the same reason AddHttpAssetLoading() could not stay in `.Http`. -->
+    <ProjectReference Include="..\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
+    <ProjectReference Include="..\Kolvir.Feature.AssetLoading\Kolvir.Feature.AssetLoading.csproj" />
+    <ProjectReference Include="..\Kolvir.Feature.AssetLoading.Http\Kolvir.Feature.AssetLoading.Http.csproj" />
+  </ItemGroup>
+
+  <!-- The decoder is internal: an application names AddAudioAssetDecoding() or AddHttpAudioLoading(),
+       and a decoder of its own is five lines. The suite drives it through the same registration an
+       application uses, and needs to see what the clip holds, so this assembly grants that to it. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kolvir.Feature.AssetLoading.Audio.Tests" />
+  </ItemGroup>
+
+  <!-- The four-folder layout: `common/` is compiled into every target framework by the default glob,
+       and each platform folder only into the one framework that can use it. A file added to
+       `common/` needs no build change, which is the point of doing it by folder. -->
+  <ItemGroup>
+    <Compile Remove="windows\**;linux\**;macos\**" />
+  </ItemGroup>
+
+  <!-- The three platform folders are empty, and that is the finding rather than an oversight: the
+       decoder is a delegate and a rule about which half owns a stream, and the platform half it plays
+       through is Kolvir.Feature.Audio's. The folders stay because the layout is the package's shape -
+       the `lib/` folders and dependency groups come from these same inner builds either way. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Include="windows\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-macos'">
+    <Compile Include="macos\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="linux\**\*.cs" />
+  </ItemGroup>
+
+</Project>

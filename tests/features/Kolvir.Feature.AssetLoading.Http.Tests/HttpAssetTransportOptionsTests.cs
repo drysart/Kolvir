@@ -7,12 +7,12 @@ namespace Kolvir.Feature.AssetLoading.Http.Tests;
 [TestClass]
 [TestCategory("Feature")]
 [TestCategory("AssetLoading.Http")]
-public sealed class HttpAssetLoaderOptionsTests
+public sealed class HttpAssetTransportOptionsTests
 {
     [TestMethod]
     public void TheDefaultsAreTheDocumentedOnes()
     {
-        var options = new HttpAssetLoaderOptions();
+        var options = new HttpAssetTransportOptions();
 
         Assert.AreEqual(12, options.MaxConcurrentRequests);
         Assert.AreEqual(6, options.MaxConcurrentRequestsPerHost);
@@ -25,7 +25,7 @@ public sealed class HttpAssetLoaderOptionsTests
     [TestMethod]
     public void ALimitOfZeroIsLegalAndPausesAdmissions()
     {
-        var options = new HttpAssetLoaderOptions { MaxConcurrentRequests = 0 };
+        var options = new HttpAssetTransportOptions { MaxConcurrentRequests = 0 };
 
         Assert.AreEqual(0, options.MaxConcurrentRequests, "zero is how an application pauses new admissions without aborting work");
     }
@@ -33,7 +33,7 @@ public sealed class HttpAssetLoaderOptionsTests
     [TestMethod]
     public void ANegativeLimitIsRefused()
     {
-        var options = new HttpAssetLoaderOptions();
+        var options = new HttpAssetTransportOptions();
 
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => options.MaxConcurrentRequests = -1);
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => options.MaxConcurrentRequestsPerHost = -1);
@@ -42,7 +42,7 @@ public sealed class HttpAssetLoaderOptionsTests
     [TestMethod]
     public void ATimeoutMustBePositiveOrInfinite()
     {
-        var options = new HttpAssetLoaderOptions();
+        var options = new HttpAssetTransportOptions();
 
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => options.Timeout = TimeSpan.Zero);
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => options.Timeout = TimeSpan.FromSeconds(-1));
@@ -55,7 +55,7 @@ public sealed class HttpAssetLoaderOptionsTests
     [TestMethod]
     public void AUserAgentWithALineBreakIsRefused()
     {
-        var options = new HttpAssetLoaderOptions();
+        var options = new HttpAssetTransportOptions();
 
         Assert.ThrowsExactly<ArgumentException>(() => options.UserAgent = "MyApp/1.0\r\nX-Injected: yes");
         Assert.ThrowsExactly<ArgumentException>(() => options.UserAgent = string.Empty);

@@ -47,7 +47,7 @@ internal sealed class AssetLoadingPage : DemoPage
     private const float RowHeight = 56f;
     private const float RowSpacing = 4f;
 
-    /// <summary>The row whose URI the factory deliberately does not claim.</summary>
+    /// <summary>The row whose URI the transport deliberately does not claim.</summary>
     private const int FailedRow = 5;
 
     private const int JumpRow = 28;
@@ -64,7 +64,7 @@ internal sealed class AssetLoadingPage : DemoPage
     private Label _snapshot = null!;
     private Label _started = null!;
     private IAssetLoadManager? _manager;
-    private DemoAssetLoaderFactory? _factory;
+    private DemoAssetTransport? _transport;
 
     /// <summary>Builds the page, once, for the life of the window.</summary>
     /// <param name="shell">The window the page is shown in.</param>
@@ -78,7 +78,7 @@ internal sealed class AssetLoadingPage : DemoPage
         card.Controls.Add(Note(
             "Each row is an Image following its own SourceUri, in a list longer than the viewport. "
             + "Scrolling changes EffectiveInView, which moves a load between Visible (1000) and "
-            + "Background (0); the manager starts the highest first. The demo's factory is a real gate "
+            + "Background (0); the manager starts the highest first. The demo's transport is a real gate "
             + "- three fetches at a time per host - and waits 220 ms per fetch so the queue is "
             + "watchable. There is no network: the URIs are synthetic and the sample draws the tiles."));
 
@@ -92,7 +92,7 @@ internal sealed class AssetLoadingPage : DemoPage
         card.Controls.Add(buttons);
 
         card.Controls.Add(new Label(
-            $"Row {FailedRow + 1} is deliberate: its URI is outside what the factory claims, so the "
+            $"Row {FailedRow + 1} is deliberate: its URI is outside what the transport claims, so the "
             + "provider refuses it and the control is Failed with a NotSupportedException. Retrying it "
             + "is the two-assignment form - SourceUri = null, then the URI again - and an unclaimed URI "
             + "fails the same way, because the fault is configuration rather than something transient.")
@@ -170,7 +170,7 @@ internal sealed class AssetLoadingPage : DemoPage
     {
         string uri = row == FailedRow
             ? $"unclaimed://missing/{row + 1:00}.png"
-            : $"{DemoAssetLoaderFactory.Scheme}://tiles/{row + 1:00}";
+            : $"{DemoAssetTransport.Scheme}://tiles/{row + 1:00}";
         _uris[row] = uri;
 
         var panel = new Panel
@@ -261,10 +261,11 @@ internal sealed class AssetLoadingPage : DemoPage
         panel.Controls.Add(Heading("Snapshot()"));
         panel.Controls.Add(ScrollCaption("the manager's queue, read down from the top"));
         panel.Controls.Add(new Label(
-            "Read down from the top: row, priority, phase, live CanLoadNow. A top entry that says "
-            + "gated is why nothing below it started. The URIs are assigned while the page is "
-            + "unhosted, as an application does; the pass that can answer confirms each load's "
-            + "priority.")
+            "Read down from the top: sequence, priority, phase, live CanLoadNow. A top entry that says "
+            + "gated is why nothing below it started. The sequence is the number the request was "
+            + "submitted with - the handle the manager holds is the composed one, so the row is not "
+            + "readable from it. The URIs are assigned while the page is unhosted, as an application "
+            + "does; the pass that can answer confirms each load's priority.")
         {
             Dock = XDock.Top,
             AutoSize = false,
@@ -286,7 +287,7 @@ internal sealed class AssetLoadingPage : DemoPage
         };
         panel.Controls.Add(_snapshot);
 
-        _started = new Label("The factory resolves with the services.")
+        _started = new Label("The transport resolves with the services.")
         {
             Dock = XDock.Bottom,
             AutoSize = false,
@@ -376,7 +377,7 @@ internal sealed class AssetLoadingPage : DemoPage
             + $" · in view {inView} of {RowCount}";
     }
 
-    /// <summary>Reads the manager's queue and the factory's fetch counters into the readout.</summary>
+    /// <summary>Reads the manager's queue and the transport's request counters into the readout.</summary>
     private void RefreshSnapshot()
     {
         IAssetLoadManager? manager = ResolveManager();
@@ -394,12 +395,13 @@ internal sealed class AssetLoadingPage : DemoPage
             for (int index = 0; index < shown; index++)
             {
                 AssetLoadSnapshot entry = entries[index];
-                string row = entry.Loader is DemoAssetLoader demo
-                    ? demo.Row.ToString("00", CultureInfo.InvariantCulture)
-                    : "--";
 
+                // The loader the manager holds is the composed handle, not the transport's fetch, so
+                // the row a request names is not readable from it. The submission sequence is: it is
+                // what the walk orders equal priorities by, and it is the number the queue is about
+                // (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D6).
                 builder.Append(index == 0 ? "> " : "  ")
-                    .Append(row).Append("  ")
+                    .Append(entry.Sequence.ToString("00", CultureInfo.InvariantCulture)).Append("  ")
                     .Append(DescribePriority(entry.Priority)).Append("  ")
                     .Append(entry.Phase == AssetLoadPhase.Running ? "Running" : "Queued ").Append("  ")
                     .Append(entry.CanLoadNow ? "can load" : "gated")
@@ -418,23 +420,23 @@ internal sealed class AssetLoadingPage : DemoPage
             _snapshot.Text = builder.ToString().TrimEnd('\n');
         }
 
-        DemoAssetLoaderFactory? factory = ResolveFactory();
+        DemoAssetTransport? transport = ResolveTransport();
 
-        if (factory is null)
+        if (transport is null)
         {
-            _started.Text = "The factory resolves with the services.";
+            _started.Text = "The transport resolves with the services.";
             return;
         }
 
-        int[] started = factory.StartedRows;
+        int[] started = transport.StartedRows;
         string order = started.Length == 0
             ? "No fetch has started yet."
             : "Start order: "
               + string.Join(' ', started.Select(static row => row.ToString("00", CultureInfo.InvariantCulture)));
 
         _started.Text =
-            $"Fetches {factory.FetchCount} started, {factory.InFlight} in flight now, "
-            + $"gate {DemoAssetLoaderFactory.MaxConcurrentFetchesPerHost} per host.\n{order}";
+            $"Fetches {transport.FetchCount} started, {transport.InFlight} in flight now, "
+            + $"gate {DemoAssetTransport.MaxConcurrentFetchesPerHost} per host.\n{order}";
     }
 
     private static string DescribePriority(int priority) => priority switch
@@ -447,9 +449,9 @@ internal sealed class AssetLoadingPage : DemoPage
     private IAssetLoadManager? ResolveManager() =>
         _manager ??= _list.Host?.Services?.GetService<IAssetLoadManager>();
 
-    private DemoAssetLoaderFactory? ResolveFactory() =>
-        _factory ??= _list.Host?.Services?.GetServices<IAssetLoaderFactory>()
-            .OfType<DemoAssetLoaderFactory>()
+    private DemoAssetTransport? ResolveTransport() =>
+        _transport ??= _list.Host?.Services?.GetServices<IAssetTransport>()
+            .OfType<DemoAssetTransport>()
             .FirstOrDefault();
 
     /// <summary>Re-reads the readouts from the frame being painted.</summary>

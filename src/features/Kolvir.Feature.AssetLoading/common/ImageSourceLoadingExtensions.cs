@@ -28,10 +28,11 @@ namespace Kolvir.Feature.AssetLoading;
 /// feature rather than from a second notion of visibility (section 3.15).
 /// </para>
 /// <para>
-/// <b>What an application has to do.</b> Call <c>services.AddAssetLoading()</c> and register at least
-/// one factory with <c>services.AddAssetLoaderFactory()</c>. Nothing starts until the control can
-/// reach those services through <see cref="Control.Services"/>, which is why a URI assigned before the
-/// control is attached waits at <see cref="ImageSourceLoadState.Pending"/> (sections 2.2 and 6.1).
+/// <b>What an application has to do.</b> Call <c>services.AddAssetLoading()</c> and register a
+/// transport and an image decoder - or the one convenience that registers both,
+/// <c>services.AddHttpAssetLoading()</c>. Nothing starts until the control can reach those services
+/// through <see cref="Control.Services"/>, which is why a URI assigned before the control is attached
+/// waits at <see cref="ImageSourceLoadState.Pending"/> (sections 2.2 and 6.1).
 /// </para>
 /// <para>
 /// <b>Ownership.</b> The loaded image belongs to the feature: it is disposed when it is replaced, when

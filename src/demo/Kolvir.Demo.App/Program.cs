@@ -5,6 +5,7 @@ using Kolvir.Feature.AnimatedGif;
 using Kolvir.Feature.AnimatedWebp;
 using Kolvir.Feature.Animations;
 using Kolvir.Feature.AssetLoading;
+using Kolvir.Feature.AssetLoading.Imaging;
 using Kolvir.Feature.Audio;
 using Kolvir.Feature.Audio.Flac;
 using Kolvir.Feature.Audio.Mp3;
@@ -261,7 +262,8 @@ internal static class Program
                 .AddOggAudio()
                 .AddWoffFonts()
                 .AddAssetLoading()
-                .AddAssetLoaderFactory(new DemoAssetLoaderFactory()),
+                .AddAssetTransport(new DemoAssetTransport())
+                .AddImageAssetDecoding(),
 #if WINDOWS
             // A WinExe has no console of its own; borrow the parent's so diagnostics are visible.
             AttachConsole = true,
@@ -1023,7 +1025,8 @@ internal static class Program
             ConfigureServices = services => services
                 .AddWoffFonts()
                 .AddAssetLoading()
-                .AddAssetLoaderFactory(new DemoAssetLoaderFactory()),
+                .AddAssetTransport(new DemoAssetTransport())
+                .AddImageAssetDecoding(),
         });
 
         try

@@ -450,8 +450,8 @@ instant - but it is a choice, not the starting point.
 
 **Why this departs from the house options object.** The pattern these packages use is a mutable
 options instance registered as a singleton and read live -
-`src/features/Kolvir.Feature.AssetLoading.Http/common/HttpAssetLoaderOptions.cs:43`, registered at
-`HttpAssetLoadingServiceCollectionExtensions.cs:107` - and the difference here is what the values are
+`src/features/Kolvir.Feature.AssetLoading.Http/common/HttpAssetTransportOptions.cs`, registered by
+`HttpAssetTransportServiceCollectionExtensions.cs` - and the difference here is what the values are
 for. Each of that object's values is read independently at the moment it is used, so a limit edited
 in place applies to the next decision and nothing in flight is mid-way through it. A glide reads its
 values together and then applies them for a third of a second, so an edit in place would be visible

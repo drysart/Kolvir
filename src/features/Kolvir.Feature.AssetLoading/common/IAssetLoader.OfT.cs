@@ -20,8 +20,9 @@ namespace Kolvir.Feature.AssetLoading;
 /// nobody.
 /// </para>
 /// <para>
-/// The factory that makes these is <see cref="IAssetLoaderFactory{TResult}"/>, and it is the
-/// factory - not the loader - that owns the byte-level sharing described in section 4.1.
+/// The provider composes these over a transport's fetch and a decoder for
+/// <typeparamref name="TResult"/>; an implementation here is what an application writes when it
+/// composes its own (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D6).
 /// </para>
 /// </remarks>
 public interface IAssetLoader<TResult> : IAssetLoader

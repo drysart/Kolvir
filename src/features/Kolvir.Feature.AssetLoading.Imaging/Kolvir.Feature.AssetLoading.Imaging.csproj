@@ -1,0 +1,67 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A feature package, in the four-folder layout of FEATURE-COST-POLICY.md section 4: `common/`
+       compiles into every target framework and each platform folder into the one framework that can
+       use it, so a single `dotnet pack` writes one `lib/` folder and one dependency group per
+       platform. Nothing in this assembly runs unless an application calls AddHttpAssetLoading() or
+       AddImageAssetDecoding(). -->
+  <PropertyGroup>
+    <!-- The frameworks a package ships for: every platform, which is what `dotnet pack` needs and what
+         the pack job asks for by name. Everything else gets the platform it is running on plus the
+         portable framework, from KolvirTargetFrameworks in Directory.Build.props, so a build only
+         needs the workload of the platform it is on. -->
+    <TargetFrameworks>$(KolvirTargetFrameworks)</TargetFrameworks>
+    <RootNamespace>Kolvir.Feature.AssetLoading.Imaging</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- AOT compatible for the same reason the library is: an application that opts in publishes the
+         same way whether it did or not. The decoder names one method on one interface and one call on
+         IImageDataFactory, so there is nothing for the trimmer to give up on. -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Image decoding for Kolvir's asset loading: turns a transport's bytes into the ImageData the library's Image control draws, and the one call that pairs it with the HTTP transport.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The decoder produces ImageData, so this package names imaging and therefore references it.
+         That is the rule the split is built on: a package may name a thing only if it also is that
+         thing (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D11).
+         The HTTP reference is here rather than in the base package because AddHttpAssetLoading() names
+         an image decoder and a transport, and a method that names imaging cannot live in the package
+         that must not. The cost is a build-graph dependency, not bytes in a deliverable that never
+         names the decoder (dev-docs/ASSET-LOADING.md section 7). -->
+    <ProjectReference Include="..\..\core\Kolvir\Kolvir.csproj" />
+    <ProjectReference Include="..\Kolvir.Feature.AssetLoading\Kolvir.Feature.AssetLoading.csproj" />
+    <ProjectReference Include="..\Kolvir.Feature.AssetLoading.Http\Kolvir.Feature.AssetLoading.Http.csproj" />
+  </ItemGroup>
+
+  <!-- The decoder is internal: an application names AddImageAssetDecoding() or AddHttpAssetLoading(),
+       and a decoder of its own is five lines rather than an implementation of an abstract base. The
+       image path end to end - the HTTP transport, this decoder and the provider between them - is
+       covered by Kolvir.Feature.AssetLoading.Http.Tests, which is where the fake transport already
+       lives, so this assembly grants no InternalsVisibleTo. -->
+
+  <!-- The four-folder layout: `common/` is compiled into every target framework by the default glob,
+       and each platform folder only into the one framework that can use it. A file added to
+       `common/` needs no build change, which is the point of doing it by folder. -->
+  <ItemGroup>
+    <Compile Remove="windows\**;linux\**;macos\**" />
+  </ItemGroup>
+
+  <!-- The three platform folders are empty, and that is the finding rather than an oversight: decoding
+       an image is arithmetic and a delegate, and SkiaSharp - which does the raster work - is the core
+       library's dependency rather than this package's. The folders stay because the layout is the
+       package's shape - the `lib/` folders and dependency groups come from these same inner builds
+       either way. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Include="windows\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-macos'">
+    <Compile Include="macos\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="linux\**\*.cs" />
+  </ItemGroup>
+
+</Project>

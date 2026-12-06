@@ -5,6 +5,7 @@ using SkiaSharp;
 using Kolvir;
 using Kolvir.Feature.Animations;
 using Kolvir.Feature.AssetLoading;
+using Kolvir.Feature.AssetLoading.Imaging;
 using Kolvir.Feature.Audio;
 using Kolvir.AutoComplete;
 using Kolvir.Backend.Headless;
@@ -282,7 +283,8 @@ public sealed class DemoUi
             ConfigureServices = services => services
                 .AddWoffFonts()
                 .AddAssetLoading()
-                .AddAssetLoaderFactory(new DemoAssetLoaderFactory()),
+                .AddAssetTransport(new DemoAssetTransport())
+                .AddImageAssetDecoding(),
         });
 
         var window = new Window("Kolvir sample", demo.Root)
@@ -351,7 +353,8 @@ public sealed class DemoUi
             ConfigureServices = services => services
                 .AddWoffFonts()
                 .AddAssetLoading()
-                .AddAssetLoaderFactory(new DemoAssetLoaderFactory()),
+                .AddAssetTransport(new DemoAssetTransport())
+                .AddImageAssetDecoding(),
         });
 
         var window = new Window("Kolvir sample", demo.Root)

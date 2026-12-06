@@ -42,6 +42,12 @@
          packages that were built for this feature and to nothing else. -->
     <InternalsVisibleTo Include="Kolvir.Feature.Audio.Mp3" />
     <InternalsVisibleTo Include="Kolvir.Feature.Audio.Flac" />
+    <!-- The asset-loading audio decoder's suite builds its engine the way this package's own suite
+         does - `new AudioEngine(platform: null, ...)` - so that it drives a clip without opening a
+         device. Resolving AddAudio()'s engine instead would make the suite depend on the machine
+         having an output, which is exactly what dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md's stage 1 says
+         a test here must not do. -->
+    <InternalsVisibleTo Include="Kolvir.Feature.AssetLoading.Audio.Tests" />
   </ItemGroup>
 
   <!-- The four-folder layout: `common/` is compiled into every target framework by the default glob,

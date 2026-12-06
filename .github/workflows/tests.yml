@@ -95,6 +95,7 @@ jobs:
           dotnet restore tests/features/Kolvir.Feature.AnimatedWebp.Tests/Kolvir.Feature.AnimatedWebp.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Tests/Kolvir.Feature.AssetLoading.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Http.Tests/Kolvir.Feature.AssetLoading.Http.Tests.csproj --nologo
+          dotnet restore tests/features/Kolvir.Feature.AssetLoading.Audio.Tests/Kolvir.Feature.AssetLoading.Audio.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.Automation.Tests/Kolvir.Feature.Automation.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.Badges.Tests/Kolvir.Feature.Badges.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.WoffFonts.Tests/Kolvir.Feature.WoffFonts.Tests.csproj --nologo
@@ -171,8 +172,7 @@ jobs:
       # is why an application-supplied handler is part of the public options rather than a test hook.
       # Nothing sleeps - a request that must start is observed through the transport's own signal, and
       # a response is completed by hand - so what it pins is the two limits, the runtime changes that
-      # admit queued work, the shared fetch, and the cancellation that aborts it only when the last
-      # handle leaves.
+      # admit queued work, the request a handle costs, and the cancellation that aborts it.
       - name: Test the HTTP asset loading feature
         shell: bash
         run: |
@@ -180,6 +180,21 @@ jobs:
           dotnet test tests/features/Kolvir.Feature.AssetLoading.Http.Tests/Kolvir.Feature.AssetLoading.Http.Tests.csproj --no-restore --nologo \
             --filter "TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
             --logger "trx;LogFileName=assetloading.http.trx" \
+            --results-directory "$RUNNER_TEMP/test-results" \
+            --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+
+      # The audio decoder's suite, in its own assembly for the same reason the decoder is its own
+      # package. It opens no device: the engine is built over no platform at all, the way this
+      # repository's audio suite builds one, so a hosted runner needs no sound card and every
+      # assertion is about which half closes a stream - the failure that shows up as a stuck
+      # connection rather than as a wrong value.
+      - name: Test the audio asset loading decoder
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test tests/features/Kolvir.Feature.AssetLoading.Audio.Tests/Kolvir.Feature.AssetLoading.Audio.Tests.csproj --no-restore --nologo \
+            --filter "TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
+            --logger "trx;LogFileName=assetloading.audio.trx" \
             --results-directory "$RUNNER_TEMP/test-results" \
             --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
 

@@ -36,6 +36,8 @@
     <Project Path="src/features/Kolvir.Feature.AnimatedWebp/Kolvir.Feature.AnimatedWebp.csproj" />
     <Project Path="src/features/Kolvir.Feature.AssetLoading/Kolvir.Feature.AssetLoading.csproj" />
     <Project Path="src/features/Kolvir.Feature.AssetLoading.Http/Kolvir.Feature.AssetLoading.Http.csproj" />
+    <Project Path="src/features/Kolvir.Feature.AssetLoading.Imaging/Kolvir.Feature.AssetLoading.Imaging.csproj" />
+    <Project Path="src/features/Kolvir.Feature.AssetLoading.Audio/Kolvir.Feature.AssetLoading.Audio.csproj" />
     <Project Path="src/features/Kolvir.Feature.Animations/Kolvir.Feature.Animations.csproj" />
     <Project Path="src/features/Kolvir.Feature.Automation/Kolvir.Feature.Automation.csproj" />
     <Project Path="src/features/Kolvir.Feature.Audio/Kolvir.Feature.Audio.csproj" />
@@ -78,6 +80,7 @@
     <Project Path="tests/features/Kolvir.Feature.AnimatedWebp.Tests/Kolvir.Feature.AnimatedWebp.Tests.csproj" />
     <Project Path="tests/features/Kolvir.Feature.AssetLoading.Tests/Kolvir.Feature.AssetLoading.Tests.csproj" />
     <Project Path="tests/features/Kolvir.Feature.AssetLoading.Http.Tests/Kolvir.Feature.AssetLoading.Http.Tests.csproj" />
+    <Project Path="tests/features/Kolvir.Feature.AssetLoading.Audio.Tests/Kolvir.Feature.AssetLoading.Audio.Tests.csproj" />
     <Project Path="tests/features/Kolvir.Feature.Automation.Tests/Kolvir.Feature.Automation.Tests.csproj" />
     <Project Path="tests/features/Kolvir.Feature.Animations.Tests/Kolvir.Feature.Animations.Tests.csproj" />
     <Project Path="tests/features/Kolvir.Feature.Audio.Tests/Kolvir.Feature.Audio.Tests.csproj" />

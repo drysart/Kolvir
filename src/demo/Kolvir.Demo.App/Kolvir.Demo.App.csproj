@@ -80,9 +80,12 @@
     <ProjectReference Include="..\..\features\Kolvir.Feature.Automation\Kolvir.Feature.Automation.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.WoffFonts\Kolvir.Feature.WoffFonts.csproj" />
     <ProjectReference Include="..\..\features\Kolvir.Feature.EffectiveInView\Kolvir.Feature.EffectiveInView.csproj" />
-    <!-- The asset-loading page is the end-to-end demonstration of the manager and the Image
-         integration, so the sample names the package and registers its own factory. -->
+    <!-- The asset-loading page is the end-to-end demonstration of the manager, the seam and the Image
+         integration, so the sample names the base package and registers its own `demo://` transport.
+         The image decoder is the library's, from the imaging package, which is what proves the split
+         end to end: a transport of the application's own, decoding with the library's. -->
     <ProjectReference Include="..\..\features\Kolvir.Feature.AssetLoading\Kolvir.Feature.AssetLoading.csproj" />
+    <ProjectReference Include="..\..\features\Kolvir.Feature.AssetLoading.Imaging\Kolvir.Feature.AssetLoading.Imaging.csproj" />
   </ItemGroup>
 
   <!-- Built before the compiler runs, because the manifest in this assembly is what turns into node

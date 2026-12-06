@@ -16,7 +16,7 @@ public sealed class HttpAssetLoadFailureTests : HttpAssetLoadingTestBase
     public async Task ANonSuccessStatusFailsTheCallerRatherThanLeavingItWaiting()
     {
         var handler = new FakeHttpMessageHandler { StatusCode = HttpStatusCode.NotFound };
-        using ServiceProvider provider = CreateProvider(new HttpAssetLoaderOptions(), handler);
+        using ServiceProvider provider = CreateProvider(new HttpAssetTransportOptions(), handler);
 
         Task<ImageData> task = Load(provider, "https://example.test/missing.png");
 
@@ -25,30 +25,37 @@ public sealed class HttpAssetLoadFailureTests : HttpAssetLoadingTestBase
     }
 
     [TestMethod]
-    public async Task TwoHandlesOverAFailedRequestBothHearTheSameFailure()
+    public async Task BothHandlesOverTheSameUriHearTheFailureOfTheirOwnRequest()
     {
-        var options = new HttpAssetLoaderOptions { MaxConcurrentRequests = 1, MaxConcurrentRequestsPerHost = 1 };
-        var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
+        var options = new HttpAssetTransportOptions { MaxConcurrentRequests = 1, MaxConcurrentRequestsPerHost = 1 };
+        var handler = new FakeHttpMessageHandler
+        {
+            RespondAutomatically = false,
+            StatusCode = HttpStatusCode.ServiceUnavailable,
+        };
 
         using ServiceProvider provider = CreateProvider(options, handler);
 
         Task<ImageData> first = Load(provider, "https://example.test/logo.png");
         Task<ImageData> second = Load(provider, "https://example.test/logo.png");
 
-        Assert.AreEqual(1, handler.Count);
+        Assert.AreEqual(1, handler.Count, "one slot, so the second handle is queued behind the first rather than sharing it");
 
-        handler.StatusCode = HttpStatusCode.ServiceUnavailable;
         handler.Respond(0);
+        await handler.WaitForCountAsync(2);
+
+        handler.Respond(1);
 
         await Assert.ThrowsExactlyAsync<HttpRequestException>(async () => await first);
         await Assert.ThrowsExactlyAsync<HttpRequestException>(async () => await second);
+        Assert.AreEqual(2, handler.Count, "each handle asked, and each heard the failure of the request it owned");
     }
 
     [TestMethod]
     public async Task ATransportFailureFailsTheCallerWithTheReason()
     {
         var handler = new FakeHttpMessageHandler { SendError = new HttpRequestException("the host is unreachable") };
-        using ServiceProvider provider = CreateProvider(new HttpAssetLoaderOptions(), handler);
+        using ServiceProvider provider = CreateProvider(new HttpAssetTransportOptions(), handler);
 
         Task<ImageData> task = Load(provider, "https://offline.test/logo.png");
 
@@ -61,7 +68,7 @@ public sealed class HttpAssetLoadFailureTests : HttpAssetLoadingTestBase
         // One tick rather than a wait: the transport never answers, the deadline fires as soon as the
         // runtime runs its timer, and the test only awaits the task that already has to end. Nothing
         // here sleeps or measures an interval.
-        var options = new HttpAssetLoaderOptions { Timeout = TimeSpan.FromTicks(1) };
+        var options = new HttpAssetTransportOptions { Timeout = TimeSpan.FromTicks(1) };
         var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
         using ServiceProvider provider = CreateProvider(options, handler);
 
@@ -73,7 +80,28 @@ public sealed class HttpAssetLoadFailureTests : HttpAssetLoadingTestBase
             "the deadline cancels the request itself rather than only the caller's wait");
         Assert.AreEqual(
             0,
-            Factory(provider).InFlightRequestCount,
-            "a request that timed out leaves the map like any other ending");
+            Transport(provider).InFlightSlotCount,
+            "a request that timed out gives its slot back like any other ending");
+    }
+
+    [TestMethod]
+    public async Task ABodyThatStallsPastTheDeadlineFailsTheDecodeRatherThanHanging()
+    {
+        // The body is read by the decoder, after FetchAsync has returned, so this is the one path where a
+        // deadline left on the request's own token would cover nothing: the request completed, the body
+        // never arrives, and the decode would block for ever (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D3
+        // and risk 3). The wait is the deadline's own - the test asserts the exception, not an interval.
+        var options = new HttpAssetTransportOptions { Timeout = TimeSpan.FromMilliseconds(200) };
+        var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
+        using ServiceProvider provider = CreateProvider(options, handler);
+        var body = new StallingStream();
+
+        Task<ImageData> task = Load(provider, "https://slow.test/dribble.png");
+
+        handler.RespondWith(0, new StreamContent(body));
+
+        await Assert.ThrowsExactlyAsync<TimeoutException>(async () => await task);
+        Assert.IsTrue(body.IsClosed, "the deadline closed the body instead of waiting on the read it was blocked in");
+        Assert.AreEqual(0, Transport(provider).InFlightSlotCount, "and the slot came back");
     }
 }
