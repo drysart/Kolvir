@@ -19,14 +19,22 @@ namespace Kolvir.Feature.Audio;
 /// may never end is not.
 /// </para>
 /// <para>
-/// It is read-only and forward-only, and it does not own the source: nothing here disposes or closes
-/// the stream the caller handed to the load.
+/// <b>It is read-only and forward-only, and it does not own the source</b>: nothing here disposes or
+/// closes the stream the caller handed to the load.
+/// </para>
+/// <para>
+/// <b><see cref="Position"/> is readable even though the stream cannot seek</b>, and that is not a
+/// contradiction: it reports how many bytes have been delivered, which is what a decoder that tracks
+/// its own read offset wants - the MP3 decoder reads it on every fill - and it costs nothing to
+/// answer. <see cref="Seek"/> still throws, so the stream's <see cref="CanSeek"/> remains the truth
+/// about seeking, which is what the factory contract promises.
 /// </para>
 /// </remarks>
 internal sealed class PrefixStream : Stream
 {
     private readonly ReadOnlyMemory<byte> _prefix;
     private readonly Stream _inner;
+    private long _delivered;
     private int _prefixPosition;
 
     /// <summary>Wraps <paramref name="inner"/>, replaying <paramref name="prefix"/> before it.</summary>
@@ -48,12 +56,17 @@ internal sealed class PrefixStream : Stream
     public override bool CanWrite => false;
 
     /// <inheritdoc />
+    /// <exception cref="NotSupportedException">Always: the stream cannot seek.</exception>
     public override long Length => throw new NotSupportedException("The stream cannot seek.");
 
     /// <inheritdoc />
+    /// <remarks>
+    /// The bytes delivered so far. Reading it is allowed; assigning it is not, because assigning a
+    /// position is seeking.
+    /// </remarks>
     public override long Position
     {
-        get => throw new NotSupportedException("The stream cannot seek.");
+        get => _delivered;
         set => throw new NotSupportedException("The stream cannot seek.");
     }
 
@@ -75,11 +88,15 @@ internal sealed class PrefixStream : Stream
             int copied = Math.Min(replay.Length, buffer.Length);
             replay[..copied].CopyTo(buffer);
             _prefixPosition += copied;
+            _delivered += copied;
 
             return copied;
         }
 
-        return _inner.Read(buffer);
+        int read = _inner.Read(buffer);
+        _delivered += read;
+
+        return read;
     }
 
     /// <inheritdoc />
@@ -87,10 +104,19 @@ internal sealed class PrefixStream : Stream
     {
         if (_prefixPosition < _prefix.Length)
         {
+            _delivered++;
+
             return _prefix.Span[_prefixPosition++];
         }
 
-        return _inner.ReadByte();
+        int value = _inner.ReadByte();
+
+        if (value >= 0)
+        {
+            _delivered++;
+        }
+
+        return value;
     }
 
     /// <inheritdoc />
