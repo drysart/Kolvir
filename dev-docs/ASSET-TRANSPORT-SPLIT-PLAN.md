@@ -1,6 +1,8 @@
 # The asset transport split plan
 
-Status: **plan only. Nothing described here is built.** This document proposes splitting
+Status: **stages 0, 1 and 2 are built; this document is the record of how they were designed.** Where the
+code landed differently from the text below, "As built, and where this plan was wrong" at the end records
+it rather than leaving a reader to find the difference. This document proposed splitting
 `Kolvir.Feature.AssetLoading` into **transports**, which know where bytes come from, and **decoders**,
 which know what those bytes become, so that `Kolvir.Feature.AssetLoading.Http` stops mentioning
 `ImageData` and adding `AudioClip` to it touches no file in that package.
@@ -777,3 +779,41 @@ Nothing here is work. It is the list of things that are cheap now and structural
 6. **A connection budget that outlives a detach.** The slot is currently released at handover; a
    counting wrapper stream is the additive answer if open question 4 settles that way.
 7. **Per-request priority, unchanged.** It never left the handle, and the split did not move it.
+
+## As built, and where this plan was wrong
+
+Recorded in the register this document uses: a decision that landed differently says so, and a claim that
+turned out to be false is corrected rather than quietly left standing.
+
+- **D12's mechanism for the reference check does not work on its own.** `GetReferencedAssemblies()` lists
+  an assembly only if its **types are used**, so a bare `ProjectReference` to core leaves no trace in the
+  metadata at all: the reference-set test keeps passing while the door is open. Verified by putting the
+  reference back without using it and watching the check pass. The shipped test therefore also parses
+  the package's `.csproj` and asserts directly that it references no `Kolvir.csproj`, which is what makes
+  the project file the lock D12 says the test is; the reflection check is what catches the reference
+  coming back *with* a type behind it, and both were verified by reintroducing the regression and
+  watching them fail. The staging table's claim that "the reference-set test fails when the core
+  `ProjectReference` is temporarily put back" is true only in the second, realistic form.
+- **"`git diff --stat dcb5ea21..HEAD` is empty across stage 1" cannot hold as written.** `dcb5ea21` is the
+  pre-split commit, and stage 0 is where `.Http` is necessarily rewritten - D11's own file table lists the
+  renames. The property the plan means, and the one the shipped evidence measures, is that the diff over
+  that directory is empty across **stage 1's commits**: stage 0's commit to the next, zero lines.
+- **The audio decoder takes `IAudioEngine`, not `AudioClipFactory`.** D10's sketch names the factory, but
+  `AddAudio()` registers the engine and not the factory, and `IAudioEngine.OpenAsync` is the public member
+  with the same shape. The decoder also needs the engine's format list, so the registration has to reach
+  it; binding to `AudioClipFactory` would have meant a new public registration method in the audio package
+  for no gain.
+- **`AssetContent` needs one public member the sketch does not name.** D3 and D8 require the transport to
+  learn when its content left it - on disposal or on a detach - and the sketch's five members give it no
+  way to. The shipped type has a constructor overload taking two callbacks, `released` and `detached`,
+  documented as the seam a transport of one's own uses (and therefore not API invented for a sibling
+  package). It is the one place the shape in "The shape of the seam" and the shape in the tree differ.
+- **The `Image` integration's suite drives a stub `IAssetLoaderProvider`, not a transport.** D13 says
+  `ImageSourceLoadingTests` passes with no edit, and it does - but only because the stub stands at the
+  provider, which is the member the integration calls. A suite rewritten around a transport and a decoder
+  would have had to edit every one of its assertions, because the loaders it drives by hand
+  (`FakeAssetLoader`) would no longer be the objects the manager receives. The pipeline behind the
+  provider is covered by the HTTP suite and by the demo page instead.
+- **No separate `Kolvir.Feature.AssetLoading.Imaging.Tests`.** The image path end to end is the existing
+  HTTP suite, which is where the fake transport already lives; a second assembly would have held copies of
+  the same tests. The audio decoder does get its own, because nothing in the HTTP suite can produce a clip.

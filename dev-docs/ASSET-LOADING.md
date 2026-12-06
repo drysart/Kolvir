@@ -1,21 +1,24 @@
 # Asset loading - design note
 
-Status: **shipped feature; the manager, the `Image` integration and the demo page are all in the
-tree.** Rung: **3** for `Kolvir.Feature.AssetLoading`: the manager and its interfaces (sections 2 and
-5) and the `Image` integration (section 6) are `src/features/Kolvir.Feature.AssetLoading/`, and the
-demo page of section 7 is the `asset-loading` page of `src/demo/Kolvir.Demo.App/`. So this is the
+Status: **shipped feature; the manager, the `Image` integration, the HTTP transport, the two decoders
+and the demo page are all in the tree.** Rung: **3**, and there are four packages:
+`Kolvir.Feature.AssetLoading` holds the manager and its interfaces (sections 2 and 5), the seam and the
+`Image` integration (section 6); `Kolvir.Feature.AssetLoading.Http` is the `http`/`https` transport,
+`Kolvir.Feature.AssetLoading.Imaging` and `Kolvir.Feature.AssetLoading.Audio` are the two decoders; and
+the demo page of section 7 is the `asset-loading` page of `src/demo/Kolvir.Demo.App/`. So this is the
 record of a shipped feature rather than a design with pieces outstanding; only section 9 is still
 open. The measurement `FEATURE-COST-POLICY.md` asks for is in the pull request that added the
 integration rather than in this note.
 
-**Amendment: the transport/decoder split.** Sections 2.1 to 2.3, 3.1, 3.3 and 4 now describe the seam
-that [ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md) designs and stages: a
-**transport** answers where bytes come from, a **decoder** answers what they become, and the provider
-pairs them. The code in the tree at `dcb5ea21` still holds the fused factory this note originally
-described - `HttpAssetLoaderFactory` is `IAssetLoaderFactory<ImageData>` - so where the two disagree the
-plan is the authority and the text below is what this note says when the plan's stages land. The
-sections the split does not touch - the manager, the queue, the control integration - are unchanged and
-remain descriptions of shipped code.
+**Amendment: the transport/decoder split, shipped.** Sections 2.1 to 2.3, 3.1, 3.3 and 4 describe the
+seam that [ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md) designed: a **transport**
+answers where bytes come from, a **decoder** answers what they become, and the provider pairs them. All
+three of the plan's stages are in the tree. `IAssetLoaderFactory` and its generic form are gone,
+`Kolvir.Feature.AssetLoading.Http` references neither core nor audio and a file there could not name an
+image if it wanted to (7.1's structural test is the lock on that), and a clip loads through
+`Kolvir.Feature.AssetLoading.Audio` against the same manager and the same HTTP transport. The sections
+the split did not touch - the manager, the queue, the control integration - remain descriptions of
+shipped code.
 
 It rests on four things core now has, all merged: `Control`'s tree-lifetime notifications (`AddedToTree`,
 `RemovedFromTree`, `Disposing`); `Image`'s `Source` change notification (#167); the virtual DOM's
@@ -169,7 +172,7 @@ cost is visible in the package rather than in the argument: `HttpAssetLoaderFact
 in the type of every member the HTTP package exposes. Adding `AudioClip` means editing the HTTP package,
 which is the one thing a transport package must never need.
 
-What replaces it:
+What replaced it:
 
 ```csharp
 public interface IAssetTransport
@@ -232,9 +235,13 @@ reason first-match-wins was right for factories (2.3).
 ### 2.2 Registration
 
 ```csharp
+// An application's own transport and decoder, registered separately.
 services.AddAssetLoading();
-services.AddAssetTransport(new HttpAssetTransport(options));    // where the bytes come from
-services.AddAssetDecoder(new ImageAssetDecoder(images));        // what they become
+services.AddAssetTransport(new EmbeddedResourceTransport());    // where the bytes come from
+services.AddAssetDecoder(new MyConfigDecoder(serializer));      // what they become
+
+// Or the pair for images over http, in one call from Kolvir.Feature.AssetLoading.Imaging.
+services.AddHttpAssetLoading();
 ```
 
 `AddAssetLoading()` registers the infrastructure and nothing else: the manager and the provider. It
@@ -244,6 +251,13 @@ takes one of our capability packages.
 `AddAssetTransport` and `AddAssetDecoder` are two registrations because they are two axes. A transport
 is per scheme or per store and claims URIs; a decoder is per result type and turns a content into one
 value. Registration order is the transports' claim order (2.3).
+
+**Both take an instance, so the implementation types are internal.** `HttpAssetTransport` and
+`ImageAssetDecoder` are the packages' own business; an application names `AddHttpAssetTransport(options)`,
+`AddImageAssetDecoding()` or one of the conveniences, and an application writing a decoder of its own
+writes five lines rather than implementing an abstract base. That is also why the shipped HTTP and
+imaging entry points are `AddHttpAssetTransport`/`AddImageAssetDecoding` rather than a constructor call:
+a registration is the API, and the class behind it can move.
 
 Three consequences are worth stating rather than leaving to be discovered:
 
@@ -1268,8 +1282,18 @@ What it costs, exactly:
   package grows.
 
 **Three PRs, one package.** They are separate for review size, not for packaging, and the transport
-split restages the work; [ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md) is the current
+split restaged the work; [ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md) is the current
 staging, and the list below keeps its value as the description of what shipped and of the demo page:
+
+0. **The split's own three stages**, which landed as one branch and one pull request and which the
+   history keeps apart. **Stage 0** is the seam with images on it: the interfaces, the composed handle,
+   the cross-product provider, `HttpAssetTransport` (no in-flight map, no bytes, the slot released at the
+   handover, the deadline following the body), the `.Http` project losing its core reference, the new
+   `.Imaging` package, and the demo's own `demo://` transport. Every assertion in the manager's suite had
+   to keep passing unchanged, and one test changed meaning rather than shape - the sharing suite became
+   the request-count suite 3.3 and D7 demand. **Stage 1** is the audio decoder, and it touched no file in
+   `Kolvir.Feature.AssetLoading.Http`. **Stage 2** is the structural test of 7.1 and the reconciliation
+   of this note.
 
 1. **The infrastructure** - the manager, its interfaces, the provider, the transport and decoder
    shapes, the priority constants, the snapshot, and
@@ -1354,8 +1378,9 @@ What has to be pinned, because between them they *are* the contract:
   is a UI to look at it.
 
 The control integration's set is in the same assembly and is driven the same way: a real application, a
-real window and a real control tree on the headless backend, with a transport that hands out the fake
-fetch and an `ImageData` whose source records that it was disposed. It pins a URI accepted before the
+real window and a real control tree on the headless backend, with a stub `IAssetLoaderProvider` that
+hands out the fake fetch - the seam the integration actually calls, which is why its assertions needed no
+edit when the split landed (2.3) - and an `ImageData` whose source records that it was disposed. It pins a URI accepted before the
 control is in a tree staying `Pending` and starting on `AddedToTree` - and on the layout pass that
 attaches an unhosted tree to a window - the equal assignment doing nothing, a new URI releasing the old
 image and never passing through `None`, a detached control cancelling and resetting to `Pending`, a
@@ -1379,6 +1404,28 @@ manager's turn taken while that context is deliberately not current, so the cont
 behind it. Complete a load, run the manager's turn, assign a new URI before the control's turn, then let
 it run and assert the old image was disposed rather than written. Removing the comparison makes exactly
 that test fail.
+
+**The seam's own test is structural, not behavioural.** `TransportIsTypeAgnosticTests` in
+`tests/features/Kolvir.Feature.AssetLoading.Http.Tests/` pins three things about
+`Kolvir.Feature.AssetLoading.Http`: its assembly reference set (the base package, `System.*` and
+`Microsoft.Extensions.*`, and nothing else - not core, not audio), that no type there is declared in a
+core imaging namespace and no member's name or signature mentions `ImageData`, `Image`,
+`IImageDataFactory`, `AudioClip` or `AudioClipFactory`, and that a decoder for `string` - which the
+package has never heard of - produces the body's text through the real transport and the real manager.
+
+The reference check earns a word of its own, because the obvious version of it does not work: the
+compiler emits an assembly reference only for an assembly whose types are *used*, so a bare
+`ProjectReference` to core leaves no trace in `GetReferencedAssemblies()` and a test built on that alone
+keeps passing while the door is open. Verified by putting the reference back: the assembly check passes,
+and the project-file check beside it fails. So the package's `.csproj` is asserted directly - parsed, not
+grepped - and the reflection check is what catches the reference coming back *with* a type behind it.
+Both were verified by putting the regression in and watching them fail, which is the only thing that
+makes a structural test something other than decoration.
+
+The other half of the evidence is a command rather than a test, because it is a property of a commit and
+not of the build: `git diff --stat` over `src/features/Kolvir.Feature.AssetLoading.Http/` across the
+audio stage is empty. The audio decoder was added, tested and shipped without touching one file there,
+which is the sentence the split exists to make true.
 
 ## 8. The rejected alternatives, in one place
 
