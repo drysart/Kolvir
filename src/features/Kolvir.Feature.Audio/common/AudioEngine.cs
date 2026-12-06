@@ -82,74 +82,33 @@ public interface IAudioEngine
     bool HasContext(AudioDeviceInfo? device = null);
 
     /// <summary>
-    /// Decodes a stream into a clip the application can play as often as it likes.
+    /// Opens a stream as a clip that decodes as it plays. This is the only way to make a clip.
     /// </summary>
     /// <param name="stream">
-    /// The stream to read from its beginning, which is not disposed and whose seekability is its own
-    /// business: a stream that cannot seek is read once, forwards, and decodes identically.
+    /// The stream to read from its beginning. <b>This call takes ownership of it</b>: the clip disposes
+    /// it, unless <c>AudioLoadOptions.LeaveOpen</c> says otherwise.
     /// </param>
     /// <param name="options">
     /// What the caller knows that the bytes do not say - a headerless capture's rate, channel count and
     /// sample encoding - or null to recognise the format from the start of the stream.
     /// </param>
-    /// <returns>The decoded clip.</returns>
+    /// <param name="cancellationToken">Cancels the open, which is checked before the first byte is read.</param>
+    /// <returns>The clip, whose decoder reads the stream as the sound plays.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> is null.</exception>
-    /// <exception cref="AudioFormatException">
-    /// No registered provider recognised the stream or the declared format; the provider that claimed
-    /// it could not decode it; or the decoded audio was too large for a clip.
-    /// </exception>
+    /// <exception cref="OperationCanceledException">The open was cancelled before it finished.</exception>
+    /// <exception cref="AudioFormatException">No registered provider could read the stream.</exception>
     /// <remarks>
     /// <para>
-    /// <b>Decoding is validation.</b> Loading throws on a stream it cannot read, on every machine,
-    /// whether or not there is anything to play it through: a machine with no audio must not be a
-    /// machine where bad files go unnoticed.
+    /// <b>The header is validated; the rest of the stream is not.</b> Opening reads and checks the
+    /// header on every machine, whether or not there is anything to play it through, so a file that is
+    /// not the format it claims fails here. Corruption deeper in the stream cannot be known before
+    /// those frames are read, so it surfaces at playback as <see cref="PlaybackEndReason.Faulted"/>.
     /// </para>
     /// <para>
     /// <b>What can be read is the provider list</b>, which <c>AddAudio()</c> composed: this package's
     /// WAV and raw PCM providers, plus whatever a format package registered. There is no built-in
     /// decoder behind the list, so a format nobody registered is an error that says so.
     /// </para>
-    /// </remarks>
-    AudioClip Load(Stream stream, IAudioFormatOptions? options = null);
-
-    /// <summary>Decodes a whole file into a clip the application can play as often as it likes.</summary>
-    /// <param name="path">The file to read, which is opened and closed by this call.</param>
-    /// <param name="options">What the caller declared, or null to recognise the format from the bytes.</param>
-    /// <returns>The decoded clip.</returns>
-    /// <exception cref="AudioFormatException">The file could not be read as audio.</exception>
-    /// <remarks>
-    /// The file's own failures are its own: a missing file is not a format problem, so
-    /// <see cref="IOException"/> and <see cref="UnauthorizedAccessException"/> are left as they are.
-    /// </remarks>
-    AudioClip LoadFromPath(string path, IAudioFormatOptions? options = null);
-
-    /// <summary>Decodes encoded audio the caller already holds in memory into a clip.</summary>
-    /// <param name="bytes">The encoded file.</param>
-    /// <param name="options">What the caller declared, or null to recognise the format from the bytes.</param>
-    /// <returns>The decoded clip.</returns>
-    /// <exception cref="AudioFormatException">The bytes could not be read as audio.</exception>
-    AudioClip LoadFromBytes(ReadOnlySpan<byte> bytes, IAudioFormatOptions? options = null);
-
-    /// <summary>
-    /// Opens a stream as a clip that decodes as it plays, which is how a sound longer than
-    /// <see cref="AudioClipFactory.DefaultBufferLimit"/> - or one of no known length - is played.
-    /// </summary>
-    /// <param name="stream">
-    /// The stream to read from its beginning. <b>This call takes ownership of it</b>: the clip disposes
-    /// it, unless <c>AudioLoadOptions.LeaveOpen</c> says otherwise.
-    /// </param>
-    /// <param name="options">What the caller declared, or null to recognise the format from the bytes.</param>
-    /// <param name="cancellationToken">Cancels the open, which is checked before the first byte is read.</param>
-    /// <returns>
-    /// The clip, whose <see cref="AudioClip.IsStreamed"/> says whether it is decoded on demand or was
-    /// decoded whole because its format cannot stream.
-    /// </returns>
-    /// <exception cref="OperationCanceledException">The open was cancelled before it finished.</exception>
-    /// <exception cref="AudioFormatException">No registered provider could read the stream.</exception>
-    /// <remarks>
-    /// A format that cannot stream is decoded whole by this call rather than refused, so an application
-    /// that opens a WAV gets a clip whose <see cref="AudioClip.IsStreamed"/> is false and whose
-    /// <see cref="AudioClip.CanSeek"/> is true. The bound on a decoded clip still applies.
     /// </remarks>
     ValueTask<AudioClip> OpenAsync(
         Stream stream,
@@ -249,26 +208,6 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
     }
 
     /// <inheritdoc/>
-    public AudioClip Load(Stream stream, IAudioFormatOptions? options = null)
-    {
-        ArgumentNullException.ThrowIfNull(stream);
-
-        return _factory.Load(stream, options);
-    }
-
-    /// <inheritdoc/>
-    public AudioClip LoadFromPath(string path, IAudioFormatOptions? options = null)
-    {
-        ArgumentNullException.ThrowIfNull(path);
-
-        return _factory.LoadFromPath(path, options);
-    }
-
-    /// <inheritdoc/>
-    public AudioClip LoadFromBytes(ReadOnlySpan<byte> bytes, IAudioFormatOptions? options = null) =>
-        _factory.LoadFromBytes(bytes, options);
-
-    /// <inheritdoc/>
     public ValueTask<AudioClip> OpenAsync(
         Stream stream,
         IAudioFormatOptions? options = null,
@@ -341,26 +280,14 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
 
         gain.Gain.Value = volume;
 
-        if (clip.IsStreamed)
-        {
-            var streaming = StartStreamed(clip, context, loop);
+        var streaming = StartStreamed(clip, context, loop);
 
-            streaming.Connect(gain).Connect(context.Destination);
-            streaming.Start();
-
-            _ = context.ResumeAsync();
-
-            return new Voice(clip, target, context, streaming, gain, loop, volume);
-        }
-
-        var source = new AudioBufferSourceNode(context, clip.Buffer!) { Loop = loop };
-
-        source.Connect(gain).Connect(context.Destination);
-        source.Start();
+        streaming.Connect(gain).Connect(context.Destination);
+        streaming.Start();
 
         _ = context.ResumeAsync();
 
-        return new Voice(clip, target, context, source, gain, loop, volume);
+        return new Voice(clip, target, context, streaming, gain, loop, volume);
     }
 
     /// <summary>
@@ -368,22 +295,23 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
     /// second voice a one-position decoder cannot serve.
     /// </summary>
     /// <remarks>
-    /// Looping a stream is refused rather than approximated: the decoder has one pass in it, and a
-    /// loop would have to seek to zero at every wrap - which is a seek for a format that may not
-    /// support one, and a stream that cannot seek is exactly the case streaming exists for.
+    /// A loop needs a seek back to the start, so a stream that cannot seek it is refused rather than
+    /// made silent. When the decoder can seek, the source wraps once the whole pass is decoded and
+    /// while its tail is still buffered, leaving <see cref="StreamSourceNode.LoopReserveSeconds"/> of
+    /// audio to cover the seek and refill, so the junction is gapless.
     /// </remarks>
     private StreamSourceNode StartStreamed(AudioClip clip, AudioContext context, bool loop)
     {
-        if (loop)
+        if (loop && !clip.CanSeek)
         {
             throw new NotSupportedException(
-                "A streamed clip cannot loop: it is decoded on demand and a decoder makes one pass. "
-                + "Use Start with loop: false, or a decoded clip for a sound that repeats.");
+                "This clip cannot loop: looping seeks back to the start, and its stream cannot seek. "
+                + "Open a stream that can seek, or start the voice with loop: false.");
         }
 
         // A manual engine renders only when a test asks it to, so its streamed voice feeds the same
         // way: no thread exists that the test did not ask for.
-        var node = new StreamSourceNode(context, clip.Decoder!, thread: !_manual);
+        var node = new StreamSourceNode(context, clip.Decoder!, thread: !_manual, loop);
 
         // Throws when a voice is already streaming this clip, before the node joins the graph.
         clip.BeginStream(node);

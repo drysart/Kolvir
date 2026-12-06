@@ -1,5 +1,3 @@
-using Kolvir.Feature.Audio;
-
 namespace Kolvir.Feature.Audio.Tests;
 
 /// <summary>
@@ -23,137 +21,143 @@ public sealed class WavAudioFormatProviderTests
     public void Cleanup() => _engine.Dispose();
 
     [TestMethod]
-    public void PcmSixteenKeepsItsSamplesAndItsLength()
+    public async Task PcmSixteenKeepsItsSamplesAndItsLength()
     {
         // Full scale maps to one rather than to the integer, so a clip's samples are in the same units
         // as everything the graph renders - which is the whole reason the reader converts at all.
         short[] samples = [0, 1000, -1000, 32767, -32768, 5];
-        var clip = _engine.Load(new MemoryStream(Wav.Pcm(samples, sampleRate: 8000, channels: 1)));
+        using var clip = await _engine.OpenAsync(new MemoryStream(Wav.Pcm(samples)));
+        var decoded = Wav.All(clip);
 
         Assert.AreEqual(8000, clip.SampleRate);
         Assert.AreEqual(1, clip.Channels);
-        Assert.AreEqual(samples.Length, clip.Frames);
+        Assert.AreEqual(samples.Length, decoded.Length);
 
         for (int i = 0; i < samples.Length; i++)
         {
-            Assert.AreEqual(samples[i] / 32768f, Wav.SampleAt(clip, i), 1e-7, $"sample {i}");
+            Assert.AreEqual(samples[i] / 32768f, decoded[i], 1e-7, $"sample {i}");
         }
     }
 
     [TestMethod]
-    public void DurationIsFramesOverRate()
+    public async Task DurationIsFramesOverRate()
     {
         // 800 frames at 8000 Hz is a tenth of a second, counted as frames rather than as samples so a
         // stereo file is not twice as long as the same sound in mono.
-        var clip = _engine.Load(new MemoryStream(Wav.Pcm(new short[1600], sampleRate: 8000, channels: 2)));
+        using var clip = await _engine.OpenAsync(new MemoryStream(Wav.Pcm(new short[1600], sampleRate: 8000, channels: 2)));
 
         Assert.AreEqual(TimeSpan.FromMilliseconds(100), clip.Duration);
     }
 
     [TestMethod]
-    public void EightBitSamplesAreUnsignedAndAreWidened()
+    public async Task EightBitSamplesAreUnsignedAndAreWidened()
     {
         // 8-bit WAV is unsigned with 128 as silence; the two ends of the range have to land on the two
         // ends of the float range, not in the middle of it.
         var file = WithData([128, 255, 0, 129], bitsPerSample: 8);
-        var clip = _engine.Load(new MemoryStream(file));
+        using var clip = await _engine.OpenAsync(new MemoryStream(file));
+        var samples = Wav.All(clip);
 
-        Assert.AreEqual(0f, Wav.SampleAt(clip, 0), 1e-7, "128 is silence");
-        Assert.AreEqual(127 / 128f, Wav.SampleAt(clip, 1), 1e-7, "255 is just under full scale");
-        Assert.AreEqual(-1f, Wav.SampleAt(clip, 2), 1e-7, "0 is the bottom of the range");
-        Assert.AreEqual(1 / 128f, Wav.SampleAt(clip, 3), 1e-7);
+        Assert.AreEqual(0f, samples[0], 1e-7, "128 is silence");
+        Assert.AreEqual(127 / 128f, samples[1], 1e-7, "255 is just under full scale");
+        Assert.AreEqual(-1f, samples[2], 1e-7, "0 is the bottom of the range");
+        Assert.AreEqual(1 / 128f, samples[3], 1e-7);
     }
 
     [TestMethod]
-    public void TwentyFourBitSamplesKeepTheirSign()
+    public async Task TwentyFourBitSamplesKeepTheirSign()
     {
         // -1 in 24-bit is FF FF FF: converting it as if it were unsigned is the classic way to turn a
         // quiet sample into the loudest one in the file. The second sample is zero, and the third is
         // 0x010000 - a small positive value whose top byte has a zero sign bit.
         var file = WithData([0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01], bitsPerSample: 24);
-        var clip = _engine.Load(new MemoryStream(file));
+        using var clip = await _engine.OpenAsync(new MemoryStream(file));
+        var samples = Wav.All(clip);
 
-        Assert.IsTrue(Wav.SampleAt(clip, 0) < 0, "a negative 24-bit sample stays negative");
-        Assert.AreEqual(-1f / 8388608f, Wav.SampleAt(clip, 0), 1e-12);
-        Assert.AreEqual(0f, Wav.SampleAt(clip, 1), 1e-7);
-        Assert.AreEqual(65536 / 8388608f, Wav.SampleAt(clip, 2), 1e-7, "the top byte is the one that carries the value");
+        Assert.IsTrue(samples[0] < 0, "a negative 24-bit sample stays negative");
+        Assert.AreEqual(-1f / 8388608f, samples[0], 1e-12);
+        Assert.AreEqual(0f, samples[1], 1e-7);
+        Assert.AreEqual(65536 / 8388608f, samples[2], 1e-7, "the top byte is the one that carries the value");
     }
 
     [TestMethod]
-    public void FloatSamplesPassThroughAndOnlyANonFiniteOneBecomesSilence()
+    public async Task FloatSamplesPassThroughAndOnlyANonFiniteOneBecomesSilence()
     {
         // A float file is already in the graph's format, so it is not clamped on the way in: how loud
         // a sample is allowed to be is the sink's business, and clamping here would quietly rewrite a
         // clip a caller deliberately made hotter than full scale.
         var file = WithFloat([1.5f, -1.5f, 0.5f, float.NaN]);
-        var clip = _engine.Load(new MemoryStream(file));
+        using var clip = await _engine.OpenAsync(new MemoryStream(file));
+        var samples = Wav.All(clip);
 
-        Assert.AreEqual(1.5f, Wav.SampleAt(clip, 0), 1e-7);
-        Assert.AreEqual(-1.5f, Wav.SampleAt(clip, 1), 1e-7);
-        Assert.AreEqual(0.5f, Wav.SampleAt(clip, 2), 1e-7);
-        Assert.AreEqual(0f, Wav.SampleAt(clip, 3), 1e-7, "a NaN sample is silence, not a click");
+        Assert.AreEqual(1.5f, samples[0], 1e-7);
+        Assert.AreEqual(-1.5f, samples[1], 1e-7);
+        Assert.AreEqual(0.5f, samples[2], 1e-7);
+        Assert.AreEqual(0f, samples[3], 1e-7, "a NaN sample is silence, not a click");
     }
 
     [TestMethod]
-    public void TheExtensibleFormIsReadThroughItsSubFormat()
+    public async Task TheExtensibleFormIsReadThroughItsSubFormat()
     {
-        var clip = _engine.Load(new MemoryStream(Wav.Extensible([100, -100])));
+        using var clip = await _engine.OpenAsync(new MemoryStream(Wav.Extensible([100, -100])));
+        var samples = Wav.All(clip);
 
-        Assert.AreEqual(100 / 32768f, Wav.SampleAt(clip, 0), 1e-7);
-        Assert.AreEqual(-100 / 32768f, Wav.SampleAt(clip, 1), 1e-7);
+        Assert.AreEqual(100 / 32768f, samples[0], 1e-7);
+        Assert.AreEqual(-100 / 32768f, samples[1], 1e-7);
     }
 
     [TestMethod]
-    public void AnOddSizedChunkBeforeTheAudioIsSteppedOver()
+    public async Task AnOddSizedChunkBeforeTheAudioIsSteppedOver()
     {
-        var clip = _engine.Load(new MemoryStream(Wav.OddSizedChunkBeforeData([7, 8])));
+        using var clip = await _engine.OpenAsync(new MemoryStream(Wav.OddSizedChunkBeforeData([7, 8])));
+        var samples = Wav.All(clip);
 
-        Assert.AreEqual(2, clip.Frames);
-        Assert.AreEqual(7 / 32768f, Wav.SampleAt(clip, 0), 1e-7);
+        Assert.AreEqual(2, samples.Length);
+        Assert.AreEqual(7 / 32768f, samples[0], 1e-7);
     }
 
     [TestMethod]
-    public void ACompressedFormatIsRefused()
+    public async Task ACompressedFormatIsRefused()
     {
         // 0x55 is MP3 inside a WAV container, which is exactly the sort of file a caller will hand a
-        // "WAV reader" and expect to work. The reader's own refusal is the inner exception: the load
+        // "WAV reader" and expect to work. The reader's own refusal is the inner exception: the open
         // reports one type and still says which parser made the call.
-        var error = Assert.ThrowsExactly<AudioFormatException>(
-            () => _engine.Load(new MemoryStream(Wav.WithFormatTag(0x55))));
+        var error = await Assert.ThrowsExactlyAsync<AudioFormatException>(
+            () => _engine.OpenAsync(new MemoryStream(Wav.WithFormatTag(0x55))).AsTask());
 
         Assert.AreEqual("WAV", error.ProviderName);
         Assert.IsInstanceOfType<NotSupportedException>(error.InnerException);
     }
 
     [TestMethod]
-    public void SomethingThatIsNotRiffIsRefused()
+    public async Task SomethingThatIsNotRiffIsRefused()
     {
         // Nobody claims the bytes at all, so there is no provider to name - which is the different
         // bug report from "the WAV decoder refused this file".
-        var error = Assert.ThrowsExactly<AudioFormatException>(
-            () => _engine.Load(new MemoryStream(Wav.NotRiff())));
+        var error = await Assert.ThrowsExactlyAsync<AudioFormatException>(
+            () => _engine.OpenAsync(new MemoryStream(Wav.NotRiff())).AsTask());
 
         Assert.AreEqual(string.Empty, error.ProviderName);
     }
 
     [TestMethod]
-    public void AFileWithNoFormatChunkIsRefused()
+    public async Task AFileWithNoFormatChunkIsRefused()
     {
-        var error = Assert.ThrowsExactly<AudioFormatException>(
-            () => _engine.Load(new MemoryStream(Wav.DataBeforeFormat())));
+        var error = await Assert.ThrowsExactlyAsync<AudioFormatException>(
+            () => _engine.OpenAsync(new MemoryStream(Wav.DataBeforeFormat())).AsTask());
 
         Assert.AreEqual("WAV", error.ProviderName);
         Assert.IsInstanceOfType<InvalidDataException>(error.InnerException);
     }
 
     [TestMethod]
-    public void ATailThatIsNotAWholeFrameIsDropped()
+    public async Task ATailThatIsNotAWholeFrameIsDropped()
     {
         // One and a half frames: the half frame is not a sample and must not become a click.
         var file = WithData([0, 0, 0, 0, 0x7F], bitsPerSample: 16);
-        var clip = _engine.Load(new MemoryStream(file));
+        using var clip = await _engine.OpenAsync(new MemoryStream(file));
 
-        Assert.AreEqual(2, clip.Frames);
+        Assert.AreEqual(2, Wav.All(clip).Length);
     }
 
     /// <summary>A mono file whose data chunk is written as raw bytes, for widths a <c>short</c> cannot express.</summary>
@@ -172,7 +176,7 @@ public sealed class WavAudioFormatProviderTests
     }
 
     [TestMethod]
-    public void AListInfoChunkBecomesTheClipsTags()
+    public async Task AListInfoChunkBecomesTheClipsTags()
     {
         // A WAV states its fields in a LIST/INFO chunk in front of the audio, which is the only place
         // it does - and the clip carries them the same way an MP3 clip carries its own.
@@ -189,7 +193,7 @@ public sealed class WavAudioFormatProviderTests
             ("IMUS", "A Composer"));
 
         using var engine = new AudioEngine(platform: null, manual: true);
-        using var clip = engine.Load(new MemoryStream(file));
+        using var clip = await engine.OpenAsync(new MemoryStream(file));
 
         Assert.AreEqual("A Title", clip.Tags.Title);
         Assert.AreEqual("An Artist", clip.Tags.Artist);
@@ -199,14 +203,14 @@ public sealed class WavAudioFormatProviderTests
         Assert.AreEqual("Jazz", clip.Tags.Genre);
         Assert.AreEqual(4, clip.Tags.TrackNumber);
         Assert.AreEqual("A Composer", clip.Tags.Composer);
-        Assert.AreEqual(8, clip.Frames, "the audio is still where it was");
+        Assert.AreEqual(8, Wav.All(clip).Length, "the audio is still where it was");
     }
 
     [TestMethod]
-    public void AFileWithNoInfoChunkHasNoTags()
+    public async Task AFileWithNoInfoChunkHasNoTags()
     {
         using var engine = new AudioEngine(platform: null, manual: true);
-        using var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[8])));
+        using var clip = await engine.OpenAsync(new MemoryStream(Wav.Pcm(new short[8])));
 
         Assert.IsNull(clip.Tags.Title);
         Assert.IsNull(clip.Tags.Artwork);

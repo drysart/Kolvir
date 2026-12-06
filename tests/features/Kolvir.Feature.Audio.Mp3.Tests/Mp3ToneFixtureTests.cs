@@ -13,8 +13,8 @@ namespace Kolvir.Feature.Audio.Mp3.Tests;
 /// </para>
 /// <para>
 /// The stored samples were reviewed once and then frozen. They are NLayer's arithmetic, not this
-/// package's, and that is the point: <see cref="Mp3AudioFormatProvider"/> owns the container, the
-/// claims and the buffering, and this file is what proves the numbers under it are real numbers.
+/// package's, and that is the point: <see cref="Mp3AudioFormatProvider"/> owns the container and the
+/// claims, and this file is what proves the numbers under it are real numbers.
 /// </para>
 /// </remarks>
 [TestClass]
@@ -23,25 +23,26 @@ public sealed class Mp3ToneFixtureTests
     private static Mp3AudioFormatProvider Provider => Mp3AudioFormatProvider.Shared;
 
     [TestMethod]
-    public void TheFixtureIsAFrameDeclaredMp3OfTheExpectedLength()
+    public async Task TheFixtureIsAFrameDeclaredMp3OfTheExpectedLength()
     {
-        var data = Provider.Create(new MemoryStream(Mp3ToneFixture.Bytes()), null, null);
+        var (decoder, samples) = await Decode();
 
-        Assert.AreEqual("MP3", data.Codec);
-        Assert.AreEqual(44_100, data.Format.SampleRate);
-        Assert.AreEqual(1, data.Format.Channels);
+        Assert.AreEqual("MP3", decoder.Codec);
+        Assert.AreEqual(44_100, decoder.Format.SampleRate);
+        Assert.AreEqual(1, decoder.Format.Channels);
         Assert.AreEqual(
             Mp3ToneFixture.Samples,
-            data.Buffer.Length,
+            samples.Length,
             "the frame count is the fixture's, checked once and frozen");
+
+        decoder.Dispose();
     }
 
     [TestMethod]
-    public void TheToneLandsInTheBinItsFrequencyNames()
+    public async Task TheToneLandsInTheBinItsFrequencyNames()
     {
-        var data = Provider.Create(new MemoryStream(Mp3ToneFixture.Bytes()), null, null);
-        var samples = data.Buffer.GetChannelData(0);
-        int frames = data.Buffer.Length;
+        var (decoder, samples) = await Decode();
+        int frames = samples.Length;
 
         double tone = Mp3ToneFixture.Magnitude(samples, 1, 44_100, frames, Mp3ToneFixture.ToneHz);
         double neighbour = Mp3ToneFixture.Magnitude(samples, 1, 44_100, frames, Mp3ToneFixture.NeighbourHz);
@@ -75,15 +76,16 @@ public sealed class Mp3ToneFixtureTests
         }
 
         Assert.AreEqual(440, peak, "the loudest frequency between 400 and 480 Hz is the tone");
+
+        decoder.Dispose();
     }
 
     [TestMethod]
-    public void TheStoredSamplesDecodeToTheStoredValues()
+    public async Task TheStoredSamplesDecodeToTheStoredValues()
     {
         // A characterisation anchor rather than a specification: these are the numbers a reviewed
         // decode produced, and any change to them is a change to what the decoder does.
-        var data = Provider.Create(new MemoryStream(Mp3ToneFixture.Bytes()), null, null);
-        var samples = data.Buffer.GetChannelData(0);
+        var (decoder, samples) = await Decode();
         var expected = Mp3ToneFixture.StoredSamples;
 
         for (int at = 0; at < expected.Length; at++)
@@ -94,26 +96,29 @@ public sealed class Mp3ToneFixtureTests
                 0f,
                 $"frame {Mp3ToneFixture.StoredOffset + at}");
         }
+
+        decoder.Dispose();
     }
 
     [TestMethod]
-    public void TheFixtureStreamsToTheSameSamplesItLoads()
+    public async Task TheFixtureStreamsWithTheToneIntact()
     {
-        // The same file down the other path, so the stage 3 agreement is checked against audio with a
-        // signal in it rather than against silence.
-        var bytes = Mp3ToneFixture.Bytes();
-        var loaded = Provider.Create(new MemoryStream(bytes), null, null);
+        // The stream path, checked against audio with a signal in it rather than against silence.
+        var (decoder, samples) = await Decode();
 
-        using var decoder = Provider.OpenAsync(
-                new MemoryStream(bytes),
-                null,
-                null,
-                CancellationToken.None)
-            .AsTask()
-            .GetAwaiter()
-            .GetResult();
+        double tone = Mp3ToneFixture.Magnitude(samples, 1, 44_100, samples.Length, Mp3ToneFixture.ToneHz);
 
-        var streamed = new List<float>();
+        Assert.IsTrue(tone > 0.10, $"the streamed decode holds the tone too ({tone:F5})");
+
+        decoder.Dispose();
+    }
+
+    private static async Task<(IAudioStreamDecoder Decoder, float[] Samples)> Decode()
+    {
+        var decoder = await Provider.OpenAsync(
+            new MemoryStream(Mp3ToneFixture.Bytes()), null, null, CancellationToken.None);
+
+        var all = new List<float>();
         var buffer = new float[4_096];
 
         while (true)
@@ -122,16 +127,10 @@ public sealed class Mp3ToneFixtureTests
 
             if (read <= 0)
             {
-                break;
+                return (decoder, [.. all]);
             }
 
-            streamed.AddRange(buffer.AsSpan(0, read).ToArray());
+            all.AddRange(buffer.AsSpan(0, read).ToArray());
         }
-
-        Assert.AreEqual(loaded.Buffer.Length, streamed.Count);
-
-        double tone = Mp3ToneFixture.Magnitude([.. streamed], 1, 44_100, streamed.Count, Mp3ToneFixture.ToneHz);
-
-        Assert.IsTrue(tone > 0.10, $"the streamed decode holds the tone too ({tone:F5})");
     }
 }

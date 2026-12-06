@@ -45,25 +45,23 @@ public sealed class OggSeamTests
     }
 
     [TestMethod]
-    public void TheEnginesOwnLoadReadsAnOggAndNamesIt()
+    public async Task TheEnginesOwnOpenReadsAnOggAndNamesIt()
     {
         using var provider = Engine();
         var engine = provider.GetRequiredService<IAudioEngine>();
 
-        var clip = engine.Load(new MemoryStream(Ogg.Tone(0.3)));
+        using var clip = await engine.OpenAsync(new MemoryStream(Ogg.Tone(0.3)));
 
         Assert.AreEqual("Ogg Vorbis", clip.Codec);
         Assert.AreEqual(Ogg.SampleRate, clip.SampleRate);
         Assert.AreEqual(1, clip.Channels);
-        Assert.IsFalse(clip.IsStreamed, "a load decodes whole");
-        Assert.IsTrue(clip.CanSeek, "a decoded clip has a buffer, and a buffer is random access");
-        Assert.IsTrue(clip.Duration > TimeSpan.FromMilliseconds(200), "about a third of a second decoded");
+        Assert.IsTrue(clip.Duration > TimeSpan.FromMilliseconds(200), "about a third of a second declared");
     }
 
     [TestMethod]
-    public void ThePathOverloadsSupplyTheExtensionAndItIsOnlyAHint()
+    public async Task ThePathOverloadsSupplyTheExtensionAndItIsOnlyAHint()
     {
-        // A file claimed by its capture pattern loads whatever the name says, so the hint is proved to
+        // A file claimed by its capture pattern opens whatever the name says, so the hint is proved to
         // be a hint rather than a decision.
         string path = Path.Combine(Path.GetTempPath(), $"kolvir-ogg-{Guid.NewGuid():N}.wav");
 
@@ -74,7 +72,7 @@ public sealed class OggSeamTests
             using var provider = Engine();
             var engine = provider.GetRequiredService<IAudioEngine>();
 
-            var clip = engine.LoadFromPath(path);
+            using var clip = await engine.OpenFromPathAsync(path);
 
             Assert.AreEqual("Ogg Vorbis", clip.Codec, "the bytes decided, not the extension");
         }
@@ -94,7 +92,6 @@ public sealed class OggSeamTests
         var clip = engine.OpenAsync(stream).AsTask().GetAwaiter().GetResult();
 
         Assert.AreEqual("Ogg Vorbis", clip.Codec);
-        Assert.IsTrue(clip.IsStreamed, "the package opted into streaming, so the clip streams");
         Assert.IsTrue(clip.CanSeek, "a Vorbis stream can be jumped in, and the source can seek");
         Assert.AreEqual(new AudioFormat(Ogg.SampleRate, 1), clip.Format);
         Assert.IsTrue(clip.Duration > TimeSpan.FromMilliseconds(200));

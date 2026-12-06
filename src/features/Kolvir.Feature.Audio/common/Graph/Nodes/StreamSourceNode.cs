@@ -6,11 +6,18 @@ namespace Kolvir.Feature.Audio;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>The other source node, and the reason the facade has two.</b> A decoded clip is a buffer and a
-/// read position; a stream is a decoder on one thread writing into a bounded ring that this node
-/// drains on the render thread. Everything above the source is identical - the same gain, the same
-/// destination, the same <see cref="Voice"/> - so an application that streams a track writes the code
-/// it writes for a click.
+/// <b>The source every clip uses.</b> A stream is a decoder on one thread writing into a bounded ring
+/// that this node drains on the render thread. Everything above the source is identical - the same
+/// gain, the same destination, the same <see cref="Voice"/> - so a click and a track take the same
+/// path. <see cref="AudioBufferSourceNode"/> remains for synthetic buffers and the zero-input worklet
+/// path, which are graph primitives rather than clips.
+/// </para>
+/// <para>
+/// <b>A loop wraps a pass ahead of its end.</b> When the voice loops and the decoder declares a
+/// length, the feeder seeks back to the start a reserve before the tail is reached, so the frames
+/// already decoded cover the seek and refill. The junction is a continuous FIFO read: no frame is
+/// dropped and none repeats. A decoder that declares no length can only wrap when it reports its
+/// end, which is the case that can underrun.
 /// </para>
 /// <para>
 /// <b>The render thread never decodes, waits or allocates.</b> A feeder thread fills the ring; when
@@ -43,6 +50,19 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     /// <summary>How many frames the feeder decodes at a time.</summary>
     internal const int BlockFrames = 1024;
 
+    /// <summary>
+    /// How much audio a looped stream keeps ahead of playback: the time a wrap's seek and refill has
+    /// to finish in.
+    /// </summary>
+    /// <remarks>
+    /// It is internal and constant on purpose - a public knob would be a value an application could
+    /// set to zero and then hear a gap. Half a second is the ring's own depth, so a wrap can use
+    /// everything already decoded, and it covers the slowest format's seek (MP3 rebuilds; WAV, raw
+    /// PCM and FLAC reposition by index or arithmetic). A format that declares no length cannot wrap
+    /// ahead of its end and may underrun there; that is the one case this does not cover.
+    /// </remarks>
+    internal const double LoopReserveSeconds = 0.5;
+
     private readonly AudioNodeCore _core;
     private readonly StreamSourceProcessor _processor;
     private readonly IAudioStreamDecoder _decoder;
@@ -53,6 +73,13 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     private readonly int _contextRate;
     private readonly double _ratePerFrame;
     private readonly bool _threaded;
+    private readonly bool _loop;
+    private readonly long _loopFrames;
+    private readonly long _loopReserve;
+
+    private long _decodedThisPass;
+    private long _wraps;
+    private int _wrappedEmpty;
 
     private readonly ManualResetEventSlim _wake = new(false);
 
@@ -94,7 +121,11 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     /// <see cref="Fill"/> is called, which is how a test renders a stream one quantum at a time
     /// without a thread existing at all.
     /// </param>
-    internal StreamSourceNode(AudioContext context, IAudioStreamDecoder decoder, bool thread)
+    /// <param name="loop">
+    /// True to wrap at the end of the input instead of ending. A decoder that cannot seek cannot
+    /// wrap, so the caller asks <see cref="CanSeek"/> first.
+    /// </param>
+    internal StreamSourceNode(AudioContext context, IAudioStreamDecoder decoder, bool thread, bool loop = false)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(decoder);
@@ -111,6 +142,18 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         // that a seek's refill stays short.
         _ring = new AudioStreamRing(_channels, Math.Max(BlockFrames * 2, _sourceRate / 2));
         _scratch = new float[BlockFrames * _channels];
+
+        // A wrap is only possible when the decoder can go back. The reserve is what the ring can hold
+        // once the feeder has stopped for want of room: the frames already decoded cover the seek and
+        // the refill that follow it, so the junction is continuous rather than silent.
+        _loop = loop && decoder.CanSeek;
+        _loopFrames = _loop && decoder.Duration is { } duration && duration > TimeSpan.Zero
+            ? (long)Math.Round(duration.TotalSeconds * _sourceRate)
+            : 0;
+        _loopReserve = Math.Clamp(
+            (long)Math.Round(LoopReserveSeconds * _sourceRate),
+            BlockFrames,
+            Math.Max(BlockFrames, _ring.CapacityFrames - BlockFrames));
 
         _processor = new StreamSourceProcessor(this, context);
         _core = new AudioNodeCore(
@@ -159,6 +202,25 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     /// <summary>How many source frames have been handed to the graph.</summary>
     public long FramesPlayed => Interlocked.Read(ref _playedFrames);
 
+    /// <summary>Whether this source wraps at the end of its input rather than ending.</summary>
+    internal bool Loops => _loop;
+
+    /// <summary>How many times a loop has wrapped, which a test reads to prove the junction happened.</summary>
+    internal long Wraps => Interlocked.Read(ref _wraps);
+
+    /// <summary>
+    /// The frames a wrap can rely on already being decoded: the ring's depth less one block.
+    /// </summary>
+    /// <remarks>
+    /// It is internal and computed rather than configured on purpose. A public knob would be a tuning
+    /// value an application could set to zero and then hear a gap; there is one behaviour, and this
+    /// is the slack it has.
+    /// </remarks>
+    internal long LoopReserveFrames => _loopReserve;
+
+    /// <summary>The frames one declared pass holds, or zero when the decoder declares no length.</summary>
+    internal long LoopFrames => _loopFrames;
+
     /// <summary>How many quanta had to be filled with silence because the ring ran dry.</summary>
     public long Underruns => Interlocked.Read(ref _underruns);
 
@@ -177,8 +239,16 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         get
         {
             int rate = _sourceRate > 0 ? _sourceRate : 1;
+            long played = Interlocked.Read(ref _playedFrames);
 
-            return TimeSpan.FromSeconds((double)Interlocked.Read(ref _playedFrames) / rate);
+            // A looping source reports the position inside a pass, so a progress bar wraps with the
+            // sound; the frame count underneath stays monotonic because the ring is a FIFO.
+            if (_loop && _loopFrames > 0)
+            {
+                played %= _loopFrames;
+            }
+
+            return TimeSpan.FromSeconds((double)played / rate);
         }
     }
 
@@ -321,6 +391,15 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             return true;
         }
 
+        // A looped stream wraps the moment the whole pass has been decoded, which is while its tail
+        // is still in the ring: the frames already decoded cover the seek and the refill. Wrapping
+        // when the decoder reports its end instead would leave the ring empty for exactly the time
+        // the decode takes, which is the gap this exists to remove.
+        if (_loop && _loopFrames > 0 && _decodedThisPass >= _loopFrames && !Wrap())
+        {
+            return false;
+        }
+
         return !readBlock || ReadBlock();
     }
 
@@ -371,6 +450,10 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             // The ring is renumbered so the next frame written is the one the seek asked for, which
             // is what lets the render thread name its position with a plain frame number.
             _ring.Clear(target);
+
+            // A seek moves the pass as well: the next wrap is due a pass further on, from here.
+            _decodedThisPass = target;
+            Volatile.Write(ref _wrappedEmpty, 0);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -402,11 +485,49 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
 
         if (read <= 0)
         {
+            // The declared length was absent or short, so there was nothing to wrap ahead of. A loop
+            // wraps here anyway rather than ending; this is the path that can underrun, and the one
+            // the documentation names.
+            if (_loop && Volatile.Read(ref _wrappedEmpty) == 0)
+            {
+                Volatile.Write(ref _wrappedEmpty, 1);
+
+                return Wrap();
+            }
+
             Volatile.Write(ref _inputEnded, 1);
             return true;
         }
 
+        Volatile.Write(ref _wrappedEmpty, 0);
+        _decodedThisPass += read / _channels;
+
         _ring.Write(_scratch.AsSpan(0, read));
+
+        return true;
+    }
+
+    /// <summary>Seeks the decoder back to the start without renumbering the ring.</summary>
+    /// <returns>False when the decoder could not seek, which stops the feeder.</returns>
+    /// <remarks>
+    /// The frames of the previous pass stay in the ring and are played out; the frames read after this
+    /// are appended behind them. A FIFO makes the junction sample-for-sample continuous, so nothing is
+    /// dropped or repeated, which a seek that cleared the ring could not promise.
+    /// </remarks>
+    private bool Wrap()
+    {
+        try
+        {
+            _decoder.Seek(TimeSpan.Zero);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Fault(ex);
+            return false;
+        }
+
+        _decodedThisPass = 0;
+        Interlocked.Increment(ref _wraps);
 
         return true;
     }

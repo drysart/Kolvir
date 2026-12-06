@@ -8411,7 +8411,8 @@ foreach (var device in audio.Devices)          // real devices, then the silent 
     Console.WriteLine($"{device.Name}{(device.IsDefault ? " (default)" : string.Empty)}");
 }
 
-var clip = audio.Load(File.OpenRead("click.wav"));
+// Every clip streams: the header is read now, the rest is decoded as it plays.
+var clip = await audio.OpenAsync(File.OpenRead("click.wav"));
 
 clip.Play();                                   // the default device, fire and forget
 clip.Play(volume: 0.4f);
@@ -8451,12 +8452,13 @@ One stream per device, not per voice: the graph mixes every node into the device
 packed dependency groups put it under `net10.0-windows` only, so a Linux or macOS application never
 restores it.
 
-**WAV is decoded in managed code, into planar float.** Nothing native is needed for a beep, and one
-format - the format the graph renders and every sink takes - means nothing is converted between the
-decoder and the mixer. 8-, 16-, 24- and 32-bit integers, 32-bit floats and the
-`WAVE_FORMAT_EXTENSIBLE` header are all converted on the way in; a compressed or truncated file throws
-from `Load` rather than playing as silence, on every machine, whether or not there is anything to hear
-it through.
+**WAV is decoded in managed code, into interleaved float.** Nothing native is needed for a beep, and
+one format - the format the graph renders and every sink takes - means nothing is converted between
+the decoder and the mixer. 8-, 16-, 24- and 32-bit integers, 32-bit floats and the
+`WAVE_FORMAT_EXTENSIBLE` header are all converted on the way in. `OpenAsync` throws on a file whose
+header it cannot read, on every machine, whether or not there is anything to hear it through; a file
+that is corrupt further in surfaces at playback as a faulted voice rather than as silence. There is no
+whole-file decode and no decoded-size limit: WAV and raw PCM stream like the compressed formats.
 
 ### The processing graph
 

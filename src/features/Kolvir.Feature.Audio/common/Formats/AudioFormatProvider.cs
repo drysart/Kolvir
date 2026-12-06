@@ -58,5 +58,9 @@ public abstract class AudioFormatProvider : IAudioFormatProvider
     protected abstract bool AcceptsOptions(IAudioFormatOptions options);
 
     /// <inheritdoc />
-    public abstract AudioClipData Create(Stream stream, string? extensionHint, IAudioFormatOptions? options);
+    public abstract ValueTask<IAudioStreamDecoder> OpenAsync(
+        Stream stream,
+        string? extensionHint,
+        IAudioFormatOptions? options,
+        CancellationToken cancellationToken);
 }

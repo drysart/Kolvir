@@ -10,10 +10,9 @@ drive a progress bar, and a list of devices to choose between, and underneath th
 graph of nodes - oscillators, filters, delays, a worklet for the application's own DSP - that renders
 on its own thread at the context's own rate. The graph is additive: every clip behaviour below is
 unchanged except where section 8 records otherwise. Not in this feature, and not planned on the
-strength of it: recording and capture, and MIDI. Streaming music with seek **is** in scope, as the second
-call on the same API: Load decodes a file into memory and OpenAsync plays it as it arrives, so whole-file
-playback is still the default and streaming is the choice a track that does not fit makes. That is what the rest of this document
-already has to solve.
+strength of it: recording and capture, and MIDI. Streaming music with seek **is** in scope, and it is
+the only path: every clip streams. Opening reads and validates a header, and the decoder reads the rest
+as the sound plays, so a click and a five-minute track take the same call and neither is held whole.
 
 ## 1. The rung: 3
 
@@ -117,12 +116,13 @@ foreach (var device in audio.Devices)                      // real devices, then
     Console.WriteLine($"{device.Name} ({(device.IsDefault ? "default" : "available")})");
 }
 
-var clip = audio.Load(stream);                             // AudioClip: format, duration?, codec, tags
+// Every clip streams: the header is read and validated, the rest is decoded as it plays.
+var clip = await audio.OpenAsync(stream);                  // AudioClip: format, duration?, codec, tags
 clip.Play();                                               // default device, fire and forget
 clip.Play(volume: 0.4f);
 
 // A format with no header has nothing to recognise, so the caller declares it.
-var pcm = audio.Load(File.OpenRead("voice-memo.raw"), new RawPcmOptions
+var pcm = await audio.OpenAsync(File.OpenRead("voice-memo.raw"), new RawPcmOptions
 {
     SampleRate = 16_000, Channels = 1, Encoding = RawPcmEncoding.Int16,
 });
@@ -152,13 +152,12 @@ The rules, each one already the rule somewhere else in the library:
 - **The application owns the clip and disposes it; the engine owns the voices.** Assigning a clip to
   two voices is ordinary, and the thing to be careful with is the voice rather than the clip:
   disposing a `Voice` that is still playing is what stops the sound. A clip is `IDisposable` and owns
-  its decoded samples, so disposing it releases them - which also means a clip must outlive every
-  voice playing it. It never closes the stream it was loaded from: `Load` reads a stream and retains
-  nothing.
-- **A clip's duration is `TimeSpan?`.** Exact for a decoded clip, because the frame count is the
-  duration, and null when the source did not say and cannot be asked: a progress bar with no maximum
-  is honest and one with a guessed maximum is not. A caller that does not want to think about it
-  writes `clip.Duration ?? TimeSpan.Zero`.
+  its decoder and - unless `AudioLoadOptions.LeaveOpen` says otherwise - its stream, so disposing it
+  ends the read; a clip must outlive every voice playing it.
+- **A clip's duration is `TimeSpan?`.** It is the container's declaration - an uncompressed file's
+  data-chunk size, a compressed file's frame count - and null when the source did not say and cannot
+  be asked: a progress bar with no maximum is honest and one with a guessed maximum is not. A caller
+  that does not want to think about it writes `clip.Duration ?? TimeSpan.Zero`.
 - **A streamed clip reports what the file states about itself, and null when it states nothing
   measurable.** `OpenAsync` reads a tag, a header or a container index and stops there. For MPEG audio
   that means a frame count from a Xing, Info or VBRI tag, or - for a file whose frames are all one
@@ -176,12 +175,16 @@ The rules, each one already the rule somewhere else in the library:
 - **A voice belongs to the device it started on.** If that endpoint disappears the voice goes `Lost`
   and stops; it does not migrate to the new default. `Play()` with no device resolves the default at
   the moment of the call.
-- **Decoding is validation.** `Load` throws on a stream it cannot read, on every machine, whether or
-  not there is anything to play it through. A machine with no audio must not be a machine where bad
-  files go unnoticed. The failure is an `AudioFormatException`, which names the provider that claimed
-  the bytes and could not read them - or says that no registered provider claimed them at all, which
-  is the different bug report. Formats come from a list the application composed: `AddAudio()`
-  registers the two this package ships, and a format package registers its own.
+- **Opening validates the header; playback validates the rest.** `OpenAsync` throws on a stream
+  whose header it cannot read, on every machine, whether or not there is anything to play it through:
+  a machine with no audio must not be a machine where bad containers go unnoticed. The failure is an
+  `AudioFormatException`, which names the provider that claimed the bytes and could not read them -
+  or says that no registered provider claimed them at all, which is the different bug report. The old
+  buffered `Load` decoded eagerly, so corruption anywhere in a file failed at load time on every
+  machine; that guarantee is gone with the buffer. Corruption past the header now surfaces at
+  playback as `Voice.EndReason == PlaybackEndReason.Faulted`, with the decoder's message in
+  `Voice.Failure`. Formats come from a list the application composed: `AddAudio()` registers the two
+  this package ships, and a format package registers its own.
 - **`audio.Path` is the diagnostic**, in the same form as `GraphicsPath`: `XAudio2`, `CoreAudio`,
   `PulseAudio`, or the reason it bound to nothing - `audio (libpulse is not installed)`,
   `audio (no platform)`. One line, because when a machine makes no noise the first question is what
@@ -347,6 +350,10 @@ target only, and nothing else.
 
 ## 9. Steps
 
+Steps 14-17 describe the history that led here. Step 20 supersedes their `Load`/`IsStreamed`/buffer
+language: the buffered path, its 64 MiB decoded-size limit and the `IAudioStreamProvider` opt-in are
+gone, and every clip streams.
+
 | # | Step | State |
 |---|---|---|
 | 1 | Spike Linux: `libpulse` enumeration of sinks and playback to a chosen sink on `linux` (pipewire-pulse) | **done** |
@@ -368,6 +375,7 @@ target only, and nothing else.
 | 17 | Streaming: `IAudioStreamDecoder`, `IAudioStreamProvider`, `StreamSourceNode` over a bounded ring and a feeder thread, `OpenAsync`, streamed seek, `IsBuffering` and `Underruns` | **done** |
 | 18 | The demo's MP3, streamed clip, scrubber, cover art and buffering indicator | **done** |
 | 19 | `Kolvir.Feature.Audio.Flac` on PureFlac and `Kolvir.Feature.Audio.Ogg` on NVorbis, each a package and a registration and nothing else | **done** |
+| 20 | Streaming only: `Load`, `BufferLimit`, `AudioClipData` and `IAudioStreamProvider` removed; `IAudioFormatProvider.OpenAsync` is the one seam; WAV and raw PCM gained stream decoders; `OpenFromPathAsync` stays the path overload | **done** |
 
 ### Spike runs
 
@@ -428,7 +436,7 @@ lines are the path the package takes. The loop line is the important one: a 200 
 ### The platform halves, run on the real machines
 
 The programs above were throwaway spikes. What ships was then exercised the way an application uses
-it - `AddAudio()`, `IAudioEngine`, `Load`, `Start` - on all three hosts.
+it - `AddAudio()`, `IAudioEngine`, `OpenAsync`, `Start` - on all three hosts.
 
 **linux** (ubuntu 24.04, pipewire-pulse, one sink):
 

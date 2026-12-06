@@ -10,8 +10,8 @@ namespace Kolvir.Feature.Audio.Flac;
 /// <remarks>
 /// <para>
 /// It registers one provider into the audio feature's list, and nothing else: the engine's factory is
-/// composed from whatever providers the container holds, so after this call a FLAC is loaded by the
-/// same <c>Load</c> that loaded a WAV and the call site does not change.
+/// composed from whatever providers the container holds, so after this call a FLAC is opened by the
+/// same <c>OpenAsync</c> that opens a WAV and the call site does not change.
 /// </para>
 /// <para>
 /// <b>The order the two calls are made in cannot matter.</b> The list is a collection registration,

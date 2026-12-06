@@ -8,8 +8,8 @@ namespace Kolvir.Feature.Audio.Mp3.Tests;
 /// <remarks>
 /// The provider is driven through its own methods rather than through a factory, because the factory
 /// needs an <see cref="IAudioEngine"/> and this assembly is the package's, not the feature's: the
-/// claim-and-create contract is the same one stage 0's tests exercise with the two built-in
-/// providers, and what is specific to MP3 is what these assert.
+/// claim-and-open contract is the same one stage 0's tests exercise with the two built-in providers,
+/// and what is specific to MP3 is what these assert.
 /// </remarks>
 [TestClass]
 public sealed class Mp3AudioFormatProviderTests
@@ -17,23 +17,21 @@ public sealed class Mp3AudioFormatProviderTests
     private static Mp3AudioFormatProvider Provider => Mp3AudioFormatProvider.Shared;
 
     [TestMethod]
-    public void ACbrFileDecodesToTheSamplesItsFramesAdd()
+    public async Task ACbrFileDecodesToTheSamplesItsFramesAdd()
     {
         const int frames = 20;
-        var data = Decode(Mp3.Cbr(frames));
+        var (decoder, samples) = await Decode(Mp3.Cbr(frames));
 
-        Assert.AreEqual("MP3", data.Codec);
-        Assert.AreEqual(44_100, data.Format.SampleRate);
-        Assert.AreEqual(1, data.Format.Channels);
-        Assert.AreEqual(frames * Mp3.SamplesPerFrame, data.Buffer.Length);
-        Assert.AreEqual(
-            TimeSpan.FromSeconds((double)(frames * Mp3.SamplesPerFrame) / 44_100),
-            data.Duration,
-            "the duration is the frame count over the rate, exactly");
+        Assert.AreEqual("MP3", decoder.Codec);
+        Assert.AreEqual(44_100, decoder.Format.SampleRate);
+        Assert.AreEqual(1, decoder.Format.Channels);
+        Assert.AreEqual(frames * Mp3.SamplesPerFrame, samples.Length);
+
+        decoder.Dispose();
     }
 
     [TestMethod]
-    public void TheRateAndChannelMatrixIsHonoured()
+    public async Task TheRateAndChannelMatrixIsHonoured()
     {
         // The four combinations a decoder meets at the top of the format: two rates the MPEG-1 tables
         // are defined for, and mono against stereo - which also decides where a Xing tag would sit,
@@ -42,17 +40,19 @@ public sealed class Mp3AudioFormatProviderTests
         {
             foreach (bool stereo in new[] { false, true })
             {
-                var data = Decode(Mp3.Cbr(5, rate, stereo));
+                var (decoder, samples) = await Decode(Mp3.Cbr(5, rate, stereo));
 
-                Assert.AreEqual(rate, data.Format.SampleRate, $"{rate} Hz, stereo: {stereo}");
-                Assert.AreEqual(stereo ? 2 : 1, data.Format.Channels, $"{rate} Hz, stereo: {stereo}");
-                Assert.AreEqual(5 * Mp3.SamplesPerFrame, data.Buffer.Length, $"{rate} Hz, stereo: {stereo}");
+                Assert.AreEqual(rate, decoder.Format.SampleRate, $"{rate} Hz, stereo: {stereo}");
+                Assert.AreEqual(stereo ? 2 : 1, decoder.Format.Channels, $"{rate} Hz, stereo: {stereo}");
+                Assert.AreEqual(5 * Mp3.SamplesPerFrame * (stereo ? 2 : 1), samples.Length, $"{rate} Hz, stereo: {stereo}");
+
+                decoder.Dispose();
             }
         }
     }
 
     [TestMethod]
-    public void AnId3v2TagIsTheClaimAndTheFramesAreFoundBehindIt()
+    public async Task AnId3v2TagIsTheClaimAndTheFramesAreFoundBehindIt()
     {
         // An ID3v2 tag can be tens of kilobytes, so the claim window holds the tag and no frame sync
         // at all. Claiming the tag is the only way such a file is ever recognised, and finding the
@@ -61,9 +61,11 @@ public sealed class Mp3AudioFormatProviderTests
 
         Assert.IsTrue(Provider.CanDecode(file.AsSpan(0, 512), null), "the tag is the claim");
 
-        var data = Decode(file);
+        var (decoder, samples) = await Decode(file);
 
-        Assert.AreEqual(4 * Mp3.SamplesPerFrame, data.Buffer.Length);
+        Assert.AreEqual(4 * Mp3.SamplesPerFrame, samples.Length);
+
+        decoder.Dispose();
     }
 
     [TestMethod]
@@ -95,55 +97,49 @@ public sealed class Mp3AudioFormatProviderTests
     }
 
     [TestMethod]
-    public void ADurationFromTheXingHeaderIsTheHeadersCount()
+    public async Task ADurationFromTheXingHeaderIsTheHeadersCount()
     {
         // A header that tells the truth is exactly the stream's length, because the frame carrying the
         // tag is not audio.
         const int audioFrames = 30;
         var truthful = Mp3.VbrWithXing(audioFrames);
 
-        Assert.AreEqual(audioFrames * Mp3.SamplesPerFrame, Decode(truthful).Buffer.Length);
+        var (decoder, samples) = await Decode(truthful);
+
+        Assert.AreEqual(audioFrames * Mp3.SamplesPerFrame, samples.Length);
+        Assert.AreEqual(
+            TimeSpan.FromSeconds((double)(audioFrames * Mp3.SamplesPerFrame) / 44_100),
+            decoder.Duration,
+            "the declaration is the answer, and nothing was scanned to find it");
+
+        decoder.Dispose();
 
         // A header that lies is how the test knows whose count was used: the decoder believes it, so a
         // stream of thirty frames declared as twenty decodes as twenty.
         var lying = Mp3.VbrWithXing(audioFrames, declaredFrames: 20);
+        var (lyingDecoder, lyingSamples) = await Decode(lying);
 
         Assert.AreEqual(
             20 * Mp3.SamplesPerFrame,
-            Decode(lying).Buffer.Length,
+            lyingSamples.Length,
             "the count came from the header rather than from the frames");
+
+        lyingDecoder.Dispose();
     }
 
     [TestMethod]
-    public void AVbrFileWithoutXingDecodesToItsFrames()
+    public async Task AVbrFileStreamedForwardsDecodesWithoutASeek()
     {
-        // No header to declare a count, so the frames are the count - with the scan and without it,
-        // because turning the scan off changes what the load costs and not what it produces.
-        const int frames = 25;
-        var file = Mp3.VbrWithoutXing(frames);
-
-        var scanned = Decode(file);
-        var unscanned = Decode(file, new AudioLoadOptions { ScanForDuration = false });
-
-        Assert.AreEqual(frames * Mp3.SamplesPerFrame, scanned.Buffer.Length);
-        Assert.AreEqual(scanned.Buffer.Length, unscanned.Buffer.Length);
-        Assert.AreEqual(scanned.Duration, unscanned.Duration);
-        Assert.AreEqual(
-            TimeSpan.FromSeconds((double)(frames * Mp3.SamplesPerFrame) / 44_100),
-            scanned.Duration);
-    }
-
-    [TestMethod]
-    public void AVbrFileStreamedForwardsDecodesWithoutASeek()
-    {
-        // The provider's other path: with no length to read, the frames are accumulated. A decoder
-        // that asked a forward-only stream for its length would throw instead of decoding.
+        // A forward-only stream is the case streaming exists for: no length to read, no way back, and
+        // the frames still decode.
         const int frames = 12;
-        var file = Mp3.VbrWithoutXing(frames);
+        var (decoder, samples) = await Decode(Mp3.VbrWithoutXing(frames), forwardOnly: true);
 
-        var data = Provider.Create(new ForwardOnlyMemoryStream(file), null, null);
+        Assert.IsFalse(decoder.CanSeek);
+        Assert.IsNull(decoder.Duration, "a stream with no measurable length reports none");
+        Assert.AreEqual(frames * Mp3.SamplesPerFrame, samples.Length);
 
-        Assert.AreEqual(frames * Mp3.SamplesPerFrame, data.Buffer.Length);
+        decoder.Dispose();
     }
 
     [TestMethod]
@@ -162,12 +158,29 @@ public sealed class Mp3AudioFormatProviderTests
             "the container holds the provider the factory will ask");
     }
 
-    /// <summary>Decodes a fixture through the provider, with the options the caller declared.</summary>
-    private static AudioClipData Decode(byte[] file, IAudioFormatOptions? options = null) =>
-        Provider.Create(new MemoryStream(file), null, options);
+    /// <summary>Opens a fixture through the provider and reads every sample it produces.</summary>
+    private static async Task<(IAudioStreamDecoder Decoder, float[] Samples)> Decode(byte[] file, bool forwardOnly = false)
+    {
+        var stream = forwardOnly ? (Stream)new ForwardOnlyMemoryStream(file) : new MemoryStream(file);
+        var decoder = await Provider.OpenAsync(stream, ".mp3", null, CancellationToken.None);
+        var samples = new List<float>();
+        var scratch = new float[4_096];
+
+        while (true)
+        {
+            int read = decoder.Read(scratch);
+
+            if (read <= 0)
+            {
+                return (decoder, [.. samples]);
+            }
+
+            samples.AddRange(scratch.AsSpan(0, read).ToArray());
+        }
+    }
 
     /// <summary>
-    /// A stream a provider can only read forwards, for the accumulate path.
+    /// A stream a provider can only read forwards, for the live-source path.
     /// </summary>
     /// <remarks>
     /// It reports a <see cref="Position"/> as it reads, because that is the shape the factory hands a

@@ -32,23 +32,6 @@ public sealed class StreamingClipTests
     private static byte[] Claimed(int length) => ScriptedStreamProvider.Bytes(length);
 
     [TestMethod]
-    public async Task OpeningAFormatThatCannotStreamDecodesItWholeAndClosesTheStream()
-    {
-        // A WAV has no stream provider, and OpenAsync does not refuse it: it decodes, and the clip
-        // says so. Ownership was taken at the call, so the stream is released once it has been read.
-        using var engine = new AudioEngine(platform: null, manual: true);
-        var stream = new TrackingStream(Wav.Pcm(new short[200], sampleRate: 8000));
-
-        using var clip = await engine.OpenAsync(stream);
-
-        Assert.IsFalse(clip.IsStreamed, "a WAV is decoded whole, whatever was asked for");
-        Assert.IsTrue(clip.CanSeek);
-        Assert.AreEqual(TimeSpan.FromSeconds(200d / 8000), clip.Duration);
-        Assert.AreEqual("WAV", clip.Codec);
-        Assert.IsTrue(stream.Closed, "OpenAsync takes ownership, so the stream goes when it is no longer needed");
-    }
-
-    [TestMethod]
     public async Task LeaveOpenKeepsTheCallersStreamOpen()
     {
         using var engine = new AudioEngine(platform: null, manual: true);
@@ -57,7 +40,7 @@ public sealed class StreamingClipTests
         using var clip = await engine.OpenAsync(stream, new AudioLoadOptions { LeaveOpen = true });
 
         Assert.IsFalse(stream.Closed, "the caller said it would close its own stream");
-        Assert.AreEqual(200, clip.Frames);
+        Assert.AreEqual(TimeSpan.FromSeconds(200d / 8000), clip.Duration);
     }
 
     [TestMethod]
@@ -72,7 +55,6 @@ public sealed class StreamingClipTests
         using var clip = await factory.OpenAsync(stream);
 
         Assert.AreEqual(1, provider.Opens, "the claim search found the provider that streams");
-        Assert.IsTrue(clip.IsStreamed);
         Assert.AreEqual(new AudioFormat(Rate, 1), clip.Format);
         Assert.AreEqual(TimeSpan.FromSeconds(1), clip.Duration);
         Assert.IsTrue(clip.CanSeek, "this decoder can seek, so the clip can");

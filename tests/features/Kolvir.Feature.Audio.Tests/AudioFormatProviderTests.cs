@@ -66,22 +66,22 @@ public sealed class AudioFormatProviderTests
     }
 
     [TestMethod]
-    public void AWavDeclaredAsRawPcmReachesNobodyWhenNothingElseIsRegistered()
+    public async Task AWavDeclaredAsRawPcmReachesNobodyWhenNothingElseIsRegistered()
     {
         // The caller said "raw PCM" and the only provider registered reads WAV, so the failure has to
         // be about the declaration rather than about unrecognised bytes: the caller has just said what
         // the bytes were, and "nobody recognised them" would be the wrong diagnosis.
         var wavOnly = new AudioClipFactory(_engine, [WavAudioFormatProvider.Shared]);
 
-        var error = Assert.ThrowsExactly<AudioFormatException>(
-            () => wavOnly.Load(new MemoryStream(Wav.Pcm([1, 2])), RawMono()));
+        var error = await Assert.ThrowsExactlyAsync<AudioFormatException>(
+            () => wavOnly.OpenAsync(new MemoryStream(Wav.Pcm([1, 2])), RawMono()).AsTask());
 
         Assert.AreEqual(typeof(RawPcmOptions), error.DeclaredOptions);
         StringAssert.Contains(error.Message, nameof(RawPcmOptions));
     }
 
     [TestMethod]
-    public void ADeclaredFormatClaimsEvenWhenTheBytesSaySomethingElse()
+    public async Task ADeclaredFormatClaimsEvenWhenTheBytesSaySomethingElse()
     {
         // The other half of the same rule: with the raw PCM provider registered, a WAV handed raw PCM
         // options is claimed by raw PCM and read as numbers. That is coherent - a declaration means
@@ -89,9 +89,12 @@ public sealed class AudioFormatProviderTests
         // an ignored setting nobody could tell from a broken one.
         var file = Wav.Pcm([100, -100]);
 
-        var clip = _engine.Load(new MemoryStream(file), RawMono());
+        using var clip = await _engine.OpenAsync(new MemoryStream(file), RawMono());
 
-        Assert.AreEqual(file.Length / 2, clip.Frames, "the whole file, header and all, is read as 16-bit samples");
+        Assert.AreEqual(
+            file.Length / 2,
+            (int)Math.Round(clip.Duration!.Value.TotalSeconds * 8000),
+            "the whole file, header and all, is read as 16-bit samples");
     }
 
     [TestMethod]

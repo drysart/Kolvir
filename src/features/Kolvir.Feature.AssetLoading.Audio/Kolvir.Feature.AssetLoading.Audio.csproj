@@ -18,7 +18,7 @@
          same way whether it did or not. The decoder calls one interface method and asks the clip it
          got back whether it streams, so there is nothing for the trimmer to give up on. -->
     <IsAotCompatible>true</IsAotCompatible>
-    <Description>Audio decoding for Kolvir's asset loading: turns a transport's bytes into an AudioClip, keeping the stream for a clip that streams and closing it for one that does not.</Description>
+    <Description>Audio decoding for Kolvir's asset loading: turns a transport's bytes into a streaming AudioClip, handing the stream to the clip so it closes when the clip does.</Description>
   </PropertyGroup>
 
   <ItemGroup>

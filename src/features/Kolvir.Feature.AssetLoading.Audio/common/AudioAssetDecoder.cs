@@ -7,11 +7,8 @@ namespace Kolvir.Feature.AssetLoading.Audio;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Detaches if and only if the clip streams.</b> <c>OpenAsync</c> returns a buffered clip for a
-/// format that cannot stream, having read the stream to the end and closed it; detaching there would
-/// leak the stream, because a buffered clip owns nothing. <see cref="AudioClip.IsStreamed"/> is the
-/// audio package's own answer to which happened, so this asks rather than guesses
-/// (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D10).
+/// <b>It always detaches.</b> Every clip streams, so the clip keeps the body and closes it when it is
+/// disposed; leaving the content attached would close the stream from under the decoder.
 /// </para>
 /// <para>
 /// <b><c>LeaveOpen</c> is always false on the asset path, and it is not surfaced to applications.</b>
@@ -24,8 +21,8 @@ namespace Kolvir.Feature.AssetLoading.Audio;
 /// <para>
 /// <b>A failure closes what was opened.</b> If <c>OpenAsync</c> throws, the content still owns the
 /// stream and the loader disposes it. If it returns a clip and the detach somehow fails - it cannot,
-/// nothing else detaches this content - the clip owns nothing yet and the loader closes the response,
-/// which is why the failure path has to dispose the clip rather than leave it holding a decoder.
+/// nothing else detaches this content - the clip owns a stream the loader is about to close, so the
+/// clip is disposed rather than left reading a closed body.
 /// </para>
 /// </remarks>
 internal sealed class AudioAssetDecoder : IAssetDecoder<AudioClip>
@@ -50,13 +47,6 @@ internal sealed class AudioAssetDecoder : IAssetDecoder<AudioClip>
             content.Stream,
             new AudioLoadOptions { LeaveOpen = false },
             cancellationToken);
-
-        if (!clip.IsStreamed)
-        {
-            // Buffered: the open read the stream to the end and closed it, so there is nothing left to
-            // hand over and the loader's using has a closed stream to dispose.
-            return clip;
-        }
 
         if (!content.TryDetach(out _))
         {
