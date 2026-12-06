@@ -8,6 +8,15 @@ record of a shipped feature rather than a design with pieces outstanding; only s
 open. The measurement `FEATURE-COST-POLICY.md` asks for is in the pull request that added the
 integration rather than in this note.
 
+**Amendment: the transport/decoder split.** Sections 2.1 to 2.3, 3.1, 3.3 and 4 now describe the seam
+that [ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md) designs and stages: a
+**transport** answers where bytes come from, a **decoder** answers what they become, and the provider
+pairs them. The code in the tree at `dcb5ea21` still holds the fused factory this note originally
+described - `HttpAssetLoaderFactory` is `IAssetLoaderFactory<ImageData>` - so where the two disagree the
+plan is the authority and the text below is what this note says when the plan's stages land. The
+sections the split does not touch - the manager, the queue, the control integration - are unchanged and
+remain descriptions of shipped code.
+
 It rests on four things core now has, all merged: `Control`'s tree-lifetime notifications (`AddedToTree`,
 `RemovedFromTree`, `Disposing`); `Image`'s `Source` change notification (#167); the virtual DOM's
 reconciler disposing the controls it removes (#166); and `Window` disposing its tree when it tears down
@@ -49,10 +58,10 @@ apart instead of letting "disposed" stand in for both (6.2).
 running one from the outside - both are "I have a task and it has not finished" - so the manager has
 to say when a queued load starts, which is the one thing added to its signature for this (2.4).
 
-Two things are deliberately *not* here. There is no cache and no in-flight sharing in the manager,
-and there is no concurrency limit in the manager. Both are real and both belong to the loader
-(sections 3.1 and 3.3), which is the same decision seen from two directions: the manager owns order,
-the loader owns capacity and bytes.
+Two things are deliberately *not* here. There is no cache and no in-flight sharing anywhere in the
+feature, and there is no concurrency limit in the manager. Capacity is the transport's, because only it
+knows its hosts and its connections (3.1); caching is nobody's, and the seam a cache would sit in is a
+decorator over `IAssetTransport` (3.3). The manager owns order, and nothing else.
 
 A third responsibility is not the manager's either, though it is the feature's: the lifetime of a
 request belongs to the control that made it. A control now hears that it left its tree, that it joined
@@ -93,9 +102,34 @@ public interface IAssetLoadManager
 }
 ```
 
+Under the handle sit the two halves the split separates - where the bytes come from, and what they
+become (2.1):
+
+```csharp
+public interface IAssetTransport            // where, per application
+{
+    bool TryCreateFetch(string uri, [NotNullWhen(true)] out IAssetFetch? fetch);
+}
+
+public interface IAssetFetch                // one request from one consumer
+{
+    bool CanLoadNow { get; }
+
+    IDisposable AddCanLoadNowChangedHandler(Action<object> handler);
+    void RemoveCanLoadNowChangedHandler(Action<object> handler);
+
+    Task<AssetContent> FetchAsync(CancellationToken cancellationToken);
+}
+
+public interface IAssetDecoder<TResult>     // what, per result type
+{
+    Task<TResult> DecodeAsync(AssetContent content, CancellationToken cancellationToken);
+}
+```
+
 The loader is a **handle for one request from one consumer**, not a fetch. It carries that consumer's
-priority and that consumer's token, and it is cheap to make - which is what makes the sharing in
-section 4.1 possible at all.
+priority and that consumer's token, and it is cheap to make - which is what lets one URI have many
+independent consumers, each with its own priority and its own cancellation (4.1).
 
 `Priority` is a property because something sets it after the fact, and the handler pair is what tells
 the manager that the queue order it computed is now stale (section 3.7). Higher wins; the manager
@@ -105,9 +139,9 @@ walks descending. `CanLoadNow` is a question the manager asks, never a rule it a
 not execute. "Execute" also says the token runs the work, which is the one thing the manager does not
 do to a loader - it hands the loader a token, and the loader decides what to do with it (3.9).
 
-### 2.1 The factory: why the draft is replaced
+### 2.1 The seam: transports and decoders, and why the factory is replaced
 
-The draft factory the feature was proposed with does not compile:
+The draft factory the feature was proposed with did not compile:
 
 ```csharp
 // Does not compile: CS0693, then CS0535.
@@ -123,99 +157,124 @@ It puts a *generic method* on a generic interface, so the method's `TResult` sha
 the base member is left unimplemented (CS0535). Both drafts also dropped `out`, so even a version that
 compiled would answer "yes, one could be made" and hand back nothing.
 
-What ships instead:
+What shipped was a repair of that draft: a non-generic member taking `Type resultType` alongside the
+URI, and a typed member whose untyped half was a default interface implementation. It compiled, it was
+reviewed, and it was the wrong seam - not because of how it was written, but because of the question it
+made a factory answer.
+
+**Why the factory is the wrong seam.** The question is "can you serve this URI *as this type*", and
+that question is only askable because the URI logic and the result-type logic were in one place. The
+cost is visible in the package rather than in the argument: `HttpAssetLoaderFactory` is
+`IAssetLoaderFactory<ImageData>` and `HttpAssetLoader` is `IAssetLoader<ImageData>`, so `ImageData` is
+in the type of every member the HTTP package exposes. Adding `AudioClip` means editing the HTTP package,
+which is the one thing a transport package must never need.
+
+What replaces it:
 
 ```csharp
-public interface IAssetLoaderFactory
+public interface IAssetTransport
 {
-    bool TryCreateAssetLoader(Type resultType, string uri, [NotNullWhen(true)] out IAssetLoader? loader);
+    bool TryCreateFetch(string uri, [NotNullWhen(true)] out IAssetFetch? fetch);
 }
 
-public interface IAssetLoaderFactory<TResult> : IAssetLoaderFactory
+public interface IAssetFetch
 {
-    bool TryCreateAssetLoader(string uri, [NotNullWhen(true)] out IAssetLoader<TResult>? loader);
+    bool CanLoadNow { get; }
+
+    IDisposable AddCanLoadNowChangedHandler(Action<object> handler);
+    void RemoveCanLoadNowChangedHandler(Action<object> handler);
+
+    Task<AssetContent> FetchAsync(CancellationToken cancellationToken);
+}
+
+public interface IAssetDecoder
+{
+    Type ResultType { get; }
+}
+
+public interface IAssetDecoder<TResult> : IAssetDecoder
+{
+    Type IAssetDecoder.ResultType => typeof(TResult);
+
+    Task<TResult> DecodeAsync(AssetContent content, CancellationToken cancellationToken);
 }
 ```
 
-Three reasons for this shape rather than repairing the draft in place:
+**A transport answers where; a decoder answers what; the provider multiplies the two.** The members of
+the old factory split cleanly: the claim becomes `TryCreateFetch`, the type check becomes the provider's
+exact-key decoder lookup, and the decode becomes `DecodeAsync`. `AssetContent` owns the stream until it
+is disposed, or until a decoder detaches it because the result needs it after `DecodeAsync` returns -
+which is the streamed `AudioClip` and nothing else. The lifetime rules, and what happens when a decoder
+detaches and then fails, are D3 and D4 of
+[ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md).
 
-- **The provider holds one list of factories and has to ask all of them the same question.** The
-  question is "can you make *a* loader for this URI that produces this result type", and the result
-  type is a value the provider is holding, not a type argument it chose. `Type resultType` is that
-  question. A generic method cannot be called when the type argument is only known at run time
-  without reflection, which `FEATURE-COST-POLICY.md` section 3 lists among the patterns that keep
-  code alive - the trimmer cannot see which instantiation was asked for.
-- **`out`, and `[NotNullWhen(true)] out`.** The loader being created is the point of the method; a
-  caller that has already checked the `bool` should not need a null-forgiving operator afterwards.
-- **The typed member stays typed where a factory is written.** A factory that produces `ImageData`
-  implements `IAssetLoaderFactory<ImageData>` and writes
-  `bool TryCreateAssetLoader(string uri, out IAssetLoader<ImageData>? loader)` with no cast. This is
-  the two-member pattern rather than the `IObservableList<T>.Count` redeclaration:
-  `OBSERVABLE-COLLECTIONS.md` section 2 had to redeclare a member because two base interfaces each
-  contributed one; here the two members ask different things and coexist.
+Three consequences, and the third is a real loss rather than a tidy-up:
 
-A typed factory therefore also has to answer the non-generic member. `IAssetLoaderFactory<TResult>`
-supplies that as a default interface implementation - it answers `resultType == typeof(TResult)` and
-forwards to the typed method - so a factory that only cares about URIs writes one method and is done.
-A factory that spans result types, or whose rule is a type predicate rather than a URI match,
-implements `IAssetLoaderFactory` directly and uses both `resultType` and `uri`; that is the case
-`resultType` exists for, and nothing about the default stops it.
+- **The cross product is the simplification.** N transports and M decoders, registered separately,
+  express what N×M hand-written factories expressed, and the provider computes the pairing per call.
+  `IAssetLoaderFactory`, `IAssetLoaderFactory<TResult>` and its default member all go with it.
+- **The provider's disagreement check goes with them.** It existed because a factory answered the same
+  question twice and the answers could disagree; the decoder *is* the answer to "what", so there is no
+  second answer to have (2.3).
+- **A transport can no longer refuse a URI for one result type and accept it for another.** That was
+  the argument for `resultType`, and it is a capability the split gives up: a transport now sees only
+  the URI. The reason to refuse is nearly always the format, and a decoder that cannot read the bytes
+  throws - which is what `ImageFormatException` and `AudioFormatException` are for - but this is a
+  removal, not an omission.
 
-**What `resultType` is for, because it is not bookkeeping for the provider.** It is the second half of
-the question a factory answers. A factory predicates on the *kind of data* a URI yields, not only on the
-URI - configuration fetched over `https` might be refused while the same configuration from a local path
-is fine - and it can only make that judgement if it is told what the caller asked for alongside where it
-asked for it.
-
-Two rules about the forwarding, because they are where this goes wrong later:
-
-- **The default's test is exact type equality, not assignability.** An assignability test would let a
-  factory producing `object` claim every request in the application, and evaluating one needs reflection
-  over the type, which `FEATURE-COST-POLICY.md` section 3 lists among the patterns that keep code alive.
-  `==` on `Type` is the cheap, trim-friendly answer, and it is a decision rather than an accident of the
-  operator.
-- **An override must not disagree with the typed member.** A factory that implements the non-generic
-  member itself does so deliberately, and the two members must answer the same question, because the
-  provider only ever asks the non-generic one (2.3).
+Two rules survive the rewrite, because they were about the keying rather than the shape. **The decoder
+lookup is exact type equality, not assignability**: an assignability test would let a decoder for
+`object` claim every request, and deciding it needs reflection over the type, which
+`FEATURE-COST-POLICY.md` section 3 lists among the patterns that keep code alive. And **there is no
+ordering rule beyond registration order**: the first transport that claims a URI wins, for the same
+reason first-match-wins was right for factories (2.3).
 
 ### 2.2 Registration
 
 ```csharp
 services.AddAssetLoading();
-services.AddAssetLoaderFactory(new HttpClientLoaderFactory());   // a factory, not a loader
+services.AddAssetTransport(new HttpAssetTransport(options));    // where the bytes come from
+services.AddAssetDecoder(new ImageAssetDecoder(images));        // what they become
 ```
 
 `AddAssetLoading()` registers the infrastructure and nothing else: the manager and the provider. It
-registers no loaders, and no loader family - https, embedded resource, file, and the rest - belongs to
-this note. Each of those gets its own registration method when it is built, in the shape the repository
-already uses: `AddAnimations()`, `AddSvgImages()`, `AddAnimatedGifImages()`, `AddAudio()` and the others
-are each one capability's opt-in, and this is the same shape rather than a bundle that drags in loaders
-an application did not ask for.
+registers no transport and no decoder, so an application that brings its own registers them and never
+takes one of our capability packages.
 
-`AddAssetLoaderFactory` takes a factory, because a factory is the thing that answers "can I make a loader
-for this URI" for a whole scheme or format; a loader cannot, since a loader is one request. Registration
-order is the provider's order (2.3).
+`AddAssetTransport` and `AddAssetDecoder` are two registrations because they are two axes. A transport
+is per scheme or per store and claims URIs; a decoder is per result type and turns a content into one
+value. Registration order is the transports' claim order (2.3).
 
-Two consequences are worth stating rather than leaving to be discovered:
+Three consequences are worth stating rather than leaving to be discovered:
 
 - **Calling `AddAssetLoading()` alone is a legitimate state, not a mistake.** The manager and the
-  provider resolve, no factory is registered, and the provider answers false for every URI. An
-  application that brings its own factories registers them through `AddAssetLoaderFactory` and never
-  needs one of our loader packages at all.
-- **The infrastructure call should not have to be remembered.** The reading to start from, for whichever
-  loader registration is built first: `AddAssetLoading()` uses `TryAddSingleton`, so calling it twice -
-  or from two call sites - does nothing the second time, and each loader registration calls it, so
-  `services.AddHttpAssetLoaders()` would stand on its own. That is a rule to confirm with the first
-  loader rather than something decided here; what must not happen today is a reader concluding that the
-  infrastructure call is mandatory and ordering-sensitive.
+  provider resolve, nothing is registered, and the provider answers false for every URI. So is one half
+  without the other: a transport with no decoder that matches the requested type answers false, and a
+  decoder with no transport that claims the URI answers false.
+- **The infrastructure call should not have to be remembered.** `AddAssetLoading()` uses
+  `TryAddSingleton`, and every transport and decoder registration calls it, so
+  `services.AddHttpAssetTransport()` stands on its own and calling the two in any order yields one
+  manager.
+- **A transport is not a loader family any more.** https, a file, an embedded resource and a byte array
+  are each one registration of the same interface, and each is an opt-in in the shape the repository
+  already uses (`AddAnimations()`, `AddSvgImages()`, `AddAudio()`); a bundle would drag in transports an
+  application did not ask for.
 
-**The manager and the factories are singletons.** The manager holds the queue across windows, and a
-factory holds the counting state its loaders coordinate through, so both are process-wide by definition
-rather than per window or per application session. `AddAssetLoaderFactory(instance)` is therefore the
-natural registration, because a factory already is one. A scoped registration would be a captive
-dependency - the container catches that with `ValidateScopes` only in `Debug`
-(`src/core/Kolvir/Application/Application.cs:39-44`), so it is a development tripwire rather than a
-guarantee.
+**The manager, the transports and the decoders are singletons.** The manager holds the queue across
+windows; a transport holds the counting state its requests coordinate through; a decoder holds the
+format factory it decodes with. All three are process-wide by definition rather than per window or per
+application session, so `AddAssetTransport(instance)` and `AddAssetDecoder(instance)` are the natural
+registrations. A scoped registration would be a captive dependency - the container catches that with
+`ValidateScopes` only in `Debug` (`src/core/Kolvir/Application/Application.cs:39-44`), so it is a
+development tripwire rather than a guarantee.
+
+**The one-call form lives with the decoder, not with the transport.**
+`Kolvir.Feature.AssetLoading.Imaging` ships `AddHttpAssetLoading()` - the HTTP transport plus the image
+decoder - and `Kolvir.Feature.AssetLoading.Audio` ships `AddHttpAudioLoading()`. Neither name lives in
+`Kolvir.Feature.AssetLoading.Http`, because that package must not know that imaging or audio exists; a
+method that names an image decoder and a transport cannot be in the package that may name neither. An
+application that wants both calls both, and every registration is a `TryAdd`, so the transport is
+registered once.
 
 Nothing here needs a window hook either: a window that closes disposes its tree, so a load started for a
 closed window is cancelled by the same `Disposing` notification every other end uses (6.2). That is what
@@ -224,7 +283,7 @@ register.
 
 ### 2.3 The provider
 
-The provider resolves many factories into one question, and the first factory that answers wins:
+The provider resolves two lists - transports and decoders - into one question:
 
 ```csharp
 public interface IAssetLoaderProvider
@@ -233,18 +292,28 @@ public interface IAssetLoaderProvider
 }
 ```
 
-First match wins rather than "the most specific factory wins", because there is no ordering the
-provider could compute that the application cannot express better by registering its factories in the
-order it wants - and `IEnumerable<IAssetLoaderFactory>` already preserves registration order, so the
-order is free and visible.
+The member is unchanged, and that is a decision rather than inertia: the `Image` integration already
+calls exactly it, so a provider that still answers it is why the control surface, its state machine and
+its test suite need no edit (D6 of the plan).
 
-The question a factory is asked is the pair `(resultType, uri)`, not the URI alone: a factory may refuse
-a URI for one kind of data and accept it for another, so the provider passes both and applies no rule of
-its own beyond the ordering (2.1).
+It is a cross product, computed per call:
 
-Not a dictionary keyed by scheme: a factory may claim by scheme, by host, by file extension, or by
-nothing at all (an embedded-resource loader claims a single prefix), and a provider that enumerated
-the possible keyings would be inventing a taxonomy that the factories already know. The exact member
+1. The decoder whose `ResultType` is exactly `typeof(TResult)`. No decoder, no loader.
+2. The first transport whose `TryCreateFetch` claims the URI, in registration order. No claim, no
+   loader.
+3. An `AssetLoader<TResult>` over that fetch and that decoder - the handle the manager schedules, whose
+   `LoadAsync` fetches, decodes and owns the content in between.
+
+First claim wins rather than "the most specific transport wins", because there is no ordering the
+provider could compute that the application cannot express better by registering its transports in the
+order it wants - and `IEnumerable<IAssetTransport>` already preserves registration order, so the order
+is free and visible. The decoder half has no ordering rule at all: one decoder per result type, and two
+for one type throws when the provider is constructed, naming both, because there is no ordering that
+means anything for "which of these two makes an `ImageData`" (2.1).
+
+Not a dictionary keyed by scheme: a transport may claim by scheme, by host, by file extension, or by
+nothing at all (an embedded-resource transport claims a single prefix), and a provider that enumerated
+the possible keyings would be inventing a taxonomy that the transports already know. The exact member
 set of the provider is open question 9.5.
 
 ### 2.4 The started notification, and why it is a callback
@@ -361,15 +430,20 @@ Policies differ per loader kind, and they differ in shape as well as in number. 
 want an overall limit *and* a separate limit per domain, because servers are per domain and a limit of
 six across all hosts neither protects one server from the app nor lets the app use two servers at
 once. An embedded-resource loader wants no limit at all - the bytes are already in the image, and a
-limit there is a stutter for nothing. A factory can own that counting: it knows the domains, it knows
-which loaders share a domain, and it can push availability down to its loaders as `CanLoadNow`.
+limit there is a stutter for nothing. A transport can own that counting: it knows the domains, it knows
+which requests share a domain, and it can push availability down to its requests as `CanLoadNow`.
 
 The alternative was `MaxConcurrentLoads` on the manager, and I suggested it. It was rejected, and the
-reason is not only "policies differ": the manager counts *handles*, while the limit that matters is
-on *fetches*. With sharing (4.1) two handles can sit over one fetch, so a manager-side number is not
-the number of requests - a limit of six could be running three fetches, and how far apart the two
-numbers are depends on how much the application happens to share at that moment. A limit that cannot
-be stated as a limit is not a limit; it is a rumour about one.
+reason is not only "policies differ": the manager counts *handles*, and a limit is a statement about
+connections, domains and servers - things the manager has never been told. A transport knows its hosts
+and its connections, and it is the place where the count and the policy can be the same object.
+
+The old objection - that the manager counted handles while the limit that mattered was on fetches, so a
+limit of six could be running three - is gone with the in-flight sharing it depended on. There is now
+one request per handle, so the two counts agree (D8 of
+[ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md)). What a transport counts is the requests
+it is still reading for; a request it has handed to a decoder stops counting, which is why a streamed
+clip does not hold a slot for a song's length (4.1).
 
 ### 3.2 `CanLoadNow` is a loader-reported veto, not a manager rule
 
@@ -385,15 +459,32 @@ The walk skipping a vetoed loader and continuing to the next one follows from th
 one loader says nothing about another loader's gate, so the walk cannot stop at the first "no"
 (section 5).
 
-### 3.3 Caching and in-flight sharing are the loaders' responsibility
+### 3.3 There is no cache, and in-flight sharing went with the stream
 
-Both are the same knowledge, in the same place: what a URI's bytes are, and whether one is already on
-its way. That is the factory's, because the factory wrote the URI logic. Putting either in the
-manager would mean the manager keying something - and the manager is handed an opaque handle, so it
-can key nothing except the handle's identity, which is per request and therefore useless as a cache
-key. A layer above the manager does not work either: it would have to key by URI, refcount, cancel,
-and re-notify, which is a factory with an extra hop in front of it, and it would still have the wrong
-count for 3.1's reason.
+A cache would still have to key by URI, and the manager is handed an opaque handle, so it can key nothing
+except the handle's identity, which is per request and therefore useless as a cache key. A layer above
+the manager does not work either: it would have to key by URI, refcount, cancel and re-notify, which is
+a transport with an extra hop in front of it.
+
+In-flight sharing *was* the transport's, and it is gone. A transport now hands each consumer its own
+stream, because a stream has a position, a decoder reads to the end, and two decoders over one stream
+would interleave. So one URI asked for N times is **N requests, N bodies and N decodes**, where it used
+to be one fetch with N attachments. That is right for audio - a streamed clip is read once,
+sequentially, and a second player over the same stream would fight it for position - and it is wrong for
+a screen showing one icon many times.
+
+This is a deliberate trade and not an oversight. It buys a seam in which the HTTP package does not know
+what an image is, and it costs duplicates; both are argued in D7 of
+[ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md), which also records the two things that
+get better - one control's cancellation can no longer disturb another's request, because there is no
+other's request to disturb, and the limit's count now matches the number of requests (3.1).
+
+**Where a cache would go, and the seam left for it.** A bounded cache is a decorator implementing
+`IAssetTransport`: it holds a small store keyed by URI, consults it before delegating, and returns a
+fresh `MemoryStream` over the stored bytes per fetch. It sits outside the transport that returns
+streams, so the transport package keeps no buffer model and an application that wants one wraps it. It is
+not in this feature, and it is open question 9.8; what matters here is that placing it needs no change
+to the transport, the decoder or the manager.
 
 ### 3.4 `ImageData`, not `SKImage`
 
@@ -497,7 +588,7 @@ they are all the manager's:
   underlying task completes after the caller's task was cancelled, the result goes nowhere. This is the
   case that matters: the token fired, the loader kept going, the bytes arrived, and the control that
   wanted them is gone. Nobody else can be holding that value - the caller's task was answered at
-  cancellation time, and a factory hands each result to one caller rather than sharing it (4.1) - so
+  cancellation time, and a decoder hands each result to one caller (4.1) - so
   the manager is the only holder, and it disposes the value there. Finalization is not a release
   policy: `ImageData` disposes the `IImageDataSource` it owns but has no finalizer of its own, so the
   native side would come back only whenever the source's own finalization happened to run.
@@ -631,48 +722,47 @@ no answer to give - the pass that attaches an unhosted tree, before the window h
 the pass that finally can answer raises nothing, because it is the pass that establishes the baseline
 (6.1). Without the confirmation that load would keep the priority it was submitted with.
 
-## 4. The two consequences of loader-owned sharing
+## 4. Per-consumer priority, and what became of sharing
 
-Sharing and per-consumer priority pull in opposite directions: one copy of the bytes, two controls that
-each want to say when they want it. These two sections are where that is resolved, and they are the
-subtle part of this design.
+Per-consumer priority is why a handle exists at all: two controls want to say when they want the same
+thing, and neither may reorder or cancel the other. These two sections are where that is kept straight,
+and they are the subtle part of this design - the first because the handle is now the only thing in the
+chain that is per consumer, the second because availability gates are easy to get backwards.
 
-### 4.1 Sharing sits under the handle, not instead of it
+### 4.1 The handle is still per consumer; the shared fetch is gone
 
-`Priority` is per instance and per consumer, and so is the cancellation token. If a factory handed the
-*same* loader object to two controls, those two controls would fight over one `Priority` and one
-cancellation: one scroll would reorder the other control's load, and one control being disposed would
-cancel the other's image. So a loader is a per-request **handle**: one per caller, its own priority,
-its own token, cheap - a couple of fields, a handler list, and a reference to what it shares.
+`Priority` is per instance and per consumer, and so is the cancellation token. If a transport handed the
+*same* handle to two controls, those two controls would fight over one `Priority` and one cancellation:
+one scroll would reorder the other control's load, and one control being disposed would cancel the
+other's request. So a loader is a per-request **handle**: one per caller, its own priority, its own
+token, cheap - a couple of fields, a handler list, and a reference to one transport fetch and one
+decoder.
 
-The factory refcounts the shared fetch beneath the handles and aborts it only when the last one is
-cancelled:
+What sits under the handle is now the consumer's own:
 
 ```
-  control A ---- handle A (priority Visible, token A) --\
-                                                         >-- one fetch for one URI -- bytes
-  control B ---- handle B (priority Background, token B)/
+  control A ---- handle A (priority Visible,    token A) ---> fetch A ---> stream A ---> decode A
+  control B ---- handle B (priority Background, token B) ---> fetch B ---> stream B ---> decode B
 ```
 
-- Each handle's `LoadAsync` registers its interest and awaits the same task.
-- A handle's cancellation decrements the count and completes *that* caller's task cancelled (3.9);
-  nothing else changes.
-- The count reaching zero cancels the fetch. The fetch's token is the factory's, not any caller's,
-  which is exactly right: no single caller's token means "nobody wants this any more".
-- Two handles over one fetch complete together; a late result after the last cancellation is dropped
-  with the fetch.
+- The handle's `LoadAsync` fetches, decodes, and disposes the content - unless the decoder detached the
+  stream because the result needs it after the load returns (3.3, and D4 of
+  [ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md)).
+- A handle's cancellation cancels its own fetch and completes *that* caller's task cancelled (3.9);
+  nothing else changes, and there is nothing else to change.
+- A handle's result belongs to that handle's caller alone, which is still what lets the manager dispose
+  a result nobody is left to receive (3.9).
 - All of this assumes each handle is actually cancelled. A control removed from the UI cancels nothing
-  by itself - the count under a removed image never reaches zero on its own - so the removal
-  notification is what turns "nobody can see it" into "nobody wants it" (6.2).
+  by itself, so the removal notification is what turns "nobody can see it" into "nobody wants it" (6.2).
 
-This is what lets loader-owned caching coexist with per-consumer priority, and it is why the rule is
-"one outstanding request per instance" (3.11) rather than "an instance is used once" - a rule about the
-handle, which the manager enforces by rejecting a second submission of a live one. An instance is a
-handle; a handle is used once *at a time*, which is all the manager needs to promise.
-
-One thing the diagram does not show: a handle's result belongs to that handle's caller alone - the
-factory shares the fetch, never the decoded instance - which is what lets the manager dispose a result
-nobody is left to receive (3.9).
+The subtle part used to be that the fetch underneath was shared and refcounted: the same URI asked twice
+was one request with two attachments, and the last handle to leave aborted it. That cost went with the
+benefit when the transport began handing out streams, and D7 of
+[ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md) argues the trade rather than leaving it
+to be discovered. What survives from it is the rule about the handle: "one outstanding request per
+instance" (3.11) rather than "an instance is used once" - a rule the manager enforces by rejecting a
+second submission of a live one. An instance is a handle; a handle is used once *at a time*, which is
+all the manager needs to promise.
 
 ### 4.2 Availability gates are advisory, not slot-reserving
 
@@ -706,8 +796,8 @@ Two things make that contract workable rather than fragile:
   which is the only thing it can act on. It raises it from whatever thread freed the slot - the
   fetch's - and 3.12 is why that is legal rather than a bug.
 
-A reusable gate helper - a counter, a change notification, and the per-key refcounting - is probably
-worth shipping so that every https-style factory does not reimplement it. It is open question 9.1, not
+A reusable gate helper - a counter, a change notification, and a per-key limit - is probably
+worth shipping so that every https-style transport does not reimplement it. It is open question 9.1, not
 a decision, because its shape is not settled and everything above stands without it.
 
 ## 5. What the manager does
@@ -808,7 +898,7 @@ and `AddSourceLoadFailedHandler`, and it was rejected:
   event pairs answer "what happened at some point", which a template has to turn back into a state -
   and it has to get the initial case right on its own, before either event has fired.
 - **A state cannot be missed; an event can.** A load that fails synchronously - a malformed URI, a
-  factory that throws - is already `Failed` by the time the caller's next line runs, and a handler
+  transport that throws - is already `Failed` by the time the caller's next line runs, and a handler
   subscribed afterwards hears nothing. A state property plus a change handler has no such window: the
   read gives the answer, and the handler exists to learn that the answer changed.
 - **It is the shape the rest of the library uses.** `Visible`, `Enabled` and `EffectiveInView` are
@@ -884,7 +974,7 @@ writing the image that stays on screen - the loaded image in the first case, the
 second. 6.1 lists this with the ordering rules.
 
 **Set.** The setter accepts the URI and goes no further than `Pending`. Before the control is in a tree
-there is nothing to resolve a factory or a manager from - `Control.Services` is null - so the URI is
+there is nothing to resolve a provider or a manager from - `Control.Services` is null - so the URI is
 recorded and the load is not started. It starts when the control can reach its services, or immediately
 if it already can, and from there: resolve `IAssetLoaderProvider` through `Control.Services` (which is
 `Host?.Services`, `src/core/Kolvir/Core/Control.cs`) - not through a window, not through a static - ask
@@ -1002,7 +1092,8 @@ inferred rather than written down:
   stays, `SourceLoadState` becomes `Failed`, and `SourceLoadError` carries the reason. Clearing the URI
   would lose the only record of what failed and make a retry impossible.
 - **A URI nothing claims is `Failed`, not `Pending`.** The provider answers false when no registered
-  factory produces an `ImageData` for the pair, and a control left `Pending` for ever would be a
+  transport claims the URI or no decoder produces an `ImageData` for it, and a control left `Pending`
+  for ever would be a
   spinner that never ends. `SourceLoadError` carries a `NotSupportedException` naming the URI, and the
   same is true of an application that assigned a URI without calling `AddAssetLoading()` - there is no
   provider to ask, and the failure is an `InvalidOperationException` that says so. Both leave
@@ -1132,12 +1223,20 @@ for.
 
 ## 7. Package, rung, and sequencing
 
-One package: **`Kolvir.Feature.AssetLoading`**. It ships the manager, the two loader interfaces, the
-two factory interfaces, the provider, `AddAssetLoading()`/`AddAssetLoaderFactory()`, and the `Image`
-integration described in section 6 - `SourceUri`, `PlaceholderSource`, `SourceLoadState`,
-`SourceLoadError` and the state handler pair. One package to install and one thing to learn, and the
-`Image` members are extension members, so they trim per member rather than costing every consumer of
-the package.
+**One package to start with: `Kolvir.Feature.AssetLoading`.** It ships the manager, the two loader
+interfaces, the transport and decoder interfaces, the provider,
+`AddAssetLoading()`/`AddAssetTransport()`/`AddAssetDecoder()`, and the `Image` integration described in
+section 6 - `SourceUri`, `PlaceholderSource`, `SourceLoadState`, `SourceLoadError` and the state handler
+pair. One package to install and one thing to learn, and the `Image` members are extension members, so
+they trim per member rather than costing every consumer of the package.
+
+**A transport and a decoder each get a package, because a package may name a thing only if it is that
+thing.** `Kolvir.Feature.AssetLoading.Http` is the `http`/`https` transport and names no result type;
+`Kolvir.Feature.AssetLoading.Imaging` and `Kolvir.Feature.AssetLoading.Audio` are the two decoders, and
+each ships the one-call `AddHttpAssetLoading()`/`AddHttpAudioLoading()` for its own result type
+([ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md) D11). The base package keeps the `Image`
+integration - and therefore keeps its core reference - because moving it would change the `using` line
+in every application that already uses `SourceUri`.
 
 **It references `Kolvir.Feature.EffectiveInView`, and that is the price of one package.** The priority
 mapping is `EffectiveInView` -> `Priority` (3.15), so the dependency is not incidental: without it the
@@ -1168,11 +1267,14 @@ What it costs, exactly:
   constructor or a registration would quietly undo the saving. That is the one thing to check when this
   package grows.
 
-**Three PRs, one package.** They are separate for review size, not for packaging:
+**Three PRs, one package.** They are separate for review size, not for packaging, and the transport
+split restages the work; [ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md) is the current
+staging, and the list below keeps its value as the description of what shipped and of the demo page:
 
-1. **The infrastructure** - the manager, its interfaces, the provider, the factory shape, the priority
-   constants, the snapshot, and `AddAssetLoading()`/`AddAssetLoaderFactory()`. The queue and its tests are
-   one argument.
+1. **The infrastructure** - the manager, its interfaces, the provider, the transport and decoder
+   shapes, the priority constants, the snapshot, and
+   `AddAssetLoading()`/`AddAssetTransport()`/`AddAssetDecoder()`. The queue and its tests are one
+   argument.
 2. **The `Image` integration** - the surface in section 6, in the same project. The control surface and
    its tests are a different argument.
 3. **The demo page**, and it is a deliverable rather than a nicety: it is the only end-to-end proof of
@@ -1186,14 +1288,16 @@ What it costs, exactly:
    own order with each entry's priority, phase and live `CanLoadNow`. A top entry that says gated is why
    nothing below it started, which is the case 2.6 says the snapshot was designed for.
 
-   The demo's factory is real rather than faked, and that is what makes the page prove something rather
+   The demo's transport is real rather than faked, and that is what makes the page prove something rather
    than illustrate it. It serves tiles the sample draws itself, so there is no network, behind **three
-   concurrent fetches per host** with a 220 ms wait standing in for the transport: it counts its own
+   concurrent fetches per host** with a 220 ms wait standing in for the request: it counts its own
    fetches per host, answers `CanLoadNow` from that count while reserving nothing (4.2), and raises
    `CanLoadNowChanged` from the thread that finished the fetch, which is what re-walks the queued
-   handles. The gate stays **demo-local** and is not proposed for the package: the reusable helper is
-   open question 9.1, and its shape is worth writing against a real factory rather than guessing, so
-   this is that factory and the demo is where it belongs until 9.1 settles. The page assigns its URIs
+   handles. It hands the tile's bytes over as a stream and decodes nothing - the `ImageData` comes from
+   the image decoder the page registered, which is the split visible in the demo rather than only in the
+   packages. The gate stays **demo-local** and is not proposed for the package: the reusable helper is
+   open question 9.1, and its shape is worth writing against a real transport rather than guessing, so
+   this is that transport and the demo is where it belongs until 9.1 settles. The page assigns its URIs
    while the tree is unhosted, the ordinary ordering 6.1 describes, so its first batch starts before any
    visibility answer exists and the confirming pass of 6.1 is what moves the rest.
 
@@ -1250,8 +1354,8 @@ What has to be pinned, because between them they *are* the contract:
   is a UI to look at it.
 
 The control integration's set is in the same assembly and is driven the same way: a real application, a
-real window and a real control tree on the headless backend, with a factory that hands out the fake
-loader and an `ImageData` whose source records that it was disposed. It pins a URI accepted before the
+real window and a real control tree on the headless backend, with a transport that hands out the fake
+fetch and an `ImageData` whose source records that it was disposed. It pins a URI accepted before the
 control is in a tree staying `Pending` and starting on `AddedToTree` - and on the layout pass that
 attaches an unhosted tree to a window - the equal assignment doing nothing, a new URI releasing the old
 image and never passing through `None`, a detached control cancelling and resetting to `Pending`, a
@@ -1283,9 +1387,9 @@ that test fail.
 | `ExecuteAssetLoadAsync` | The manager schedules and prioritises; it does not execute (2). "Execute" also implies the token runs the work, which it does not (3.9). |
 | The draft factory (`new bool TryCreateAssetLoader<TResult>(...)`) | Does not compile: CS0693, then CS0535, and no `out` to hand back the loader (2.1). |
 | A non-generic `TryCreateAssetLoader` with no `out` | Answers "one could be made" and creates nothing. |
-| `MaxConcurrentLoads` on the manager | Policies differ per loader kind and per domain, and the manager counts handles while the factory counts fetches; with sharing the two counts disagree (3.1). |
-| `CanLoadNow` as a manager rule or a reservation | Only the loader knows its policy, and reserving on request inverts priority - first asker wins, not the most visible (3.2, 4.2). |
-| A manager-level cache, or a cache layer above the manager | The manager is handed an opaque handle and can key nothing; a layer above is a factory with an extra hop and the wrong count (3.3). |
+| `MaxConcurrentLoads` on the manager | Policies differ per transport kind and per domain, and only the transport knows its hosts and its connections (3.1). |
+| `CanLoadNow` as a manager rule or a reservation | Only the transport knows its policy, and reserving on request inverts priority - first asker wins, not the most visible (3.2, 4.2). |
+| A manager-level cache, or a cache layer above the manager | The manager is handed an opaque handle and can key nothing; a cache that keys by URI belongs in a decorator over the transport (3.3). |
 | `SKImage` as the result type | Bypasses `ImageDataFactory` and its registered providers: a GIF would be a still, an SVG nothing (3.4). |
 | Preemption of a running load on re-prioritisation | Needs a resumable fetch, which no loader contract offers; a restart throws away received bytes on a scroll (3.5). |
 | Sorting on priority alone, trusting `List.Sort` | Not stable; equal priorities would reorder by array size rather than by submission (3.6). |
@@ -1293,7 +1397,7 @@ that test fail.
 | Recursing the walk | Unbounded on a synchronous completion, and the inner walk reorders the queue the outer one is walking (3.8). |
 | Trusting the loader to honour the token | A loader over an open stream has nothing to cancel; the caller must still be answered, and capacity must still be accounted (3.9). |
 | Removing handlers only on the success path | A cancelled load keeps running, so its handler would fire for a vanished entry (3.10). |
-| A loader as single use forever | Sharing needs a handle per caller that may be reused after it completes; "one outstanding" is the rule that gets both (3.11, 4.1). |
+| A loader as single use forever | A handle is per request and may be submitted again once that request has finished; "one outstanding" is the rule that gets both (3.11). |
 | Handing one loader object to two controls | They would fight over one `Priority` and one cancellation (4.1). |
 | A new visibility notion for the control integration | `EffectiveInView` is occlusion-aware, invalidation-driven and already the reason the feature exists (3.15). |
 | An `enum` for priority | A closed set cannot express a value between two named tiers, which is the case the thousand-level spacing exists for; an int keeps `Priority` a plain number the manager can order (2.5). |
@@ -1311,6 +1415,11 @@ that test fail.
 | A placeholder loaded from a URI | It would pend and fail on its own, including after it replaced itself, which recurses; a placeholder is an `ImageData`, not a request (6). |
 | Separate `PendingSource` and `FailedSource` properties | One property plus the state change handler covers both, and a third state would want a third property; the state is the axis, so the handler picks the image per state (6). |
 | `SourceUri` on `Image` in core | A rung-3 package cannot add members to a core type; the surface has to be extension members (7). |
+| A factory that answers "can you serve this URI as this type" | The pair is the question that fuses the concerns: `HttpAssetLoaderFactory` becomes `IAssetLoaderFactory<ImageData>`, so adding `AudioClip` edits the HTTP package (2.1). |
+| A transport holding a shared buffer under N decoders | A stream has a position; two decoders over one stream interleave. Sharing bytes is a cache, and a cache is a decorator over the transport (3.3, 4.1). |
+| A transport with a separate `Claims` and `FetchAsync` | Two members that must agree about one URI, which is the hazard the provider's disagreement check existed for; one `TryCreateFetch` makes the claim and the fetch one decision (2.1). |
+| A decoder chosen by reflection from `typeof(TResult)` | Reflection over types keeps code alive under trimming; an exact `Type` key in a list is the cheap answer, and the same rule the factory's type test used (2.1, 2.3). |
+| Two decoders for one result type, first or last wins | There is no ordering that means anything for "which of these makes an `ImageData`", and a silent winner is the failure the provider's throw exists to prevent (2.3). |
 
 ## 9. Open questions
 
@@ -1318,13 +1427,13 @@ Genuinely open. Each is something this note does not decide, with the reading I 
 reviewer can disagree with the reading rather than with a decision presented as made.
 
 1. **Does the reusable gate helper ship, and in what shape?** Probably yes once a second https-style
-   factory exists; the shape (a counter with a per-key limit and change notification, and whether it
-   refcounts fetches or only counts them) is mixed up with 4.1's handle/shared-fetch split, so it
-   should be written against a real factory rather than guessed here.
+   transport exists; the shape is a counter with a per-key limit and a change notification, and it is a
+   smaller question than it was now that 4.1's shared fetch is gone, because there is nothing to
+   refcount. It should still be written against a real transport rather than guessed here.
 2. **Does the feature ever retry a failed load by itself?** The manual case is decided: `SourceUri` is
    left exactly as it was, `Failed` and `SourceLoadError` say what happened, and a retry is `SourceUri =
    null` followed by the URI (6, 6.1). What is open is whether there is any automatic retry, after what
-   delay, and whether an obviously permanent failure (a malformed URI, a factory that throws) is
+   delay, and whether an obviously permanent failure (a malformed URI, a transport that throws) is
    distinguished from a transient one. The reading to start from is none: a retry policy is a policy the
    application should own, and a feature that retries cannot be told to stop.
 3. **What are the state's names and values?** `SourceLoadState` versus `SourceUriLoadState` for the
@@ -1339,8 +1448,10 @@ reviewer can disagree with the reading rather than with a decision presented as 
    per consumer. A callback is one parameter that most callers pass `null` for; the question is
    whether it is the right long-term shape or only the smallest one that works (2.4).
 5. **What are `IAssetLoaderProvider`'s exact members?** `TryCreateAssetLoader<TResult>(string uri, out
-   loader)` is decided (2.3); whether it also exposes "can anything handle this URI", the registered
-   factories for diagnostics, or a non-generic overload is not.
+   loader)` is decided (2.3), and the transport split keeps it (D6 of
+   [ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md)); whether it also exposes "can
+   anything handle this URI", the registered transports and decoders for diagnostics, or a non-generic
+   overload is not.
 6. **Do `PlaceholderSource` and `PlaceholderColor` interact when `SourceUri` is null?** Today
     `PlaceholderColor` fills a control with no source at all, and the placeholder is specified as drawn
     "whenever there is no loaded image for its URI" - so the two overlap exactly where there is no URI.
@@ -1353,3 +1464,10 @@ reviewer can disagree with the reading rather than with a decision presented as 
     This is 9.3's question seen from a different door: if cancellation gets a `Cancelled` value for the
     URI cases, an application assignment is the one case that should probably stay `None`, because the
     control is no longer following a URI at all.
+8. **Where does a bounded cache go, and what is it bounded by?** The seam is a decorator over
+    `IAssetTransport`, keyed by URI, returning a fresh stream over stored bytes per fetch (3.3); what is
+    open is whether it caches completed bodies only or also shares in-flight requests, and whether the
+    bound is a count, a byte budget or both. It matters because in-flight sharing's removal made one URI
+    asked for N times cost N requests (4.1), and the first application to show the same icon many times
+    will feel it. Settled by: measuring the `asset-loading` page with forty rows of one tile, with and
+    without the decorator.

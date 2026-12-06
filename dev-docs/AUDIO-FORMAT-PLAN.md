@@ -1086,6 +1086,14 @@ decisions again.
 
 ## Future work: the `AssetLoading` adapter
 
+**Superseded in shape.** The transport split
+([ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md)) removes `IAssetLoaderFactory`, so the
+fused adapter sketched below is not the shape to build: audio arrives as an `IAssetDecoder<AudioClip>`
+in `Kolvir.Feature.AssetLoading.Audio` plus the HTTP transport, and `AddHttpAudioLoading()` is the
+one-call form. The paragraph after the sketch is what still holds - the transport hands over a stream,
+`OpenAsync` sniffs it, and a wrong extension costs nothing. The sketch is kept as the record of the
+argument that got there.
+
 Not in this plan, and deliberately not a prerequisite for any stage in it. The shape, so nobody has to
 invent it later:
 
@@ -1097,13 +1105,13 @@ public sealed class AudioAssetLoaderFactory : IAssetLoaderFactory<AudioClip>
 }
 ```
 
-One registration - `services.AddAssetLoading().AddAssetLoaderFactory(new AudioAssetLoaderFactory(audio, [".mp3", ".wav"]))`
-- and the manager's `LoadAsync` returns a `Task<AudioClip>`, exactly as the image integration returns
-`Task<ImageData>`. The loader opens the URI's stream and calls `OpenAsync` - the async entry point is
-what a loader was missing - so the bytes are still sniffed: **the extension routes the request and
-never decides the format**, which is the distinction that keeps this adapter consistent with D5. An asset router that has a URI and no bytes has nothing
-else to match on, and a wrong extension costs a loader that then refuses a file it cannot decode - not
-a file decoded by the wrong parser.
+One registration in the split's terms - `services.AddHttpAudioLoading()` - and the manager's
+`LoadAsync` returns a `Task<AudioClip>`, exactly as the image integration returns `Task<ImageData>`.
+The decoder opens the URI's stream and calls `OpenAsync` - the async entry point is what a loader was
+missing - so the bytes are still sniffed: **the extension routes the request and never decides the
+format**, which is the distinction that keeps this adapter consistent with D5. An asset router that
+has a URI and no bytes has nothing else to match on, and a wrong extension costs a decoder that then
+refuses a file it cannot decode - not a file decoded by the wrong parser.
 
 ## Non-goals
 
