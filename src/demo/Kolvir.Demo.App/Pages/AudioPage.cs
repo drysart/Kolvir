@@ -34,6 +34,9 @@ internal sealed class AudioPage : DemoPage
     /// <summary>The scrubber, which is only enabled while the voice can seek.</summary>
     private TrackBar? _audioScrub;
 
+    /// <summary>The loop box, which every button reads when its sound starts and a playing voice follows.</summary>
+    private CheckBox? _audioLoop;
+
     /// <summary>Whether the page is moving the scrubber itself, so a programmatic move is not a seek.</summary>
     private bool _audioScrubbing;
     private TimeSpan? _audioPending;
@@ -61,6 +64,25 @@ internal sealed class AudioPage : DemoPage
     private string? _audioStatus;
 
     private Voice? AudioVoice => _audioVoice is { IsFinished: false, IsLost: false } ? _audioVoice : null;
+
+    /// <summary>
+    /// Whether the box is ticked: what the next sound starts with, and what a playing one is set to.
+    /// </summary>
+    /// <remarks>
+    /// The box is the state, not a copy of it: <see cref="Play"/> reads it when it starts a voice, and
+    /// <see cref="OnLoopToggled"/> pushes it onto the voice already playing. A voice that has finished
+    /// keeps whatever it had, which is why ticking the box cannot restart one.
+    /// </remarks>
+    private bool LoopRequested => _audioLoop?.Checked ?? false;
+
+    /// <summary>
+    /// What the page says when a clip cannot loop.
+    /// </summary>
+    /// <remarks>
+    /// One sentence, used by both routes that can hit the refusal - starting a voice with the box
+    /// ticked and ticking it over a voice that is already playing - so the page says it once.
+    /// </remarks>
+    private const string CannotLoop = "This clip cannot loop: its stream does not support seeking.";
 
     /// <summary>
     /// Reads the device list once there is a window to ask through: the page is built before there is
@@ -98,9 +120,22 @@ internal sealed class AudioPage : DemoPage
         card.Controls.Add(CreateAudioDevicePicker());
 
         var buttons = Row(34f);
-        buttons.Controls.Add(AudioButton("Click", () => RunAudioAction(() => PlayAudio(DemoAudio.Click(), loop: false))));
-        buttons.Controls.Add(AudioButton("Tone", () => RunAudioAction(() => PlayAudio(DemoAudio.Tone(), loop: false))));
-        buttons.Controls.Add(AudioButton("Sweep", () => RunAudioAction(() => PlayAudio(DemoAudio.Sweep(), loop: false))));
+        buttons.Controls.Add(AudioButton("Click", () => RunAudioAction(() => PlayAudio(DemoAudio.Click(), LoopRequested))));
+        buttons.Controls.Add(AudioButton("Tone", () => RunAudioAction(() => PlayAudio(DemoAudio.Tone(), LoopRequested))));
+        buttons.Controls.Add(AudioButton("Sweep", () => RunAudioAction(() => PlayAudio(DemoAudio.Sweep(), LoopRequested))));
+
+        // The box sits with the three sounds it governs, rather than on a row of its own: ticking it
+        // and pressing Click is one gesture, and the row already has the height for it.
+        var loop = new CheckBox("Loop")
+        {
+            Dock = XDock.Left,
+            AutoSize = true,
+            Margin = new Thickness(0f, 0f, 12f, 0f),
+        };
+        loop.AddCheckedChangedHandler(_ => OnLoopToggled());
+        _audioLoop = loop;
+        buttons.Controls.Add(loop);
+
         buttons.Controls.Add(AudioButton("Loop sweep", () => RunAudioAction(() => PlayAudio(DemoAudio.Sweep(), loop: true))));
         buttons.Controls.Add(AudioButton("Pause", () => AudioVoice?.Pause()));
         buttons.Controls.Add(AudioButton("Resume", () => AudioVoice?.Resume()));
@@ -164,7 +199,9 @@ internal sealed class AudioPage : DemoPage
             "through the list ends with \u201cNo audio device\u201d, which counts down in real time and " +
             "reports the end of the sound without producing a sample. A loop wraps at the start of " +
             "the stream, with enough decoded audio in hand to cover the seek, so the junction is " +
-            "gapless. The position is what the source handed the graph, which is why a stalled feeder " +
+            "gapless. The box applies to the voice already playing as well as to the next sound - but " +
+            "a voice that has finished cannot be restarted by ticking it. The position is what the " +
+            "source handed the graph, which is why a stalled feeder " +
             "freezes it, and why pausing freezes it. Open audio file... streams the file you choose " +
             "without decoding it first, so the scrubber, the buffering readout and the cover art " +
             "are all the stream path showing its work - and a file no provider claims says so in " +
@@ -172,7 +209,7 @@ internal sealed class AudioPage : DemoPage
         {
             Dock = XDock.Top,
             AutoSize = false,
-            Height = 92f,
+            Height = 108f,
             WrapText = true,
             Font = Theme.CaptionFont,
             ForeColor = ThemeColor.MutedForeground,
@@ -294,7 +331,7 @@ internal sealed class AudioPage : DemoPage
 
         ReleaseCurrent();
 
-        Play(await engine.OpenAsync(new MemoryStream(DemoAudio.Mp3())), loop: false);
+        Play(await engine.OpenAsync(new MemoryStream(DemoAudio.Mp3())), LoopRequested);
     }
 
     /// <summary>
@@ -361,7 +398,9 @@ internal sealed class AudioPage : DemoPage
 
         ReleaseCurrent();
 
-        Play(await engine.OpenFromPathAsync(path), loop: false);
+        // The box is read here, after the dialog, for the same reason the engine is: the modal call
+        // re-entered the loop, so only what is read now is what the user chose.
+        Play(await engine.OpenFromPathAsync(path), LoopRequested);
     }
 
     /// <summary>
@@ -411,7 +450,22 @@ internal sealed class AudioPage : DemoPage
             return;
         }
 
-        var voice = clip.Start(SelectedAudioDevice() ?? engine.DefaultDevice, loop);
+        Voice voice;
+
+        try
+        {
+            voice = clip.Start(SelectedAudioDevice() ?? engine.DefaultDevice, loop);
+        }
+        catch (NotSupportedException)
+        {
+            // A stream that cannot seek cannot wrap. The clip is already open and owns its stream, so
+            // it is released here rather than left to a caller's catch: the message is the answer to
+            // the click, and unticking the box plays the file.
+            clip.Dispose();
+            ShowAudioStatus(CannotLoop);
+            return;
+        }
+
         voice.AddFinishedHandler(_ => RefreshAudioReadout());
 
         _audioClip = clip;
@@ -419,6 +473,42 @@ internal sealed class AudioPage : DemoPage
         ShowCover(clip);
         _audioPositionTimer ??= CreateAudioPositionTimer();
         _audioPositionTimer.Start();
+        RefreshAudioReadout();
+    }
+
+    /// <summary>
+    /// Pushes the box onto the voice that is playing, which is the live route to the same flag
+    /// <see cref="Play"/> starts a voice with.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Nothing playing is not a failure.</b> Ticking the box with no voice started leaves it as the
+    /// value the next <see cref="Play"/> reads, which is what it has always meant; the voice's own setter
+    /// ignores a finished or lost one for the same reason - the sound it would have played has been
+    /// handed to the device already, and a restarted voice would be a second start wearing the first
+    /// one's name.
+    /// </para>
+    /// <para>
+    /// <b>A refused flag is reported, not thrown.</b> <see cref="Voice.Loops"/> throws on a stream that
+    /// cannot seek - a picked file is whatever the user chose - and a throw out of a check box handler
+    /// would be a broken page. <see cref="Voice.CanSeek"/> is asked first so the message is the whole
+    /// of the answer, and it is the same sentence the start route reports.
+    /// </para>
+    /// </remarks>
+    private void OnLoopToggled()
+    {
+        if (AudioVoice is not { } voice || voice.Loops == LoopRequested)
+        {
+            return;
+        }
+
+        if (LoopRequested && !voice.CanSeek)
+        {
+            ShowAudioStatus(CannotLoop);
+            return;
+        }
+
+        voice.Loops = LoopRequested;
         RefreshAudioReadout();
     }
 
