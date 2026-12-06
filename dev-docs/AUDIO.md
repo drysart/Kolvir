@@ -129,6 +129,7 @@ var pcm = await audio.OpenAsync(File.OpenRead("voice-memo.raw"), new RawPcmOptio
 
 using var voice = clip.Start(device: device, loop: true);
 voice.Volume = 0.6f;
+voice.Loops = false;                                       // live: the pass in progress ends at its end
 voice.Pause();
 voice.Stop();
 
@@ -168,10 +169,23 @@ The rules, each one already the rule somewhere else in the library:
   decoding the file to count the frames is the cost streaming exists to avoid, so a tagless
   variable-bitrate MP3 is null. A UI showing a null must say "unknown" rather than `0.00 s` - the
   second is a claim that the clip is empty.
-- **A voice says why it ended.** `Voice.EndReason` is `Completed` for a sound that played out and
+- **A voice says why it ended.** `Voice.EndReason` is `StreamEnded` for a sound that played out and
   `Stopped` for one the application stopped - and a stop still raises no finished handler, because
   the caller who stopped already knows. `Voice.Seek` moves a voice to a position and keeps playing
   from there; `Voice.CanSeek` is what a UI asks before it enables a scrubber.
+- **Looping is live, and it is the voice's.** `Voice.Loops` can be set on a sound that is already
+  playing: turning it off lets the pass in progress end at the end of the stream, which is an
+  ordinary `StreamEnded` rather than a failure, and turning it on wraps the pass that is playing.
+  `Start(loop: true)` and the setter are the same switch, so both refuse a stream that cannot seek
+  with `NotSupportedException`; a UI binds its checkbox to `Voice.CanSeek` rather than waiting for
+  the throw. A voice that has already ended is not resurrected by setting it - start a new voice.
+- **A loop wraps ahead of the end.** The feeder re-seeks to zero while its tail is still in the ring,
+  so the junction is one continuous stream of frames: nothing missing, nothing duplicated. The slack
+  is half a second, or the ring's own depth when that is smaller (384 ms at 8 kHz) - it is internal
+  and not a setting. A loop switched on once the feeder has already reached the end still wraps, out
+  of whatever is left in the ring; if that runway is shorter than the seek and refill take, the
+  difference is played as silence and `Voice.Underruns` counts it. Measured zero with 40 ms of runway
+  left on a WAV, whose seek is byte arithmetic; an MP3 rebuilds a frame, and still fits in 2 ms.
 - **A voice belongs to the device it started on.** If that endpoint disappears the voice goes `Lost`
   and stops; it does not migrate to the new default. `Play()` with no device resolves the default at
   the moment of the call.

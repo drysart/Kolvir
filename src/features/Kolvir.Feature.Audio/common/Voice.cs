@@ -42,7 +42,6 @@ public sealed class Voice : IDisposable
     private readonly AudioContext _context;
     private readonly GainNode _gain;
     private readonly StreamSourceNode _stream;
-    private readonly bool _loops;
 
     private Action<Voice>? _finished;
     private TimeSpan _anchorPosition;
@@ -51,6 +50,9 @@ public sealed class Voice : IDisposable
     private State _state;
     private bool _detached;
     private bool _disposed;
+
+    // Read outside the gate by the position clamp, and written under it, so it is volatile.
+    private volatile bool _loops;
 
     /// <summary>
     /// Creates the voice and starts it, which is why a voice is never observed in a stopped state: it
@@ -78,8 +80,59 @@ public sealed class Voice : IDisposable
         context.SinkLost += OnSinkLost;
     }
 
-    /// <summary>Whether the voice repeats until it is stopped.</summary>
-    public bool Loops => _loops;
+    /// <summary>
+    /// Whether the voice repeats until it is stopped. It can be changed while the voice plays.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>It is live, not fixed when the voice starts.</b> Turning it off lets the pass in progress
+    /// end at the end of the stream, which is an ordinary finish and not a failure. Turning it on
+    /// wraps the current pass: gaplessly when the feeder has not yet read the whole pass, and out of
+    /// the audio already buffered otherwise - see <see cref="IsBuffering"/> for whether that gap
+    /// actually happened (<see cref="Underruns"/> counts it).
+    /// </para>
+    /// <para>
+    /// <b>A voice that has already ended cannot be brought back.</b> Setting this on a finished,
+    /// stopped or lost voice is a no-op rather than a restart: the sound it would have played has
+    /// already been handed to the device, and a resurrected voice would be a second start wearing the
+    /// first one's name. Start a new voice instead.
+    /// </para>
+    /// <para>
+    /// <b>A stream that cannot seek cannot loop</b>, so setting this to true there throws
+    /// <see cref="NotSupportedException"/> - the same refusal <c>Start(loop: true)</c> makes, so the
+    /// two routes behave alike. Ask <see cref="CanSeek"/> first, which is what a checkbox that offers
+    /// looping should bind its enabled state to.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="NotSupportedException">
+    /// Set to true when <see cref="CanSeek"/> is false.
+    /// </exception>
+    public bool Loops
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _loops;
+            }
+        }
+
+        set
+        {
+            lock (_gate)
+            {
+                if (_state is not (State.Playing or State.Paused) || _loops == value)
+                {
+                    return;
+                }
+
+                // The source holds the flag itself, so it refuses a stream that cannot seek before
+                // anything here changes: a throw leaves the voice exactly as it was.
+                _stream.Loops = value;
+                _loops = value;
+            }
+        }
+    }
 
     /// <summary>The clip this voice plays.</summary>
     public AudioClip Clip => _clip;

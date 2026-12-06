@@ -28,8 +28,8 @@ public sealed class Mp3StreamTests
     public async Task ASeekBackToTheStartIsExactAndCheaperThanTheLoopReserve()
     {
         // The MP3 half of the loop junction. The frames after a seek are the same frames, and the
-        // seek plus one block of refill is the cost the wrap has to cover. The reserve is the ring's
-        // depth less one block - 0.5 s at this rate - and the measurement has to sit under it.
+        // seek plus one block of refill is the cost the wrap has to cover. At 48 kHz the ring is
+        // 32 768 frames, so the half-second cap binds and the reserve is exactly 500 ms.
         const int frames = 200;
         const int rate = 48_000;
         var file = Mp3.Cbr(frames, sampleRate: rate);
@@ -62,8 +62,8 @@ public sealed class Mp3StreamTests
             Assert.AreEqual(first[sample], second[sample], 0f, $"sample {sample}");
         }
 
-        // The ring holds half a second at this rate and the feeder stops one block short of full.
-        var reserve = TimeSpan.FromSeconds((24_000d - 1_024d) / rate);
+        // Half a second of audio, which is the reserve a 48 kHz stream is guaranteed.
+        var reserve = TimeSpan.FromSeconds(0.5);
 
         Assert.IsTrue(
             clock.Elapsed < reserve,

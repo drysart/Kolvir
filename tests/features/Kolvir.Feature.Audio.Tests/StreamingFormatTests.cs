@@ -234,7 +234,7 @@ public sealed class StreamingFormatTests
         Assert.AreEqual(
             node.CapacityFrames - StreamSourceNode.BlockFrames,
             node.LoopReserveFrames,
-            "the reserve is the ring's depth less one block - 372 ms at 8 kHz - and it was never spent");
+            "the reserve is the ring's depth less one block - 3 072 frames, 384 ms at 8 kHz - and it was never spent");
 
         for (int frame = 0; frame < 3 * frames; frame++)
         {

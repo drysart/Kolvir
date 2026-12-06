@@ -8419,6 +8419,7 @@ clip.Play(volume: 0.4f);
 
 using var voice = clip.Start(device: audio.Devices[0], loop: true);
 voice.Volume = 0.6f;
+voice.Loops = false;                           // live: the pass in progress ends at its end
 voice.Pause();
 voice.Resume();
 voice.Stop();
@@ -8440,6 +8441,14 @@ paused voice is frozen at the position it paused at, a looping voice wraps insid
 late audio callback cannot make the readout drift. `Finished` is posted through
 `Application.BeginInvoke`, so a handler may touch controls; it fires for a clip that reached its end
 or whose device went away, not for a voice the application stopped.
+
+**Looping is a switch on the voice rather than a decision made when it starts.** `Voice.Loops` is
+readable and writable while the sound plays: turning it off lets the current pass end at the end of
+the stream, and turning it on wraps the pass that is playing, gaplessly, because the feeder re-seeks
+while its tail is still buffered. `clip.Start(loop: true)` is the same switch set once, and both
+routes refuse a stream that cannot seek with `NotSupportedException` - bind a checkbox's enabled state
+to `Voice.CanSeek` rather than letting the handler throw. A voice that has already ended is not
+brought back by setting it; start another voice.
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
