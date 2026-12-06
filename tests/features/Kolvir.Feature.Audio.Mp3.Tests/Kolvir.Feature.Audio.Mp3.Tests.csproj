@@ -40,4 +40,12 @@
     <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.AnimatedGif\Kolvir.Feature.AnimatedGif.csproj" />
   </ItemGroup>
 
+  <!-- The one binary fixture: a real 440 Hz tone encoded by Media Foundation, which is the only
+       MP3 encoder on a machine with no ffmpeg, lame or sox. A silent frame decodes correctly under
+       almost any implementation, so it cannot catch a Huffman, scalefactor or side-information bug;
+       this file can, and its comments in the test say where it came from and how to remake it. It is
+       committed rather than generated, so no build runs an encoder. -->
+  <ItemGroup>
+    <None Include="fixtures\tone440.mp3" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

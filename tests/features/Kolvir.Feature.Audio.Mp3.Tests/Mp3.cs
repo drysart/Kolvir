@@ -15,10 +15,12 @@ namespace Kolvir.Feature.Audio.Mp3.Tests;
 /// this package's provider is responsible for. NLayer's own numeric output is its business.
 /// </para>
 /// <para>
-/// <b>A tone fixture cannot be built here.</b> Encoding a spectral line means writing Huffman-coded
-/// granules and scalefactor bands, which is an encoder rather than a fixture; this machine has no
-/// encoder and no acceptable way to fetch one. The 440 Hz-bin check the plan asks for is therefore
-/// absent, and the report says so rather than pretending a silence fixture proves it.
+/// <b>A tone cannot be built by this file, and is not built by it.</b> Encoding a spectral line means
+/// writing Huffman-coded granules and scalefactor bands, which is an encoder rather than a fixture.
+/// The tone that the 440 Hz-bin test needs is a committed binary instead, made once by Media
+/// Foundation and frozen: see <see cref="Mp3ToneFixture"/>. Silence stays here because the container
+/// cases - a false Xing count, a bitrate that changes per frame - are cheaper to build than to encode,
+/// and each of them says exactly what it means.
 /// </para>
 /// </remarks>
 internal static class Mp3
