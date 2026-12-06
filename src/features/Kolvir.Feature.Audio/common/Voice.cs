@@ -61,6 +61,7 @@ public sealed class Voice : IDisposable
     private long _anchorTimestamp;
     private TimeSpan _anchorPosition;
     private float _volume;
+    private string? _failure;
     private State _state;
     private bool _detached;
     private bool _disposed;
@@ -101,8 +102,112 @@ public sealed class Voice : IDisposable
     /// <summary>The device this voice was started on.</summary>
     public AudioDeviceInfo Device => _device;
 
-    /// <summary>How long one pass of the clip lasts.</summary>
-    public TimeSpan Duration => _clip.Duration;
+    /// <summary>How long one pass of the clip lasts, or null when the clip does not know.</summary>
+    public TimeSpan? Duration => _clip.Duration;
+
+    /// <summary>
+    /// Whether this voice can be seeked, which is a fact about its clip rather than about the UI.
+    /// </summary>
+    /// <remarks>
+    /// A UI asks before it enables a scrubber, which is the only way the refusal
+    /// <see cref="Seek"/> makes when it cannot move is not a surprise.
+    /// </remarks>
+    public bool CanSeek => _clip.CanSeek;
+
+    /// <summary>
+    /// Why the voice stopped, or null while it is still playing.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Read it in a finished handler, where the notification means the end happened but not why it
+    /// did. <see cref="PlaybackEndReason.Stopped"/> is reported for a voice the application stopped,
+    /// while <see cref="AddFinishedHandler"/> stays what it was: one notification, on the UI thread,
+    /// for the reasons the caller did not ask for.
+    /// </para>
+    /// <para>
+    /// A voice whose device disappeared is <see cref="IsLost"/> and has no end reason, because it did
+    /// not finish - the sound was cut off.
+    /// </para>
+    /// </remarks>
+    public PlaybackEndReason? EndReason
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _state switch
+                {
+                    State.Finished => PlaybackEndReason.Completed,
+                    State.Stopped or State.Disposed => PlaybackEndReason.Stopped,
+                    State.Faulted => PlaybackEndReason.Faulted,
+                    _ => null,
+                };
+            }
+        }
+    }
+
+    /// <summary>
+    /// The decoder's message when <see cref="EndReason"/> is
+    /// <see cref="PlaybackEndReason.Faulted"/>, and null otherwise.
+    /// </summary>
+    /// <remarks>
+    /// A decode failure mid-playback is not the same thing as the end of the input, so it says what
+    /// went wrong rather than reporting a track that finished early. Nothing in this version can
+    /// fault: a file that cannot be read fails at load time instead.
+    /// </remarks>
+    public string? Failure
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _failure;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Moves the voice to <paramref name="position"/>, and keeps playing from there.
+    /// </summary>
+    /// <param name="position">
+    /// Where to go, clamped to the clip: zero and no further when the duration is unknown.
+    /// </param>
+    /// <remarks>
+    /// <para>
+    /// <b>It is a no-op when the clip cannot seek</b>, rather than an exception, because the
+    /// alternative is that a slider event throws on a stream that cannot go back. <see cref="CanSeek"/>
+    /// is the question a UI asks first.
+    /// </para>
+    /// <para>
+    /// A playing voice seeks by fading out, restarting its source at the offset and fading back in -
+    /// exactly the machinery <see cref="Resume"/> uses, so a seek and a resume cannot disagree about
+    /// what "continue from here" means. A paused voice just moves: <see cref="Resume"/> then plays
+    /// from the new place. A voice that has already ended has nothing to move.
+    /// </para>
+    /// </remarks>
+    public void Seek(TimeSpan position)
+    {
+        if (!_clip.CanSeek)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_state == State.Paused)
+            {
+                _anchorPosition = ClampPosition(position);
+                return;
+            }
+
+            if (_state != State.Playing)
+            {
+                return;
+            }
+        }
+
+        RestartAt(position);
+    }
 
     /// <summary>
     /// How far into the clip the voice is, which for a looping voice wraps back to the start.
@@ -269,9 +374,6 @@ public sealed class Voice : IDisposable
     public void Resume()
     {
         TimeSpan offset;
-        AudioBufferSourceNode? previous;
-        AudioBufferSourceNode source;
-        double now;
 
         lock (_gate)
         {
@@ -280,11 +382,37 @@ public sealed class Voice : IDisposable
                 return;
             }
 
+            offset = _anchorPosition;
+        }
+
+        RestartAt(offset);
+    }
+
+    /// <summary>
+    /// Restarts the sound at <paramref name="offset"/> behind a fade-in: the one implementation behind
+    /// <see cref="Resume"/> and <see cref="Seek"/>, so the two cannot disagree about what continuing
+    /// from a position means.
+    /// </summary>
+    private void RestartAt(TimeSpan offset)
+    {
+        AudioBufferSourceNode? previous;
+        AudioBufferSourceNode source;
+        TimeSpan target;
+        double now;
+
+        lock (_gate)
+        {
+            if (_state is not (State.Playing or State.Paused))
+            {
+                return;
+            }
+
+            now = _context.CurrentTime;
+            target = ClampPosition(offset);
+            _anchorPosition = target;
             _anchorTimestamp = UndoClock.Current.GetTimestamp();
             _state = State.Playing;
-            offset = _anchorPosition;
             previous = _source;
-            now = _context.CurrentTime;
 
             source = new AudioBufferSourceNode(_context, _clip.Buffer) { Loop = _loops };
             _source = source;
@@ -293,18 +421,17 @@ public sealed class Voice : IDisposable
         source.Ended += OnSourceEnded;
         source.Connect(_gain);
 
-        // The pause scheduled a ramp that may end after this instant, and it is no longer wanted:
-        // resuming before the fade completes would otherwise leave the gain falling while the new
-        // source is already playing. Cancelling from now drops that ramp, and the value it left
-        // behind is at most a few milliseconds of gain, well below a step anyone hears.
+        // The old source scheduled a ramp that may end after this instant, and it is no longer
+        // wanted: cancelling from now drops it, and the value it left behind is at most a few
+        // milliseconds of gain, well below a step anyone hears.
         _gain.Gain.CancelScheduledValues(now);
 
-        // The paused voice's gain is at or near zero; resuming ramps it back, so the sound continues
-        // from where it was rather than arriving as a step.
+        // The sound was at or near zero; it ramps back, so playback continues from where it was
+        // asked to rather than arriving as a step.
         _gain.Gain.SetValueAtTime(0f, now);
         _gain.Gain.LinearRampToValueAtTime(_volume, now + FadeSeconds);
 
-        source.Start(now, offset.TotalSeconds);
+        source.Start(now, target.TotalSeconds);
 
         // The old source is silent by now - its stop was scheduled at the end of the fade - and it
         // is this voice's, so it goes now rather than at the next pause.
@@ -382,6 +509,33 @@ public sealed class Voice : IDisposable
     /// <summary>Marks the voice as owned by nobody: it releases itself when it finishes.</summary>
     internal void Detach() => _detached = true;
 
+    /// <summary>
+    /// Ends the voice because its decoder failed mid-playback, which is a finished notification with
+    /// a reason rather than a silent stop.
+    /// </summary>
+    /// <param name="message">What the decoder said, which <see cref="Failure"/> reports.</param>
+    internal void Fault(string message)
+    {
+        Action<Voice>? handler;
+        bool autoDispose;
+
+        lock (_gate)
+        {
+            if (_state is not (State.Playing or State.Paused))
+            {
+                return;
+            }
+
+            _anchorPosition = PositionLocked();
+            _state = State.Faulted;
+            _failure = message;
+            handler = _finished;
+            autoDispose = _detached;
+        }
+
+        Deliver(handler, autoDispose);
+    }
+
     /// <summary>Delivers the end of the clip to the application, on the UI thread.</summary>
     private void End(bool lost)
     {
@@ -401,6 +555,12 @@ public sealed class Voice : IDisposable
             autoDispose = _detached;
         }
 
+        Deliver(handler, autoDispose);
+    }
+
+    /// <summary>Runs the finished handlers on the UI thread, and releases a detached voice.</summary>
+    private void Deliver(Action<Voice>? handler, bool autoDispose)
+    {
         var application = Application.Current;
 
         if (handler is not null)
@@ -433,14 +593,14 @@ public sealed class Voice : IDisposable
     /// </summary>
     private TimeSpan PositionLocked()
     {
-        if (_state is State.Paused or State.Stopped or State.Disposed or State.Lost)
+        if (_state is State.Paused or State.Stopped or State.Disposed or State.Lost or State.Faulted)
         {
             return ClampPosition(_anchorPosition);
         }
 
         if (_state == State.Finished)
         {
-            return _clip.Duration;
+            return _clip.Duration ?? _anchorPosition;
         }
 
         var advance = UndoClock.Current.GetElapsedTime(_anchorTimestamp);
@@ -450,15 +610,19 @@ public sealed class Voice : IDisposable
 
     /// <summary>
     /// Keeps a position inside the clip: the end for a voice that plays once, and a wrap for one that
-    /// loops, which is where the loop is heard.
+    /// loops, which is where the loop is heard. A clip that does not know its length has no end to be
+    /// kept inside, so only the lower bound applies to it.
     /// </summary>
     private TimeSpan ClampPosition(TimeSpan position)
     {
-        var duration = _clip.Duration;
-
-        if (duration <= TimeSpan.Zero || position <= TimeSpan.Zero)
+        if (position <= TimeSpan.Zero)
         {
             return TimeSpan.Zero;
+        }
+
+        if (_clip.Duration is not { } duration || duration <= TimeSpan.Zero)
+        {
+            return position;
         }
 
         if (position < duration)
@@ -479,6 +643,7 @@ public sealed class Voice : IDisposable
         Finished,
         Stopped,
         Lost,
+        Faulted,
         Disposed,
     }
 }

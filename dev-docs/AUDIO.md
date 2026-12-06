@@ -116,7 +116,7 @@ foreach (var device in audio.Devices)                      // real devices, then
     Console.WriteLine($"{device.Name} ({(device.IsDefault ? "default" : "available")})");
 }
 
-var clip = audio.Load(stream);                             // AudioClip: duration, channels, rate
+var clip = audio.Load(stream);                             // AudioClip: format, duration?, codec, tags
 clip.Play();                                               // default device, fire and forget
 clip.Play(volume: 0.4f);
 
@@ -148,12 +148,20 @@ The rules, each one already the rule somewhere else in the library:
   nothing, takes no lock the UI thread holds, and never touches the control tree. That now includes a
   worklet: an `AudioProcessor` runs on the render thread, so its per-quantum work allocates nothing
   and its notifications to the application go through the same channel.
-- **The application owns the clip; the engine owns the voices.** Assigning a clip to two voices is
-  ordinary, and the thing to be careful with is the voice rather than the clip: disposing a `Voice`
-  that is still playing is what stops the sound. A clip is not disposable, because it owns nothing:
-  the memory behind it belongs to the `AudioBuffer` the decoder filled, and the clip `Load` returns is
-  the only handle on that buffer. A later version makes a clip disposable for the streaming case,
-  where it would own a stream rather than a buffer.
+- **The application owns the clip and disposes it; the engine owns the voices.** Assigning a clip to
+  two voices is ordinary, and the thing to be careful with is the voice rather than the clip:
+  disposing a `Voice` that is still playing is what stops the sound. A clip is `IDisposable` and owns
+  its decoded samples, so disposing it releases them - which also means a clip must outlive every
+  voice playing it. It never closes the stream it was loaded from: `Load` reads a stream and retains
+  nothing.
+- **A clip's duration is `TimeSpan?`.** Exact for a decoded clip, because the frame count is the
+  duration, and null when the source did not say and cannot be asked: a progress bar with no maximum
+  is honest and one with a guessed maximum is not. A caller that does not want to think about it
+  writes `clip.Duration ?? TimeSpan.Zero`.
+- **A voice says why it ended.** `Voice.EndReason` is `Completed` for a sound that played out and
+  `Stopped` for one the application stopped - and a stop still raises no finished handler, because
+  the caller who stopped already knows. `Voice.Seek` moves a voice to a position and keeps playing
+  from there; `Voice.CanSeek` is what a UI asks before it enables a scrubber.
 - **A voice belongs to the device it started on.** If that endpoint disappears the voice goes `Lost`
   and stops; it does not migrate to the new default. `Play()` with no device resolves the default at
   the moment of the call.

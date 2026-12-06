@@ -260,8 +260,8 @@ internal sealed class AudioPage : DemoPage
             $"{(engine.DefaultDevice.IsNull && engine.DefaultDevice.Reason is { Length: > 0 } reason ? $" - {reason}" : string.Empty)}\n" +
             $"Voice: {state}";
 
-        static string Seconds(TimeSpan value) =>
-            value.TotalSeconds.ToString("0.00", CultureInfo.CurrentCulture) + " s";
+        static string Seconds(TimeSpan? value) =>
+            (value?.TotalSeconds ?? 0).ToString("0.00", CultureInfo.CurrentCulture) + " s";
     }
 
     /// <summary>One row of the picker: the name, and what makes this device worth choosing or not.</summary>

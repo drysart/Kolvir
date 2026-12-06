@@ -289,7 +289,7 @@ public sealed class AudioClipFactory
             throw AudioFormatException.TooLargeToBuffer(BufferLimit);
         }
 
-        return new AudioClip(_engine, data.Buffer, data.Format.SampleRate, data.Format.Channels);
+        return new AudioClip(_engine, data);
     }
 
     /// <summary>The first provider in the list that claims these bytes, or null when none does.</summary>
