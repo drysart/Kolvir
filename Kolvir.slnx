@@ -41,6 +41,7 @@
     <Project Path="src/features/Kolvir.Feature.Audio/Kolvir.Feature.Audio.csproj" />
     <Project Path="src/features/Kolvir.Feature.Audio.Mp3/Kolvir.Feature.Audio.Mp3.csproj" />
   <Project Path="src/features/Kolvir.Feature.Audio.Flac/Kolvir.Feature.Audio.Flac.csproj" />
+  <Project Path="src/features/Kolvir.Feature.Audio.Ogg/Kolvir.Feature.Audio.Ogg.csproj" />
     <Project Path="src/features/Kolvir.Feature.Badges/Kolvir.Feature.Badges.csproj" />
     <Project Path="src/features/Kolvir.Feature.DragDrop/Kolvir.Feature.DragDrop.csproj" />
     <Project Path="src/features/Kolvir.Feature.EffectiveInView/Kolvir.Feature.EffectiveInView.csproj" />
@@ -82,6 +83,7 @@
     <Project Path="tests/features/Kolvir.Feature.Audio.Tests/Kolvir.Feature.Audio.Tests.csproj" />
     <Project Path="tests/features/Kolvir.Feature.Audio.Mp3.Tests/Kolvir.Feature.Audio.Mp3.Tests.csproj" />
   <Project Path="tests/features/Kolvir.Feature.Audio.Flac.Tests/Kolvir.Feature.Audio.Flac.Tests.csproj" />
+  <Project Path="tests/features/Kolvir.Feature.Audio.Ogg.Tests/Kolvir.Feature.Audio.Ogg.Tests.csproj" />
     <Project Path="tests/features/Kolvir.Feature.Badges.Tests.Windows/Kolvir.Feature.Badges.Tests.Windows.csproj" />
     <Project Path="tests/features/Kolvir.Feature.Badges.Tests/Kolvir.Feature.Badges.Tests.csproj" />
     <Project Path="tests/features/Kolvir.Feature.DragDrop.Tests/Kolvir.Feature.DragDrop.Tests.csproj" />
