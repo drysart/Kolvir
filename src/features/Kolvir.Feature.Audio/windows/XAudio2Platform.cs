@@ -41,9 +41,16 @@ internal sealed class XAudio2Platform : IPlatformAudio
     public int PreferredSampleRate(PlatformDevice device) => AssumedRate;
 
     /// <inheritdoc/>
-    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels) =>
+    /// <remarks>
+    /// The endpoint's own mix format, asked for here rather than inside the sink: the sink is opened
+    /// on the render thread, which has no COM apartment of its own, and this query needs one.
+    /// </remarks>
+    public ChannelLayout? Channels(PlatformDevice device) => Available ? MmDevice.Format(device.Id) : null;
+
+    /// <inheritdoc/>
+    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels, ChannelLayout? layout) =>
         Available
-            ? new XAudio2Sink(device, sampleRate, channels)
+            ? new XAudio2Sink(device, sampleRate, channels, layout ?? ChannelLayout.Stereo)
             : new FailedSink("XAudio2 is not installed");
 }
 
@@ -87,22 +94,62 @@ internal sealed class XAudio2Sink : IPlatformSink
     /// <param name="device">The endpoint to play on.</param>
     /// <param name="sampleRate">The rate the blocks arrive at.</param>
     /// <param name="channels">How many interleaved channels each frame has.</param>
+    /// <remarks>
+    /// The stereo pair is assumed here; the engine path supplies what the endpoint actually said with
+    /// <see cref="XAudio2Sink(PlatformDevice, int, int, ChannelLayout)"/>.
+    /// </remarks>
     public XAudio2Sink(PlatformDevice device, int sampleRate, int channels)
+        : this(device, sampleRate, channels, ChannelLayout.Stereo)
+    {
+    }
+
+    /// <summary>
+    /// Opens the engine, the mastering voice and the source voice at a stated layout, or records why
+    /// not.
+    /// </summary>
+    /// <param name="device">The endpoint to play on.</param>
+    /// <param name="sampleRate">The rate the blocks arrive at.</param>
+    /// <param name="channels">How many interleaved channels each frame has.</param>
+    /// <param name="layout">What the device mixes to, or <see cref="ChannelLayout.Stereo"/>.</param>
+    /// <remarks>
+    /// <b>The layout is handed in rather than read here.</b> This runs on the render thread, which has
+    /// no COM apartment, and the endpoint's mix format can only be read with one. So the platform half
+    /// reads it where the device was enumerated and the answer travels down with the sink.
+    /// </remarks>
+    internal XAudio2Sink(PlatformDevice device, int sampleRate, int channels, ChannelLayout layout)
     {
         _blockBytes = AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum *
             channels * sizeof(float);
+
+        SourceChannels = Math.Max(1, channels);
+        SourceMask = ChannelLayout.SourceMask(SourceChannels);
+        MasteringChannels = layout.MasteringChannels(channels);
 
         try
         {
             _engine = XAudio2.XAudio2Create(registerCallback: false);
 
-            // The mastering voice is created at the context's own format, so the source voice and its
-            // output agree and XAudio2 resamples once, to the device.
-            _mastering = _engine.CreateMasteringVoice((uint)channels, (uint)sampleRate, deviceId: device.Id);
+            // The mastering voice is created at the device's own width, so the mixer knows the layout
+            // it is mixing into instead of inferring one from two samples per frame. It is still at
+            // the context's rate, so the source voice and its output agree and XAudio2 resamples once,
+            // to the device.
+            try
+            {
+                _mastering = _engine.CreateMasteringVoice((uint)MasteringChannels, (uint)sampleRate, deviceId: device.Id);
+            }
+            catch (Exception) when (MasteringChannels != SourceChannels)
+            {
+                // A driver that will not open that many channels is still a device worth playing on:
+                // ask for the graph's own width, which is what every version before this one asked for.
+                MasteringChannels = SourceChannels;
+                _mastering = _engine.CreateMasteringVoice((uint)MasteringChannels, (uint)sampleRate, deviceId: device.Id);
+            }
+
             _engine.StartEngine();
 
-            var format = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, channels);
-            _voice = _engine.CreateSourceVoice(format, enableCallbackEvents: true);
+            // An extensible format rather than a plain one, so the pair has a name: without a mask,
+            // XAudio2 is told there are two samples per frame and never that they are left and right.
+            _voice = _engine.CreateSourceVoice(SourceFormat(sampleRate, SourceChannels), enableCallbackEvents: true);
             _voice.BufferEnd += OnBufferEnd;
             _voice.VoiceError += OnVoiceError;
 
@@ -118,6 +165,43 @@ internal sealed class XAudio2Sink : IPlatformSink
             Release();
         }
     }
+
+    /// <summary><c>KSDATAFORMAT_SUBTYPE_IEEE_FLOAT</c>: the graph's blocks are float32.</summary>
+    private static readonly Guid IeeeFloat = new("00000003-0000-0010-8000-00aa00389b71");
+
+    /// <summary>How many bits one float sample is.</summary>
+    private const int FloatBits = 32;
+
+    /// <summary>
+    /// The format the source voice is opened with: the graph's float32 blocks, with a mask that says
+    /// what their channels are.
+    /// </summary>
+    /// <param name="sampleRate">The rate the blocks arrive at.</param>
+    /// <param name="channels">How many interleaved channels each frame has.</param>
+    /// <remarks>
+    /// An extensible format rather than a plain one, so the pair has a name. A
+    /// <c>WAVEFORMATEX</c> says only how many samples are in a frame; whether the second is the front
+    /// right or the centre is a question it cannot answer, and XAudio2's matrix mixer chooses the
+    /// layout it maps into from that answer.
+    /// </remarks>
+    internal static WaveFormatExtensible SourceFormat(int sampleRate, int channels) =>
+        new(sampleRate, FloatBits, Math.Max(1, channels))
+        {
+            ChannelMask = (int)ChannelLayout.SourceMask(channels),
+            GuidSubFormat = IeeeFloat,
+        };
+
+    /// <summary>How many channels the graph's blocks carry.</summary>
+    internal int SourceChannels { get; }
+
+    /// <summary>The mask the source voice states for those channels.</summary>
+    internal uint SourceMask { get; }
+
+    /// <summary>
+    /// How many channels the device's mastering stream was asked for: the device's own when it is
+    /// known, and the graph's otherwise.
+    /// </summary>
+    internal int MasteringChannels { get; private set; }
 
     /// <inheritdoc/>
     public string? Failure => Volatile.Read(ref _failure);

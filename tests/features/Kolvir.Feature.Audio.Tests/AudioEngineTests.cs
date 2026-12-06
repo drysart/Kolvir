@@ -101,6 +101,27 @@ public sealed class AudioEngineTests
     }
 
     [TestMethod]
+    public void AContextHandsThePlatformsDeviceLayoutToItsSink()
+    {
+        // The seam's whole point: the layout is asked where the device was enumerated - the caller's
+        // thread - and travels down to the sink, which opens on the render thread where the question
+        // cannot be asked again.
+        var platform = new RecordingPlatform();
+        platform.Devices.Add(new PlatformDevice("speakers", "Speakers", IsDefault: true));
+        platform.Layout = new ChannelLayout(Channels: 6, Mask: 0x3F);
+
+        using var engine = new AudioEngine(platform, manual: true);
+        var clip = Clip(engine);
+        using var voice = clip.Start();
+
+        TestGraph.Pump(engine.GetContext(), 1);
+
+        Assert.AreEqual(1, platform.Sinks.Count, "playing opened the sink");
+        Assert.AreEqual(new ChannelLayout(6, 0x3F), platform.Sinks[0].Layout, "with what the device said");
+        Assert.AreEqual(2, platform.Sinks[0].Channels, "and the graph's own two channels, unchanged");
+    }
+
+    [TestMethod]
     public void AVoiceOnTheSilentDeviceFinishesWhenItWouldHaveSounded()
     {
         using var engine = new AudioEngine(platform: null, manual: true);

@@ -437,11 +437,16 @@ internal sealed class AudioEngine : IAudioEngine, IDisposable
         var platformDevice = new PlatformDevice(device.Id, device.Name, device == _platformDefault);
         int sampleRate = _platform.PreferredSampleRate(platformDevice);
 
+        // Asked here, where the device list was read, and captured by the sink factory: the factory runs
+        // on the render thread, which has no COM apartment or sound-server connection of its own, and
+        // this is the one question the render thread must not have to ask.
+        var layout = _platform.Channels(platformDevice);
+
         return new AudioContext(
             new AudioContextOptions { SampleRate = sampleRate, ChannelCount = 2 },
             context => new RealtimeDriver(
                 context,
                 _manual,
-                sinkFactory: () => _platform.OpenSink(platformDevice, context.SampleRate, context.ChannelCount)));
+                sinkFactory: () => _platform.OpenSink(platformDevice, context.SampleRate, context.ChannelCount, layout)));
     }
 }

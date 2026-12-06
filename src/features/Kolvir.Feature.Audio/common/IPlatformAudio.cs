@@ -73,11 +73,33 @@ internal interface IPlatformAudio
     int PreferredSampleRate(PlatformDevice device);
 
     /// <summary>
+    /// What a device mixes to - how many channels, and what they are - or null when the platform will
+    /// not say.
+    /// </summary>
+    /// <param name="device">The device a context would be built for.</param>
+    /// <remarks>
+    /// <para>
+    /// <b>It is asked where the device list was read, not where the sink is opened.</b> The answer is
+    /// needed to open the sink, and the sink is opened on the render thread - which is not a thread
+    /// that has asked the operating system for anything else. A platform whose query needs COM, or a
+    /// connection to a sound server, would have to establish one per render thread to answer from
+    /// there; asking on the enumerating thread and handing the answer down keeps the render thread
+    /// free of both.
+    /// </para>
+    /// <para>
+    /// Null is a normal answer and not a failure: a sink opened from it states the stereo pair, which
+    /// is what every version before this one assumed.
+    /// </para>
+    /// </remarks>
+    ChannelLayout? Channels(PlatformDevice device);
+
+    /// <summary>
     /// Opens a continuous output stream at a rate and a channel count. The stream carries silence
     /// until it is handed blocks, and is not started until <see cref="IPlatformSink.Start"/>.
     /// </summary>
     /// <param name="device">The device to open on.</param>
     /// <param name="sampleRate">The rate the blocks will be at, in Hz.</param>
     /// <param name="channels">How many interleaved channels each frame has.</param>
-    IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels);
+    /// <param name="layout">What the device mixes to, or null when it did not say.</param>
+    IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels, ChannelLayout? layout);
 }

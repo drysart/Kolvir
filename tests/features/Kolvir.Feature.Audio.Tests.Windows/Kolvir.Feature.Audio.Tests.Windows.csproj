@@ -18,6 +18,9 @@
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <IsAotCompatible>false</IsAotCompatible>
+    <!-- The format tests read the marshalled WAVEFORMATEXTENSIBLE bytes XAudio2 is handed, which is
+         the only way to prove the mask survives the wrapper: asserting the property would not. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <EnableMSTestRunner>false</EnableMSTestRunner>
   </PropertyGroup>
 

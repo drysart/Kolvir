@@ -84,6 +84,52 @@ internal static class PulseNative
         public SampleSpec spec;
     }
 
+    /// <summary>
+    /// <c>pa_channel_map</c>: how many channels a stream has, and what each of them is.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>It is the statement <c>pa_sample_spec</c> cannot make.</b> A sample spec says "two
+    /// interleaved samples per frame" and no more; a map says that the first is the front left and the
+    /// second the front right. A stream opened with a null map leaves that to the server, which is free
+    /// to apply its own default remixing on a sink whose layout differs - so the map is built here
+    /// rather than left unspecified.
+    /// </para>
+    /// <para>
+    /// <b>The positions are 32-bit because <c>pa_channel_position_t</c> is a C enum.</b> Nothing here
+    /// reads them - libpulse writes them - but the size is the ABI's, so they are spelled out rather
+    /// than left to a pointer that would be the wrong shape.
+    /// </para>
+    /// </remarks>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct ChannelMap
+    {
+        /// <summary>How many channels the map describes.</summary>
+        public byte channels;
+
+        /// <summary>The positions, one per channel, which libpulse fills.</summary>
+        private fixed int _positions[32];
+    }
+
+    /// <summary>The map constructors, which fill a <see cref="ChannelMap"/> for a channel count.</summary>
+    internal static class Channel
+    {
+        /// <summary><c>pa_channel_map_init_mono</c>: one channel, the front centre.</summary>
+        [DllImport("libpulse.so.0")]
+        internal static extern IntPtr pa_channel_map_init_mono(ref ChannelMap map);
+
+        /// <summary><c>pa_channel_map_init_stereo</c>: two channels, front left and front right.</summary>
+        [DllImport("libpulse.so.0")]
+        internal static extern IntPtr pa_channel_map_init_stereo(ref ChannelMap map);
+
+        /// <summary><c>pa_channel_map_init_extend</c>: the server's own default map for a wider count.</summary>
+        /// <param name="map">The map to fill.</param>
+        /// <param name="channels">How many channels it should describe.</param>
+        /// <param name="initial"><c>PA_CHANNEL_MAP_DEFAULT</c>, which is the ordinary convention.</param>
+        [DllImport("libpulse.so.0")]
+        internal static extern IntPtr pa_channel_map_init_extend(ref ChannelMap map, uint channels, int initial);
+    }
+
     /// <summary>What a sink list operation calls back with: one sink, or the end of the list.</summary>
     internal delegate void SinkInfoCallback(IntPtr context, IntPtr info, int eol, IntPtr userData);
 
@@ -152,7 +198,7 @@ internal static class PulseNative
     {
         [DllImport("libpulse.so.0")]
         internal static extern IntPtr pa_stream_new(
-            IntPtr context, string name, ref SampleSpec spec, IntPtr channelMap);
+            IntPtr context, string name, ref SampleSpec spec, ref ChannelMap channelMap);
 
         [DllImport("libpulse.so.0")]
         internal static extern int pa_stream_connect_playback(

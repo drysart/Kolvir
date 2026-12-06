@@ -21,6 +21,9 @@ internal sealed class RecordingPlatform : IPlatformAudio
     /// <summary>What this platform says a device would rather be given.</summary>
     public int PreferredRate { get; set; } = 48_000;
 
+    /// <summary>What this platform says a device mixes to, or null to exercise the fallback path.</summary>
+    public ChannelLayout? Layout { get; set; }
+
     /// <inheritdoc/>
     public string Path => "test audio";
 
@@ -34,9 +37,12 @@ internal sealed class RecordingPlatform : IPlatformAudio
     public int PreferredSampleRate(PlatformDevice device) => PreferredRate;
 
     /// <inheritdoc/>
-    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels)
+    public ChannelLayout? Channels(PlatformDevice device) => Layout;
+
+    /// <inheritdoc/>
+    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels, ChannelLayout? layout)
     {
-        var sink = new RecordingSink { Rate = sampleRate, Channels = channels };
+        var sink = new RecordingSink { Rate = sampleRate, Channels = channels, Layout = layout };
         Sinks.Add(sink);
         return sink;
     }

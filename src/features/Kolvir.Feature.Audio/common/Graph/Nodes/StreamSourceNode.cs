@@ -121,7 +121,11 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             _processor,
             [],
             ChannelCountMode.Max,
-            channelCount: Math.Max(1, _channels));
+            channelCount: Math.Max(1, _channels),
+            // The decoder's format decides the width, exactly as the buffer decides it for a decoded
+            // clip: a stereo stream is a stereo output port, so its two planes reach the destination
+            // as two channels instead of one plane spread across both speakers.
+            fixedOutputChannels: [Math.Max(1, _channels)]);
     }
 
     /// <summary>Raised on the render thread when the decoder reaches the end of its input.</summary>
