@@ -191,7 +191,7 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
                 return (stream, fallback);
             }
 
-            return (new PrefixedStream(head.AsMemory(0, have), stream), fallback);
+            return (new PrefixStream(head.AsMemory(0, have), stream), fallback);
         }
 
         int length = Id3Tags.DeclaredLength(head);
@@ -207,7 +207,7 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
                 return (stream, AudioTags.Empty);
             }
 
-            return (new PrefixedStream(head.AsMemory(0, have), stream), AudioTags.Empty);
+            return (new PrefixStream(head.AsMemory(0, have), stream), AudioTags.Empty);
         }
 
         var tag = new byte[length];
@@ -225,7 +225,7 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
             return (stream, tags);
         }
 
-        return (new PrefixedStream(tag.AsMemory(0, read), stream), tags);
+        return (new PrefixStream(tag.AsMemory(0, read), stream), tags);
     }
 
     /// <summary>The fields an <c>ID3v1</c> tag carries, when the file can say where its end is.</summary>
@@ -400,7 +400,7 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
         }
         else
         {
-            source = new PrefixedStream(peek.AsMemory(0, read), stream);
+            source = new PrefixStream(peek.AsMemory(0, read), stream);
         }
 
         return new Mp3StreamDecoder(source, stream, frame, tag, tags, offset);

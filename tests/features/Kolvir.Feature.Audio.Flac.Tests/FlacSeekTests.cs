@@ -214,6 +214,108 @@ public sealed class FlacSeekTests
         }
     }
 
+    [TestMethod]
+    public void ABackwardSeekCostsTheFrameItLandsOnRatherThanTheTail()
+    {
+        // Copying the rest of the file into memory on every seek is the defect this asserts against: it
+        // reads the same samples the quick version does, so only a cost assertion can tell them apart.
+        // A seek from ninety percent to ten percent of an eight-megabyte file reads about 7.4 MB when
+        // the tail is copied and a couple of hundred kilobytes when it is wrapped, and the counting
+        // stream below refuses to let the difference hide.
+        var samples = Flac.Counting(8_000);
+        var counting = new CountingStream(Flac.Build(samples));
+
+        using var decoder = Provider.OpenAsync(counting, null, null, CancellationToken.None)
+            .AsTask()
+            .GetAwaiter()
+            .GetResult();
+
+        // Named positions rather than fractions of a duration, so the sample this asserts against is the
+        // one the seek lands on and not a rounding apart from it.
+        int tenth = samples.Length / 10;
+        int nineteenth = samples.Length * 9 / 10;
+
+        decoder.Seek(TimeSpan.FromSeconds(nineteenth / (double)Rate));
+        decoder.Read(new float[1_024]);
+
+        counting.Reset();
+        counting.Budget = 512 * 1024;
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+
+        decoder.Seek(TimeSpan.FromSeconds(tenth / (double)Rate));
+
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        int target = tenth;
+        var after = new float[64];
+
+        Assert.AreEqual(64, decoder.Read(after), "the seek leaves the decoder reading");
+        Assert.AreEqual(samples[target] / 32768f, after[0], 0f, $"and on the sample at {target}");
+
+        Assert.IsTrue(
+            counting.BytesRead < 512 * 1024,
+            $"a backward seek reads the frame it lands on, not the tail ({counting.BytesRead} bytes)");
+
+        Assert.IsTrue(
+            allocated < 512 * 1024,
+            $"and it does not allocate the tail either ({allocated} bytes)");
+    }
+
+    /// <summary>A stream that counts what is read from it, and refuses to be read past a budget.</summary>
+    private sealed class CountingStream(byte[] data) : MemoryStream(data, writable: false)
+    {
+        /// <summary>How many bytes have been read since the last <see cref="Reset"/>.</summary>
+        public long BytesRead { get; private set; }
+
+        /// <summary>A ceiling that throws rather than let an implementation copy the whole stream.</summary>
+        public long Budget { get; set; } = long.MaxValue;
+
+        /// <summary>Forgets what was read, which is how "after the seek returns" is measured.</summary>
+        public void Reset()
+        {
+            BytesRead = 0;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int read = base.Read(buffer, offset, count);
+
+            Charge(read);
+
+            return read;
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            int read = base.Read(buffer);
+
+            Charge(read);
+
+            return read;
+        }
+
+        public override int ReadByte()
+        {
+            int value = base.ReadByte();
+
+            Charge(value < 0 ? 0 : 1);
+
+            return value;
+        }
+
+        private void Charge(int read)
+        {
+            BytesRead += read;
+
+            if (BytesRead > Budget)
+            {
+                throw new InvalidOperationException(
+                    $"The stream was read {BytesRead} bytes past its budget of {Budget}: a seek is copying it.");
+            }
+        }
+    }
+
     private static IAudioStreamDecoder Open(byte[] file, bool forwardOnly = false)
     {
         Stream stream = forwardOnly ? new ForwardOnlyStream(file) : new MemoryStream(file);

@@ -36,6 +36,12 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Kolvir.Feature.Audio.Tests" />
     <InternalsVisibleTo Include="Kolvir.Feature.Audio.Tests.Windows" />
+    <!-- The stream that wraps a prefix in front of a stream without copying it, which every format
+         package needs: the MPEG decoder for the bytes its claim read, the FLAC decoder for a
+         synthesized STREAMINFO in front of a seek position. One implementation, visible to the
+         packages that were built for this feature and to nothing else. -->
+    <InternalsVisibleTo Include="Kolvir.Feature.Audio.Mp3" />
+    <InternalsVisibleTo Include="Kolvir.Feature.Audio.Flac" />
   </ItemGroup>
 
   <!-- The four-folder layout: `common/` is compiled into every target framework by the default glob,

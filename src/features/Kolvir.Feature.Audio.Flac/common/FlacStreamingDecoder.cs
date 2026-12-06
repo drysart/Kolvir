@@ -31,6 +31,12 @@ namespace Kolvir.Feature.Audio.Flac;
 /// render thread never does. It does not own the stream: the clip does, and closing that stream is how
 /// a read parked on a stalled transfer is aborted.
 /// </para>
+/// <para>
+/// <b>A rebuild holds a prefix and a position, never the tail.</b> That is the rule for everything on
+/// the streamed path. The tail of a track is read from the stream as the decoder asks for it, because
+/// copying it would make a seek back to the start of a large file cost the whole file - on every
+/// scrubber tick - which is the cost streaming exists to avoid.
+/// </para>
 /// </remarks>
 internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
 {
@@ -44,7 +50,7 @@ internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
     private readonly byte[] _bytes;
 
     private PureFlac.FlacStreamDecoder _decoder;
-    private Stream? _synthetic;
+    private PrefixStream? _prefixed;
     private bool _disposed;
 
     /// <summary>Opens a decoder over a stream this provider claimed.</summary>
@@ -181,8 +187,7 @@ internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
     private void Rebuild(long offset, long startSample)
     {
         _decoder.Dispose();
-        _synthetic?.Dispose();
-        _synthetic = null;
+        DisposePrefixed();
 
         // A located boundary is meant to be a frame start, and a decoder built anywhere else throws
         // rather than misplacing the seek - so the marker is checked here. A boundary that does not
@@ -214,26 +219,20 @@ internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
                 (packed & ~SampleCountMask) | remaining);
         }
 
-        var synthesized = new MemoryStream(prefix.Length + 65_536);
-
-        synthesized.Write(prefix);
-
-        // Copied in blocks rather than all at once: the tail of a track is not something to hold in
-        // memory to reach a frame in the middle of it.
+        // Wrapped, not copied: the tail of a track is read from the stream as the decoder asks for it,
+        // so a seek costs the frame it lands on rather than the file it leaves behind. Copying here
+        // would make a seek back to the start of a 50 MB file cost 50 MB, which is the whole reason a
+        // streamed decoder exists.
         _stream.Position = offset;
+        _prefixed = new PrefixStream(prefix, _stream);
+        _decoder = new PureFlac.FlacStreamDecoder(_prefixed, leaveOpen: true);
+    }
 
-        var buffer = new byte[65_536];
-        int read;
-
-        while ((read = _stream.Read(buffer)) > 0)
-        {
-            synthesized.Write(buffer, 0, read);
-        }
-
-        synthesized.Position = 0;
-
-        _synthetic = synthesized;
-        _decoder = new PureFlac.FlacStreamDecoder(synthesized, leaveOpen: true);
+    /// <summary>Releases the wrapper from the previous rebuild, which never owns the stream.</summary>
+    private void DisposePrefixed()
+    {
+        _prefixed?.Dispose();
+        _prefixed = null;
     }
 
     /// <summary>Whether a frame begins at <paramref name="offset"/>, by its 14-bit sync code.</summary>
@@ -285,7 +284,6 @@ internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
         _disposed = true;
 
         _decoder.Dispose();
-        _synthetic?.Dispose();
-        _synthetic = null;
+        DisposePrefixed();
     }
 }

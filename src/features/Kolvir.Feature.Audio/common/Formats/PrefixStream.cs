@@ -1,73 +1,85 @@
 namespace Kolvir.Feature.Audio;
 
 /// <summary>
-/// The bytes a claim already read, handed back to the provider that won, followed by the rest of the
-/// stream.
+/// Some bytes to read first, followed by the rest of a stream - without copying that stream.
 /// </summary>
 /// <remarks>
 /// <para>
-/// A provider is promised a stream positioned at the beginning, and a source that cannot seek has no
-/// beginning to go back to. This replays the prefix the factory read for the claim and then passes
-/// reads straight through to the source, so the provider sees the whole stream from its first byte
-/// while the source is read exactly once.
+/// <b>A decoder is promised a stream positioned where it wants to start.</b> Two things need that
+/// shape: a claim that read the first bytes and must hand them back to the provider that won, and a
+/// seek that has to put a synthesized header in front of a file position. Both are a prefix and a
+/// position, so both are this one type.
 /// </para>
 /// <para>
-/// <b>It is not a buffer of the stream.</b> Only the claim's 512 bytes are held; the rest is read
-/// lazily, which is the difference between a live stream that plays and a live stream that a load
-/// waits out. The image factory does the opposite - it copies a non-seekable stream into a
-/// <see cref="MemoryStream"/> - and is right to, because an image is finite and small. A stream that
-/// may never end is not.
+/// <b>It holds the prefix and a position, and never the stream.</b> That is the rule for anything on
+/// the streamed path, and it is not a preference: the tail of a track is not something a seek may put
+/// in memory, because a seek back to the start of a large file would then cost the whole file, and a
+/// scrubber tick would pay it. The prefix is written by the caller and is a few dozen bytes; the rest
+/// is read from the source as the decoder asks for it.
 /// </para>
 /// <para>
-/// <b>It is read-only and forward-only, and it does not own the source</b>: nothing here disposes or
-/// closes the stream the caller handed to the load.
+/// <b>Seeking is forwarded, not simulated.</b> When the source can seek, this maps a position in the
+/// prefixed stream onto the source's own position, so a decoder that seeks is really seeking the file.
+/// When the source cannot, <see cref="CanSeek"/> is false and <see cref="Seek"/> throws, because a
+/// prefix cannot rewind a stream that cannot rewind itself.
 /// </para>
 /// <para>
-/// <b><see cref="Position"/> is readable even though the stream cannot seek</b>, and that is not a
+/// <b>It owns nothing.</b> Disposing it never closes the source, which is the rule every provider
+/// follows: the clip decides when a stream closes, and for a failed open the caller still does.
+/// </para>
+/// <para>
+/// <b><see cref="Position"/> is readable even when the stream cannot seek</b>, and that is not a
 /// contradiction: it reports how many bytes have been delivered, which is what a decoder that tracks
-/// its own read offset wants - the MP3 decoder reads it on every fill - and it costs nothing to
-/// answer. <see cref="Seek"/> still throws, so the stream's <see cref="CanSeek"/> remains the truth
-/// about seeking, which is what the factory contract promises.
+/// its own read offset wants - NLayer and the MPEG decoder read it on every fill - and it costs
+/// nothing to answer. With a seekable source it is also the position within the prefixed stream,
+/// counting from the prefix's first byte.
 /// </para>
 /// </remarks>
 internal sealed class PrefixStream : Stream
 {
     private readonly ReadOnlyMemory<byte> _prefix;
     private readonly Stream _inner;
+    private readonly long _innerStart;
     private long _delivered;
     private int _prefixPosition;
 
     /// <summary>Wraps <paramref name="inner"/>, replaying <paramref name="prefix"/> before it.</summary>
-    /// <param name="prefix">The bytes already read from <paramref name="inner"/>.</param>
-    /// <param name="inner">The rest of the stream, which this does not own.</param>
+    /// <param name="prefix">The bytes to read before the stream's own.</param>
+    /// <param name="inner">
+    /// The rest of the stream, which this does not own and does not buffer. It must already be
+    /// positioned where the first byte after the prefix belongs.
+    /// </param>
     public PrefixStream(ReadOnlyMemory<byte> prefix, Stream inner)
     {
         _prefix = prefix;
         _inner = inner;
+        _innerStart = inner.CanSeek ? inner.Position : 0;
     }
 
     /// <inheritdoc />
     public override bool CanRead => true;
 
     /// <inheritdoc />
-    public override bool CanSeek => false;
+    /// <remarks>The source's own answer: a prefix cannot rewind what cannot rewind.</remarks>
+    public override bool CanSeek => _inner.CanSeek;
 
     /// <inheritdoc />
     public override bool CanWrite => false;
 
     /// <inheritdoc />
-    /// <exception cref="NotSupportedException">Always: the stream cannot seek.</exception>
-    public override long Length => throw new NotSupportedException("The stream cannot seek.");
+    /// <exception cref="NotSupportedException">The source cannot seek, so it has no length.</exception>
+    public override long Length => _prefix.Length + (_inner.Length - _innerStart);
 
     /// <inheritdoc />
     /// <remarks>
-    /// The bytes delivered so far. Reading it is allowed; assigning it is not, because assigning a
-    /// position is seeking.
+    /// The bytes delivered so far, counting from the prefix's first byte. Reading it is allowed even
+    /// on a forward-only stream, because a decoder uses it to keep its own accounting; assigning it is
+    /// seeking, and is allowed exactly when the source is.
     /// </remarks>
     public override long Position
     {
         get => _delivered;
-        set => throw new NotSupportedException("The stream cannot seek.");
+        set => Seek(value, SeekOrigin.Begin);
     }
 
     /// <inheritdoc />
@@ -125,8 +137,44 @@ internal sealed class PrefixStream : Stream
     }
 
     /// <inheritdoc />
-    public override long Seek(long offset, SeekOrigin origin) =>
-        throw new NotSupportedException("The stream cannot seek.");
+    /// <exception cref="NotSupportedException">The source cannot seek.</exception>
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        if (!CanSeek)
+        {
+            throw new NotSupportedException("The stream cannot seek.");
+        }
+
+        long target = origin switch
+        {
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => _delivered + offset,
+            SeekOrigin.End => Length + offset,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin), origin, "Unknown seek origin."),
+        };
+
+        if (target < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(offset), offset, "A position cannot be before the start.");
+        }
+
+        if (target <= _prefix.Length)
+        {
+            // Inside the prefix: the source goes back to where its own bytes begin, so that a read past
+            // the prefix continues from the right place, as it always did for a non-seekable source.
+            _prefixPosition = (int)target;
+            _delivered = target;
+            _inner.Position = _innerStart;
+
+            return _delivered;
+        }
+
+        _prefixPosition = _prefix.Length;
+        _inner.Position = _innerStart + (target - _prefix.Length);
+        _delivered = target;
+
+        return _delivered;
+    }
 
     /// <inheritdoc />
     public override void SetLength(long value) =>

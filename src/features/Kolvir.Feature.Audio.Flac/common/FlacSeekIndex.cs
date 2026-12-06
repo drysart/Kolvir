@@ -55,14 +55,17 @@ internal sealed class FlacSeekIndex
     private const long Placeholder = -1;
 
     /// <summary>How far to look for the next frame header before deciding there is not one.</summary>
-    private const int BackWindow = 64 * 1024;
-    private const int ForwardWindow = 192 * 1024;
+    private const int BackWindow = 16 * 1024;
+    private const int WindowSize = 128 * 1024;
 
     /// <summary>How many probes one search may spend before giving up and returning its lower bound.</summary>
     private const int ProbeBudget = 32;
 
     /// <summary>The probes that have been validated so far, ascending by byte offset.</summary>
     private readonly List<(long Offset, long Sample)> _cache = [];
+    private byte[]? _window;
+    private long _windowStart;
+    private int _windowCount;
 
     private FlacSeekIndex(
         byte[] prefix,
@@ -432,21 +435,61 @@ internal sealed class FlacSeekIndex
         Probes++;
 
         long windowStart = Math.Max(AudioStart, offset - BackWindow);
-        var buffer = new byte[BackWindow + ForwardWindow];
 
-        stream.Position = windowStart;
+        // A probe near the last one is answered from the window already in hand: a search probes where
+        // it just probed, and re-reading a window per probe would make a scrubber tick cost a window
+        // per probe rather than a window per seek.
+        if (_window is null || offset < _windowStart || offset - _windowStart >= _windowCount - 5)
+        {
+            if (!LoadWindow(stream, windowStart, windowStart + WindowSize))
+            {
+                return false;
+            }
+        }
 
-        int read = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+        int read = _windowCount;
+        int relative = (int)Math.Min(Math.Max(0, offset - _windowStart), read - 5);
 
-        if (read < 5)
+        return Validate(_window!, read, _windowStart, relative, true, out frameOffset, out sample, out nextSample)
+            || Validate(_window!, read, _windowStart, relative + 1, false, out frameOffset, out sample, out nextSample);
+    }
+
+    /// <summary>
+    /// Makes sure the bytes between two positions are in the probe window, reading only if they are not.
+    /// </summary>
+    /// <param name="stream">The stream to read from, which is seeked onto the window.</param>
+    /// <param name="start">The first byte the search needs.</param>
+    /// <param name="end">One past the last byte it may need.</param>
+    /// <returns>True when the window holds any bytes.</returns>
+    /// <remarks>
+    /// The window is kept between probes because a search probes near where it just probed: without
+    /// this, a seek would read a fresh window per probe and the cost of a scrubber tick would be
+    /// proportional to the size of the window rather than to the frames the decoder reads. It holds a
+    /// window, never the tail - the buffer is one allocation for the life of the index and it is the
+    /// same size whatever the file.
+    /// </remarks>
+    private bool LoadWindow(Stream stream, long start, long end)
+    {
+        if (_window is not null && _windowStart <= start && _windowStart + _windowCount >= end)
+        {
+            return true;
+        }
+
+        long length = Math.Min(end - start, stream.Length - start);
+
+        _window ??= new byte[WindowSize];
+        _windowStart = start;
+        _windowCount = 0;
+
+        if (length <= 0)
         {
             return false;
         }
 
-        int relative = (int)Math.Min(Math.Max(0, offset - windowStart), read - 5);
+        stream.Position = start;
+        _windowCount = stream.ReadAtLeast(_window, (int)Math.Min(length, WindowSize), throwOnEndOfStream: false);
 
-        return Validate(buffer, read, windowStart, relative, true, out frameOffset, out sample, out nextSample)
-            || Validate(buffer, read, windowStart, relative + 1, false, out frameOffset, out sample, out nextSample);
+        return _windowCount > 0;
     }
 
     /// <summary>Confirms the nearest frame header in a direction, returning it only if it holds up.</summary>

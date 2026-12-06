@@ -214,7 +214,7 @@ internal static class Flac
     /// <summary>One fixed-blocksize frame holding a single verbatim subframe.</summary>
     private static byte[] Frame(short[] samples, int offset, int number)
     {
-        var frame = new byte[BlockSize * 2 + 9];
+        var frame = new byte[BlockSize * 2 + 15];
         int at = 0;
 
         // Sync 14 bits, reserved 0, blocking strategy 0 (fixed); block size 512; rate from STREAMINFO;
@@ -223,7 +223,7 @@ internal static class Flac
         frame[at++] = 0xF8;
         frame[at++] = 0x90;
         frame[at++] = 0x08;
-        frame[at++] = (byte)number;
+        at = WriteNumber(frame, at, number);
 
         // Taken to a local first: in the one-line form the index would be evaluated before the
         // argument, so the CRC would cover a byte the array has not yet been given.
@@ -243,6 +243,34 @@ internal static class Flac
         BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(at), Crc16(frame.AsSpan(0, at)));
 
         return frame.AsSpan(0, at + 2).ToArray();
+    }
+
+    /// <summary>
+    /// Writes a frame number the way a header carries it, which is the UTF-8 coding and not a byte: a
+    /// file of more than 127 frames would otherwise declare numbers no decoder may accept.
+    /// </summary>
+    private static int WriteNumber(byte[] frame, int at, int number)
+    {
+        if (number < 0x80)
+        {
+            frame[at++] = (byte)number;
+
+            return at;
+        }
+
+        if (number < 0x800)
+        {
+            frame[at++] = (byte)(0xC0 | (number >> 6));
+            frame[at++] = (byte)(0x80 | (number & 0x3F));
+
+            return at;
+        }
+
+        frame[at++] = (byte)(0xE0 | (number >> 12));
+        frame[at++] = (byte)(0x80 | ((number >> 6) & 0x3F));
+        frame[at++] = (byte)(0x80 | (number & 0x3F));
+
+        return at;
     }
 
     /// <summary>The CRC-8 a FLAC frame header carries, polynomial 0x07.</summary>
