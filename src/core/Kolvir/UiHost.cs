@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Kolvir.Undo;
 using SkiaSharp;
 
 namespace Kolvir;
@@ -154,8 +155,13 @@ public sealed class UiHost
 
     private bool _layoutPending;
     private readonly List<Control> _arrangeQueue = new();
-    private bool _debugHoldingContent;
-    private System.Threading.Timer? _debugFrameTimer;
+
+    // The debug paint's live damage: one entry per invalidation, and the moment its red is due to
+    // go. A null region means the whole surface, resolved when it is drawn rather than when it was
+    // asked for, so a client resize during a hold never leaves an entry describing the old surface.
+    // The list is UI-thread-only, like the dirty region it mirrors.
+    private readonly LinkedList<DebugFlash> _debugFlashes = new();
+    private Timer? _debugFlashTimer;
 
     // The theme font generation the tree was last laid out for. A control resolves its font when it
     // measures and paints, so a theme font change needs no rebuild - only another layout pass, which
@@ -449,6 +455,11 @@ public sealed class UiHost
     private void OnWindowClosed(object sender)
     {
         DetachWindow();
+
+        // The surface is going away with the window, so nothing is left to keep red; the timer goes
+        // with it rather than ticking at a host that will never be presented again.
+        DrainDebugFlashes(raiseInvalidated: false);
+
         _root?.UpdateDisplayed();
     }
 
@@ -1167,10 +1178,15 @@ public sealed class UiHost
     /// the root; children that cannot reach the clip are culled as it goes.
     /// </para>
     /// <para>
-    /// <see cref="Application.DebugPaint"/> is read on every paint rather than cached, so an
-    /// application can turn the red debug frame on or off at any time. Its value is seeded from
-    /// <c>KOLVIR_DEBUG_PAINT</c> when the application is constructed. A host painted without an
-    /// <see cref="Application.Current"/> has no setting and paints no red frame.
+    /// <see cref="Application.DebugPaint"/> is read on every paint and on every invalidation rather
+    /// than cached, so an application can turn the debug paint on or off at any time. Its value is
+    /// seeded from <c>KOLVIR_DEBUG_PAINT</c> when the application is constructed. A host painted
+    /// without an <see cref="Application.Current"/> has no setting and holds nothing red.
+    /// </para>
+    /// <para>
+    /// The returned area is widened to cover every area the debug paint is still holding red, not
+    /// only the part this frame repainted. That is what lets a backend that presents exactly the
+    /// area <see cref="Paint"/> reports show red that lies outside the current damage.
     /// </para>
     /// </remarks>
     public SKRectI Paint(SKCanvas canvas, bool full = false)
@@ -1223,6 +1239,22 @@ public sealed class UiHost
             Invalidate();
         }
 
+        // Read per paint, not cached: the application owns the switch and may change it at any time.
+        var debugHold = Application.Current?.DebugPaint;
+
+        // Settle the list before the frame decides how much to paint. With the setting off there is
+        // no red left to keep, and an entry whose hold has run out is content again; both join the
+        // dirty region so this frame is the repaint that shows the result. Neither raises the
+        // invalidated event: this frame is already the answer it would ask for.
+        if (debugHold is null)
+        {
+            DrainDebugFlashes(raiseInvalidated: false);
+        }
+        else
+        {
+            ExpireDebugFlashes(raiseInvalidated: false);
+        }
+
         var whole = full || !PartialUpdates || _dirtyAll || _dirty.IsEmpty;
 
         // A frosted control's pixels are a function of the surface behind it, so damage anywhere
@@ -1236,46 +1268,6 @@ public sealed class UiHost
         }
 
         var area = whole ? SurfaceBounds : _dirty.Bounds;
-
-        // Read per paint, not cached: the application owns the switch and may change it at any time.
-        var debugHold = Application.Current?.DebugPaint;
-
-        if (debugHold is { } hold && !whole)
-        {
-            // Two frames per repaint: the area in flat red, then the content that replaces it. The
-            // red frame leaves the dirty region alone, so the content frame covers exactly the same
-            // area. The wait between them belongs out here rather than inside the content frame: a
-            // backend that only shows what it drew when the message loop turns - AppKit does - has
-            // the next paint overwrite the red frame before it is ever on screen, so waiting inside
-            // the paint is what hid the red frame entirely on macOS.
-            if (!_debugHoldingContent)
-            {
-                _debugHoldingContent = true;
-
-                Guard(() =>
-                {
-                    canvas.Save();
-                    ClipToPaintArea(canvas, _dirty, false, area);
-                    using var red = new SKPaint { Color = SKColors.Red, BlendMode = SKBlendMode.Src };
-                    canvas.DrawPaint(red);
-                    canvas.Restore();
-                });
-
-                // The region rather than its bounds: a paint that covers two separate controls has
-                // bounds that take in everything between them, and asking for that would make the
-                // content frame repaint the gap as well - which is the over-painting the debug mode
-                // exists to expose.
-                ScheduleDebugContentFrame(new SKRegion(_dirty), hold);
-
-                return area;
-            }
-
-            _debugHoldingContent = false;
-        }
-        else
-        {
-            _debugHoldingContent = false;
-        }
 
         // The paint takes the dirty region with it. Anything invalidated from inside the paint - a
         // control that repaints itself, a layout that moves something - belongs to the next frame,
@@ -1312,11 +1304,15 @@ public sealed class UiHost
             canvas.Restore();
         });
 
+        // Red last, and outside the content clip: the debug paint is what the user is meant to see,
+        // and an entry can cover damage this frame did not have to repaint.
+        OverpaintDebugFlashes(canvas);
+
         // Published after the tree has drawn rather than before it, so a control that reads these
         // while painting shows the frame before its own. That is what a readout of the last frame
         // has to say, and it keeps the readout from invalidating itself on every frame.
         LastFrameTime = Stopwatch.GetElapsedTime(started);
-        LastFrameArea = area;
+        LastFrameArea = PresentedArea(area);
         FrameCount++;
 
         if (_framePainted is { } framePainted)
@@ -1324,62 +1320,263 @@ public sealed class UiHost
             Guard(framePainted, this);
         }
 
-        return area;
+        return LastFrameArea;
     }
 
-    /// <summary>The longest due time a <see cref="System.Threading.Timer"/> accepts, in milliseconds.</summary>
-    private static readonly TimeSpan MaxDebugPaintHold = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+    /// <summary>
+    /// The shortest wait the expiry timer is asked for. A timer's interval has to be positive, and
+    /// an entry that is already due is answered by the next tick rather than by a zero interval.
+    /// </summary>
+    private static readonly TimeSpan MinDebugFlashDelay = TimeSpan.FromMilliseconds(1);
 
-    /// <summary>Asks for the frame that paints over the red debug frame, once it has been seen.</summary>
-    /// <param name="region">The area the red frame covers, in logical pixels. It is disposed here.</param>
-    /// <param name="hold">
-    /// The hold that was current when the red frame was painted. It is used even if the setting
-    /// changes in the meantime, so the content frame that replaces this red one is never lost.
-    /// </param>
-    private void ScheduleDebugContentFrame(SKRegion region, TimeSpan hold)
+    /// <summary>
+    /// The longest wait the expiry timer is asked for. An application may set any positive hold, and
+    /// a platform timer takes a finite one; a longer hold simply gets its red renewed by the next
+    /// tick, which finds the head still unexpired.
+    /// </summary>
+    private static readonly TimeSpan MaxDebugFlashDelay = TimeSpan.FromDays(1);
+
+    /// <summary>One invalidation the debug paint is holding flat red, and when its red is due to go.</summary>
+    private sealed class DebugFlash
     {
-        if (Application.Current is not { } application)
-        {
-            // A host painted on its own has no loop to turn, so there is nothing to wait for and the
-            // content frame runs straight after the red one.
-            using (region)
-            {
-                Invalidate(region);
-            }
+        /// <summary>When this entry stops being red, on <see cref="UndoClock"/>'s timeline.</summary>
+        public long ExpiresAt;
 
+        /// <summary>The area held red, or null for the whole surface.</summary>
+        public SKRegion? Region;
+    }
+
+    /// <summary>How many invalidations the debug paint is holding red right now. A test seam.</summary>
+    internal int DebugFlashCount => _debugFlashes.Count;
+
+    /// <summary>Records one invalidation, taking ownership of <paramref name="region"/>.</summary>
+    /// <param name="region">The area to hold red, or null for the whole surface.</param>
+    private void RecordDebugFlash(SKRegion? region)
+    {
+        if (Application.Current?.DebugPaint is not { } hold)
+        {
             return;
         }
 
-        // A TimeSpan can hold a longer wait than the timer can, and an application is free to set
-        // any positive one; clamping here keeps that from surfacing as an exception inside a paint.
-        if (hold > MaxDebugPaintHold)
+        long now = UndoClock.Current.GetTimestamp();
+        long holdTicks = (long)Math.Round(hold.TotalSeconds * UndoClock.Current.TimestampFrequency);
+
+        _debugFlashes.AddLast(new DebugFlash
         {
-            hold = MaxDebugPaintHold;
+            ExpiresAt = now > long.MaxValue - holdTicks ? long.MaxValue : now + holdTicks,
+            Region = region,
+        });
+
+        RescheduleDebugTimer();
+    }
+
+    /// <summary>Pops entries whose hold has run out, and repaints what they covered.</summary>
+    /// <param name="raiseInvalidated">
+    /// True from the timer, where the red has to be replaced by a real repaint this host asks for.
+    /// False from inside a paint, which is already that repaint.
+    /// </param>
+    private void ExpireDebugFlashes(bool raiseInvalidated)
+    {
+        long now = UndoClock.Current.GetTimestamp();
+        bool popped = false;
+
+        while (_debugFlashes.First is { } head && head.Value.ExpiresAt <= now)
+        {
+            _debugFlashes.RemoveFirst();
+            ReleaseDebugFlash(head.Value, raiseInvalidated);
+            popped = true;
         }
 
-        _debugFrameTimer?.Dispose();
-        _debugFrameTimer = new System.Threading.Timer(
-            _ =>
+        if (popped)
+        {
+            RescheduleDebugTimer();
+        }
+    }
+
+    /// <summary>Drops every entry, so the red it is holding is replaced by content.</summary>
+    /// <param name="raiseInvalidated">
+    /// True when the caller is not about to paint, so a frame has to be asked for. False from inside
+    /// a paint, which covers the drained areas itself.
+    /// </param>
+    private void DrainDebugFlashes(bool raiseInvalidated)
+    {
+        if (_debugFlashes.Count == 0)
+        {
+            return;
+        }
+
+        bool whole = false;
+        SKRegion? drained = null;
+
+        while (_debugFlashes.First is { } head)
+        {
+            DebugFlash flash = head.Value;
+            _debugFlashes.RemoveFirst();
+
+            if (flash.Region is { } region)
             {
-                try
+                (drained ??= new SKRegion()).Op(region, SKRegionOperation.Union);
+                region.Dispose();
+            }
+            else
+            {
+                whole = true;
+            }
+        }
+
+        // One request for the whole drain: every listed area is in it, so nothing is stranded, and
+        // a setting change does not ask the backend for a frame per damaged control.
+        if (whole)
+        {
+            drained?.Dispose();
+            InvalidateCore(whole: true, region: null, recordFlash: false, raiseInvalidated: raiseInvalidated);
+        }
+        else if (drained is { } area)
+        {
+            using (area)
+            {
+                InvalidateCore(whole: false, area, recordFlash: false, raiseInvalidated: raiseInvalidated);
+            }
+        }
+
+        RetireDebugTimer();
+    }
+
+    /// <summary>Removes one entry's red by adding its area back to the dirty region.</summary>
+    private void ReleaseDebugFlash(DebugFlash flash, bool raiseInvalidated)
+    {
+        if (flash.Region is { } region)
+        {
+            InvalidateCore(whole: false, region, recordFlash: false, raiseInvalidated: raiseInvalidated);
+            region.Dispose();
+            return;
+        }
+
+        InvalidateCore(whole: true, region: null, recordFlash: false, raiseInvalidated: raiseInvalidated);
+    }
+
+    /// <summary>Aims the expiry timer at the head of the list, or releases it when the list is empty.</summary>
+    private void RescheduleDebugTimer()
+    {
+        if (_debugFlashes.First is not { } head)
+        {
+            RetireDebugTimer();
+            return;
+        }
+
+        TimeProvider clock = UndoClock.Current;
+        TimeSpan remaining = clock.GetElapsedTime(clock.GetTimestamp(), head.Value.ExpiresAt);
+
+        if (remaining < MinDebugFlashDelay)
+        {
+            remaining = MinDebugFlashDelay;
+        }
+        else if (remaining > MaxDebugFlashDelay)
+        {
+            remaining = MaxDebugFlashDelay;
+        }
+
+        _debugFlashTimer ??= CreateDebugFlashTimer();
+        _debugFlashTimer.Interval = remaining;
+        _debugFlashTimer.Start();
+    }
+
+    /// <summary>Releases the expiry wait. A host holds one only while something is red.</summary>
+    /// <remarks>
+    /// Disposing rather than stopping matters on a platform whose timer owns a thread: a short hold
+    /// can be waited by one, and a stopped wait would keep that thread for the window's lifetime.
+    /// The next entry builds a fresh one.
+    /// </remarks>
+    private void RetireDebugTimer()
+    {
+        _debugFlashTimer?.Dispose();
+        _debugFlashTimer = null;
+    }
+
+    /// <summary>The expiry timer this host owns, ticking on the UI thread through the application.</summary>
+    private Timer CreateDebugFlashTimer()
+    {
+        var timer = new Timer();
+        timer.AddTickHandler(_ => ExpireDebugFlashes(raiseInvalidated: true));
+        return timer;
+    }
+
+    /// <summary>
+    /// Paints every area the debug paint is holding flat red, over the finished frame.
+    /// </summary>
+    /// <remarks>
+    /// This runs after the content and the overlay layer, and outside the content clip: an entry can
+    /// cover damage this frame did not have to repaint, and it has to be red wherever it is on the
+    /// surface. <see cref="PresentedArea"/> is what makes the result reach the screen on a backend
+    /// that presents only the area <see cref="Paint"/> reports.
+    /// </remarks>
+    private void OverpaintDebugFlashes(SKCanvas canvas)
+    {
+        if (_debugFlashes.Count == 0)
+        {
+            return;
+        }
+
+        Guard(() =>
+        {
+            using var red = new SKPaint { Color = SKColors.Red, BlendMode = SKBlendMode.Src };
+
+            foreach (DebugFlash flash in _debugFlashes)
+            {
+                canvas.Save();
+
+                if (flash.Region is { } region)
                 {
-                    application.BeginInvoke(() =>
-                    {
-                        using (region)
-                        {
-                            Invalidate(region);
-                        }
-                    });
+                    ClipToPaintArea(canvas, region, whole: false, area: region.Bounds);
                 }
-                catch (ObjectDisposedException)
+                else
                 {
-                    // The application shut down while the red frame was held.
-                    region.Dispose();
+                    SKRectI surface = SurfaceBounds;
+                    canvas.ClipRect(new SKRect(surface.Left, surface.Top, surface.Right, surface.Bottom));
                 }
-            },
-            null,
-            hold,
-            System.Threading.Timeout.InfiniteTimeSpan);
+
+                canvas.DrawPaint(red);
+                canvas.Restore();
+            }
+        });
+    }
+
+    /// <summary>Adds every area still held red to the area a frame must present.</summary>
+    /// <param name="painted">The area the content paint covered, in logical pixels.</param>
+    /// <returns>The area to present, in logical pixels.</returns>
+    private SKRectI PresentedArea(SKRectI painted)
+    {
+        SKRectI surface = SurfaceBounds;
+
+        foreach (DebugFlash flash in _debugFlashes)
+        {
+            SKRectI bounds = flash.Region?.Bounds ?? surface;
+
+            int left = Math.Max(bounds.Left, surface.Left);
+            int top = Math.Max(bounds.Top, surface.Top);
+            int right = Math.Min(bounds.Right, surface.Right);
+            int bottom = Math.Min(bounds.Bottom, surface.Bottom);
+
+            if (left < right && top < bottom)
+            {
+                painted = SKRectI.Union(painted, new SKRectI(left, top, right, bottom));
+            }
+        }
+
+        return painted;
+    }
+
+    /// <summary>Drops the red this host is holding, if the application has switched the debug paint off.</summary>
+    /// <remarks>
+    /// Called by <see cref="Application"/> when its setting changes, so the frame that shows the
+    /// switch going off is asked for even if nothing else invalidates.
+    /// </remarks>
+    internal void DrainDebugFlashesForSetting()
+    {
+        if (Application.Current?.DebugPaint is null)
+        {
+            DrainDebugFlashes(raiseInvalidated: true);
+        }
     }
 
     /// <summary>Clips a canvas to the area a paint covers, in logical pixels.</summary>
@@ -1401,23 +1598,23 @@ public sealed class UiHost
     }
 
     /// <summary>Requests a repaint of the whole surface.</summary>
-    public void Invalidate()
-    {
-        _dirtyAll = true;
-        _dirty.SetEmpty();
-        _invalidated?.Invoke(this);
-    }
+    public void Invalidate() =>
+        InvalidateCore(whole: true, region: null, recordFlash: true, raiseInvalidated: true);
 
     /// <summary>Requests a repaint of an area, in logical pixels.</summary>
     /// <param name="rect">The area to repaint.</param>
     public void Invalidate(SKRect rect)
     {
-        if (rect.Width > 0f && rect.Height > 0f && !_dirtyAll)
+        if (rect.Width > 0f && rect.Height > 0f)
         {
-            _dirty.Op(ToRectI(rect), SKRegionOperation.Union);
+            using var area = new SKRegion(ToRectI(rect));
+            InvalidateCore(whole: false, area, recordFlash: true, raiseInvalidated: true);
+            return;
         }
 
-        _invalidated?.Invoke(this);
+        // An area with no pixels still notifies, the way it always has; there is just nothing to
+        // add to the dirty region or to hold red.
+        InvalidateCore(whole: false, region: null, recordFlash: true, raiseInvalidated: true);
     }
 
     /// <summary>Requests a repaint of a region, in logical pixels.</summary>
@@ -1426,12 +1623,54 @@ public sealed class UiHost
     {
         ArgumentNullException.ThrowIfNull(region);
 
-        if (!_dirtyAll && !region.IsEmpty)
+        InvalidateCore(whole: false, region, recordFlash: true, raiseInvalidated: true);
+    }
+
+    /// <summary>The one place an invalidation reaches the dirty region and the debug paint.</summary>
+    /// <param name="whole">True to repaint the whole surface.</param>
+    /// <param name="region">
+    /// The area to repaint, in logical pixels; borrowed, never retained. Null only when
+    /// <paramref name="whole"/> is true.
+    /// </param>
+    /// <param name="recordFlash">
+    /// True for a normal invalidation, which the debug paint holds red. False for the repaint that
+    /// replaces an expired entry's red, so that repaint cannot feed itself back into the list.
+    /// </param>
+    /// <param name="raiseInvalidated">False when the caller is a paint, which needs no frame asked for.</param>
+    private void InvalidateCore(
+        bool whole,
+        SKRegion? region,
+        bool recordFlash,
+        bool raiseInvalidated)
+    {
+        if (whole)
         {
-            _dirty.Op(region, SKRegionOperation.Union);
+            _dirtyAll = true;
+            _dirty.SetEmpty();
+
+            if (recordFlash)
+            {
+                RecordDebugFlash(region: null);
+            }
+        }
+        else if (region is { IsEmpty: false })
+        {
+            if (!_dirtyAll)
+            {
+                _dirty.Op(region, SKRegionOperation.Union);
+            }
+
+            if (recordFlash)
+            {
+                // The caller keeps its region, and the entry outlives the call.
+                RecordDebugFlash(new SKRegion(region));
+            }
         }
 
-        _invalidated?.Invoke(this);
+        if (raiseInvalidated)
+        {
+            _invalidated?.Invoke(this);
+        }
     }
 
     /// <summary>
@@ -1441,7 +1680,8 @@ public sealed class UiHost
     /// <remarks>
     /// For a backend that has been told to repaint by the platform rather than by the UI: the
     /// area the platform reports stale is not necessarily one the UI knows about, and it has to be
-    /// added to what the paint covers without asking for a frame from inside the frame.
+    /// added to what the paint covers without asking for a frame from inside the frame. It is not
+    /// an invalidation the UI asked for, so the debug paint does not hold it red.
     /// </remarks>
     public void IncludeInNextPaint(SKRect rect)
     {

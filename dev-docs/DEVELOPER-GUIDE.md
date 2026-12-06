@@ -2614,7 +2614,9 @@ renderer both do - would be left with blank patches where the retained content s
 
 `Paint` returns the `SKRectI` it covered, `PendingUpdateBounds` reports what the next paint will
 cover before it happens, and `IsUpdatePending` says whether anything has been invalidated at all -
-enough for a backend to skip asking the platform for a frame it would only redraw identically.
+enough for a backend to skip asking the platform for a frame it would only redraw identically. With
+the debug paint on, the returned area also takes in everything it is holding red, so those pixels
+reach the screen on a backend that presents exactly what `Paint` returns.
 `IncludeInNextPaint` adds an area to the next frame *without* raising the invalidated event. It is
 there for a host that wants to force an area into the next frame without scheduling one; the
 framework itself no longer needs it, because a control that moves now asks its parent, as above.
@@ -2650,18 +2652,20 @@ void OnPaint(SKRectI stale)     // the platform's update rectangle
 
 ### Seeing what gets repainted
 
-`Application.DebugPaint` paints every invalidated area flat red for one frame before painting its
-content over it. Partial repaints are invisible by design, which is what makes them hard to trust:
-this makes each one announce itself.
+`Application.DebugPaint` holds every invalidated area flat red for a fixed span and then repaints it
+as content. Partial repaints are invisible by design, which is what makes them hard to trust: this
+makes every one announce itself, and it does not pick favourites. A whole-window invalidation - a
+theme change, a focus move, a selection - is held red across the whole surface exactly as a single
+control's rectangle is, because the question the mode answers is "what did that action repaint",
+and an exemption for big repaints would make "no red" mean two different things.
 
-The property is a nullable `TimeSpan`: `null` is off, and a positive value is how long the red frame
-is held. An application starts from `KOLVIR_DEBUG_PAINT`, read once when it is constructed, and can
-change the property at any time afterwards, from any thread. The host reads it on every paint, so the
-next partial repaint follows it:
+The property is a nullable `TimeSpan`: `null` is off, and a positive value is how long each
+invalidation stays red. An application starts from `KOLVIR_DEBUG_PAINT`, read once when it is
+constructed, and can change the property at any time afterwards, from any thread:
 
 ```csharp
-app.DebugPaint = TimeSpan.FromMilliseconds(500); // hold the red frame for half a second
-app.DebugPaint = null;                          // off again
+app.DebugPaint = TimeSpan.FromMilliseconds(500); // hold each red area for half a second
+app.DebugPaint = null;                          // off again, and clear what is showing
 ```
 
 ```powershell
@@ -2673,19 +2677,30 @@ Unset, empty, `0`, `false` and any integer that is not positive seed `null`; `1`
 that is not an integer seeds the 80 ms default, so an existing launch profile keeps its meaning. The
 variable only seeds the property, so it still has to be set before launch.
 
-The red frame covers exactly the region the paint was given - the same clip, the same holes in it -
-and leaves the dirty region alone, so the frame that follows paints that same area and nothing else.
-A whole-surface paint is never tinted: startup, a resize and a full `Invalidate()` repaint
-everything anyway, so a flash of red would only hide the result instead of pointing at it. A host
-painted on its own - a headless render, for instance - has no `Application.Current` to read the
-setting from, and so paints no red.
+How it works, because the details are what make it trustworthy:
 
-The content frame is scheduled for after the hold rather than painted straight away, so the hold
-does not block the UI thread - it only delays the second frame. Painting both frames in one pass
-would not work on a backend that shows what it drew only once the message loop turns, which is what
-macOS does: the content frame would overwrite the red one before either was on screen. Turning the
-property off, or changing the hold, while a red frame is on screen does not strand it: the content
-frame the red one already scheduled still runs and paints over it.
+- Every invalidation is its own entry: the area it covered - or the whole surface - and the moment
+  its red goes. Nothing is coalesced, so what is red is the union of the invalidations still inside
+  their span, not just the last frame's damage. An animating control therefore parks about one
+  entry per frame for the length of the span - roughly thirty at 60 Hz with a 500 ms hold - and
+  nothing caps the list.
+- The red is painted **after** the frame's content and its in-window overlays, and outside the
+  content clip, so an entry whose area this frame did not repaint is still red. `Paint` reports the
+  union of the content area and every live entry, so a backend that presents only the area `Paint`
+  returns still shows red that lies elsewhere on the surface.
+- One expiry timer is aimed at the head of the list and re-aimed whenever the list changes. On each
+  tick the entries that have run out are removed, and each one asks for a normal - non-recording -
+  repaint of exactly its own area. That frame is what replaces the red with content, and it cannot
+  feed the list it is emptying. Switching the property off removes every entry and repaints them the
+  same way, so no red is left stranded.
+
+Two things deliberately do not flash. Areas added with `IncludeInNextPaint` are the
+platform-reported stale areas, not UI damage, and are not recorded. Anything the backend paints over
+the host's frame after `Paint` returns - the Win32 caption buttons, for example - is on top of the
+red and does not flash either.
+
+A host painted on its own - a headless render, for instance - has no `Application.Current` to read
+the setting from, and so holds nothing red.
 
 `--focus` focuses the first text box on startup. A blinking caret invalidates a five pixel column
 every 530 ms, which makes a steady supply of small partial repaints to watch - handy when the
@@ -2699,13 +2714,13 @@ without reaching for a profiler:
 | Member | Reports |
 | --- | --- |
 | `LastFrameTime` | Library time spent on the last frame: clipping, clearing and walking the tree |
-| `LastFrameArea` | The `SKRectI` that frame covered, in logical pixels - the surface or the dirty region |
+| `LastFrameArea` | The `SKRectI` that frame covered, in logical pixels - the surface or the dirty region, widened while the debug paint is holding anything red |
 | `FrameCount` | How many frames have been painted |
 | `AddFramePaintedHandler` | A handler that runs after a frame, for a readout of the last one |
 
 The time is the library's own work, so it leaves out whatever the backend spends presenting the
-frame: that part belongs to the platform and the library cannot see it. The debug paint's red frame
-is not counted either - the content frame that replaces it is.
+frame: that part belongs to the platform and the library cannot see it. The debug paint's red is not
+counted either - it is overpainted after the frame's own time has been taken.
 
 The stats are published after the tree has drawn, so a control that reads them while painting shows
 the frame *before* its own. That is what a readout of the last frame has to say, and it keeps the

@@ -1,19 +1,32 @@
-using SkiaSharp;
+﻿using SkiaSharp;
 using Kolvir;
 using Kolvir.Backend.Headless;
+using Kolvir.Undo;
 
 namespace Kolvir.Tests;
 
 /// <summary>
-/// The debug paint: what <c>KOLVIR_DEBUG_PAINT</c> seeds at construction and what
-/// <see cref="Application.DebugPaint"/> changes while the process runs.
+/// The debug paint: what <c>KOLVIR_DEBUG_PAINT</c> seeds at construction, what
+/// <see cref="Application.DebugPaint"/> changes while the process runs, and what the red a host
+/// holds is made of.
 /// </summary>
 /// <remarks>
 /// <para>
+/// The mode does not paint a red frame for one paint and a content frame for the next. Every
+/// invalidation is recorded with the moment its red is due to go, the red is overpainted on the
+/// finished frame, and the entry's expiry repaints that area as content. A whole-window
+/// invalidation is simply a whole-surface entry, so nothing is exempt.
+/// </para>
+/// <para>
 /// Every paint test keeps one surface alive between frames, the way a retained backend does, and
-/// samples it afterwards. A fresh bitmap per frame would make "the red frame was replaced" true by
+/// samples it afterwards. A fresh bitmap per frame would make "the red was replaced" true by
 /// construction, because the second frame would start blank; painting into the same pixels is what
 /// makes the assertion about the host covering the red rather than about the test allocating.
+/// </para>
+/// <para>
+/// The hold is measured on <see cref="UndoClock"/>, which each test points at a
+/// <see cref="TestClock"/>: "after the hold" is then a number the test advances to, and the expiry
+/// timer is the manual <see cref="ITimerBackend"/> the test fires itself. Nothing waits.
 /// </para>
 /// <para>
 /// The suite is serial (see <see cref="HeadlessTestBase"/>), which is what makes the process-wide
@@ -28,11 +41,20 @@ public sealed class DebugPaintTests : HeadlessTestBase
     private const float Width = 60f;
     private const float Height = 40f;
     private static readonly SKRect Damage = new(10f, 10f, 30f, 30f);
+    private static readonly SKRect Elsewhere = new(40f, 4f, 56f, 20f);
 
+    private readonly TestClock _clock = new();
     private string? _original;
 
+    /// <summary>A context, for the figures a test states rather than asserts.</summary>
+    public TestContext TestContext { get; set; } = null!;
+
     [TestInitialize]
-    public void CaptureEnvironment() => _original = Environment.GetEnvironmentVariable(Variable);
+    public void InstallClock()
+    {
+        UndoClock.Current = _clock;
+        _original = Environment.GetEnvironmentVariable(Variable);
+    }
 
     [TestCleanup]
     public void RestoreEnvironment() => Environment.SetEnvironmentVariable(Variable, _original);
@@ -100,23 +122,25 @@ public sealed class DebugPaintTests : HeadlessTestBase
         Assert.IsNull(app.DebugPaint, "and null turns it off");
     }
 
-    /// <summary>The setting is consulted per paint, so a running application can change it.</summary>
+    /// <summary>The setting is consulted per invalidation, so a running application can change it.</summary>
+    /// <remarks>
+    /// The setter is written from another thread, which is the one application member that supports
+    /// it; the invalidation itself is UI-thread work.
+    /// </remarks>
     [TestMethod]
-    public void ARuntimeChangeTakesEffectOnTheNextPartialRepaint()
+    public void ARuntimeChangeTakesEffectOnTheNextInvalidation()
     {
         Environment.SetEnvironmentVariable(Variable, null);
-        using var scene = HeadlessScene.Create(null, Width, Height);
+        var (_, scene) = NewTimerScene();
+        using var _ = scene;
         var host = scene.Host;
-        host.PartialUpdates = true;
         using var surface = NewSurface();
 
-        // The first frame is whole because nothing is dirty, so it is never tinted.
+        // The first frame is whole, and there is no setting, so it is never tinted.
         Paint(host, surface);
 
         Assert.AreEqual(host.EffectiveClearColor, PixelAt(surface, 20, 20), "startup paints content, not red");
 
-        // Set from another thread: the property is the one application member that is not
-        // UI-thread-only, and this is the caller it exists for.
         var setter = new Thread(() => scene.Application.DebugPaint = TimeSpan.FromSeconds(5));
         setter.Start();
         setter.Join();
@@ -124,11 +148,11 @@ public sealed class DebugPaintTests : HeadlessTestBase
         host.Invalidate(Damage);
         Paint(host, surface);
 
-        Assert.AreEqual(SKColors.Red, PixelAt(surface, 20, 20), "the next partial repaint paints red");
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 20, 20), "the next invalidation is held red");
         Assert.AreEqual(
             host.EffectiveClearColor,
             PixelAt(surface, 2, 2),
-            "and leaves the pixels outside the invalidated area alone");
+            "and the pixels outside the invalidated area are left alone");
 
         scene.Application.DebugPaint = null;
         host.Invalidate(Damage);
@@ -137,78 +161,333 @@ public sealed class DebugPaintTests : HeadlessTestBase
         Assert.AreEqual(
             host.EffectiveClearColor,
             PixelAt(surface, 20, 20),
-            "clearing the setting stops the next partial repaint from tinting");
+            "clearing the setting stops the next invalidation from being held red");
         Assert.AreEqual(0, CountColor(surface, Damage, SKColors.Red), "and none of the red is left");
-
-        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
-        host.Invalidate();
-        Paint(host, surface);
-
-        Assert.AreEqual(
-            host.EffectiveClearColor,
-            PixelAt(surface, 20, 20),
-            "a whole-surface paint stays exempt from the debug paint");
-
-        scene.Application.DebugPaint = null;
     }
 
     /// <summary>
-    /// Setting the property to null while a red frame is on screen must not cancel the content
-    /// frame that was already scheduled to replace it.
+    /// A whole-surface invalidation is a whole-surface entry, so the case that used to be invisible
+    /// is now the loudest one.
     /// </summary>
-    /// <remarks>
-    /// The red frame schedules a real one-shot timer; the headless backend queues the invalidate it
-    /// posts, so the test drains that queue until the request arrives. That is what proves the
-    /// content frame still ran with the setting off, rather than passing because painting anything
-    /// at all would have repaired the red.
-    /// </remarks>
     [TestMethod]
-    public void TurningTheSettingOffStillPaintsTheScheduledContentFrame()
+    public void AWholeSurfaceInvalidationFlashesTheWholeSurface()
     {
         Environment.SetEnvironmentVariable(Variable, null);
-        var backend = new TestApplicationBackend();
-        using var scene = HeadlessScene.Create(backend, null, Width, Height);
+        var (_, scene) = NewTimerScene();
+        using var _ = scene;
         var host = scene.Host;
-        host.PartialUpdates = true;
         using var surface = NewSurface();
 
         Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        host.Invalidate();
+        Paint(host, surface);
+
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 1, 1), "the top-left corner is red");
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 30, 20), "the middle is red");
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 58, 38), "the bottom-right corner is red");
+        Assert.AreEqual(
+            new SKRectI(0, 0, (int)Width, (int)Height),
+            host.LastFrameArea,
+            "and the whole surface is reported as presented");
+    }
+
+    /// <summary>An area invalidation holds exactly that area red.</summary>
+    [TestMethod]
+    public void APartialInvalidationFlashesExactlyItsRegion()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+        var (_, scene) = NewTimerScene();
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface();
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        host.Invalidate(Damage);
+        Paint(host, surface);
+
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 20, 20), "the invalidated area is red");
+        Assert.AreEqual(host.EffectiveClearColor, PixelAt(surface, 2, 2), "the page beside it is not");
+        Assert.AreEqual(host.EffectiveClearColor, PixelAt(surface, 50, 35), "nor the far corner");
+    }
+
+    /// <summary>
+    /// Assigning a loaded picture is an invalidation of the image's own rectangle, and that is what
+    /// flashes - the second reported case.
+    /// </summary>
+    [TestMethod]
+    public void ALoadingImageFlashesItsOwnRect()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+
+        var image = new Image { Dock = DockStyle.Left, AutoSize = false, Width = 40f };
+        var page = new Panel();
+        page.Controls.Add(image);
+
+        var (_, scene) = NewTimerScene(page, 140f, 60f);
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface(140f, 60f);
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        using var loaded = StillPicture();
+        image.Source = loaded;
+
+        Paint(host, surface);
+
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 20, 30), "the arriving image's rectangle is red");
+        Assert.AreEqual(host.EffectiveClearColor, PixelAt(surface, 90, 30), "the rest of the row is not");
+    }
+
+    /// <summary>
+    /// Red lasts the whole hold, not one paint: a later frame redraws it over the live entry, and
+    /// the expiry tick is what repaints the content.
+    /// </summary>
+    [TestMethod]
+    public void SuccessiveInvalidationsStayRedForTheFullSpan()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+        var (backend, scene) = NewTimerScene();
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface();
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromMilliseconds(100);
+
+        host.Invalidate(Damage);
+        Paint(host, surface);
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 20, 20), "the red starts on the surface");
+
+        _clock.Advance(50);
+        Paint(host, surface);
+        Assert.AreEqual(1, host.DebugFlashCount, "half the hold later the entry is still live");
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 20, 20), "and the later frame redraws the red");
+
+        _clock.Advance(60);
+        backend.Timer.Fire();
+        backend.Drain();
+
+        Assert.AreEqual(0, host.DebugFlashCount, "the hold has run out");
+        Paint(host, surface);
+        Assert.AreEqual(host.EffectiveClearColor, PixelAt(surface, 20, 20), "and the content is back");
+    }
+
+    /// <summary>
+    /// Each expired entry asks for exactly the repaint that replaces its red, and that repaint is
+    /// not itself recorded.
+    /// </summary>
+    [TestMethod]
+    public void ExpiryInvalidatesOncePerPoppedEntryAndDoesNotReAddIt()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+        var (backend, scene) = NewTimerScene();
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface();
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        host.Invalidate(Damage);
+        host.Invalidate(Elsewhere);
+        Paint(host, surface);
+        Assert.AreEqual(2, host.DebugFlashCount, "both invalidations are held");
 
         int invalidations = 0;
         using var subscription = host.AddInvalidatedHandler(_ => Interlocked.Increment(ref invalidations));
 
-        scene.Application.DebugPaint = TimeSpan.FromMilliseconds(100);
+        _clock.Advance(5_000);
+        backend.Timer.Fire();
+        backend.Drain();
+
+        Assert.AreEqual(2, invalidations, "one non-flashing invalidate per popped entry");
+        Assert.AreEqual(0, host.DebugFlashCount, "and the list is empty: the special ones did not add");
+        Assert.IsFalse(backend.Timer.IsRunning, "with nothing left the timer stops");
+
+        Paint(host, surface);
+
+        Assert.AreEqual(0, CountColor(surface, Damage, SKColors.Red), "the first area is content again");
+        Assert.AreEqual(0, CountColor(surface, Elsewhere, SKColors.Red), "and so is the second");
+
+        backend.Timer.Fire();
+        backend.Drain();
+        Assert.AreEqual(2, invalidations, "a tick with nothing due raises nothing at all");
+    }
+
+    /// <summary>
+    /// Switching the setting off replaces the red already on screen, including when the setter is
+    /// called from a thread that is not the UI thread.
+    /// </summary>
+    [TestMethod]
+    public void TurningTheSettingOffMidFlashClearsTheRed()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+        var (backend, scene) = NewTimerScene();
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface();
+
+        // The application tells the windows it knows about, and it knows the ones that have been
+        // shown. This scene is deliberately unshown, so register it the way a real launch does;
+        // nothing is displayed, but the window is one the setting change can reach.
+        scene.Window.Show();
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        host.Invalidate(Damage);
+        host.Invalidate();
+        Paint(host, surface);
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 20, 20), "the red is on the surface");
+
+        var clearer = new Thread(() => scene.Application.DebugPaint = null);
+        clearer.Start();
+        clearer.Join();
+
+        // Off the UI thread the setter posts the drain; a headless run drains that queue on demand.
+        backend.Drain();
+
+        Assert.AreEqual(0, host.DebugFlashCount, "turning it off drains the list there and then");
+
+        Paint(host, surface);
+
+        Assert.AreEqual(host.EffectiveClearColor, PixelAt(surface, 20, 20), "the content is back");
+        Assert.AreEqual(0, CountColor(surface, Damage, SKColors.Red), "with no red left in the damage");
+        Assert.AreEqual(
+            0,
+            CountColor(surface, new SKRect(0f, 0f, Width, Height), SKColors.Red),
+            "nor anywhere else");
+    }
+
+    /// <summary>
+    /// The expiry repaint is special only for its own call: a normal invalidation raised while it
+    /// runs is recorded like any other.
+    /// </summary>
+    [TestMethod]
+    public void ANormalInvalidationDuringTheExpiryInvalidateIsStillRecorded()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+        var (backend, scene) = NewTimerScene();
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface();
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
         host.Invalidate(Damage);
         Paint(host, surface);
 
-        Assert.AreEqual(SKColors.Red, PixelAt(surface, 20, 20), "the red frame is on the surface");
-
-        invalidations = 0;
-        scene.Application.DebugPaint = null;
-
-        // The red frame's replacement is a real one-shot timer, which posts through BeginInvoke; a
-        // headless run drains that queue only when asked. Spin until the request arrives. The
-        // timeout is a hang guard rather than a threshold, so a slow runner waits longer instead of
-        // failing, which is the property dev-docs/TESTING-RUNBOOK.md asks of a wait.
-        bool requested = SpinWait.SpinUntil(
-            () =>
+        bool injected = false;
+        using var subscription = host.AddInvalidatedHandler(_ =>
+        {
+            if (!injected)
             {
-                backend.Drain();
-                return Volatile.Read(ref invalidations) > 0;
-            },
-            TimeSpan.FromSeconds(5));
+                injected = true;
+                host.Invalidate(Elsewhere);
+            }
+        });
 
-        Assert.IsTrue(
-            requested,
-            "turning the setting off must not cancel the content frame scheduled by the red one");
+        _clock.Advance(5_000);
+        backend.Timer.Fire();
+        backend.Drain();
+
+        Assert.IsTrue(injected, "the expiry raised its repaint on the UI thread");
+        Assert.AreEqual(
+            1,
+            host.DebugFlashCount,
+            "a normal invalidation raised from inside the special one is recorded");
 
         Paint(host, surface);
 
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 45, 10), "the new damage is held red");
+        Assert.AreEqual(host.EffectiveClearColor, PixelAt(surface, 20, 20), "the expired area is content");
+    }
+
+    /// <summary>
+    /// The area <see cref="UiHost.Paint"/> reports must cover red that lies outside the damage this
+    /// frame repainted, or a retained-surface backend never presents it.
+    /// </summary>
+    [TestMethod]
+    public void ThePresentedAreaIncludesEveryFlashingRegion()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+        var (_, scene) = NewTimerScene();
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface();
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        host.Invalidate(Damage);
+        Paint(host, surface);
         Assert.AreEqual(
-            host.EffectiveClearColor,
+            new SKRectI(10, 10, 30, 30),
+            host.LastFrameArea,
+            "the first frame covers just the damage");
+
+        // The second frame repaints Elsewhere, but the red over Damage is still live and still has
+        // to reach the screen.
+        host.Invalidate(Elsewhere);
+        Paint(host, surface);
+
+        SKRectI area = host.LastFrameArea;
+
+        Assert.IsTrue(
+            area.Left <= 10 && area.Top <= 10 && area.Right >= 30 && area.Bottom >= 30,
+            $"the presented area must include the area still held red; it was {area}");
+        Assert.IsTrue(
+            area.Left <= 40 && area.Top <= 4 && area.Right >= 56 && area.Bottom >= 20,
+            $"and the damage this frame painted; it was {area}");
+        Assert.AreEqual(
+            SKColors.Red,
             PixelAt(surface, 20, 20),
-            "the scheduled content frame paints over the red");
-        Assert.AreEqual(0, CountColor(surface, Damage, SKColors.Red), "no red is left on the surface");
+            "with the red outside this paint's damage left on the surface");
+    }
+
+    /// <summary>
+    /// Every invalidation is its own entry. Nothing coalesces them, because the guarantee is that
+    /// each one flashes for its own hold; this states the worst case the list can be driven to.
+    /// </summary>
+    /// <remarks>
+    /// The figure worth knowing is the steady state of an animating control: a 500 ms hold at 60 Hz
+    /// is about 30 live entries. This test drives a thousand times that in one call, with the clock
+    /// frozen so none of them can expire, and asserts every one is kept.
+    /// </remarks>
+    [TestMethod]
+    public void EveryInvalidationIsRecordedWithoutCoalescing()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+        var (_, scene) = NewTimerScene();
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface();
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        const int Burst = 10_000;
+
+        for (int i = 0; i < Burst; i++)
+        {
+            host.Invalidate(Damage);
+        }
+
+        TestContext.WriteLine(
+            $"{Burst} invalidations in one hold -> {host.DebugFlashCount} entries live; " +
+            "a 500 ms hold at 60 Hz is 30");
+
+        Assert.AreEqual(Burst, host.DebugFlashCount, "no invalidation is dropped or merged");
+
+        Paint(host, surface);
+        Assert.AreEqual(SKColors.Red, PixelAt(surface, 20, 20), "and the red is one entry's worth of pixels");
     }
 
     /// <summary>A host painted on its own has no application, and so no debug setting to read.</summary>
@@ -235,13 +514,44 @@ public sealed class DebugPaintTests : HeadlessTestBase
         Assert.AreEqual(0, CountColor(surface, Damage, SKColors.Red), "and never paints red");
     }
 
+    /// <summary>A scene over a backend whose one timer the test fires by hand.</summary>
+    private (TestApplicationBackend Backend, HeadlessScene Scene) NewTimerScene(
+        Control? root = null,
+        float width = Width,
+        float height = Height)
+    {
+        var backend = new TestApplicationBackend();
+        var scene = HeadlessScene.Create(backend, root, width, height);
+        scene.Host.PartialUpdates = true;
+        return (backend, scene);
+    }
+
+    /// <summary>A still picture, for the case that assigns <see cref="Image.Source"/> on arrival.</summary>
+    private static ImageData StillPicture()
+    {
+        var recorder = new SKPictureRecorder();
+        SKCanvas picture = recorder.BeginRecording(new SKRect(0f, 0f, 16f, 16f));
+
+        using (var paint = new SKPaint { Color = SKColors.Teal })
+        {
+            picture.DrawRect(new SKRect(0f, 0f, 16f, 16f), paint);
+        }
+
+        SKPicture recorded = recorder.EndRecording();
+        recorder.Dispose();
+
+        // The data owns the picture, so the disposing of the returned ImageData in the test frees
+        // both.
+        return ImageData.FromPicture(recorded, disposePictureWithData: true);
+    }
+
     /// <summary>The headless application every test in this class starts from.</summary>
     private static Application NewApplication() =>
         new(new HeadlessApplicationBackend(), new ApplicationOptions { ApplicationName = "debug-paint-tests" });
 
     /// <summary>A retained raster surface, the pixels of which outlive one paint.</summary>
-    private static SKSurface NewSurface() => SKSurface.Create(
-        new SKImageInfo((int)Width, (int)Height, SKColorType.Bgra8888, SKAlphaType.Premul));
+    private static SKSurface NewSurface(float width = Width, float height = Height) => SKSurface.Create(
+        new SKImageInfo((int)width, (int)height, SKColorType.Bgra8888, SKAlphaType.Premul));
 
     private static void Paint(UiHost host, SKSurface surface)
     {
