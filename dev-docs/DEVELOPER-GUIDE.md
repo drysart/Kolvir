@@ -8395,8 +8395,8 @@ by this: executable 15,790,224 -> 15,790,256 bytes, HarfBuzz still loose inside 
 
 ### Audio
 
-`Kolvir.Feature.Audio` plays short sounds: load a WAV, play it on the default or a chosen output
-device, loop it, pause it, and read where it is while it plays. It is a rung-3 feature of
+`Kolvir.Feature.Audio` plays sounds: load a WAV or a raw capture, play it on the default or a chosen output
+device, loop it, pause it, and seek it, read where it is and why it ended, and open a stream it does not hold - a track longer than a clip may be decoded as it plays. Compressed formats arrive as packages of their own, each with one managed decoder (Kolvir.Feature.Audio.Mp3), registered by the same fluent call and found by the same bytes-first claim search, so an application cannot tell a WAV from an MP3 except by its codec. It is a rung-3 feature of
 [FEATURE-COST-POLICY.md](FEATURE-COST-POLICY.md), so it is a package and an opt-in:
 
 ```csharp

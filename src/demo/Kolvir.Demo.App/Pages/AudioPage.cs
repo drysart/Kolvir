@@ -1,5 +1,8 @@
 using System.Globalization;
+using Kolvir.Feature.AnimatedGif;
+using Kolvir.Feature.AnimatedWebp;
 using Kolvir.Feature.Audio;
+using Kolvir.Feature.Svg;
 using XDock = Kolvir.DockStyle;
 
 namespace Kolvir.Demo;
@@ -24,6 +27,18 @@ internal sealed class AudioPage : DemoPage
 
     /// <summary>The voice the page last started, which is what its readout follows.</summary>
     private Voice? _audioVoice;
+
+    /// <summary>The cover art of the clip that is playing, which a streamed file brings with it.</summary>
+    private Image? _audioCover;
+
+    /// <summary>The scrubber, which is only enabled while the voice can seek.</summary>
+    private TrackBar? _audioScrub;
+
+    /// <summary>Whether the page is moving the scrubber itself, so a programmatic move is not a seek.</summary>
+    private bool _audioScrubbing;
+
+    /// <summary>The clip the page loaded last, kept because a clip is a resource the page must release.</summary>
+    private AudioClip? _audioClip;
 
     /// <summary>
     /// The timer that refreshes the audio readout while a voice plays.
@@ -73,6 +88,42 @@ internal sealed class AudioPage : DemoPage
         buttons.Controls.Add(AudioButton("Stop", () => AudioVoice?.Stop()));
         buttons.Controls.Add(AudioButton("Refresh devices", RefreshAudioDevices));
         card.Controls.Add(buttons);
+
+        var player = Row(34f);
+        player.Controls.Add(AudioButton("MP3 (streamed)", () => { _ = PlayMp3Async(); }));
+        player.Controls.Add(AudioButton("Back 5 s", () => SeekBy(-5)));
+        player.Controls.Add(AudioButton("Forward 5 s", () => SeekBy(5)));
+        card.Controls.Add(player);
+
+        var cover = new Image
+        {
+            AutoSize = false,
+            SizeMode = SizeMode.Zoom,
+            ImageAlign = ContentAlignment.MiddleCenter,
+            Border = SimpleBorder.Rounded(6f),
+            Height = 96f,
+            Width = 96f,
+            Margin = new Thickness(0f, 0f, 0f, 10f),
+        };
+        _audioCover = cover;
+        card.Controls.Add(cover);
+
+        var scrub = new TrackBar
+        {
+            Minimum = 0f,
+            Maximum = 1000f,
+            Value = 0f,
+            SmallChange = 10f,
+            LargeChange = 100f,
+            TickFrequency = 100f,
+            Dock = XDock.Top,
+            Height = 28f,
+            Margin = new Thickness(0f, 0f, 0f, 10f),
+        };
+
+        scrub.AddValueChangedHandler(_ => OnScrub());
+        _audioScrub = scrub;
+        card.Controls.Add(scrub);
 
         var readout = new Label(string.Empty)
         {
@@ -196,15 +247,116 @@ internal sealed class AudioPage : DemoPage
         // One voice at a time: the page is a demonstration, and a second sound under the first makes
         // the readout ambiguous rather than the demonstration richer.
         _audioVoice?.Dispose();
+        _audioClip?.Dispose();
 
         var clip = engine.Load(new MemoryStream(wav));
         var voice = clip.Start(SelectedAudioDevice() ?? engine.DefaultDevice, loop);
         voice.AddFinishedHandler(_ => RefreshAudioReadout());
 
+        _audioClip = clip;
         _audioVoice = voice;
+        ShowCover(clip);
         _audioPositionTimer ??= CreateAudioPositionTimer();
         _audioPositionTimer.Start();
         RefreshAudioReadout();
+    }
+
+    /// <summary>
+    /// Opens the demonstration's MPEG file without holding it, and plays it.
+    /// </summary>
+    /// <remarks>
+    /// This is the page's whole point after streaming arrived: the clip is decoded as it plays, its
+    /// duration comes from the file rather than from a decode, its cover came out of a tag that was
+    /// read before the first sample, and the scrubber moves the decoder rather than restarting a
+    /// buffer. The file the demo builds is silence - this repository has no encoder - so what is
+    /// audible here is nothing, and what is visible is everything the path owns.
+    /// </remarks>
+    private async Task PlayMp3Async()
+    {
+        if (Shell.AudioEngine is not { } engine)
+        {
+            RefreshAudioReadout();
+            return;
+        }
+
+        _audioVoice?.Dispose();
+        _audioVoice = null;
+
+        var previous = _audioClip;
+        _audioClip = null;
+        previous?.Dispose();
+
+        var clip = await engine.OpenAsync(new MemoryStream(DemoAudio.SilentMp3()));
+
+        var voice = clip.Start(SelectedAudioDevice() ?? engine.DefaultDevice, loop: false);
+        voice.AddFinishedHandler(_ => RefreshAudioReadout());
+
+        _audioClip = clip;
+        _audioVoice = voice;
+        ShowCover(clip);
+        _audioPositionTimer ??= CreateAudioPositionTimer();
+        _audioPositionTimer.Start();
+        RefreshAudioReadout();
+    }
+
+    /// <summary>Shows the artwork a clip carries, which is a tag's bytes handed to the image package.</summary>
+    private void ShowCover(AudioClip clip)
+    {
+        if (_audioCover is null)
+        {
+            return;
+        }
+
+        if (clip.Tags.Artwork is not { } artwork)
+        {
+            _audioCover.Source = null;
+            return;
+        }
+
+        try
+        {
+            var factory = new ImageDataFactory(
+                [GifImageFormatProvider.Shared, WebpImageFormatProvider.Shared, SvgImageFormatProvider.Shared]);
+
+            _audioCover.Source = factory.LoadFromBytes(artwork.Data.Span);
+        }
+        catch (ImageFormatException)
+        {
+            // A cover nobody can decode is a cover a player shows nothing for, which is not a reason
+            // to fail the sound.
+            _audioCover.Source = null;
+        }
+    }
+
+    /// <summary>Moves the playing voice, which is a no-op - politely - on a clip that cannot seek.</summary>
+    /// <param name="seconds">How far to move, negative for backwards.</param>
+    private void SeekBy(double seconds)
+    {
+        if (_audioVoice is not { } voice || !voice.CanSeek)
+        {
+            return;
+        }
+
+        var target = voice.Position + TimeSpan.FromSeconds(seconds);
+
+        voice.Seek(target < TimeSpan.Zero ? TimeSpan.Zero : target);
+        RefreshAudioReadout();
+    }
+
+    /// <summary>A drag of the scrubber, which is a seek to that fraction of the clip.</summary>
+    private void OnScrub()
+    {
+        if (_audioScrubbing || _audioScrub is not { } scrub || AudioVoice is not { } voice || !voice.CanSeek)
+        {
+            return;
+        }
+
+        if (voice.Duration is not { } duration || duration <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        voice.Seek(TimeSpan.FromSeconds(duration.TotalSeconds * (scrub.Value / scrub.Maximum)));
     }
 
     /// <summary>Refreshes the readout while a voice is playing, and stops when nothing is moving.</summary>
@@ -252,6 +404,18 @@ internal sealed class AudioPage : DemoPage
             _ => $"playing {Seconds(voice.Position)} of {Seconds(voice.Duration)}",
         };
 
+        // A streamed voice says what its stream is doing: buffering is the ring running dry, and the
+        // count is how often it has - both polled, because a spinner is already redrawing.
+        if (voice is { IsBuffering: true } buffering)
+        {
+            state += $" - buffering ({buffering.Underruns} underruns so far)";
+        }
+
+        if (voice is { } streamed && streamed.Clip.IsStreamed)
+        {
+            state += streamed.CanSeek ? " - streamed, seekable" : " - streamed, live so it cannot seek";
+        }
+
         _audioReadout.Text =
             $"{engine.Path} \u00b7 {engine.Devices.Count} device" +
             $"{(engine.Devices.Count == 1 ? string.Empty : "s")}" +
@@ -260,8 +424,36 @@ internal sealed class AudioPage : DemoPage
             $"{(engine.DefaultDevice.IsNull && engine.DefaultDevice.Reason is { Length: > 0 } reason ? $" - {reason}" : string.Empty)}\n" +
             $"Voice: {state}";
 
+        UpdateScrubber(voice);
+
         static string Seconds(TimeSpan? value) =>
             (value?.TotalSeconds ?? 0).ToString("0.00", CultureInfo.CurrentCulture) + " s";
+    }
+
+    /// <summary>Moves the scrubber to the voice's position, without the move being read as a seek.</summary>
+    /// <param name="voice">The voice to follow, or null when nothing is playing.</param>
+    private void UpdateScrubber(Voice? voice)
+    {
+        if (_audioScrub is not { } scrub)
+        {
+            return;
+        }
+
+        if (voice is not { } playing || playing.Duration is not { } duration || duration <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        _audioScrubbing = true;
+
+        try
+        {
+            scrub.Value = (float)(playing.Position.TotalSeconds / duration.TotalSeconds) * scrub.Maximum;
+        }
+        finally
+        {
+            _audioScrubbing = false;
+        }
     }
 
     /// <summary>One row of the picker: the name, and what makes this device worth choosing or not.</summary>

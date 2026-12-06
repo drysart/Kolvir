@@ -140,4 +140,125 @@ internal static class DemoAudio
 
         return wav;
     }
+    /// <summary>
+    /// An MPEG file this application can stream: a tag with a title, an artist and a cover, followed by
+    /// frames of silence.
+    /// </summary>
+    /// <returns>The bytes of the file.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>The audio is silence, and that is the honest fixture.</b> Encoding MPEG audio needs an
+    /// encoder, and this repository does not ship one: a frame of Layer III is a Huffman-coded granule,
+    /// not a waveform, so a fixture built by hand is silence whatever is written into it. What the file
+    /// still demonstrates is everything the <em>stream</em> path owns - a tag read before a sample, a
+    /// duration from the file's own frame count, a decoder behind a ring, a seek that lands on a frame
+    /// boundary - and the <c>MP3 (streamed)</c> button on the Audio page shows all of it.
+    /// </para>
+    /// <para>
+    /// A real track plays through the same call: the page's button passes these bytes, and a file
+    /// dropped on the page would pass its own.
+    /// </para>
+    /// </remarks>
+    public static byte[] SilentMp3() => WithTag(Frames(), "A Silent Track");
+
+    /// <summary>Forty silent MPEG-1 Layer III frames at 44.1 kHz mono, which is about a second.</summary>
+    private static byte[] Frames()
+    {
+        // 128 kbit/s at 44.1 kHz is 417 bytes a frame, and the eleven sync bits plus a legal version,
+        // layer, bitrate and sample rate are what make a decoder accept it.
+        const int frameBytes = 417;
+        const int frames = 40;
+
+        var bytes = new byte[frameBytes * frames];
+
+        for (int frame = 0; frame < frames; frame++)
+        {
+            int at = frame * frameBytes;
+
+            bytes[at] = 0xFF;
+            bytes[at + 1] = 0xFB;
+            bytes[at + 2] = 0x90;
+            bytes[at + 3] = 0xC4;
+        }
+
+        return bytes;
+    }
+
+    /// <summary>The audio behind an <c>ID3v2.3</c> tag that names it and carries a cover.</summary>
+    private static byte[] WithTag(byte[] audio, string title)
+    {
+        var body = new List<byte>();
+
+        body.AddRange(TextFrame("TIT2", title));
+        body.AddRange(TextFrame("TPE1", "Kolvir"));
+        body.AddRange(TextFrame("TALB", "Demonstrations"));
+        body.AddRange(PictureFrame());
+
+        var tag = new byte[10 + body.Count];
+
+        tag[0] = (byte)'I';
+        tag[1] = (byte)'D';
+        tag[2] = (byte)'3';
+        tag[3] = 3;
+        tag[6] = (byte)((body.Count >> 21) & 0x7F);
+        tag[7] = (byte)((body.Count >> 14) & 0x7F);
+        tag[8] = (byte)((body.Count >> 7) & 0x7F);
+        tag[9] = (byte)(body.Count & 0x7F);
+
+        body.CopyTo(tag, 10);
+
+        return [.. tag, .. audio];
+    }
+
+    /// <summary>One Latin-1 text frame, which is the simplest encoding a tag may declare.</summary>
+    private static byte[] TextFrame(string id, string value)
+    {
+        var text = Encoding.Latin1.GetBytes(value);
+        var frame = new byte[10 + 1 + text.Length];
+
+        Encoding.ASCII.GetBytes(id).CopyTo(frame, 0);
+        BinaryPrimitives.WriteInt32BigEndian(frame.AsSpan(4, 4), 1 + text.Length);
+        frame[10] = 0;
+        text.CopyTo(frame, 11);
+
+        return frame;
+    }
+
+    /// <summary>One <c>APIC</c> frame holding a one-pixel GIF, which the image package can draw.</summary>
+    private static byte[] PictureFrame()
+    {
+        // A real 1x1 transparent GIF: an image decoder accepts the artwork because it is artwork, not
+        // because the audio package understands images.
+        byte[] gif =
+        [
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02,
+            0x44, 0x01, 0x00, 0x3B,
+        ];
+
+        var mime = Encoding.ASCII.GetBytes("image/gif");
+        var description = Encoding.Latin1.GetBytes("cover");
+        int size = 1 + mime.Length + 1 + 1 + description.Length + 1 + gif.Length;
+        var frame = new byte[10 + size];
+
+        Encoding.ASCII.GetBytes("APIC").CopyTo(frame, 0);
+        BinaryPrimitives.WriteInt32BigEndian(frame.AsSpan(4, 4), size);
+
+        int at = 10;
+
+        frame[at++] = 0;
+        mime.CopyTo(frame, at);
+        at += mime.Length;
+        frame[at++] = 0;
+        frame[at++] = 3;
+
+        description.CopyTo(frame, at);
+        at += description.Length;
+        frame[at++] = 0;
+
+        gif.CopyTo(frame, at);
+
+        return frame;
+    }
 }
