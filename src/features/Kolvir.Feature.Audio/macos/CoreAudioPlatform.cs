@@ -107,7 +107,18 @@ internal sealed class CoreAudioPlatform : IPlatformAudio
     }
 
     /// <inheritdoc/>
-    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels) =>
+    /// <remarks>
+    /// Null, and deliberately: an <c>AudioQueue</c> is opened with the format the graph produces and the
+    /// HAL converts it to the device's layout, so a queue never states the device's own width. A
+    /// two-channel <c>AudioStreamBasicDescription</c> is Core Audio's stereo pair by convention.
+    /// </remarks>
+    public ChannelLayout? Channels(PlatformDevice device) => null;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// <paramref name="layout"/> is ignored for the reason <see cref="Channels"/> gives.
+    /// </remarks>
+    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels, ChannelLayout? layout) =>
         new AudioQueueSink(device, sampleRate, channels);
 
     /// <summary>Every object the HAL knows about, including the ones that are not output devices.</summary>

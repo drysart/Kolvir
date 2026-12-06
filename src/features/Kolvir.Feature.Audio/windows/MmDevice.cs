@@ -44,6 +44,9 @@ internal static class MmDevice
     private static readonly Guid EnumeratorClass = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
     private static readonly Guid EnumeratorInterface = new("A95664D2-9614-4F35-A746-DE8DB63617E6");
 
+    /// <summary><c>IID_IAudioClient</c>: the interface that answers an endpoint's mix format.</summary>
+    private static readonly Guid AudioClient = new("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2");
+
     /// <summary>
     /// The active render endpoints, with the console-default flagged, or an empty list when there is
     /// nothing to play through.
@@ -113,6 +116,96 @@ internal static class MmDevice
         finally
         {
             Com.Release(enumerator);
+        }
+    }
+
+    /// <summary>
+    /// The format an endpoint mixes to: how many channels it has and what they mean.
+    /// </summary>
+    /// <param name="deviceId">The endpoint's id, as <see cref="Enumerate"/> reported it.</param>
+    /// <returns>
+    /// The layout, or null when the endpoint will not say - a device that is gone, a driver that
+    /// refuses the query, or a session where nothing is playing. Null is not an error: the caller
+    /// falls back to the stereo pair it has always assumed.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// <b>This is the only place Windows states the layout.</b> XAudio2 2.9 publishes no device
+    /// details at all - the interface that used to answer this, <c>IXAudio2::GetDeviceDetails</c>, is
+    /// not in that version - so the question goes to the endpoint instead: activate its
+    /// <c>IAudioClient</c> and ask for the mix format, which is the layout the device itself mixes to.
+    /// </para>
+    /// <para>
+    /// <b>Nothing here throws.</b> A machine without a device, or a device that is being removed,
+    /// answers a failure code, and the caller gets null rather than an exception out of a sink open.
+    /// </para>
+    /// </remarks>
+    internal static ChannelLayout? Format(string deviceId)
+    {
+        if (Com.Create(out var enumerator, EnumeratorClass, EnumeratorInterface) is not 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (Com.GetDevice(enumerator, deviceId, out IntPtr device) is not 0)
+            {
+                return null;
+            }
+
+            try
+            {
+                return MixFormat(device);
+            }
+            finally
+            {
+                Com.Release(device);
+            }
+        }
+        finally
+        {
+            Com.Release(enumerator);
+        }
+    }
+
+    /// <summary>Reads one endpoint's mix format, or null when it does not answer.</summary>
+    private static ChannelLayout? MixFormat(IntPtr device)
+    {
+        var iid = AudioClient;
+
+        if (Com.Activate(device, ref iid, out IntPtr client) is not 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (Com.MixFormat(client, out IntPtr format) is not 0 || format == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            try
+            {
+                // WAVEFORMATEX: wFormatTag(2), nChannels(2), nSamplesPerSec(4), nAvgBytesPerSec(4),
+                // nBlockAlign(2), wBitsPerSample(2), cbSize(2). A WAVEFORMATEXTENSIBLE continues with
+                // the union at 18, whose second word is dwChannelMask - so the mask only exists when
+                // cbSize says it does.
+                int channels = Marshal.ReadInt16(format, 2);
+                int extra = Marshal.ReadInt16(format, 16);
+                uint mask = extra >= 22 ? (uint)Marshal.ReadInt32(format, 20) : 0;
+
+                return channels > 0 ? new ChannelLayout(channels, mask) : null;
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(format);
+            }
+        }
+        finally
+        {
+            Com.Release(client);
         }
     }
 
@@ -240,6 +333,9 @@ internal static class MmDevice
         public static int DefaultEndpoint(IntPtr enumerator, int flow, int role, out IntPtr device) =>
             Function<DefaultEndpointFn>(enumerator, 4)(enumerator, flow, role, out device);
 
+        public static int GetDevice(IntPtr enumerator, string id, out IntPtr device) =>
+            Function<GetDeviceFn>(enumerator, 5)(enumerator, id, out device);
+
         // IMMDeviceCollection: 3 GetCount, 4 Item.
         public static int Count(IntPtr collection, out uint count) =>
             Function<CountFn>(collection, 3)(collection, out count);
@@ -248,6 +344,8 @@ internal static class MmDevice
             Function<ItemFn>(collection, 4)(collection, index, out device);
 
         // IMMDevice: 3 Activate, 4 OpenPropertyStore, 5 GetId.
+        public static int Activate(IntPtr device, ref Guid iid, out IntPtr instance) =>
+            Function<ActivateFn>(device, 3)(device, ref iid, All, IntPtr.Zero, out instance);
         public static int OpenStore(IntPtr device, uint access, out IntPtr store) =>
             Function<OpenStoreFn>(device, 4)(device, access, out store);
 
@@ -258,8 +356,16 @@ internal static class MmDevice
         public static int GetValue(IntPtr store, ref PropertyKey key, out PropVariant value) =>
             Function<GetValueFn>(store, 5)(store, ref key, out value);
 
+        // IAudioClient: 3 Initialize, 4 GetBufferSize, 5 GetStreamLatency, 6 GetCurrentPadding,
+        // 7 IsFormatSupported, 8 GetMixFormat.
+        public static int MixFormat(IntPtr client, out IntPtr format) =>
+            Function<MixFormatFn>(client, 8)(client, out format);
+
         private static T Function<T>(IntPtr instance, int slot) where T : Delegate =>
             Marshal.GetDelegateForFunctionPointer<T>(Marshal.ReadIntPtr(Marshal.ReadIntPtr(instance), slot * IntPtr.Size));
+
+        /// <summary><c>CLSCTX_ALL</c>, which is what an in-process audio client is activated with.</summary>
+        private const uint All = 23;
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int ReleaseFn(IntPtr self);
@@ -269,6 +375,23 @@ internal static class MmDevice
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int DefaultEndpointFn(IntPtr self, int flow, int role, out IntPtr device);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int GetDeviceFn(
+            IntPtr self,
+            [MarshalAs(UnmanagedType.LPWStr)] string id,
+            out IntPtr device);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int ActivateFn(
+            IntPtr self,
+            ref Guid iid,
+            uint context,
+            IntPtr parameters,
+            out IntPtr instance);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int MixFormatFn(IntPtr self, out IntPtr format);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int CountFn(IntPtr self, out uint count);

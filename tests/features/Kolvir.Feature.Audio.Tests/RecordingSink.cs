@@ -27,6 +27,9 @@ internal sealed class RecordingSink : IPlatformSink
     /// <summary>How many channels the context opened this sink at.</summary>
     public int Channels { get; init; }
 
+    /// <summary>What the platform said the device mixes to, passed down by the engine.</summary>
+    public ChannelLayout? Layout { get; init; }
+
     /// <summary>Every block written, in order.</summary>
     public IReadOnlyList<byte[]> Blocks => _blocks;
 

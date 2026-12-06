@@ -127,7 +127,19 @@ internal sealed class PulseAudioPlatform : IPlatformAudio
     }
 
     /// <inheritdoc/>
-    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels) =>
+    /// <remarks>
+    /// Null, and deliberately: a PulseAudio stream states the format <em>it</em> carries - which this
+    /// half now does, channel map included - and the server converts that to whatever the sink is. The
+    /// sink's own width is never part of opening a stream, so there is nothing here for a sink to need.
+    /// </remarks>
+    public ChannelLayout? Channels(PlatformDevice device) => null;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// <paramref name="layout"/> is ignored for the reason <see cref="Channels"/> gives: the stream's
+    /// own map is what the server converts from.
+    /// </remarks>
+    public IPlatformSink OpenSink(PlatformDevice device, int sampleRate, int channels, ChannelLayout? layout) =>
         PulseNative.IsAvailable
             ? new PulseSink(device, sampleRate, channels)
             : new FailedSink("libpulse is not installed");
@@ -276,7 +288,25 @@ internal sealed class PulseSink : IPlatformSink
             channels = (byte)Math.Clamp(channels, 1, 32),
         };
 
-        _stream = PulseNative.Stream.pa_stream_new(_context, "Kolvir audio", ref spec, IntPtr.Zero);
+        // The map, not just the count: a stream opened with no map is one whose layout the server may
+        // re-guess, and on a sink with more channels than two that guess is allowed to remix the pair.
+        // Naming the channels is what makes the stream's left and right stay the sink's front pair.
+        var map = default(PulseNative.ChannelMap);
+
+        if (spec.channels == 1)
+        {
+            PulseNative.Channel.pa_channel_map_init_mono(ref map);
+        }
+        else if (spec.channels == 2)
+        {
+            PulseNative.Channel.pa_channel_map_init_stereo(ref map);
+        }
+        else
+        {
+            PulseNative.Channel.pa_channel_map_init_extend(ref map, spec.channels, 0);
+        }
+
+        _stream = PulseNative.Stream.pa_stream_new(_context, "Kolvir audio", ref spec, ref map);
 
         if (_stream == IntPtr.Zero)
         {
