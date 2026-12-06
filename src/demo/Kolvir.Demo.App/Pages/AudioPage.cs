@@ -588,7 +588,7 @@ internal sealed class AudioPage : DemoPage
 
         if (voice is { } streamed && streamed.Clip.IsStreamed)
         {
-            state += streamed.CanSeek ? " - streamed, seekable" : " - streamed, live so it cannot seek";
+            state += streamed.CanSeek ? " - streamed, seekable" : " - streamed, cannot seek";
         }
 
         _audioReadout.Text =

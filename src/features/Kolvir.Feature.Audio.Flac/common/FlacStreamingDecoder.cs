@@ -12,51 +12,70 @@ namespace Kolvir.Feature.Audio.Flac;
 /// header - so a streamed FLAC has an exact length without any of the work streaming exists to avoid.
 /// </para>
 /// <para>
-/// <b>It cannot seek</b>, and that is a fact about the decoder rather than about the stream: PureFlac
-/// decodes forwards and owns no position to move, so a streamed FLAC plays once and
-/// <see cref="AudioClip.CanSeek"/> is false. A decoded clip of the same file seeks, because a buffer
-/// is random access and a decoder is not.
+/// <b>It seeks by rebuilding the decoder, because PureFlac cannot be repositioned.</b> The decoder takes
+/// a stream, reads the marker and the metadata, and then only moves forwards: there is no <c>Seek</c>,
+/// no <c>Reset</c>, and <c>SamplesDecoded</c> is read-only. What it does allow is being
+/// <em>constructed</em> somewhere else in the file, given a stream that begins with the <c>fLaC</c>
+/// marker and <c>STREAMINFO</c> - so a seek is a fresh decoder over
+/// <see cref="FlacSeekIndex.Prefix"/> followed by the bytes from a frame boundary, and the boundary
+/// comes from the file's <c>SEEKTABLE</c> or from walking frame headers. It works because a FLAC frame
+/// carries its own sample number and is independently decodable.
 /// </para>
 /// <para>
-/// <b>One thread touches this.</b> The feeder calls <see cref="Read"/>; the render thread never does.
-/// It does not own the stream: the clip does, and closing that stream is how a read parked on a
-/// stalled transfer is aborted.
+/// <b>It can seek exactly when its stream can.</b> <see cref="CanSeek"/> is a fact about the source, as
+/// it is for the MPEG decoder: a forward-only stream has nothing to reposition, and <see cref="Seek"/>
+/// throws rather than lying.
+/// </para>
+/// <para>
+/// <b>One thread touches this.</b> The feeder calls <see cref="Read"/> and <see cref="Seek"/>; the
+/// render thread never does. It does not own the stream: the clip does, and closing that stream is how
+/// a read parked on a stalled transfer is aborted.
 /// </para>
 /// </remarks>
 internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
 {
-    private readonly PureFlac.FlacStreamDecoder _decoder;
+    private readonly Stream _stream;
+    private readonly FlacSeekIndex? _index;
     private readonly int _channels;
     private readonly int _bytesPerSample;
+    private readonly int _sampleRate;
+    private readonly long _declared;
     private readonly TimeSpan? _duration;
     private readonly byte[] _bytes;
 
+    private PureFlac.FlacStreamDecoder _decoder;
+    private Stream? _synthetic;
     private bool _disposed;
 
     /// <summary>Opens a decoder over a stream this provider claimed.</summary>
     /// <param name="stream">The stream, which this does not own.</param>
     public FlacStreamingDecoder(Stream stream)
     {
-        // The decoder does not own the stream, which is the ownership rule here: the clip closes it.
+        _stream = stream;
+
+        // The index is read first, because reading it rewinds the stream and the decoder is about to
+        // read those same bytes for itself.
+        _index = FlacSeekIndex.Read(stream);
+
         _decoder = new PureFlac.FlacStreamDecoder(stream, leaveOpen: true);
 
         _channels = _decoder.Channels;
         _bytesPerSample = _decoder.BytesPerSample;
+        _sampleRate = _decoder.SampleRate;
+        _declared = _decoder.StreamInfo.TotalSamples;
 
-        if (_channels < 1 || _decoder.SampleRate < 1000)
+        if (_channels < 1 || _sampleRate < 1000)
         {
             _decoder.Dispose();
 
             throw new AudioFormatException("FLAC");
         }
 
-        long declared = _decoder.StreamInfo.TotalSamples;
-
-        _duration = declared > 0
-            ? TimeSpan.FromSeconds((double)declared / _decoder.SampleRate)
+        _duration = _declared > 0
+            ? TimeSpan.FromSeconds((double)_declared / _sampleRate)
             : null;
 
-        Format = new AudioFormat(_decoder.SampleRate, _channels);
+        Format = new AudioFormat(_sampleRate, _channels);
 
         // 1024 frames of scratch, reused: the decoder is asked for as much as a block holds and the
         // node's ring decides where it goes.
@@ -80,8 +99,7 @@ internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
     public string Codec => "FLAC";
 
     /// <inheritdoc />
-    /// <remarks>Always false: the decoder is forward-only and has no position to move.</remarks>
-    public bool CanSeek => false;
+    public bool CanSeek => _stream.CanSeek;
 
     /// <inheritdoc />
     public int Read(Span<float> destination)
@@ -118,9 +136,143 @@ internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
     }
 
     /// <inheritdoc />
-    /// <exception cref="NotSupportedException">Always, because a FLAC decoder is forward-only.</exception>
-    public void Seek(TimeSpan position) =>
-        throw new NotSupportedException("A FLAC stream is decoded forwards and cannot seek.");
+    /// <exception cref="NotSupportedException">The source cannot seek.</exception>
+    /// <remarks>
+    /// The frame containing the requested sample is found first - from the file's seek table or by
+    /// walking frame headers - and the decoder is rebuilt there. The samples between that frame's start
+    /// and the requested one are decoded and dropped, so the next <see cref="Read"/> returns the sample
+    /// that was asked for, exactly, as every other decoder in this feature does.
+    /// </remarks>
+    public void Seek(TimeSpan position)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (!CanSeek)
+        {
+            throw new NotSupportedException("This stream cannot seek, so a FLAC decoder over it cannot.");
+        }
+
+        long target = position <= TimeSpan.Zero
+            ? 0
+            : (long)Math.Round(position.TotalSeconds * _sampleRate);
+
+        if (_declared > 0 && target >= _declared)
+        {
+            target = _declared - 1;
+        }
+
+        if (_index is null || !_index.TryLocate(_stream, target, out long offset, out long start))
+        {
+            // No usable metadata: the only place left is the beginning, which is correct and slow.
+            offset = 0;
+            start = 0;
+        }
+
+        Rebuild(offset, start);
+
+        // That boundary is at or before the target, so this decodes forwards by less than one frame
+        // rather than passing over the file.
+        Skip(target - start);
+    }
+
+    /// <summary>Replaces the decoder with one that begins at <paramref name="offset"/> in the file.</summary>
+    /// <param name="offset">Where in the file the new decoder starts.</param>
+    /// <param name="startSample">The sample that offset begins at, which the new STREAMINFO must declare.</param>
+    private void Rebuild(long offset, long startSample)
+    {
+        _decoder.Dispose();
+        _synthetic?.Dispose();
+        _synthetic = null;
+
+        // A located boundary is meant to be a frame start, and a decoder built anywhere else throws
+        // rather than misplacing the seek - so the marker is checked here. A boundary that does not
+        // hold up costs a slow, correct start from the beginning instead of a failed seek.
+        if (offset <= 0 || _index is null || !StartsFrame(offset))
+        {
+            _stream.Position = 0;
+            _decoder = new PureFlac.FlacStreamDecoder(_stream, leaveOpen: true);
+
+            return;
+        }
+
+        var prefix = _index.Prefix.ToArray();
+
+        if (_declared > 0)
+        {
+            // The stream information has to describe the stream it is attached to. It says the file's
+            // total sample count, and a decoder built over the tail alone would go looking for frames
+            // that are not there and refuse the file - so the count becomes what is left of the file
+            // from this frame. Rewritten in a copy, because the index is used again by the next seek.
+            const int packedOffset = 18;              // fLaC, the block header, and STREAMINFO's first ten bytes
+            const ulong SampleCountMask = 0xF_FFFF_FFFF;
+
+            ulong packed = BinaryPrimitives.ReadUInt64BigEndian(prefix.AsSpan(packedOffset));
+            ulong remaining = (ulong)Math.Max(0, _declared - startSample) & SampleCountMask;
+
+            BinaryPrimitives.WriteUInt64BigEndian(
+                prefix.AsSpan(packedOffset),
+                (packed & ~SampleCountMask) | remaining);
+        }
+
+        var synthesized = new MemoryStream(prefix.Length + 65_536);
+
+        synthesized.Write(prefix);
+
+        // Copied in blocks rather than all at once: the tail of a track is not something to hold in
+        // memory to reach a frame in the middle of it.
+        _stream.Position = offset;
+
+        var buffer = new byte[65_536];
+        int read;
+
+        while ((read = _stream.Read(buffer)) > 0)
+        {
+            synthesized.Write(buffer, 0, read);
+        }
+
+        synthesized.Position = 0;
+
+        _synthetic = synthesized;
+        _decoder = new PureFlac.FlacStreamDecoder(synthesized, leaveOpen: true);
+    }
+
+    /// <summary>Whether a frame begins at <paramref name="offset"/>, by its 14-bit sync code.</summary>
+    /// <param name="offset">The byte offset to look at.</param>
+    private bool StartsFrame(long offset)
+    {
+        Span<byte> sync = stackalloc byte[2];
+
+        if (offset + sync.Length > _stream.Length)
+        {
+            return false;
+        }
+
+        _stream.Position = offset;
+
+        return _stream.ReadAtLeast(sync, sync.Length, throwOnEndOfStream: false) == sync.Length
+            && sync[0] == 0xFF
+            && (sync[1] & 0xFE) == 0xF8;
+    }
+
+    /// <summary>Decodes and drops frames, which is what reaches the exact sample asked for.</summary>
+    private void Skip(long frames)
+    {
+        var block = new float[4096 * _channels];
+        long remaining = frames * _channels;
+
+        while (remaining > 0)
+        {
+            int wanted = (int)Math.Min(remaining, block.Length);
+            int read = Read(block.AsSpan(0, wanted));
+
+            if (read <= 0)
+            {
+                return;
+            }
+
+            remaining -= read;
+        }
+    }
 
     /// <inheritdoc />
     public void Dispose()
@@ -131,6 +283,9 @@ internal sealed class FlacStreamingDecoder : IAudioStreamDecoder
         }
 
         _disposed = true;
+
         _decoder.Dispose();
+        _synthetic?.Dispose();
+        _synthetic = null;
     }
 }

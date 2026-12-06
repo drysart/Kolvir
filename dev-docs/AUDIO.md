@@ -255,13 +255,22 @@ Three format packages exist, each with one managed dependency and one `Add...Aud
 | Package | Dependency | Claims | Streams | Seeks a stream |
 |---|---|---|---|---|
 | `Kolvir.Feature.Audio.Mp3` | NLayer | an MPEG frame header or an ID3v2 tag | yes | yes, to a frame |
-| `Kolvir.Feature.Audio.Flac` | PureFlac | the `fLaC` marker | yes | no - its decoder only goes forwards |
+| `Kolvir.Feature.Audio.Flac` | PureFlac | the `fLaC` marker | yes | yes, by rebuilding the decoder at a frame |
 | `Kolvir.Feature.Audio.Ogg` | NVorbis | the `OggS` capture pattern | yes | yes, to a granule position |
 
 The last two columns are facts about the formats rather than about the seam, and they are why
 `AudioClip.CanSeek` is asked rather than assumed. A package is registered like
 `services.AddAudio().AddOggAudio()`, in either order, and an application that plays only a WAV
 restores none of the three.
+
+**A streamed FLAC seeks by being rebuilt, not repositioned.** PureFlac's decoder has no `Seek`, no
+`Reset`, and a read-only `SamplesDecoded`, but it can be *constructed* anywhere - so a seek writes a
+fresh `fLaC` marker and `STREAMINFO` ahead of the bytes from a frame boundary and hands that to a new
+decoder. The boundary comes from the file's `SEEKTABLE` when it has one, which costs no probing at
+all, and otherwise from validated frame headers: a sync code, its CRC-8, and the following frame
+beginning where this one's block size puts it. Those pairs are monotone in the file's byte offsets, so
+the search estimates from the file's proportions, corrects, and bisects only when the estimate misses -
+and it keeps the pairs it validated, so a scrubber drag converges in one or two probes per seek.
 
 Three shapes inside the seam are worth naming, because they decide the platform halves:
 

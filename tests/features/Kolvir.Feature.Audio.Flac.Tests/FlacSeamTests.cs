@@ -97,7 +97,7 @@ public sealed class FlacSeamTests
 
         Assert.AreEqual("FLAC", clip.Codec);
         Assert.IsTrue(clip.IsStreamed, "the package opted into streaming, so the clip streams");
-        Assert.IsFalse(clip.CanSeek, "a FLAC decoder is forward-only, and the clip says so");
+        Assert.IsTrue(clip.CanSeek, "the stream can be repositioned, and a FLAC is built to be seeked");
         Assert.AreEqual(new AudioFormat(Flac.SampleRate, 1), clip.Format);
         Assert.AreEqual(TimeSpan.FromSeconds((double)(4 * Flac.BlockSize) / Flac.SampleRate), clip.Duration);
 

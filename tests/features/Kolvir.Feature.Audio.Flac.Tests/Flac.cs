@@ -81,37 +81,117 @@ internal static class Flac
     }
 
     /// <summary>
+    /// A ramp long enough to have a half second in it, with every sample a value of its own so a seek
+    /// can be asserted exactly.
+    /// </summary>
+    /// <param name="frames">How many 512-sample frames to write.</param>
+    public static short[] Counting(int frames = 44)
+    {
+        var samples = new short[frames * BlockSize];
+
+        for (int at = 0; at < samples.Length; at++)
+        {
+            // A sawtooth well inside the 16-bit range: no sample can contain the 0xFF that would look
+            // like a frame sync, and neighbours differ by one so an off-by-one seek is visible.
+            samples[at] = (short)(at % 30_000);
+        }
+
+        return samples;
+    }
+
+    /// <summary>
     /// A stream of verbatim frames: one monophonic 16-bit subframe each, preceded by a single
     /// STREAMINFO block that declares the rate, the channel count and the exact sample count.
     /// </summary>
     /// <param name="samples">The samples, whose length must be a multiple of <see cref="BlockSize"/>.</param>
-    public static byte[] Build(short[] samples)
+    /// <param name="seekEvery">
+    /// When positive, a SEEKTABLE is written with a point every this many frames - which is what makes a
+    /// seek a lookup rather than a walk. Zero writes no seek table at all.
+    /// </param>
+    public static byte[] Build(short[] samples, int seekEvery = 0)
     {
         if (samples.Length == 0 || samples.Length % BlockSize != 0)
         {
             throw new ArgumentException($"Samples must be a nonzero multiple of {BlockSize}.", nameof(samples));
         }
 
+        int frames = samples.Length / BlockSize;
         var bytes = new List<byte>(samples.Length * 2 + 128);
+        var frameBodies = new List<byte[]>(frames);
+
+        for (int frame = 0; frame < frames; frame++)
+        {
+            frameBodies.Add(Frame(samples, frame * BlockSize, frame));
+        }
 
         bytes.AddRange("fLaC"u8.ToArray());
-        bytes.AddRange(StreamInfo(samples.Length));
 
-        for (int frame = 0; frame < samples.Length / BlockSize; frame++)
+        // STREAMINFO is the last block only when there is no seek table behind it.
+        bytes.AddRange(StreamInfo(samples.Length, last: seekEvery <= 0));
+
+        if (seekEvery > 0)
         {
-            bytes.AddRange(Frame(samples, frame * BlockSize, frame));
+            bytes.AddRange(SeekTable(frames, seekEvery, frameBodies));
+        }
+
+        foreach (var body in frameBodies)
+        {
+            bytes.AddRange(body);
         }
 
         return [.. bytes];
     }
 
-    /// <summary>The STREAMINFO block: its header and its 34 bytes, with only one block in the file.</summary>
-    private static byte[] StreamInfo(int totalSamples)
+    /// <summary>
+    /// A SEEKTABLE block: one point every <paramref name="every"/> frames, in the file's own format.
+    /// </summary>
+    /// <remarks>
+    /// A point is the sample its frame begins at, the offset of that frame from the first frame's byte,
+    /// and how many samples the frame holds - which is exactly the question a seek asks. The offsets
+    /// are computed as the frames are laid out, so they are the real ones rather than a guess.
+    /// </remarks>
+    private static byte[] SeekTable(int frames, int every, List<byte[]> bodies)
+    {
+        var points = new List<(long Sample, long Offset)>();
+
+        long offset = 0;
+
+        for (int frame = 0; frame < frames; frame++)
+        {
+            if (frame % every == 0)
+            {
+                points.Add(((long)frame * BlockSize, offset));
+            }
+
+            offset += bodies[frame].Length;
+        }
+
+        var block = new byte[4 + (points.Count * 18)];
+
+        block[0] = 0x80 | 0x03;      // last-metadata-block flag, block type 3 (SEEKTABLE)
+        block[1] = (byte)((points.Count * 18) >> 16);
+        block[2] = (byte)((points.Count * 18) >> 8);
+        block[3] = (byte)(points.Count * 18);
+
+        for (int at = 0; at < points.Count; at++)
+        {
+            BinaryPrimitives.WriteUInt64BigEndian(block.AsSpan(4 + (at * 18)), (ulong)points[at].Sample);
+            BinaryPrimitives.WriteUInt64BigEndian(block.AsSpan(12 + (at * 18)), (ulong)points[at].Offset);
+            BinaryPrimitives.WriteUInt16BigEndian(block.AsSpan(20 + (at * 18)), BlockSize);
+        }
+
+        return block;
+    }
+
+    /// <summary>The STREAMINFO block: its header and its 34 bytes.</summary>
+    /// <param name="totalSamples">The sample count the file declares.</param>
+    /// <param name="last">Whether this is the file's only metadata block.</param>
+    private static byte[] StreamInfo(int totalSamples, bool last = true)
     {
         var block = new byte[38];
 
-        // Last-metadata-block flag, block type 0 (STREAMINFO), then the 24-bit length 34.
-        block[0] = 0x80;
+        // The last-metadata-block flag, block type 0 (STREAMINFO), then the 24-bit length 34.
+        block[0] = (byte)(last ? 0x80 : 0x00);
         block[1] = 0x00;
         block[2] = 0x00;
         block[3] = 0x22;
