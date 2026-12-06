@@ -2650,25 +2650,42 @@ void OnPaint(SKRectI stale)     // the platform's update rectangle
 
 ### Seeing what gets repainted
 
-Set `KOLVIR_DEBUG_PAINT` to paint every invalidated area flat red for one frame before painting its
+`Application.DebugPaint` paints every invalidated area flat red for one frame before painting its
 content over it. Partial repaints are invisible by design, which is what makes them hard to trust:
 this makes each one announce itself.
 
-```powershell
-$env:KOLVIR_DEBUG_PAINT = '1'      # hold the red frame for the default 80 ms
-$env:KOLVIR_DEBUG_PAINT = '500'    # hold it for half a second
+The property is a nullable `TimeSpan`: `null` is off, and a positive value is how long the red frame
+is held. An application starts from `KOLVIR_DEBUG_PAINT`, read once when it is constructed, and can
+change the property at any time afterwards, from any thread. The host reads it on every paint, so the
+next partial repaint follows it:
+
+```csharp
+app.DebugPaint = TimeSpan.FromMilliseconds(500); // hold the red frame for half a second
+app.DebugPaint = null;                          // off again
 ```
+
+```powershell
+$env:KOLVIR_DEBUG_PAINT = '1'      # seed the default 80 ms hold
+$env:KOLVIR_DEBUG_PAINT = '500'    # seed half a second
+```
+
+Unset, empty, `0`, `false` and any integer that is not positive seed `null`; `1`, `true` or anything
+that is not an integer seeds the 80 ms default, so an existing launch profile keeps its meaning. The
+variable only seeds the property, so it still has to be set before launch.
 
 The red frame covers exactly the region the paint was given - the same clip, the same holes in it -
 and leaves the dirty region alone, so the frame that follows paints that same area and nothing else.
 A whole-surface paint is never tinted: startup, a resize and a full `Invalidate()` repaint
-everything anyway, so a flash of red would only hide the result instead of pointing at it. The
-variable is read once per process, so it has to be set before launch.
+everything anyway, so a flash of red would only hide the result instead of pointing at it. A host
+painted on its own - a headless render, for instance - has no `Application.Current` to read the
+setting from, and so paints no red.
 
 The content frame is scheduled for after the hold rather than painted straight away, so the hold
 does not block the UI thread - it only delays the second frame. Painting both frames in one pass
 would not work on a backend that shows what it drew only once the message loop turns, which is what
-macOS does: the content frame would overwrite the red one before either was on screen.
+macOS does: the content frame would overwrite the red one before either was on screen. Turning the
+property off, or changing the hold, while a red frame is on screen does not strand it: the content
+frame the red one already scheduled still runs and paints over it.
 
 `--focus` focuses the first text box on startup. A blinking caret invalidates a five pixel column
 every 530 ms, which makes a steady supply of small partial repaints to watch - handy when the

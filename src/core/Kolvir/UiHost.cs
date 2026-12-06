@@ -1156,36 +1156,22 @@ public sealed class UiHost
     /// <summary>How many frames have been painted.</summary>
     public long FrameCount { get; private set; }
 
-    /// <summary>How long a red debug frame stays on screen before its content is painted over it.</summary>
-    private const int DefaultDebugPaintHoldMs = 80;
-
-    /// <summary>
-    /// Set <c>KOLVIR_DEBUG_PAINT=1</c> to paint every invalidated area in flat red for one frame
-    /// before painting its content, which shows what a partial repaint actually covers. A number
-    /// sets how long the red frame is held, in milliseconds.
-    /// </summary>
-    private static readonly int DebugPaintHoldMs = ReadDebugPaintHold();
-
-    private static int ReadDebugPaintHold()
-    {
-        var value = Environment.GetEnvironmentVariable("KOLVIR_DEBUG_PAINT");
-
-        if (string.IsNullOrEmpty(value) || value is "0" or "false")
-        {
-            return 0;
-        }
-
-        return int.TryParse(value, out var hold) && hold > 0 ? hold : DefaultDebugPaintHoldMs;
-    }
-
     /// <summary>Paints the part of the control tree that was invalidated.</summary>
     /// <param name="canvas">Canvas whose transform maps logical pixels to device pixels.</param>
     /// <param name="full">Paint everything, whatever has been invalidated.</param>
     /// <returns>The area that was painted, in logical pixels.</returns>
     /// <remarks>
+    /// <para>
     /// The area is cleared and then repainted, so a backend with a retained surface can present
     /// just that part of it and leave the rest of the frame alone. The tree is still walked from
     /// the root; children that cannot reach the clip are culled as it goes.
+    /// </para>
+    /// <para>
+    /// <see cref="Application.DebugPaint"/> is read on every paint rather than cached, so an
+    /// application can turn the red debug frame on or off at any time. Its value is seeded from
+    /// <c>KOLVIR_DEBUG_PAINT</c> when the application is constructed. A host painted without an
+    /// <see cref="Application.Current"/> has no setting and paints no red frame.
+    /// </para>
     /// </remarks>
     public SKRectI Paint(SKCanvas canvas, bool full = false)
     {
@@ -1251,7 +1237,10 @@ public sealed class UiHost
 
         var area = whole ? SurfaceBounds : _dirty.Bounds;
 
-        if (DebugPaintHoldMs > 0 && !whole)
+        // Read per paint, not cached: the application owns the switch and may change it at any time.
+        var debugHold = Application.Current?.DebugPaint;
+
+        if (debugHold is { } hold && !whole)
         {
             // Two frames per repaint: the area in flat red, then the content that replaces it. The
             // red frame leaves the dirty region alone, so the content frame covers exactly the same
@@ -1276,7 +1265,7 @@ public sealed class UiHost
                 // bounds that take in everything between them, and asking for that would make the
                 // content frame repaint the gap as well - which is the over-painting the debug mode
                 // exists to expose.
-                ScheduleDebugContentFrame(new SKRegion(_dirty));
+                ScheduleDebugContentFrame(new SKRegion(_dirty), hold);
 
                 return area;
             }
@@ -1338,9 +1327,16 @@ public sealed class UiHost
         return area;
     }
 
+    /// <summary>The longest due time a <see cref="System.Threading.Timer"/> accepts, in milliseconds.</summary>
+    private static readonly TimeSpan MaxDebugPaintHold = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+
     /// <summary>Asks for the frame that paints over the red debug frame, once it has been seen.</summary>
     /// <param name="region">The area the red frame covers, in logical pixels. It is disposed here.</param>
-    private void ScheduleDebugContentFrame(SKRegion region)
+    /// <param name="hold">
+    /// The hold that was current when the red frame was painted. It is used even if the setting
+    /// changes in the meantime, so the content frame that replaces this red one is never lost.
+    /// </param>
+    private void ScheduleDebugContentFrame(SKRegion region, TimeSpan hold)
     {
         if (Application.Current is not { } application)
         {
@@ -1352,6 +1348,13 @@ public sealed class UiHost
             }
 
             return;
+        }
+
+        // A TimeSpan can hold a longer wait than the timer can, and an application is free to set
+        // any positive one; clamping here keeps that from surfacing as an exception inside a paint.
+        if (hold > MaxDebugPaintHold)
+        {
+            hold = MaxDebugPaintHold;
         }
 
         _debugFrameTimer?.Dispose();
@@ -1375,8 +1378,8 @@ public sealed class UiHost
                 }
             },
             null,
-            DebugPaintHoldMs,
-            System.Threading.Timeout.Infinite);
+            hold,
+            System.Threading.Timeout.InfiniteTimeSpan);
     }
 
     /// <summary>Clips a canvas to the area a paint covers, in logical pixels.</summary>
