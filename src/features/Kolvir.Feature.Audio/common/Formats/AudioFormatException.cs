@@ -1,16 +1,15 @@
 namespace Kolvir.Feature.Audio;
 
 /// <summary>
-/// The failure an audio load reports: no provider recognised the stream, the provider that claimed it
-/// could not decode it, the options named a format nobody registered, or the decoded audio was larger
-/// than the factory will hold.
+/// The failure an audio open reports: no provider recognised the stream, the provider that claimed it
+/// could not open it, or the options named a format nobody registered.
 /// </summary>
 /// <remarks>
 /// <para>
-/// It is thrown from a load, not from a render: the caller asked for the sound, so the caller catches
-/// it. "This stream could not be read" and "the WAV decoder refused this stream" are different bug
-/// reports, which is why <see cref="ProviderName"/> exists and why the message says which of the two
-/// happened.
+/// It is thrown from an open, not from a render: the caller asked for the sound, so the caller
+/// catches it. "This stream could not be read" and "the WAV decoder refused this stream" are different
+/// bug reports, which is why <see cref="ProviderName"/> exists and why the message says which of the
+/// two happened.
 /// </para>
 /// <para>
 /// <b>It replaces the reader's own exceptions.</b> A WAV that used to throw
@@ -20,9 +19,9 @@ namespace Kolvir.Feature.Audio;
 /// </remarks>
 public sealed class AudioFormatException : Exception
 {
-    /// <summary>Creates the failure a provider's load reports.</summary>
+    /// <summary>Creates the failure a provider's open reports.</summary>
     /// <param name="providerName">The provider that claimed the stream, or null or empty when none did.</param>
-    /// <param name="inner">What the provider threw, or null when it returned nothing instead.</param>
+    /// <param name="inner">What the provider threw, or null when it could not open the stream.</param>
     /// <param name="declaredOptions">
     /// The options type the caller declared, when they declared one. Naming it is what tells "declared
     /// WAV, could not decode" from "recognised these bytes and failed".
@@ -78,20 +77,6 @@ public sealed class AudioFormatException : Exception
             $"No audio format provider claimed these bytes, so {optionsType.Name} could not be applied: "
             + "no registered provider implements the format those options declare.",
             optionsType);
-
-    /// <summary>The failure for decoded audio larger than the factory will hold.</summary>
-    /// <param name="limit">The limit that was exceeded, in bytes of decoded float32 samples.</param>
-    /// <remarks>
-    /// The measurement is the decoded size rather than the encoded one, because the decoded size is
-    /// the memory the limit exists to protect: a 3 MB file that decodes to 100 MB is refused and a
-    /// 40 MB file that decodes to 40 MB is not. Nothing here promises a way round the limit, so the
-    /// message stays true whichever entry points exist when a reader meets it.
-    /// </remarks>
-    public static AudioFormatException TooLargeToBuffer(long limit) =>
-        new(
-            Shape.Finished,
-            $"The stream exceeded the {limit} byte limit on the decoded audio of a clip. The stream must be "
-            + "finite: what it decodes to has to fit in that limit, and a stream of unlimited length does not.");
 
     /// <summary>
     /// The shapes that carry a finished message rather than a provider name, spelled as a type so that

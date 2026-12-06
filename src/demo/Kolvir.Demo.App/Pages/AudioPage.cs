@@ -98,10 +98,10 @@ internal sealed class AudioPage : DemoPage
         card.Controls.Add(CreateAudioDevicePicker());
 
         var buttons = Row(34f);
-        buttons.Controls.Add(AudioButton("Click", () => PlayAudio(DemoAudio.Click(), loop: false)));
-        buttons.Controls.Add(AudioButton("Tone", () => PlayAudio(DemoAudio.Tone(), loop: false)));
-        buttons.Controls.Add(AudioButton("Sweep", () => PlayAudio(DemoAudio.Sweep(), loop: false)));
-        buttons.Controls.Add(AudioButton("Loop sweep", () => PlayAudio(DemoAudio.Sweep(), loop: true)));
+        buttons.Controls.Add(AudioButton("Click", () => RunAudioAction(() => PlayAudio(DemoAudio.Click(), loop: false))));
+        buttons.Controls.Add(AudioButton("Tone", () => RunAudioAction(() => PlayAudio(DemoAudio.Tone(), loop: false))));
+        buttons.Controls.Add(AudioButton("Sweep", () => RunAudioAction(() => PlayAudio(DemoAudio.Sweep(), loop: false))));
+        buttons.Controls.Add(AudioButton("Loop sweep", () => RunAudioAction(() => PlayAudio(DemoAudio.Sweep(), loop: true))));
         buttons.Controls.Add(AudioButton("Pause", () => AudioVoice?.Pause()));
         buttons.Controls.Add(AudioButton("Resume", () => AudioVoice?.Resume()));
         buttons.Controls.Add(AudioButton("Stop", () => AudioVoice?.Stop()));
@@ -162,11 +162,10 @@ internal sealed class AudioPage : DemoPage
         card.Controls.Add(new Label(
             "Every engine has a device, even one with no sound card: when there is nothing to play " +
             "through the list ends with \u201cNo audio device\u201d, which counts down in real time and " +
-            "reports the end of the sound without producing a sample. Loop is the platform's own " +
-            "where it has one - XAudio2 repeats the buffer, AudioQueue re-enqueues it, PulseAudio " +
-            "rewinds - so a loop costs nothing per pass. The position is computed from the clock " +
-            "rather than counted by the audio thread, which is why it stays right when a callback " +
-            "is late, and why pausing it freezes it. Open audio file... streams the file you choose " +
+            "reports the end of the sound without producing a sample. A loop wraps at the start of " +
+            "the stream, with enough decoded audio in hand to cover the seek, so the junction is " +
+            "gapless. The position is what the source handed the graph, which is why a stalled feeder " +
+            "freezes it, and why pausing freezes it. Open audio file... streams the file you choose " +
             "without decoding it first, so the scrubber, the buffering readout and the cover art " +
             "are all the stream path showing its work - and a file no provider claims says so in " +
             "the line above instead of doing nothing.")
@@ -259,8 +258,8 @@ internal sealed class AudioPage : DemoPage
         return index >= 0 && index < _audioDeviceList.Count ? _audioDeviceList[index] : null;
     }
 
-    /// <summary>Plays one generated sound on the chosen device, replacing whatever was playing.</summary>
-    private void PlayAudio(byte[] wav, bool loop)
+    /// <summary>Opens one generated sound and plays it on the chosen device, replacing whatever was playing.</summary>
+    private async Task PlayAudio(byte[] wav, bool loop)
     {
         if (Shell.AudioEngine is not { } engine)
         {
@@ -270,7 +269,8 @@ internal sealed class AudioPage : DemoPage
 
         ReleaseCurrent();
 
-        var clip = engine.Load(new MemoryStream(wav));
+        // Every clip streams, so a generated sound goes through the same open a file does.
+        var clip = await engine.OpenAsync(new MemoryStream(wav));
 
         Play(clip, loop);
     }
@@ -631,9 +631,9 @@ internal sealed class AudioPage : DemoPage
             state += $" - buffering ({buffering.Underruns} underruns so far)";
         }
 
-        if (voice is { } streamed && streamed.Clip.IsStreamed)
+        if (voice is { } streamed)
         {
-            state += streamed.CanSeek ? " - streamed, seekable" : " - streamed, cannot seek";
+            state += streamed.CanSeek ? " - streaming, seekable" : " - streaming, cannot seek";
         }
 
         _audioReadout.Text =

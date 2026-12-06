@@ -6,12 +6,12 @@ namespace Kolvir.Feature.Audio.Mp3.Tests;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>What is compared here, and what is compared elsewhere.</b> These tests compare a streamed decode
-/// with a whole one at the decode boundary - the same frames, the same sample count, the same declared
-/// length - because that is what this package owns. The rendering equality the plan asks for, a
-/// streamed clip sounding sample-for-sample like a loaded one, is asserted in the audio feature's own
-/// suite over samples that carry a signal: a fixture built by hand here is silence (this machine has
-/// no MPEG encoder), and comparing silence with silence would prove nothing about either path.
+/// <b>What is compared here, and what is compared elsewhere.</b> These tests compare the decoder's
+/// declared length with what its frames actually produce, and the frames of a second pass after a
+/// seek with the first - because that is what this package owns. The rendering equality of a loop
+/// junction, including the reserve that covers a wrap, is asserted in the audio feature's own suite
+/// over samples that carry a signal: a fixture built by hand here is silence (this machine has no
+/// MPEG encoder), and comparing silence with silence would prove nothing about either path.
 /// </para>
 /// <para>
 /// The provider is driven through its public methods rather than through a factory, as the rest of
@@ -25,28 +25,49 @@ public sealed class Mp3StreamTests
     private static Mp3AudioFormatProvider Provider => Mp3AudioFormatProvider.Shared;
 
     [TestMethod]
-    public async Task AStreamedDecodeIsTheSameFramesAsALoadedOne()
+    public async Task ASeekBackToTheStartIsExactAndCheaperThanTheLoopReserve()
     {
-        const int frames = 40;
-        var file = Mp3.VbrWithXing(frames);
-
-        var held = Provider.Create(new MemoryStream(file), null, null);
+        // The MP3 half of the loop junction. The frames after a seek are the same frames, and the
+        // seek plus one block of refill is the cost the wrap has to cover. At 48 kHz the ring is
+        // 32 768 frames, so the half-second cap binds and the reserve is exactly 500 ms.
+        const int frames = 200;
+        const int rate = 48_000;
+        var file = Mp3.Cbr(frames, sampleRate: rate);
         var decoder = await Open(file);
 
-        Assert.AreEqual(held.Format, decoder.Format, "the same rate and channels, before a sample is read");
-        Assert.AreEqual("MP3", decoder.Codec);
+        var first = await ReadAll(decoder);
 
-        var streamed = await ReadAll(decoder);
+        Assert.AreEqual(frames * Mp3.SamplesPerFrame, first.Length);
 
-        Assert.AreEqual(held.Buffer.Length, streamed.Length / held.Format.Channels, "the same frame count");
-        Assert.AreEqual(held.Buffer.Length, streamed.Length, "and the same sample count");
+        // The elapsed time is the quantity under test: what a wrap's seek and refill really cost,
+        // against a reserve expressed in audio time. It is decoder CPU work, so there is no clock to
+        // inject in its place.
+        // wall-clock-exempt: the seek cost is what is being measured
+        var clock = System.Diagnostics.Stopwatch.StartNew();
 
-        for (int sample = 0; sample < streamed.Length; sample++)
+        decoder.Seek(TimeSpan.Zero);
+        _ = decoder.Read(new float[4_096]);
+
+        clock.Stop();
+
+        // Rewind again so the content comparison starts from the same place as the first pass.
+        decoder.Seek(TimeSpan.Zero);
+
+        var second = await ReadAll(decoder);
+
+        Assert.AreEqual(first.Length, second.Length, "a wrap neither drops nor repeats frames");
+
+        for (int sample = 0; sample < first.Length; sample++)
         {
-            Assert.AreEqual(held.Buffer.GetChannelData(0)[sample], streamed[sample], 0f, $"sample {sample}");
+            Assert.AreEqual(first[sample], second[sample], 0f, $"sample {sample}");
         }
 
-        Assert.AreEqual(held.Duration, decoder.Duration, "both report the length the file declared");
+        // Half a second of audio, which is the reserve a 48 kHz stream is guaranteed.
+        var reserve = TimeSpan.FromSeconds(0.5);
+
+        Assert.IsTrue(
+            clock.Elapsed < reserve,
+            $"the seek and refill took {clock.ElapsedMilliseconds} ms, under the {reserve.TotalMilliseconds:0} ms reserve");
 
         decoder.Dispose();
     }

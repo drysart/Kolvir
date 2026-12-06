@@ -12,15 +12,13 @@ namespace Kolvir.Feature.AssetLoading.Audio.Tests;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Every test here is about ownership.</b> A buffered clip was read whole by the open, so the loader's
-/// <c>using</c> closes the body; a streamed clip keeps the stream, so the decoder detaches it and the
-/// clip closes it on disposal. Getting either backwards is a stuck connection, which is why a body that
-/// counts its own disposals is the witness.
+/// <b>Every test here is about ownership.</b> Every clip streams, so the decoder detaches the content
+/// and the clip closes the body on disposal. Getting that backwards is a stuck connection, which is
+/// why a body that counts its own disposals is the witness.
 /// </para>
 /// <para>
-/// The bytes are a WAV - the format this feature ships that cannot stream - and an MP3 - the only
-/// provider in the repository that can. Nothing is played on a device: the engine is the manual one over
-/// no platform.
+/// The bytes are a WAV and an MP3 - two formats with different decoders and the same ownership rule.
+/// Nothing is played on a device: the engine is the manual one over no platform.
 /// </para>
 /// </remarks>
 [TestClass]
@@ -32,7 +30,7 @@ public sealed class AudioAssetDecoderTests : AudioAssetLoadingTestBase
     private const string Mp3Uri = "https://example.test/tune.mp3";
 
     [TestMethod]
-    public async Task AWavBecomesABufferedClipAndItsBodyIsClosedWhenTheLoadReturns()
+    public async Task AWavBecomesAStreamedClipWhoseBodyStaysOpenUntilTheClipIsDisposed()
     {
         var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
         IAudioEngine engine = CreateEngine();
@@ -42,15 +40,21 @@ public sealed class AudioAssetDecoderTests : AudioAssetLoadingTestBase
         Task<AudioClip> load = Load(provider, WavUri);
         handler.Requests[0].Respond(HttpStatusCode.OK, new StreamContent(body));
 
-        using AudioClip clip = await load;
+        AudioClip clip = await load;
 
-        Assert.IsFalse(clip.IsStreamed, "a WAV cannot stream, so the open decoded it whole");
-        Assert.AreEqual("WAV", clip.Codec);
-        Assert.AreEqual(TimeSpan.FromSeconds(200d / 8000), clip.Duration);
-        Assert.AreEqual(
-            1,
-            body.DisposeCount,
-            "the loader has already closed the body when LoadAsync returns, because the decoder never detached it");
+        try
+        {
+            Assert.AreEqual("WAV", clip.Codec);
+            Assert.AreEqual(TimeSpan.FromSeconds(200d / 8000), clip.Duration);
+            Assert.IsTrue(body.IsOpen, "the clip owns the body now, because every clip streams");
+            Assert.AreEqual(0, body.DisposeCount);
+        }
+        finally
+        {
+            clip.Dispose();
+        }
+
+        Assert.AreEqual(1, body.DisposeCount, "disposing the clip closes the body exactly once");
     }
 
     [TestMethod]
@@ -68,7 +72,7 @@ public sealed class AudioAssetDecoderTests : AudioAssetLoadingTestBase
 
         try
         {
-            Assert.IsTrue(clip.IsStreamed, "an MPEG provider streams, so the decoder detached the content");
+            Assert.AreEqual("MP3", clip.Codec);
             Assert.IsTrue(body.IsOpen, "the clip owns the stream now, and nothing closed it on the way out");
             Assert.AreEqual(0, body.DisposeCount);
         }
@@ -123,7 +127,7 @@ public sealed class AudioAssetDecoderTests : AudioAssetLoadingTestBase
 
         using AudioClip next = await Load(provider, WavUri);
 
-        Assert.IsFalse(next.IsStreamed, "the transport is usable again, at the same limit of one");
+        Assert.AreEqual("WAV", next.Codec, "the transport is usable again, at the same limit of one");
         Assert.AreEqual(2, handler.Count);
     }
 

@@ -115,12 +115,11 @@ internal sealed class SyntheticDecoder : IAudioStreamDecoder
 /// A provider that claims a signature and opens a <see cref="SyntheticDecoder"/> the test supplies.
 /// </summary>
 /// <remarks>
-/// It is both a format provider and a stream provider, which is the whole point of the second
-/// interface being optional: the same claim search finds it, and the factory asks it to stream when it
-/// can. <see cref="Create"/> refuses rather than decoding, so a test that reaches the decode path here
-/// fails loudly instead of quietly passing through the wrong branch.
+/// The same claim search the real providers go through finds it, and the factory asks it to open the
+/// decoder the test supplied. Every provider streams, so there is no second path that could produce
+/// a clip instead.
 /// </remarks>
-internal sealed class ScriptedStreamProvider : AudioFormatProvider, IAudioStreamProvider
+internal sealed class ScriptedStreamProvider : AudioFormatProvider
 {
     /// <summary>The bytes this provider claims, which no real format uses.</summary>
     public static readonly byte[] Magic = "SYNTHSTREAM"u8.ToArray();
@@ -137,15 +136,12 @@ internal sealed class ScriptedStreamProvider : AudioFormatProvider, IAudioStream
 
     public override string Name => "SYNTH";
 
-    public override AudioClipData Create(Stream stream, string? extensionHint, IAudioFormatOptions? options) =>
-        throw new InvalidOperationException("The synthetic format can only be streamed.");
-
     protected override bool CanDecodeHeader(ReadOnlySpan<byte> header) =>
         header.StartsWith(Magic);
 
     protected override bool AcceptsOptions(IAudioFormatOptions options) => false;
 
-    public ValueTask<IAudioStreamDecoder> OpenAsync(
+    public override ValueTask<IAudioStreamDecoder> OpenAsync(
         Stream stream,
         string? extensionHint,
         IAudioFormatOptions? options,

@@ -46,26 +46,24 @@ public sealed class FlacSeamTests
     }
 
     [TestMethod]
-    public void TheEnginesOwnLoadReadsAFlacAndNamesIt()
+    public async Task TheEnginesOwnOpenReadsAFlacAndNamesIt()
     {
         using var provider = Engine();
         var engine = provider.GetRequiredService<IAudioEngine>();
 
-        var clip = engine.Load(new MemoryStream(Flac.Ramp(4)));
+        using var clip = await engine.OpenAsync(new MemoryStream(Flac.Ramp(4)));
 
         Assert.AreEqual("FLAC", clip.Codec);
         Assert.AreEqual(Flac.SampleRate, clip.SampleRate);
         Assert.AreEqual(1, clip.Channels);
-        Assert.IsFalse(clip.IsStreamed, "a load decodes whole");
-        Assert.IsTrue(clip.CanSeek, "a decoded clip has a buffer, and a buffer is random access");
         Assert.AreEqual(TimeSpan.FromSeconds((double)(4 * Flac.BlockSize) / Flac.SampleRate), clip.Duration);
     }
 
     [TestMethod]
-    public void ThePathOverloadsSupplyTheExtensionAndItIsOnlyAHint()
+    public async Task ThePathOverloadsSupplyTheExtensionAndItIsOnlyAHint()
     {
         // The path overloads are where an extension hint comes from - the parameter that never
-        // reaches a public signature. A FLAC claimed by its marker loads whatever the name says, so
+        // reaches a public signature. A FLAC claimed by its marker opens whatever the name says, so
         // the hint is proved to be a hint rather than a decision.
         string path = Path.Combine(Path.GetTempPath(), $"kolvir-flac-{Guid.NewGuid():N}.mp3");
 
@@ -76,7 +74,7 @@ public sealed class FlacSeamTests
             using var provider = Engine();
             var engine = provider.GetRequiredService<IAudioEngine>();
 
-            var clip = engine.LoadFromPath(path);
+            using var clip = await engine.OpenFromPathAsync(path);
 
             Assert.AreEqual("FLAC", clip.Codec, "the bytes decided, not the extension");
         }
@@ -96,7 +94,6 @@ public sealed class FlacSeamTests
         var clip = engine.OpenAsync(stream).AsTask().GetAwaiter().GetResult();
 
         Assert.AreEqual("FLAC", clip.Codec);
-        Assert.IsTrue(clip.IsStreamed, "the package opted into streaming, so the clip streams");
         Assert.IsTrue(clip.CanSeek, "the stream can be repositioned, and a FLAC is built to be seeked");
         Assert.AreEqual(new AudioFormat(Flac.SampleRate, 1), clip.Format);
         Assert.AreEqual(TimeSpan.FromSeconds((double)(4 * Flac.BlockSize) / Flac.SampleRate), clip.Duration);

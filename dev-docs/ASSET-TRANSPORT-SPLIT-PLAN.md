@@ -444,11 +444,6 @@ internal sealed class AudioAssetDecoder(AudioClipFactory audio) : IAssetDecoder<
             new AudioLoadOptions { LeaveOpen = false },
             cancellationToken);
 
-        if (!clip.IsStreamed)
-        {
-            return clip;   // buffered: the loader disposes the content, which closes the stream
-        }
-
         if (!content.TryDetach(out _))
         {
             // Nothing else detaches this content, so this is a bug in this class rather than a state.
@@ -461,10 +456,9 @@ internal sealed class AudioAssetDecoder(AudioClipFactory audio) : IAssetDecoder<
 }
 ```
 
-- **Detach iff `IsStreamed`.** `OpenAsync` returns a buffered clip for a format that cannot stream,
-  having read the stream to the end; detaching there would leak the stream, because a buffered clip
-  owns nothing. `IsStreamed` is the factory's own answer to which happened (§D7 of the audio plan), so
-  the decoder asks rather than guesses.
+- **Detach always.** Every audio clip streams now, so the clip keeps the body and closes it on
+  disposal. The `IsStreamed` test this used to make is gone with the buffered path; leaving the content
+  attached would close the stream from under the decoder.
 - **`LeaveOpen` is always false on the asset path, and it is not surfaced to applications.**
   `LeaveOpen` exists so a caller that supplied a stream can keep it after the clip (`AUDIO.md`); an
   asset-loaded clip's stream was created by the framework from a response the application never saw.
@@ -708,7 +702,7 @@ its tests assert the cost rather than pretending it is absent.
 | # | Stage | What proves it | Size |
 |---|---|---|---|
 | 0 | **The seam, with images on it.** `IAssetTransport`/`IAssetFetch`/`AssetContent`/`IAssetDecoder`, the composed `AssetLoader<TResult>`, the cross-product provider, `AddAssetTransport`/`AddAssetDecoder`, `HttpAssetTransport` (no map, no bytes, slot released at handover, timeout on the content), `HttpAssetFetchHandle`, the timeout wrapper, the `.Http` `.csproj` losing core, the new `.Imaging` package with `ImageAssetDecoder` and `AddHttpAssetLoading()`, the demo's `demo://` transport, and `IAssetLoaderFactory` with its generic form deleted. | every assertion in the existing `Kolvir.Feature.AssetLoading.Tests` suite passes, with only its test-support types rewritten for the new seam - the manager, ordering, availability, cancellation, re-entrancy, lifetime, result disposal, threads, snapshot and `SourceUri`/state-machine/priority assertions are untouched; the demo's `asset-loading` page runs on its own transport with the same start order and the same gate readout; an image loads end to end over a fake `HttpMessageHandler` through `AddHttpAssetLoading()`; a transport claiming a URI with no decoder answers false, a decoder with no claiming transport answers false, and the first claiming transport wins over a second; **two handles on one URI make two requests and two independent decodes** (the D7 cost, replacing `HttpAssetLoadSharingTests`); cancelling one of them leaves the other's stream open and readable; a per-host limit of one admits the first of two identical URIs and starts the second only when the first request ends; `AssetContent` detaches once, refuses a second detach, closes on dispose when owned, does nothing on dispose after a detach, and closes when a decoder throws; a body that dribbles past `Timeout` fails the decode rather than hanging; the `.Http` assembly no longer has a core reference (compiler). | ~1,300 / ~750 |
-| 1 | **Audio.** `Kolvir.Feature.AssetLoading.Audio` with `AudioAssetDecoder`, `AddAudioAssetDecoding()` and `AddHttpAudioLoading()`; detach-on-stream, always `LeaveOpen = false`. | a WAV over a fake handler becomes a buffered clip (`IsStreamed == false`) and the loader has already closed the stream when `LoadAsync` returns; an MP3 over a fake handler becomes a streamed clip (`IsStreamed == true`) whose stream is still readable after `LoadAsync` returns, and disposing the clip closes it exactly once; a recording stream proves the response is closed when a streamed clip is disposed and when a buffered one is loaded; cancelling before the first bytes returns cancelled with nothing left open; a second `Start` on the loaded clip still throws (the audio package's own rule, reasserted through the asset path); `AddHttpAudioLoading()` after `AddHttpAssetLoading()` registers one transport and both decoders. | ~350 / ~300 |
+| 1 | **Audio.** `Kolvir.Feature.AssetLoading.Audio` with `AudioAssetDecoder`, `AddAudioAssetDecoding()` and `AddHttpAudioLoading()`; always detach, always `LeaveOpen = false`. | a WAV and an MP3 over a fake handler each become a streamed clip whose stream is still readable after `LoadAsync` returns, and disposing the clip closes it exactly once; a recording stream proves the response is closed when the clip is disposed and when an open fails; cancelling before the first bytes returns cancelled with nothing left open; a second `Start` on the loaded clip still throws (the audio package's own rule, reasserted through the asset path); `AddHttpAudioLoading()` after `AddHttpAssetLoading()` registers one transport and both decoders. | ~350 / ~300 |
 | 2 | **The structural test, and the documents.** `TransportIsTypeAgnosticTests` (the reference set, the type names, the `IAssetLoader<string>` over HTTP), the `.Http` diff-empty evidence for stage 1 recorded in the pull request, and the final reconciliation of `ASSET-LOADING.md` against what landed. | the reference-set test fails when the core `ProjectReference` is temporarily put back, and passes when it is removed; `IAssetLoader<string>` over HTTP returns the body's text through the real manager; the `Image` integration still needs no edit; `git diff --stat dcb5ea21..HEAD -- src/features/Kolvir.Feature.AssetLoading.Http/` is unchanged across stage 1's commits. | ~120 / ~250 |
 
 What lands in which document: the `ASSET-LOADING.md` amendments are part of **this** pull request, in

@@ -4,10 +4,10 @@ namespace Kolvir.Feature.Audio.Tests;
 
 /// <summary>
 /// The declared format end to end: bytes with no header, a caller that says what they are, and the
-/// same clip a WAV of those samples would have produced.
+/// same samples a WAV of those samples would have produced.
 /// </summary>
 /// <remarks>
-/// Neither test opens a device: a decode is validation, and what a clip sounds like is the demo
+/// Neither test opens a device: the header is validated, and what a clip sounds like is the demo
 /// application's question rather than the suite's.
 /// </remarks>
 [TestClass]
@@ -22,7 +22,7 @@ public sealed class RawPcmFormatProviderTests
     public void Cleanup() => _engine.Dispose();
 
     [TestMethod]
-    public void RawPcmDecodesWhatTheOptionsDeclare()
+    public async Task RawPcmDecodesWhatTheOptionsDeclare()
     {
         // Four bytes of the capture's own header, then two interleaved stereo frames. Both the skip
         // and the interleave are the caller's declaration, and both have to be honoured exactly.
@@ -38,7 +38,7 @@ public sealed class RawPcmFormatProviderTests
             BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(4 + (i * 2), 2), samples[i]);
         }
 
-        var clip = _engine.Load(new MemoryStream(bytes), new RawPcmOptions
+        using var clip = await _engine.OpenAsync(new MemoryStream(bytes), new RawPcmOptions
         {
             SampleRate = 22_050,
             Channels = 2,
@@ -48,19 +48,23 @@ public sealed class RawPcmFormatProviderTests
 
         Assert.AreEqual(22_050, clip.SampleRate);
         Assert.AreEqual(2, clip.Channels);
-        Assert.AreEqual(2, clip.Frames);
+        Assert.AreEqual(TimeSpan.FromSeconds(2d / 22_050), clip.Duration);
 
-        Assert.AreEqual(samples[0] / 32768f, Wav.SampleAt(clip, 0, channel: 0), 1e-7);
-        Assert.AreEqual(samples[1] / 32768f, Wav.SampleAt(clip, 0, channel: 1), 1e-7);
-        Assert.AreEqual(samples[2] / 32768f, Wav.SampleAt(clip, 1, channel: 0), 1e-7);
-        Assert.AreEqual(samples[3] / 32768f, Wav.SampleAt(clip, 1, channel: 1), 1e-7);
+        var decoded = Wav.All(clip);
+
+        Assert.AreEqual(4, decoded.Length);
+
+        for (int i = 0; i < samples.Length; i++)
+        {
+            Assert.AreEqual(samples[i] / 32768f, decoded[i], 1e-7, $"sample {i}");
+        }
     }
 
     [TestMethod]
-    public void RawPcmOverAStreamThatCannotSeekDecodesIdentically()
+    public async Task RawPcmOverAStreamThatCannotSeekDecodesIdentically()
     {
-        // The declaration path and the accumulate path together: with no length to read, the frames
-        // are accumulated and copied once into the buffer that is finally allocated.
+        // The declaration path over a live source: there is no length to read, so the duration is
+        // null, but the samples are the same ones a file would produce.
         short[] samples = [1, -1, 2, -2, 3, -3, 4, -4];
         var bytes = new byte[samples.Length * 2];
 
@@ -76,19 +80,25 @@ public sealed class RawPcmFormatProviderTests
             Encoding = RawPcmEncoding.Int16,
         };
 
-        var seekable = _engine.Load(new MemoryStream(bytes), options);
+        using var seekable = await _engine.OpenAsync(new MemoryStream(bytes), options);
         var forward = new ForwardOnlyStream(bytes);
-        var streamed = _engine.Load(forward, options);
+        using var streamed = await _engine.OpenAsync(forward, options);
 
-        Assert.AreEqual(seekable.Frames, streamed.Frames);
+        Assert.IsTrue(seekable.CanSeek);
+        Assert.IsFalse(streamed.CanSeek, "the declaration cannot make a live source seek");
+        Assert.AreEqual(TimeSpan.FromSeconds(samples.Length / 8000d), seekable.Duration);
+        Assert.IsNull(streamed.Duration, "a stream with no length reports none");
+
+        var held = Wav.All(seekable);
+        var live = Wav.All(streamed);
+
+        Assert.AreEqual(held.Length, live.Length);
 
         for (int i = 0; i < samples.Length; i++)
         {
-            Assert.AreEqual(SampleAt(seekable, i), SampleAt(streamed, i), 0f, $"sample {i}");
+            Assert.AreEqual(held[i], live[i], 0f, $"sample {i}");
         }
 
         Assert.AreEqual(bytes.Length, forward.BytesRead, "the source is read once, and only once");
     }
-
-    private static float SampleAt(AudioClip clip, int index) => clip.Buffer!.GetChannelData(0)[index];
 }

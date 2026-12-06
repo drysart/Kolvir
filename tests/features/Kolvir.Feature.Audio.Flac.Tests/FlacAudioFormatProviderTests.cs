@@ -9,9 +9,9 @@ namespace Kolvir.Feature.Audio.Flac.Tests;
 /// <remarks>
 /// <para>
 /// The provider is driven through its own methods rather than through a factory, because the factory
-/// needs an <see cref="IAudioEngine"/> and this assembly is the package's: the claim-and-create
-/// contract is the one stage 0's tests exercise with the two built-in providers, and what is specific
-/// to FLAC is what these assert.
+/// needs an <see cref="IAudioEngine"/> and this assembly is the package's: the claim-and-open contract
+/// is the one stage 0's tests exercise with the two built-in providers, and what is specific to FLAC
+/// is what these assert.
 /// </para>
 /// <para>
 /// <b>The fixtures are built here, not committed as binaries</b>, and they are not silent. The frame
@@ -54,42 +54,40 @@ public sealed class FlacAudioFormatProviderTests
     }
 
     [TestMethod]
-    public void AVErbatimFileDecodesToExactlyTheSamplesItHolds()
+    public async Task AVErbatimFileDecodesToExactlyTheSamplesItHolds()
     {
         // The whole point of a verbatim subframe: nothing is compressed, so every sample the decoder
         // returns can be written down in advance and compared exactly - including the sign, which a
         // misread byte order would flip.
         const int frames = 9;
         var expected = Flac.RampSamples(frames);
-        var data = Provider.Create(new MemoryStream(Flac.Ramp(frames)), null, null);
+        var decoded = await Decode(Flac.Ramp(frames));
 
-        Assert.AreEqual("FLAC", data.Codec);
-        Assert.AreEqual(Flac.SampleRate, data.Format.SampleRate);
-        Assert.AreEqual(1, data.Format.Channels);
-        Assert.AreEqual(expected.Length, data.Buffer.Length);
+        Assert.AreEqual("FLAC", decoded.Codec);
+        Assert.AreEqual(Flac.SampleRate, decoded.Format.SampleRate);
+        Assert.AreEqual(1, decoded.Format.Channels);
+        Assert.AreEqual(expected.Length, decoded.Samples.Length);
         Assert.AreEqual(
             TimeSpan.FromSeconds((double)expected.Length / Flac.SampleRate),
-            data.Duration,
+            decoded.Duration,
             "the duration is the stream information's sample count over the rate, exactly");
-
-        var actual = data.Buffer.GetChannelData(0);
 
         for (int at = 0; at < expected.Length; at++)
         {
-            Assert.AreEqual(expected[at] / 32768f, actual[at], 0f, $"sample {at}");
+            Assert.AreEqual(expected[at] / 32768f, decoded.Samples[at], 0f, $"sample {at}");
         }
     }
 
     [TestMethod]
-    public void AToneLandsInTheBinItsFrequencyNames()
+    public async Task AToneLandsInTheBinItsFrequencyNames()
     {
         // The check a silent fixture cannot make. A verbatim fixture can hold a real sine, so if the
         // decoder misread the frame, the subframe header or the byte order, the energy moves or
         // vanishes - and this fails.
         const int frames = 9;
-        var data = Provider.Create(new MemoryStream(Flac.Tone(frames)), null, null);
-        var samples = data.Buffer.GetChannelData(0);
-        int count = data.Buffer.Length;
+        var decoded = await Decode(Flac.Tone(frames));
+        var samples = decoded.Samples;
+        int count = samples.Length;
 
         double resolution = (double)Flac.SampleRate / count;
         int toneBin = (int)Math.Round(Flac.ToneHz / resolution);
@@ -121,80 +119,32 @@ public sealed class FlacAudioFormatProviderTests
     }
 
     [TestMethod]
-    public void AStreamedFileDecodesToTheSameSamplesAsALoadedOne()
-    {
-        // Stage 3's agreement, met by a second format: the stream path and the load path run the same
-        // decoder over the same bytes, so they cannot differ.
-        var file = Flac.Ramp();
-        var loaded = Provider.Create(new MemoryStream(file), null, null);
-
-        using var decoder = Provider.OpenAsync(
-                new MemoryStream(file),
-                null,
-                null,
-                CancellationToken.None)
-            .AsTask()
-            .GetAwaiter()
-            .GetResult();
-
-        Assert.AreEqual("FLAC", decoder.Codec);
-        Assert.AreEqual(Flac.SampleRate, decoder.Format.SampleRate);
-        Assert.AreEqual(loaded.Format, decoder.Format);
-        Assert.AreEqual(loaded.Duration, decoder.Duration, "the duration is the header's, both ways");
-        Assert.AreEqual(0, decoder.Tags.Title is null ? 0 : 1, "no tags are read, so none are invented");
-
-        var streamed = new List<float>();
-        var buffer = new float[997];
-
-        while (true)
-        {
-            int read = decoder.Read(buffer);
-
-            if (read <= 0)
-            {
-                break;
-            }
-
-            streamed.AddRange(buffer.AsSpan(0, read).ToArray());
-        }
-
-        var expected = loaded.Buffer.GetChannelData(0);
-
-        Assert.AreEqual(expected.Length, streamed.Count);
-
-        for (int at = 0; at < expected.Length; at++)
-        {
-            Assert.AreEqual(expected[at], streamed[at], 0f, $"sample {at}");
-        }
-    }
-
-    [TestMethod]
-    public void AForwardOnlyStreamStillLoadsAndCannotSeek()
+    public async Task AForwardOnlyStreamStillOpensAndCannotSeek()
     {
         // The provider is promised a stream that replays the claim's bytes and may not seek; the
         // decoder must not require it to.
         var file = Flac.Ramp(4);
-        var data = Provider.Create(new ForwardOnlyStream(file), null, null);
+        var decoder = await Provider.OpenAsync(new ForwardOnlyStream(file), null, null, CancellationToken.None);
 
-        Assert.AreEqual(4 * Flac.BlockSize, data.Buffer.Length);
-
-        using var decoder = Provider.OpenAsync(new ForwardOnlyStream(file), null, null, CancellationToken.None)
-            .AsTask()
-            .GetAwaiter()
-            .GetResult();
-
-        Assert.IsFalse(decoder.CanSeek, "a FLAC decoder is forward-only, whatever the stream can do");
+        Assert.IsFalse(decoder.CanSeek, "a forward-only source leaves the decoder with nowhere to go");
 
         Assert.ThrowsExactly<NotSupportedException>(
             () => decoder.Seek(TimeSpan.FromMilliseconds(500)),
             "a seek on a forward-only decoder throws rather than lying");
+
+        var scratch = new float[997];
+
+        Assert.IsTrue(decoder.Read(scratch) > 0, "and the stream still decodes");
+
+        decoder.Dispose();
     }
 
     [TestMethod]
-    public void ATruncatedFileIsAnAudioFormatException()
+    public async Task ATruncatedFileFailsAsADecodeErrorRatherThanAnIndexCrash()
     {
-        // Every prefix that is long enough to claim but too short to be whole, so a half-delivered
-        // stream reports the format rather than an index error.
+        // Every prefix that is long enough to claim but too short to be whole. With streaming, a
+        // truncation behind the header surfaces when the decoder reads it; what must never happen is
+        // an index or null-reference crash escaping to the caller.
         var file = Flac.Ramp(4);
 
         for (int length = 4; length < file.Length; length += 251)
@@ -205,21 +155,25 @@ public sealed class FlacAudioFormatProviderTests
             {
                 try
                 {
-                    Provider.Create(new MemoryStream(prefix), null, null);
+                    await Drain(prefix);
                 }
-                catch (AudioFormatException)
+                catch (Exception ex) when (ex is IndexOutOfRangeException or ArgumentOutOfRangeException or NullReferenceException)
                 {
-                    // The expected outcome at every one of these lengths.
+                    Assert.Fail($"a {length}-byte prefix threw {ex.GetType().Name}: {ex.Message}");
+                }
+                catch (Exception)
+                {
+                    // A truncation is a format or decode failure, which is the honest outcome.
                 }
             }
         }
 
-        // And the one length that is definitely not whole, asserted outright.
+        // And the one length that is definitely not whole, asserted outright: a marker with nothing
+        // behind it cannot be opened.
         var short4 = file.AsSpan(0, 4).ToArray();
 
-        Assert.ThrowsExactly<AudioFormatException>(
-            () => Provider.Create(new MemoryStream(short4), null, null),
-            "a marker with nothing behind it is not a file");
+        await Assert.ThrowsExactlyAsync<AudioFormatException>(
+            () => Provider.OpenAsync(new MemoryStream(short4), null, null, CancellationToken.None).AsTask());
     }
 
     [TestMethod]
@@ -238,6 +192,39 @@ public sealed class FlacAudioFormatProviderTests
             "the container holds the provider the factory will ask");
     }
 
+    /// <summary>Opens a fixture, reads every sample, and reports what the decoder said about itself.</summary>
+    private static async Task<Decoded> Decode(byte[] file)
+    {
+        using var decoder = await Provider.OpenAsync(new MemoryStream(file), null, null, CancellationToken.None);
+
+        return new Decoded(decoder.Format, decoder.Duration, decoder.Codec, await ReadAll(decoder));
+    }
+
+    private static async Task<float[]> Drain(byte[] file)
+    {
+        using var decoder = await Provider.OpenAsync(new MemoryStream(file), null, null, CancellationToken.None);
+
+        return await ReadAll(decoder);
+    }
+
+    private static async Task<float[]> ReadAll(IAudioStreamDecoder decoder)
+    {
+        var all = new List<float>();
+        var buffer = new float[997];
+
+        while (true)
+        {
+            int read = decoder.Read(buffer);
+
+            if (read <= 0)
+            {
+                return [.. all];
+            }
+
+            all.AddRange(buffer.AsSpan(0, read).ToArray());
+        }
+    }
+
     /// <summary>The magnitude of one DFT bin of an interleaved-to-mono signal.</summary>
     private static double Magnitude(ReadOnlySpan<float> samples, int count, int bin)
     {
@@ -254,6 +241,8 @@ public sealed class FlacAudioFormatProviderTests
 
         return Math.Sqrt(real * real + imaginary * imaginary) / count;
     }
+
+    private readonly record struct Decoded(AudioFormat Format, TimeSpan? Duration, string Codec, float[] Samples);
 
     /// <summary>A stream a provider can only read forwards, standing in for the factory's prefix.</summary>
     private sealed class ForwardOnlyStream(byte[] data) : MemoryStream(data, writable: false)

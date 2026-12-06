@@ -1,7 +1,7 @@
 namespace Kolvir.Feature.Audio;
 
 /// <summary>
-/// Turns encoded audio into the data a clip is built from: the seam a format package plugs into
+/// Turns an encoded stream into a clip's decoder: the seam a format package plugs into
 /// <see cref="AudioClipFactory"/> with.
 /// </summary>
 /// <remarks>
@@ -9,23 +9,31 @@ namespace Kolvir.Feature.Audio;
 /// It is <c>IImageFormatProvider</c> with audio's nouns, and every rule it carries is carried because
 /// the image version fought for it. A provider is asked two questions in order. <see cref="CanDecode"/>
 /// is a cheap look at the start of the bytes - or, when the caller declared a format, a test of that
-/// declaration - and <see cref="Create"/> is the decode, called only for the one provider that won.
+/// declaration - and <see cref="OpenAsync"/> is the decode, called only for the one provider that won.
 /// That split is what keeps a format in a package of its own, and an application that never registers
 /// one free of it.
 /// </para>
 /// <para>
 /// <b>Claiming is a commitment.</b> Once <see cref="CanDecode"/> says yes, a failure in
-/// <see cref="Create"/> is that provider's failure and the load ends there: it does not fall through
-/// to another parser. Handing a refused file to a different parser is how a refused file gets read
-/// anyway, and for audio the failure mode is worse than for images - a half-decoded file handed to
-/// the next candidate can produce a few seconds of loud noise rather than a visibly wrong picture.
+/// <see cref="OpenAsync"/> is that provider's failure and the open ends there: it does not fall
+/// through to another parser. Handing a refused file to a different parser is how a refused file gets
+/// read anyway, and for audio the failure mode is worse than for images - a half-decoded file handed
+/// to the next candidate can produce a few seconds of loud noise rather than a visibly wrong picture.
 /// Declining is free, and the next provider is asked.
 /// </para>
 /// <para>
 /// <b><see cref="CanDecode"/> must not throw its way out of the search.</b> A provider that throws
 /// there has answered "not mine": the exception is swallowed and the search continues, because
-/// identifying a stream must not be able to fail a load. A bug there costs that provider the format,
+/// identifying a stream must not be able to fail an open. A bug there costs that provider the format,
 /// not the application.
+/// </para>
+/// <para>
+/// <b>Every clip streams, so every provider streams.</b> There is no whole-file decode to fall back
+/// on: a provider that cannot produce a decoder cannot produce a clip. The method is asynchronous
+/// because opening reads - a format's rate and channel count have to be known before a sample is
+/// played, and on a live stream that first read may block for as long as the first bytes take. Going
+/// through the stream's own <see cref="Stream.ReadAsync(Memory{byte}, CancellationToken)"/> is what
+/// gives the token something to cancel.
 /// </para>
 /// <para>
 /// Registration belongs to an <see cref="AudioClipFactory"/> rather than to the process: a provider
@@ -42,7 +50,7 @@ namespace Kolvir.Feature.Audio;
 public interface IAudioFormatProvider
 {
     /// <summary>
-    /// A short name for the format, used in diagnostics and in the failure a load reports.
+    /// A short name for the format, used in diagnostics and in the failure an open reports.
     /// </summary>
     string Name { get; }
 
@@ -63,11 +71,11 @@ public interface IAudioFormatProvider
     /// </summary>
     /// <param name="header">
     /// The first bytes of the stream, up to 512 of them, from the beginning. It is a prefix of the
-    /// stream the provider is given back if it is asked to decode, never more, and it is short enough
+    /// stream the provider is given back if it is asked to open, never more, and it is short enough
     /// that a look at a network stream costs one read. It may be shorter than 512 when the stream is:
-    /// a provider must tolerate a short header, and a stream shorter than 512 bytes still loads if a
+    /// a provider must tolerate a short header, and a stream shorter than 512 bytes still opens if a
     /// provider claims what there is. A provider whose format needs a longer look recognises the
-    /// container here and finishes deciding inside <see cref="Create"/>.
+    /// container here and finishes deciding inside <see cref="OpenAsync"/>.
     /// </param>
     /// <param name="options">
     /// What the caller declared, or null when the format must come from the bytes. When this is not
@@ -80,17 +88,18 @@ public interface IAudioFormatProvider
     bool CanDecode(ReadOnlySpan<byte> header, IAudioFormatOptions? options);
 
     /// <summary>
-    /// Decodes a stream this provider claimed into the data a clip will be built from.
+    /// Opens a decoder over a stream this provider claimed, so the clip can be played without being
+    /// held.
     /// </summary>
     /// <param name="stream">
     /// The stream, positioned at the beginning. It is <b>seekable exactly when the source was</b>: a
     /// source that could not seek is handed over as a forward-only stream that replays the bytes the
     /// claim read and then passes reads straight through, and it is never copied into a buffer first.
-    /// A provider is therefore a sequential reader. The stream is read during the call and not
-    /// retained: the data has to own fully decoded samples by the time this returns.
+    /// This borrows it - the clip owns whatever the caller's ownership rule says - and it must not
+    /// dispose it.
     /// </param>
     /// <param name="extensionHint">
-    /// The file extension of the path the load came from, without the dot and in lower case, or null
+    /// The file extension of the path the open came from, without the dot and in lower case, or null
     /// when there was no path. It is a hint and nothing else: a stream has no name, and nothing in the
     /// claim search looks at it. A provider that needs it has misunderstood this interface.
     /// </param>
@@ -100,12 +109,13 @@ public interface IAudioFormatProvider
     /// provider that recognises a format and then receives options of another format must fail rather
     /// than ignore them, because an ignored setting is indistinguishable from a broken one.
     /// </param>
-    /// <returns>
-    /// The data, whose buffer belongs to it and is released by whoever takes it over. Returning null is
-    /// a failure, exactly as throwing is.
-    /// </returns>
-    /// <exception cref="ArgumentException">
-    /// <paramref name="options"/> is not a type this provider understands.
-    /// </exception>
-    AudioClipData Create(Stream stream, string? extensionHint, IAudioFormatOptions? options);
+    /// <param name="cancellationToken">Cancels the open, which is checked before the first byte is read.</param>
+    /// <returns>The decoder, which the clip disposes when the clip is disposed.</returns>
+    /// <exception cref="ArgumentException"><paramref name="options"/> is not a type this provider understands.</exception>
+    /// <exception cref="AudioFormatException">The bytes cannot be read as this format after all.</exception>
+    ValueTask<IAudioStreamDecoder> OpenAsync(
+        Stream stream,
+        string? extensionHint,
+        IAudioFormatOptions? options,
+        CancellationToken cancellationToken);
 }

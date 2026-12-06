@@ -262,7 +262,36 @@ internal static class Wav
         writer.Write(length - 8);
     }
 
-    /// <summary>The sample at <paramref name="index"/> of a decoded clip, as a float in its own plane.</summary>
-    public static float SampleAt(AudioClip clip, int index, int channel = 0) =>
-        clip.Buffer!.GetChannelData(channel)[index];
+    /// <summary>
+    /// Drains a clip's decoder into the interleaved samples it produces.
+    /// </summary>
+    /// <param name="clip">The clip, which nothing else may be reading.</param>
+    /// <returns>Every sample the decoder holds, interleaved by channel.</returns>
+    /// <remarks>
+    /// Every clip streams, so there is no buffer to index. A test that wants the decoded samples reads
+    /// them once through the clip's own decoder - before a voice starts, because the decoder has one
+    /// position.
+    /// </remarks>
+    public static float[] All(AudioClip clip)
+    {
+        var decoder = clip.Decoder;
+        var all = new List<float>();
+        var scratch = new float[4096 * decoder.Format.Channels];
+        int read;
+
+        while ((read = decoder.Read(scratch)) > 0)
+        {
+            all.AddRange(scratch.AsSpan(0, read).ToArray());
+        }
+
+        return [.. all];
+    }
+
+    /// <summary>One sample of an interleaved decode, by frame and channel.</summary>
+    /// <param name="samples">The samples <see cref="All"/> returned.</param>
+    /// <param name="frame">The frame, from zero.</param>
+    /// <param name="channel">The channel, from zero.</param>
+    /// <param name="channels">How many channels one frame holds.</param>
+    public static float SampleAt(float[] samples, int frame, int channel, int channels) =>
+        samples[(frame * channels) + channel];
 }

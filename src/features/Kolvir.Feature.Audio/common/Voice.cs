@@ -12,19 +12,15 @@ namespace Kolvir.Feature.Audio;
 /// there is no way to create one.
 /// </para>
 /// <para>
-/// <b>A voice is two graph nodes and nothing else.</b> A source node carrying the clip's buffer and a
-/// gain node for the volume, connected to the context's destination; a pause is a short fade and a
-/// scheduled stop, a resume is a new source started at the remembered offset. There is no
-/// per-voice platform stream any more, which is why the six behaviours that used to exist three
-/// times now exist once.
+/// <b>A voice is a stream source and a gain node.</b> The source decodes the clip as it plays and the
+/// gain node carries the volume, connected to the context's destination; a pause parks the source, a
+/// resume unparks it, and a seek moves the decoder and refills. There is no second path for a
+/// pre-decoded buffer, because every clip streams.
 /// </para>
 /// <para>
-/// <b>The position is computed, never accumulated.</b> A voice records the position it was started
-/// from and the timestamp it was started at, and <see cref="Position"/> is that anchor plus however
-/// long the clock has run since - the same rule <see cref="ImageData"/> uses, for the same reason: a
-/// counter advanced by a callback is wrong the moment a callback is late, and wrong again when the
-/// clock is a test's. It also means <see cref="Position"/> is right for a looping voice, where the
-/// position wraps inside the clip.
+/// <b>The position is what the source handed the graph, never a clock.</b> When an underrun stalls the
+/// feeder the clock keeps running past the audio, so a position driven by it would keep moving while
+/// nothing was heard. A paused voice is frozen at the position it parked at.
 /// </para>
 /// <para>
 /// <b>Nothing calls the application on the audio thread.</b> The source node reports the end of a
@@ -40,26 +36,14 @@ namespace Kolvir.Feature.Audio;
 /// </remarks>
 public sealed class Voice : IDisposable
 {
-    /// <summary>How long the fade at each end of a pause lasts.</summary>
-    /// <remarks>
-    /// A source stopped at a quantum boundary is a step discontinuity, and a step in a running sound
-    /// is a click - so the pause is a five-millisecond ramp and a stop scheduled at the instant the
-    /// ramp arrives. Five milliseconds is short enough not to be heard as a fade and long enough that
-    /// the step is not.
-    /// </remarks>
-    private static readonly double FadeSeconds = 0.005;
-
     private readonly object _gate = new();
     private readonly AudioClip _clip;
     private readonly AudioDeviceInfo _device;
     private readonly AudioContext _context;
     private readonly GainNode _gain;
-    private readonly bool _loops;
+    private readonly StreamSourceNode _stream;
 
-    private AudioBufferSourceNode? _source;
-    private StreamSourceNode? _stream;
     private Action<Voice>? _finished;
-    private long _anchorTimestamp;
     private TimeSpan _anchorPosition;
     private float _volume;
     private string? _failure;
@@ -67,34 +51,13 @@ public sealed class Voice : IDisposable
     private bool _detached;
     private bool _disposed;
 
+    // Read outside the gate by the position clamp, and written under it, so it is volatile.
+    private volatile bool _loops;
+
     /// <summary>
     /// Creates the voice and starts it, which is why a voice is never observed in a stopped state: it
     /// begins playing when the application asks for it and not a moment later.
     /// </summary>
-    internal Voice(
-        AudioClip clip,
-        AudioDeviceInfo device,
-        AudioContext context,
-        AudioBufferSourceNode source,
-        GainNode gain,
-        bool loop,
-        float volume)
-    {
-        _clip = clip;
-        _device = device;
-        _context = context;
-        _source = source;
-        _gain = gain;
-        _loops = loop;
-        _volume = Clamp(volume);
-        _anchorTimestamp = UndoClock.Current.GetTimestamp();
-        _state = State.Playing;
-
-        source.Ended += OnSourceEnded;
-        context.SinkLost += OnSinkLost;
-    }
-
-    /// <summary>Creates a voice over a streaming source, which is the same voice with other samples.</summary>
     internal Voice(
         AudioClip clip,
         AudioDeviceInfo device,
@@ -111,15 +74,65 @@ public sealed class Voice : IDisposable
         _gain = gain;
         _loops = loop;
         _volume = Clamp(volume);
-        _anchorTimestamp = UndoClock.Current.GetTimestamp();
         _state = State.Playing;
 
         source.Ended += OnSourceEnded;
         context.SinkLost += OnSinkLost;
     }
 
-    /// <summary>Whether the voice repeats until it is stopped.</summary>
-    public bool Loops => _loops;
+    /// <summary>
+    /// Whether the voice repeats until it is stopped. It can be changed while the voice plays.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>It is live, not fixed when the voice starts.</b> Turning it off lets the pass in progress
+    /// end at the end of the stream, which is an ordinary finish and not a failure. Turning it on
+    /// wraps the current pass: gaplessly when the feeder has not yet read the whole pass, and out of
+    /// the audio already buffered otherwise - see <see cref="IsBuffering"/> for whether that gap
+    /// actually happened (<see cref="Underruns"/> counts it).
+    /// </para>
+    /// <para>
+    /// <b>A voice that has already ended cannot be brought back.</b> Setting this on a finished,
+    /// stopped or lost voice is a no-op rather than a restart: the sound it would have played has
+    /// already been handed to the device, and a resurrected voice would be a second start wearing the
+    /// first one's name. Start a new voice instead.
+    /// </para>
+    /// <para>
+    /// <b>A stream that cannot seek cannot loop</b>, so setting this to true there throws
+    /// <see cref="NotSupportedException"/> - the same refusal <c>Start(loop: true)</c> makes, so the
+    /// two routes behave alike. Ask <see cref="CanSeek"/> first, which is what a checkbox that offers
+    /// looping should bind its enabled state to.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="NotSupportedException">
+    /// Set to true when <see cref="CanSeek"/> is false.
+    /// </exception>
+    public bool Loops
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _loops;
+            }
+        }
+
+        set
+        {
+            lock (_gate)
+            {
+                if (_state is not (State.Playing or State.Paused) || _loops == value)
+                {
+                    return;
+                }
+
+                // The source holds the flag itself, so it refuses a stream that cannot seek before
+                // anything here changes: a throw leaves the voice exactly as it was.
+                _stream.Loops = value;
+                _loops = value;
+            }
+        }
+    }
 
     /// <summary>The clip this voice plays.</summary>
     public AudioClip Clip => _clip;
@@ -135,8 +148,8 @@ public sealed class Voice : IDisposable
     /// </summary>
     /// <remarks>
     /// A UI asks before it enables a scrubber, which is the only way the refusal
-    /// <see cref="Seek"/> makes when it cannot move is not a surprise. A decoded clip can always be
-    /// seeked; a streamed one only if its stream can go back.
+    /// <see cref="Seek"/> makes when it cannot move is not a surprise. A clip can be seeked only if
+    /// its stream can go back.
     /// </remarks>
     public bool CanSeek => _clip.CanSeek;
 
@@ -147,18 +160,18 @@ public sealed class Voice : IDisposable
     /// <remarks>
     /// Polled rather than notified, and that is deliberate: at 344 quanta a second an event per
     /// underrun would flood <see cref="Application.BeginInvoke"/>, and the thing that wants to know is
-    /// a spinner that is already redrawing. Always false for a decoded clip, which cannot run dry.
+    /// a spinner that is already redrawing.
     /// </remarks>
-    public bool IsBuffering => _stream?.IsBuffering ?? false;
+    public bool IsBuffering => _stream.IsBuffering;
 
     /// <summary>
     /// How many blocks this voice has played as silence because its decoder had not caught up.
     /// </summary>
     /// <remarks>
     /// A count rather than a rate, so a player can show that the connection is struggling without
-    /// keeping its own history. Always zero for a decoded clip.
+    /// keeping its own history.
     /// </remarks>
-    public long Underruns => _stream?.Underruns ?? 0;
+    public long Underruns => _stream.Underruns;
 
     /// <summary>
     /// Why the voice stopped, or null while it is still playing.
@@ -183,11 +196,9 @@ public sealed class Voice : IDisposable
             {
                 return _state switch
                 {
-                    // A streamed clip that reaches the end of its input has not completed a known
-                    // length; it has run out, which is a different fact and a different word.
-                    State.Finished => _clip.IsStreamed
-                        ? PlaybackEndReason.StreamEnded
-                        : PlaybackEndReason.Completed,
+                    // A clip that reaches the end of its input has run out of stream, which is the one
+                    // way a clip ends now that every clip streams.
+                    State.Finished => PlaybackEndReason.StreamEnded,
                     State.Stopped or State.Disposed => PlaybackEndReason.Stopped,
                     State.Faulted => PlaybackEndReason.Faulted,
                     _ => null,
@@ -202,8 +213,8 @@ public sealed class Voice : IDisposable
     /// </summary>
     /// <remarks>
     /// A decode failure mid-playback is not the same thing as the end of the input, so it says what
-    /// went wrong rather than reporting a track that finished early. Nothing in this version can
-    /// fault: a file that cannot be read fails at load time instead.
+    /// went wrong rather than reporting a track that finished early. A bad container fails at the
+    /// open; a stream that is corrupt further in fails here.
     /// </remarks>
     public string? Failure
     {
@@ -229,16 +240,9 @@ public sealed class Voice : IDisposable
     /// is the question a UI asks first.
     /// </para>
     /// <para>
-    /// A playing voice seeks by fading out, restarting its source at the offset and fading back in -
-    /// exactly the machinery <see cref="Resume"/> uses, so a seek and a resume cannot disagree about
-    /// what "continue from here" means. A paused voice just moves: <see cref="Resume"/> then plays
-    /// from the new place. A voice that has already ended has nothing to move.
-    /// </para>
-    /// <para>
-    /// A streamed voice asks its decoder instead, which is a command to the feeder rather than a cross
-    /// thread call: the sound pauses, the decoder seeks and the ring refills, and playback continues
-    /// from the new position. A short gap is the price, and <see cref="IsBuffering"/> is how a UI knows
-    /// it is happening.
+    /// A seek is a command to the feeder rather than a cross-thread call: the sound pauses, the
+    /// decoder moves and the ring refills, and playback continues from the new position. A short gap
+    /// is the price, and <see cref="IsBuffering"/> is how a UI knows it is happening.
     /// </para>
     /// </remarks>
     public void Seek(TimeSpan position)
@@ -248,42 +252,21 @@ public sealed class Voice : IDisposable
             return;
         }
 
-        if (_stream is { } stream)
-        {
-            lock (_gate)
-            {
-                if (_state is not (State.Playing or State.Paused))
-                {
-                    return;
-                }
-
-                _anchorPosition = ClampPosition(position);
-                _anchorTimestamp = UndoClock.Current.GetTimestamp();
-            }
-
-            stream.Seek(ClampPosition(position));
-            return;
-        }
-
         lock (_gate)
         {
-            if (_state == State.Paused)
+            if (_state is not (State.Playing or State.Paused))
             {
-                _anchorPosition = ClampPosition(position);
                 return;
             }
 
-            if (_state != State.Playing)
-            {
-                return;
-            }
+            _anchorPosition = ClampPosition(position);
         }
 
-        RestartAt(position);
+        _stream.Seek(ClampPosition(position));
     }
 
     /// <summary>
-    /// How far into the clip the voice is, which for a looping voice wraps back to the start.
+    /// How far into the clip the voice is.
     /// </summary>
     /// <remarks>
     /// Frozen while the voice is paused, and the full duration once it has finished, so a progress
@@ -401,17 +384,11 @@ public sealed class Voice : IDisposable
 
     /// <summary>Stops the sound without ending the voice: <see cref="Resume"/> continues from here.</summary>
     /// <remarks>
-    /// The pause is a five-millisecond fade and a stop scheduled at the instant the fade arrives,
-    /// which is why the two are scheduled as one pair: an immediate stop truncates the ramp and
-    /// produces the very click the ramp exists to prevent. On a context that is not rendering the
-    /// fade would never happen, so there it stops at once - there is no sound to click.
+    /// A park consumes nothing and plays silence, so the position stops where it was and a stream that
+    /// cannot seek resumes without one - which is what makes pausing a live stream possible at all.
     /// </remarks>
     public void Pause()
     {
-        AudioBufferSourceNode? source;
-        StreamSourceNode? stream;
-        double now;
-
         lock (_gate)
         {
             if (_state != State.Playing)
@@ -420,45 +397,15 @@ public sealed class Voice : IDisposable
             }
 
             _anchorPosition = PositionLocked();
-            _anchorTimestamp = UndoClock.Current.GetTimestamp();
             _state = State.Paused;
-            source = _source;
-            stream = _stream;
-            now = _context.CurrentTime;
         }
 
-        if (stream is not null)
-        {
-            // A park consumes nothing and plays silence, so the position stops where it was and a
-            // stream that cannot seek resumes without one - which is what makes pausing a live stream
-            // possible at all.
-            stream.Pause();
-            return;
-        }
-
-        if (source is null)
-        {
-            return;
-        }
-
-        if (_context.State == AudioContextState.Running)
-        {
-            double fadeEnd = now + FadeSeconds;
-
-            _gain.Gain.LinearRampToValueAtTime(0f, fadeEnd);
-            source.Stop(fadeEnd);
-            return;
-        }
-
-        _gain.Gain.SetValueAtTime(0f, now);
-        source.Stop();
+        _stream.Pause();
     }
 
     /// <summary>Continues a paused voice from where <see cref="Pause"/> stopped it.</summary>
     public void Resume()
     {
-        TimeSpan offset;
-
         lock (_gate)
         {
             if (_state != State.Paused)
@@ -466,83 +413,17 @@ public sealed class Voice : IDisposable
                 return;
             }
 
-            offset = _anchorPosition;
-        }
-
-        if (_stream is { } stream)
-        {
-            // A stop is not an end, so a streamed voice continues on the same decoder - no seek, no
-            // lost audio, and it works on a stream that cannot seek.
-            lock (_gate)
-            {
-                _state = State.Playing;
-                _anchorTimestamp = UndoClock.Current.GetTimestamp();
-            }
-
-            stream.Resume();
-            return;
-        }
-
-        RestartAt(offset);
-    }
-
-    /// <summary>
-    /// Restarts the sound at <paramref name="offset"/> behind a fade-in: the one implementation behind
-    /// <see cref="Resume"/> and <see cref="Seek"/>, so the two cannot disagree about what continuing
-    /// from a position means.
-    /// </summary>
-    private void RestartAt(TimeSpan offset)
-    {
-        AudioBufferSourceNode? previous;
-        AudioBufferSourceNode source;
-        TimeSpan target;
-        double now;
-
-        lock (_gate)
-        {
-            if (_state is not (State.Playing or State.Paused))
-            {
-                return;
-            }
-
-            now = _context.CurrentTime;
-            target = ClampPosition(offset);
-            _anchorPosition = target;
-            _anchorTimestamp = UndoClock.Current.GetTimestamp();
             _state = State.Playing;
-            previous = _source;
-
-            source = new AudioBufferSourceNode(_context, _clip.Buffer!) { Loop = _loops };
-            _source = source;
         }
 
-        source.Ended += OnSourceEnded;
-        source.Connect(_gain);
-
-        // The old source scheduled a ramp that may end after this instant, and it is no longer
-        // wanted: cancelling from now drops it, and the value it left behind is at most a few
-        // milliseconds of gain, well below a step anyone hears.
-        _gain.Gain.CancelScheduledValues(now);
-
-        // The sound was at or near zero; it ramps back, so playback continues from where it was
-        // asked to rather than arriving as a step.
-        _gain.Gain.SetValueAtTime(0f, now);
-        _gain.Gain.LinearRampToValueAtTime(_volume, now + FadeSeconds);
-
-        source.Start(now, target.TotalSeconds);
-
-        // The old source is silent by now - its stop was scheduled at the end of the fade - and it
-        // is this voice's, so it goes now rather than at the next pause.
-        previous?.Dispose();
-
-        _ = _context.ResumeAsync();
+        // A stop is not an end, so a streamed voice continues on the same decoder - no seek, no lost
+        // audio, and it works on a stream that cannot seek.
+        _stream.Resume();
     }
 
     /// <summary>Stops the voice for good, which is what disposing it does too.</summary>
     public void Stop()
     {
-        AudioBufferSourceNode? source;
-        StreamSourceNode? stream;
         bool autoDispose;
 
         lock (_gate)
@@ -554,30 +435,10 @@ public sealed class Voice : IDisposable
 
             _anchorPosition = PositionLocked();
             _state = State.Stopped;
-            source = _source;
-            stream = _stream;
-            _source = null;
-            _stream = null;
             autoDispose = _detached;
         }
 
-        if (stream is not null)
-        {
-            stream.Ended -= OnSourceEnded;
-            stream.Stop();
-            stream.Dispose();
-
-            // The clip learns the voice is gone, so a second Start is allowed - and rewinds a stream
-            // that can, which is what makes stopping and starting a track behave.
-            _clip.EndStream(stream);
-        }
-
-        if (source is not null)
-        {
-            source.Ended -= OnSourceEnded;
-            source.Stop();
-            source.Dispose();
-        }
+        ReleaseSource();
 
         _gain.Gain.CancelScheduledValues(_context.CurrentTime);
         _gain.Gain.Value = 0f;
@@ -591,9 +452,6 @@ public sealed class Voice : IDisposable
     /// <summary>Stops the voice and releases the nodes it holds.</summary>
     public void Dispose()
     {
-        AudioBufferSourceNode? source;
-        StreamSourceNode? stream;
-
         lock (_gate)
         {
             if (_disposed)
@@ -603,29 +461,10 @@ public sealed class Voice : IDisposable
 
             _disposed = true;
             _state = State.Disposed;
-            source = _source;
-            stream = _stream;
-            _source = null;
-            _stream = null;
         }
 
         _context.SinkLost -= OnSinkLost;
-
-        if (stream is not null)
-        {
-            stream.Ended -= OnSourceEnded;
-            stream.Stop();
-            stream.Dispose();
-            _clip.EndStream(stream);
-        }
-
-        if (source is not null)
-        {
-            source.Ended -= OnSourceEnded;
-            source.Stop();
-            source.Dispose();
-        }
-
+        ReleaseSource();
         _gain.Dispose();
     }
 
@@ -659,7 +498,19 @@ public sealed class Voice : IDisposable
         Deliver(handler, autoDispose);
     }
 
-        /// <summary>Delivers the end of the clip to the application, on the UI thread.</summary>
+    /// <summary>Releases the source and tells the clip the voice is gone.</summary>
+    private void ReleaseSource()
+    {
+        _stream.Ended -= OnSourceEnded;
+        _stream.Stop();
+        _stream.Dispose();
+
+        // The clip learns the voice is gone, so a second Start is allowed - and rewinds a stream that
+        // can, which is what makes stopping and starting a track behave.
+        _clip.EndStream(_stream);
+    }
+
+    /// <summary>Delivers the end of the clip to the application, on the UI thread.</summary>
     private void End(bool lost)
     {
         Action<Voice>? handler;
@@ -677,7 +528,7 @@ public sealed class Voice : IDisposable
             // A pass that reached the end of its input has spent the stream, whether the source knows
             // it yet or not: the node that stopped exactly on the last frame never made the read that
             // discovers the end, and a second Start on it would otherwise play silence for ever.
-            _stream?.MarkInputEnded();
+            _stream.MarkInputEnded();
 
             _state = lost ? State.Lost : State.Finished;
             handler = _finished;
@@ -713,21 +564,15 @@ public sealed class Voice : IDisposable
     /// <summary>The source reports the end, from the render thread.</summary>
     private void OnSourceEnded()
     {
-        if (_stream is { } stream)
+        // A decoder that failed reports an end as well, and the reason has to survive: a track that
+        // stopped because the stream broke is not a track that finished.
+        string? failure = _stream.Failure;
+
+        _clip.EndStream(_stream);
+
+        if (failure is not null)
         {
-            // A decoder that failed reports an end as well, and the reason has to survive: a track
-            // that stopped because the network broke is not a track that finished.
-            string? failure = stream.Failure;
-
-            _clip.EndStream(stream);
-
-            if (failure is not null)
-            {
-                Fault(failure);
-                return;
-            }
-
-            End(lost: false);
+            Fault(failure);
             return;
         }
 
@@ -738,8 +583,8 @@ public sealed class Voice : IDisposable
     private void OnSinkLost() => End(lost: true);
 
     /// <summary>
-    /// The position, for callers that already hold the gate: the anchor plus the clock, wrapped or
-    /// clamped to the clip.
+    /// The position, for callers that already hold the gate: what the source handed the graph, or the
+    /// anchor once the voice is no longer consuming.
     /// </summary>
     private TimeSpan PositionLocked()
     {
@@ -753,23 +598,12 @@ public sealed class Voice : IDisposable
             return _clip.Duration ?? _anchorPosition;
         }
 
-        if (_stream is { } stream)
-        {
-            // A streamed voice reports frames it actually handed to the graph, not a clock estimate:
-            // when an underrun stalls the feeder the clock keeps running past the audio, and a
-            // progress bar driven by it would keep moving while nothing was heard.
-            return ClampPosition(stream.Position);
-        }
-
-        var advance = UndoClock.Current.GetElapsedTime(_anchorTimestamp);
-
-        return ClampPosition(_anchorPosition + advance);
+        return ClampPosition(_stream.Position);
     }
 
     /// <summary>
-    /// Keeps a position inside the clip: the end for a voice that plays once, and a wrap for one that
-    /// loops, which is where the loop is heard. A clip that does not know its length has no end to be
-    /// kept inside, so only the lower bound applies to it.
+    /// Keeps a position inside the clip: the end for a voice that plays once. A clip that does not
+    /// know its length has no end to be kept inside, so only the lower bound applies to it.
     /// </summary>
     private TimeSpan ClampPosition(TimeSpan position)
     {
@@ -788,6 +622,7 @@ public sealed class Voice : IDisposable
             return position;
         }
 
+        // A looping voice wraps at the end of a pass; one that plays once stops at it.
         return _loops ? TimeSpan.FromTicks(position.Ticks % duration.Ticks) : duration;
     }
 

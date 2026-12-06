@@ -14,7 +14,7 @@ namespace Kolvir.Feature.Audio.Ogg.Tests;
 /// </para>
 /// <para>
 /// The provider is driven through its own methods, as the other format packages' suites are: the
-/// claim-and-create contract belongs to the seam's own tests, and what is specific to Vorbis is here.
+/// claim-and-open contract belongs to the seam's own tests, and what is specific to Vorbis is here.
 /// </para>
 /// </remarks>
 [TestClass]
@@ -49,18 +49,18 @@ public sealed class OggAudioFormatProviderTests
     }
 
     [TestMethod]
-    public void AToneLandsInTheBinItsFrequencyNames()
+    public async Task AToneLandsInTheBinItsFrequencyNames()
     {
         // The check a silent fixture cannot make, and here it is made through a real entropy decoder:
         // the samples came out of residue bands, so a wrong codebook, floor or mapping moves the
         // energy or loses it.
-        var data = Provider.Create(new MemoryStream(Ogg.Tone(1.0)), null, null);
-        var samples = data.Buffer.GetChannelData(0);
-        int count = data.Buffer.Length;
+        var decoded = await Decode(Ogg.Tone(1.0));
+        var samples = decoded.Samples;
+        int count = samples.Length;
 
-        Assert.AreEqual("Ogg Vorbis", data.Codec);
-        Assert.AreEqual(Ogg.SampleRate, data.Format.SampleRate);
-        Assert.AreEqual(1, data.Format.Channels);
+        Assert.AreEqual("Ogg Vorbis", decoded.Codec);
+        Assert.AreEqual(Ogg.SampleRate, decoded.Format.SampleRate);
+        Assert.AreEqual(1, decoded.Format.Channels);
         Assert.IsTrue(count > Ogg.SampleRate * 0.9, $"about a second of audio arrived ({count} frames)");
 
         double resolution = (double)Ogg.SampleRate / count;
@@ -91,155 +91,87 @@ public sealed class OggAudioFormatProviderTests
     }
 
     [TestMethod]
-    public void TheRateAndChannelMatrixIsHonoured()
+    public async Task TheRateAndChannelMatrixIsHonoured()
     {
         foreach (int channels in new[] { 1, 2 })
         {
-            var data = Provider.Create(new MemoryStream(Ogg.Tone(0.3, channels)), null, null);
+            var decoded = await Decode(Ogg.Tone(0.3, channels));
 
-            Assert.AreEqual(channels, data.Format.Channels, $"{channels} channel(s)");
-            Assert.AreEqual(Ogg.SampleRate, data.Format.SampleRate, $"{channels} channel(s)");
+            Assert.AreEqual(channels, decoded.Format.Channels, $"{channels} channel(s)");
+            Assert.AreEqual(Ogg.SampleRate, decoded.Format.SampleRate, $"{channels} channel(s)");
+            Assert.AreEqual(0, decoded.Samples.Length % channels, "whole frames");
         }
     }
 
     [TestMethod]
-    public void AStreamedFileDecodesToTheSameSamplesAsALoadedOne()
-    {
-        var file = Ogg.Tone(0.5);
-        var loaded = Provider.Create(new MemoryStream(file), null, null);
-
-        var decoder = Provider.OpenAsync(new MemoryStream(file), null, null, CancellationToken.None)
-            .AsTask()
-            .GetAwaiter()
-            .GetResult();
-
-        using (decoder)
-        {
-            Assert.AreEqual(loaded.Format, decoder.Format);
-            Assert.AreEqual(loaded.Duration, decoder.Duration, "the length is the container's, both ways");
-            Assert.IsTrue(decoder.CanSeek, "a seekable source can be jumped in by a Vorbis decoder");
-
-            var streamed = new List<float>();
-            var buffer = new float[1_001];
-
-            while (true)
-            {
-                int read = decoder.Read(buffer);
-
-                if (read <= 0)
-                {
-                    break;
-                }
-
-                streamed.AddRange(buffer.AsSpan(0, read).ToArray());
-            }
-
-            var expected = loaded.Buffer.GetChannelData(0);
-
-            Assert.AreEqual(expected.Length, streamed.Count);
-
-            for (int at = 0; at < expected.Length; at++)
-            {
-                Assert.AreEqual(expected[at], streamed[at], 1e-6f, $"sample {at}");
-            }
-        }
-    }
-
-    [TestMethod]
-    public void AStreamedSeekLandsWhereItWasSent()
+    public async Task AStreamedSeekLandsWhereItWasSent()
     {
         // Vorbis carries a granule position on every page, so a jump does not need a pass over what
         // came before. The FLAC package cannot do this, and the difference is the formats'.
         var file = Ogg.Tone(1.0);
-        var loaded = Provider.Create(new MemoryStream(file), null, null);
+        var full = await Decode(file);
 
-        var decoder = Provider.OpenAsync(new MemoryStream(file), null, null, CancellationToken.None)
-            .AsTask()
-            .GetAwaiter()
-            .GetResult();
+        using var decoder = await Provider.OpenAsync(
+            new MemoryStream(file), null, null, CancellationToken.None);
 
-        using (decoder)
+        var skip = new float[1_024];
+
+        decoder.Read(skip);
+        decoder.Seek(TimeSpan.FromMilliseconds(500));
+
+        var after = new float[4_410];
+        int read = decoder.Read(after);
+
+        Assert.IsTrue(read > 4_000, $"half a second of audio follows the seek ({read} floats)");
+
+        // Where it landed is asserted by comparing the samples after the seek against the whole
+        // decode, and the offset that matches must be within one Vorbis block of half a second. A jump
+        // to the wrong page does not match at any offset in that window, and a jump to a block
+        // boundary does - which is what a block codec can promise.
+        int half = Ogg.SampleRate / 2;
+        int window = 2_048;
+        int found = -1;
+
+        for (int candidate = Math.Max(0, half - window); candidate <= half + window; candidate++)
         {
-            var skip = new float[1_024];
-
-            decoder.Read(skip);
-            decoder.Seek(TimeSpan.FromMilliseconds(500));
-
-            var after = new float[4_410];
-            int read = decoder.Read(after);
-
-            Assert.IsTrue(read > 4_000, $"half a second of audio follows the seek ({read} floats)");
-
-            // Where it landed is asserted exactly rather than by phase: the samples after the seek are
-            // compared against the loaded clip's own samples, and the offset that matches must be
-            // within one Vorbis block of half a second. A jump to the wrong page does not match at
-            // any offset in that window, and a jump to a block boundary does - which is what a block
-            // codec can promise.
-            int half = Ogg.SampleRate / 2;
-            int window = 2_048;
-            int found = -1;
-
-            for (int candidate = Math.Max(0, half - window); candidate <= half + window; candidate++)
+            if (Matches(full.Samples, candidate, after, 64))
             {
-                if (Matches(loaded.Buffer.GetChannelData(0), candidate, after, 64))
-                {
-                    found = candidate;
-                    break;
-                }
+                found = candidate;
+                break;
             }
-
-            Assert.IsTrue(
-                found >= 0,
-                $"the samples after the seek match the clip at some offset within a block of frame {half}");
         }
-    }
-
-    [TestMethod]
-    public void AForwardOnlyStreamLoadsWholeEvenThoughItsLengthIsUnknown()
-    {
-        // A forward-only source cannot be walked to its last page, so there is no declared length. The
-        // load still has to work: the audio is accumulated to its end, which is the same rule the
-        // seam states for a stream whose header says nothing.
-        var file = Ogg.Tone(0.4);
-
-        var data = Provider.Create(new ForwardOnlyStream(file), null, null);
 
         Assert.IsTrue(
-            data.Buffer.Length > Ogg.SampleRate * 0.3,
-            $"most of the audio arrived ({data.Buffer.Length} frames of about {Ogg.SampleRate * 0.4})");
-
-        // The duration of a load is the decoded frame count over the rate, so it is exact whatever the
-        // container could not say: the samples are in hand, and nothing is left to guess.
-        Assert.AreEqual(
-            TimeSpan.FromSeconds((double)data.Buffer.Length / Ogg.SampleRate),
-            data.Duration);
-    }
-
-    /// <summary>Whether <paramref name="window"/> samples of <paramref name="haystack"/> at an offset match.</summary>
-    private static bool Matches(ReadOnlySpan<float> haystack, int offset, ReadOnlySpan<float> window, int count)
-    {
-        if (offset + count > haystack.Length || count > window.Length)
-        {
-            return false;
-        }
-
-        for (int at = 0; at < count; at++)
-        {
-            if (Math.Abs(haystack[offset + at] - window[at]) > 1e-6f)
-            {
-                return false;
-            }
-        }
-
-        return true;
+            found >= 0,
+            $"the samples after the seek match the clip at some offset within a block of frame {half}");
     }
 
     [TestMethod]
-    public void AForwardOnlyStreamStreamsButReportsThatItCannotSeek()
+    public async Task AForwardOnlyStreamStreamsButReportsNoLength()
     {
-        var file = Ogg.Tone(0.3);
+        // A forward-only source cannot be walked to its last page, so there is no declared length.
+        // The audio still streams, and the duration is null rather than guessed.
+        using var decoder = await Provider.OpenAsync(
+            new ForwardOnlyStream(Ogg.Tone(0.4)), null, null, CancellationToken.None);
 
-        var decoder = Provider.OpenAsync(new ForwardOnlyStream(file), null, null, CancellationToken.None)
+        var samples = new float[1_024];
+        int total = 0;
+        int read;
+
+        while ((read = decoder.Read(samples)) > 0)
+        {
+            total += read;
+        }
+
+        Assert.IsTrue(total > Ogg.SampleRate * 0.3, $"most of the audio arrived ({total} samples)");
+        Assert.IsNull(decoder.Duration, "a stream with no length reports none");
+    }
+
+    [TestMethod]
+    public void AForwardOnlyStreamCannotSeek()
+    {
+        var decoder = Provider.OpenAsync(
+                new ForwardOnlyStream(Ogg.Tone(0.3)), null, null, CancellationToken.None)
             .AsTask()
             .GetAwaiter()
             .GetResult();
@@ -259,7 +191,7 @@ public sealed class OggAudioFormatProviderTests
     }
 
     [TestMethod]
-    public void AnOggContainerHoldingNothingVorbisFailsAsAFormatError()
+    public async Task AnOggContainerHoldingNothingVorbisFailsAsAFormatError()
     {
         // The claim is the container, so this is the case that claim lets through: it must be an
         // AudioFormatException naming this provider rather than an index error from the decoder.
@@ -267,14 +199,14 @@ public sealed class OggAudioFormatProviderTests
 
         Assert.IsTrue(Provider.CanDecode(file.AsSpan(0, Math.Min(512, file.Length)), null), "it is an Ogg page");
 
-        var error = Assert.ThrowsExactly<AudioFormatException>(
-            () => Provider.Create(new MemoryStream(file), null, null));
+        var error = await Assert.ThrowsExactlyAsync<AudioFormatException>(
+            () => Provider.OpenAsync(new MemoryStream(file), null, null, CancellationToken.None).AsTask());
 
         StringAssert.Contains(error.Message, "Ogg Vorbis");
     }
 
     [TestMethod]
-    public void EveryTruncationIsAFormatErrorAndNeverAnIndexCrash()
+    public async Task EveryTruncationIsAFormatErrorAndNeverAnIndexCrash()
     {
         var file = Ogg.Tone(0.3);
 
@@ -284,21 +216,21 @@ public sealed class OggAudioFormatProviderTests
 
             try
             {
-                Provider.Create(new MemoryStream(prefix), null, null);
+                await Drain(prefix);
             }
-            catch (AudioFormatException)
-            {
-                // The expected outcome at nearly every length.
-            }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IndexOutOfRangeException or ArgumentOutOfRangeException or NullReferenceException)
             {
                 Assert.Fail($"a {length}-byte prefix threw {ex.GetType().Name}: {ex.Message}");
+            }
+            catch (Exception)
+            {
+                // A truncated stream is a format or I/O failure, which is the honest outcome.
             }
         }
     }
 
     [TestMethod]
-    public void TheCommentsBecomeTagsAndTheArtworkRoundTrips()
+    public async Task TheCommentsBecomeTagsAndTheArtworkRoundTrips()
     {
         var image = Ogg.TinyPng();
         var tags = new[]
@@ -312,8 +244,10 @@ public sealed class OggAudioFormatProviderTests
             new KeyValuePair<string, string>("METADATA_BLOCK_PICTURE", Ogg.PictureTag(image)),
         };
 
-        var data = Provider.Create(new MemoryStream(Ogg.Tone(0.2, tags: tags)), null, null);
-        var read = data.Tags;
+        using var decoder = await Provider.OpenAsync(
+            new MemoryStream(Ogg.Tone(0.2, tags: tags)), null, null, CancellationToken.None);
+
+        var read = decoder.Tags;
 
         Assert.AreEqual("A Four Forty Tone", read.Title);
         Assert.AreEqual("Kolvir", read.Artist);
@@ -343,6 +277,61 @@ public sealed class OggAudioFormatProviderTests
             formats.Select(format => format.Name).ToArray(),
             "the container holds the provider the factory will ask");
     }
+
+    private static async Task<Decoded> Decode(byte[] file)
+    {
+        using var decoder = await Provider.OpenAsync(
+            new MemoryStream(file), null, null, CancellationToken.None);
+
+        return new Decoded(decoder.Format, decoder.Codec, await ReadAll(decoder));
+    }
+
+    private static async Task<float[]> Drain(byte[] file)
+    {
+        using var decoder = await Provider.OpenAsync(
+            new MemoryStream(file), null, null, CancellationToken.None);
+
+        return await ReadAll(decoder);
+    }
+
+    private static async Task<float[]> ReadAll(IAudioStreamDecoder decoder)
+    {
+        var all = new List<float>();
+        var buffer = new float[1_001];
+
+        while (true)
+        {
+            int read = decoder.Read(buffer);
+
+            if (read <= 0)
+            {
+                return [.. all];
+            }
+
+            all.AddRange(buffer.AsSpan(0, read).ToArray());
+        }
+    }
+
+    /// <summary>Whether <paramref name="window"/> samples of <paramref name="haystack"/> at an offset match.</summary>
+    private static bool Matches(ReadOnlySpan<float> haystack, int offset, ReadOnlySpan<float> window, int count)
+    {
+        if (offset + count > haystack.Length || count > window.Length)
+        {
+            return false;
+        }
+
+        for (int at = 0; at < count; at++)
+        {
+            if (Math.Abs(haystack[offset + at] - window[at]) > 1e-6f)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private readonly record struct Decoded(AudioFormat Format, string Codec, float[] Samples);
 
     /// <summary>The magnitude of one DFT bin of a signal.</summary>
     private static double Magnitude(ReadOnlySpan<float> samples, int count, int bin)

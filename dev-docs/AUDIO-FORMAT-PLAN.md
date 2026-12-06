@@ -1,5 +1,14 @@
 # The audio format plan
 
+> **Superseded in part (streaming only).** This document describes a design in which `Load` decodes a
+> whole file into an `AudioBuffer` under a 64 MiB decoded-size limit and `OpenAsync` is the streaming
+> opt-in. That design was built and then removed: `Load`, `BufferLimit`, `AudioClipData`,
+> `IAudioFormatProvider.Create` and `IAudioStreamProvider` are gone, and `OpenAsync` is the only way
+> to make a clip. Every decision below that assumes a buffered path - D4's `Load` entry points, D7 in
+> full, the `DefaultBufferLimit` API sketch, and the CBR-duration reasoning that existed to give
+> `Load` an exact length - is historical. Where the two disagree, [AUDIO.md](AUDIO.md) and the code
+> are current.
+
 Status: **plan only. Nothing described here is built.** This document proposes a format-provider
 seam in `Kolvir.Feature.Audio`, a player-complete `AudioClip`, and a package for the first
 compressed format (MP3), so that the API an application uses to load a WAV stream is the same one it
@@ -431,15 +440,13 @@ of the provider seam covers.
 public sealed class AudioClipFactory
 {
     public const int HeaderLength = 512;
-    public const long DefaultBufferLimit = 64L * 1024 * 1024;
+
+    // Superseded: DefaultBufferLimit, BufferLimit, Load, LoadFromPath and LoadFromBytes are gone.
+    // The surface that remains is the constructor, Providers, OpenAsync and OpenFromPathAsync.
 
     public AudioClipFactory(IAudioEngine engine, IEnumerable<IAudioFormatProvider> providers);
-    public long BufferLimit { get; init; }
     public IReadOnlyList<IAudioFormatProvider> Providers { get; }
 
-    public AudioClip Load(Stream stream, IAudioFormatOptions? options = null);
-    public AudioClip LoadFromPath(string path, IAudioFormatOptions? options = null);
-    public AudioClip LoadFromBytes(ReadOnlySpan<byte> bytes, IAudioFormatOptions? options = null);
     public ValueTask<AudioClip> OpenAsync(
         Stream stream, IAudioFormatOptions? options = null, CancellationToken ct = default);
     public ValueTask<AudioClip> OpenFromPathAsync(
@@ -559,6 +566,11 @@ thing the image version has no need of: when options were supplied and a provide
 **declared** bytes, the message names the declared type as well as the provider (D5).
 
 ### D7. `Load` decodes and buffers; `OpenAsync` streams; only one of them holds what it reads
+
+> **Superseded.** `Load`, `LoadFromPath`, `LoadFromBytes`, `BufferLimit`, `TooLargeToBuffer`,
+> `AudioClipData`, `IsStreamed` and `IAudioStreamProvider` no longer exist. `OpenAsync` and
+> `OpenFromPathAsync` are the only entry points, every provider streams, and there is no decoded-size
+> bound or buffered fallback. The paragraph below is kept as the record of what was built before.
 
 Two kinds of entry point, and the rule that decides which is which is stated once:
 
@@ -972,6 +984,9 @@ decoder has already read. That is why `Tags` is on `IAudioStreamDecoder` and not
 - **`AudioLoadOptions.ScanForDuration`** (default true) governs `Load` and is ignored by `OpenAsync`. A
   caller loading a large VBR file who does not need the exact length can turn the scan off and get
   `null` instead of a pass over the file.
+
+  > **Superseded.** `Load` and `ScanForDuration` are gone. Streaming never scans, so the option had
+  > nothing left to govern and was removed with the buffered path.
 - **Raw PCM has a duration when the source does**: the byte count is the frame count, so a file
   answers and a live stream does not - the same rule, arriving from a third direction.
 - **The unknown case is tested as `MpegFile.Length < 0`**, not as `Duration == TimeSpan.Zero`.

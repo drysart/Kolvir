@@ -128,7 +128,7 @@ arrive as a single plane, and the graph would play mono without anything being w
 | `GainNode` | One a-rate `AudioParam` multiplying its input: volume, fades, and the envelope of a `Voice`. |
 | `ConstantSourceNode` | A constant offset with an a-rate `AudioParam`, so a parameter can be driven by a signal. `Start(when)` and `Stop(when)` are scheduled like any other source's, and it is the fixture every DSP test is built on. |
 | `AudioBufferSourceNode` | Plays an `AudioBuffer` once or in a loop, with `PlaybackRate` and `Detune` as a-rate parameters and `Start(when, offset, duration)` / `Stop(when)` scheduling. Raises `Ended`. |
-| `StreamSourceNode` | Plays an `IAudioStreamDecoder` - a sound decoded as it plays. A bounded ring of interleaved frames, a dedicated feeder thread that starts on play, the same interpolation `AudioBufferSourceNode` applies, and `Start(when)`/`Stop(when)`/`Pause`/`Resume`/`Seek`. `FramesPlayed`, `Underruns` and `IsBuffering` are polled; `Ended` is raised on the render thread exactly as the buffer source raises it, for the end of the input. A decode failure is `Faulted` with the decoder's message rather than an end. |
+| `StreamSourceNode` | Plays an `IAudioStreamDecoder` - a sound decoded as it plays. A bounded ring of interleaved frames, a dedicated feeder thread that starts on play, the same interpolation `AudioBufferSourceNode` applies, and `Start(when)`/`Stop(when)`/`Pause`/`Resume`/`Seek`. Looping is a wrap of that ring rather than a native repeat, and `Loops` is live: the feeder reads it before every pass, so it can be turned on or off while the sound plays, and a wrap starts while the tail of the pass it replaces is still buffered. `FramesPlayed`, `Underruns` and `IsBuffering` are polled; `Ended` is raised on the render thread exactly as the buffer source raises it, for the end of the input. A decode failure is `Faulted` with the decoder's message rather than an end. |
 | `OscillatorNode` and `PeriodicWave` | Sine, square, sawtooth, triangle or a custom wave, from band-limited tables. `Frequency` and `Detune` are a-rate. |
 | `DelayNode` | A delay line whose maximum length is fixed at construction; the only node that can make a cycle legal. |
 | `BiquadFilterNode` | Eight responses from the specification's coefficients. `GetFrequencyResponse` reads the filter out on the caller's thread. |
@@ -141,8 +141,10 @@ arrive as a single plane, and the graph would play mono without anything being w
 | `AnalyserNode` | A pass-through that keeps the last `FftSize` frames and transforms them when a meter asks, on the asking thread. |
 | `AudioWorkletNode<TProcessor>` | The application's own `AudioProcessor`, hosted in the graph: a func that builds it, the parameters it declares, and `Enqueue` to reach it between quanta. |
 
-`AudioBufferSourceNode` is the whole of clip playback: `Voice` is one of these and a `GainNode`, which
-is why `playbackRate` is the pitch control and `loop` is the same loop the clip API has.
+A clip is playback through `StreamSourceNode`: `Voice` is one of those and a `GainNode`, and every
+clip behaviour - the position, the seek, and a loop that wraps a stream - is the node's. A
+`AudioBufferSourceNode` remains a graph primitive for content that is already in memory, which is what
+the zero-input `AudioWorkletNode` path and any synthetic buffer use; a clip never is one.
 
 A `StereoPannerNode` pans by equal power, so a mono signal panned centre arrives at -3 dB in each
 channel rather than at full level in both. That is the specification's arithmetic and not a defect, but

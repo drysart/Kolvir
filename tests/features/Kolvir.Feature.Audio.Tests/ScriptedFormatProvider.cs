@@ -35,14 +35,18 @@ internal sealed class ScriptedFormatProvider : AudioFormatProvider
     /// <summary>How many times this provider has been asked whether it claims a stream.</summary>
     public int Claims { get; private set; }
 
-    /// <summary>How many times this provider has been asked to decode a stream.</summary>
+    /// <summary>How many times this provider has been asked to open a stream.</summary>
     public int Decodes { get; private set; }
 
     public override string Name => _name;
 
     public override int Priority => _priority;
 
-    public override AudioClipData Create(Stream stream, string? extensionHint, IAudioFormatOptions? options)
+    public override ValueTask<IAudioStreamDecoder> OpenAsync(
+        Stream stream,
+        string? extensionHint,
+        IAudioFormatOptions? options,
+        CancellationToken cancellationToken)
     {
         Decodes++;
 
@@ -51,7 +55,7 @@ internal sealed class ScriptedFormatProvider : AudioFormatProvider
             throw new InvalidDataException($"'{_name}' cannot decode this stream.");
         }
 
-        throw new InvalidOperationException($"'{_name}' was not expected to be asked to decode a stream.");
+        throw new InvalidOperationException($"'{_name}' was not expected to be asked to open a stream.");
     }
 
     protected override bool CanDecodeHeader(ReadOnlySpan<byte> header) => Answer();

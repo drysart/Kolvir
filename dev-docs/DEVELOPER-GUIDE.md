@@ -8411,13 +8411,15 @@ foreach (var device in audio.Devices)          // real devices, then the silent 
     Console.WriteLine($"{device.Name}{(device.IsDefault ? " (default)" : string.Empty)}");
 }
 
-var clip = audio.Load(File.OpenRead("click.wav"));
+// Every clip streams: the header is read now, the rest is decoded as it plays.
+var clip = await audio.OpenAsync(File.OpenRead("click.wav"));
 
 clip.Play();                                   // the default device, fire and forget
 clip.Play(volume: 0.4f);
 
 using var voice = clip.Start(device: audio.Devices[0], loop: true);
 voice.Volume = 0.6f;
+voice.Loops = false;                           // live: the pass in progress ends at its end
 voice.Pause();
 voice.Resume();
 voice.Stop();
@@ -8440,6 +8442,14 @@ late audio callback cannot make the readout drift. `Finished` is posted through
 `Application.BeginInvoke`, so a handler may touch controls; it fires for a clip that reached its end
 or whose device went away, not for a voice the application stopped.
 
+**Looping is a switch on the voice rather than a decision made when it starts.** `Voice.Loops` is
+readable and writable while the sound plays: turning it off lets the current pass end at the end of
+the stream, and turning it on wraps the pass that is playing, gaplessly, because the feeder re-seeks
+while its tail is still buffered. `clip.Start(loop: true)` is the same switch set once, and both
+routes refuse a stream that cannot seek with `NotSupportedException` - bind a checkbox's enabled state
+to `Voice.CanSeek` rather than letting the handler throw. A voice that has already ended is not
+brought back by setting it; start another voice.
+
 | | Windows | macOS | Linux |
 |---|---|---|---|
 | Enumeration | MMDevice (`IMMDeviceEnumerator`) | CoreAudio HAL (`kAudioHardwarePropertyDevices`) | PulseAudio (`pa_context_get_sink_info_list`) |
@@ -8451,12 +8461,13 @@ One stream per device, not per voice: the graph mixes every node into the device
 packed dependency groups put it under `net10.0-windows` only, so a Linux or macOS application never
 restores it.
 
-**WAV is decoded in managed code, into planar float.** Nothing native is needed for a beep, and one
-format - the format the graph renders and every sink takes - means nothing is converted between the
-decoder and the mixer. 8-, 16-, 24- and 32-bit integers, 32-bit floats and the
-`WAVE_FORMAT_EXTENSIBLE` header are all converted on the way in; a compressed or truncated file throws
-from `Load` rather than playing as silence, on every machine, whether or not there is anything to hear
-it through.
+**WAV is decoded in managed code, into interleaved float.** Nothing native is needed for a beep, and
+one format - the format the graph renders and every sink takes - means nothing is converted between
+the decoder and the mixer. 8-, 16-, 24- and 32-bit integers, 32-bit floats and the
+`WAVE_FORMAT_EXTENSIBLE` header are all converted on the way in. `OpenAsync` throws on a file whose
+header it cannot read, on every machine, whether or not there is anything to hear it through; a file
+that is corrupt further in surfaces at playback as a faulted voice rather than as silence. There is no
+whole-file decode and no decoded-size limit: WAV and raw PCM stream like the compressed formats.
 
 ### The processing graph
 
