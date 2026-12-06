@@ -113,6 +113,13 @@ A `ChannelCountMode` of `Max` takes the widest input, `ClampedMax` the destinati
 `Explicit` the node's own `ChannelCount`. Mixing uses the spec's matrices, so up-mixing mono to
 stereo is the same arithmetic here as in a browser.
 
+A node with no input has no width to take, so a source is mono unless its content decides otherwise:
+`AudioBufferSourceNode`'s output port is as wide as its buffer and `StreamSourceNode`'s as wide as
+its decoder's format, both stated with `FixedOutputChannels` - the same mechanism the splitter, the
+merger and the panner use to insist on a port count. That matters because the destination is where a
+one-channel input is spread across every speaker: a stereo source that reported one channel would
+arrive as a single plane, and the graph would play mono without anything being wrong downstream.
+
 ### Implemented
 
 | Node | What it is |

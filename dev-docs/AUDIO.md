@@ -272,12 +272,19 @@ beginning where this one's block size puts it. Those pairs are monotone in the f
 the search estimates from the file's proportions, corrects, and bisects only when the estimate misses -
 and it keeps the pairs it validated, so a scrubber drag converges in one or two probes per seek.
 
-Three shapes inside the seam are worth naming, because they decide the platform halves:
+Four shapes inside the seam are worth naming, because they decide the platform halves:
 
 - **One stream per device.** The graph mixes every node into the destination's stereo (or mono)
   output, so a device has a stream and a voice is two nodes in it. Nothing loops natively any more: a
   loop is a `AudioBufferSourceNode` reading its own buffer again, which costs nothing and behaves the
   same on all three platforms.
+- **The sink says what its channels mean.** Interleaved float frames and a count are not a layout: two
+  samples per frame are the front-left and front-right pair on a stereo endpoint and something else on
+  a 5.1 one. `IPlatformAudio.Channels` reports what a device mixes to, asked where the device was
+  enumerated because the sink opens on the render thread, which has no COM apartment to ask from
+  itself. On Windows that becomes a mastering voice as wide as the endpoint and a source voice whose
+  `WAVEFORMATEXTENSIBLE` mask is `0x3`; on PulseAudio a stream channel map; on Core Audio the stereo
+  pair is the convention a two-channel `AudioStreamBasicDescription` already states.
 - **Clips are float32 planes.** The providers scale 8-, 16-, 24- and 32-bit integers and pass
   32-bit floats through, and the sinks take interleaved float, so between the decoder and the device
   nothing is converted - and a clip is a `Span<float>` per channel rather than a byte buffer.
