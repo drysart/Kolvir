@@ -39,6 +39,10 @@ public sealed class Mp3StreamTests
 
         Assert.AreEqual(frames * Mp3.SamplesPerFrame, first.Length);
 
+        // The elapsed time is the quantity under test: what a wrap's seek and refill really cost,
+        // against a reserve expressed in audio time. It is decoder CPU work, so there is no clock to
+        // inject in its place.
+        // wall-clock-exempt: the seek cost is what is being measured
         var clock = System.Diagnostics.Stopwatch.StartNew();
 
         decoder.Seek(TimeSpan.Zero);
