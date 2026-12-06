@@ -321,8 +321,9 @@ internal sealed class ImageSourceLoadingState
         {
             Waiting.Remove(image);
             FailTo(image, new NotSupportedException(
-                $"No registered loader factory produces {nameof(ImageData)} for '{_sourceUri}'. Register " +
-                "one with services.AddAssetLoaderFactory(), or clear the URI."));
+                $"Nothing registered can load '{_sourceUri}' as {nameof(ImageData)}. Register a transport " +
+                "that claims the URI and an image decoder - or services.AddHttpAssetLoading(), which " +
+                "registers both - or clear the URI."));
 
             return;
         }

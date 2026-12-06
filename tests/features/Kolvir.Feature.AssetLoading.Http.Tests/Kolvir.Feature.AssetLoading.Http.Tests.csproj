@@ -44,6 +44,11 @@
     <ProjectReference Include="..\..\..\src\core\Kolvir\Kolvir.csproj" />
     <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.AssetLoading\Kolvir.Feature.AssetLoading.csproj" />
     <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.AssetLoading.Http\Kolvir.Feature.AssetLoading.Http.csproj" />
+    <!-- The image decoder, so the suite exercises the call an application makes rather than a
+         transport with nothing on the other end of it: AddHttpAssetLoading() lives in this package now
+         (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D11), and the end-to-end image tests are what prove
+         the seam - a transport that never names ImageData, and a decoder that produces it. -->
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.AssetLoading.Imaging\Kolvir.Feature.AssetLoading.Imaging.csproj" />
   </ItemGroup>
 
 </Project>

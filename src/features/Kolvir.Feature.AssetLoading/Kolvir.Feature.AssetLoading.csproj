@@ -14,12 +14,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <!-- AOT compatible for the same reason the library is: an application that opts in publishes the
-         same way whether it did or not. Nothing here reflects over a type - the factory's result type
-         is compared with `==`, which is one of the reasons the default implementation is written that
-         way (dev-docs/ASSET-LOADING.md section 2.1) - and the container is handed factory delegates
-         rather than types to construct. -->
+         same way whether it did or not. Nothing here reflects over a type - a decoder's result type
+         is a dictionary key compared with `==`, which is one of the reasons the lookup is written
+         that way (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D5) - and the container is handed instances
+         and factory delegates rather than types to discover by reflection. -->
     <IsAotCompatible>true</IsAotCompatible>
-    <Description>Priority-ordered asset loading for Kolvir: one manager that decides when a load starts, loader handles the application's factories make, and an availability gate the loader owns.</Description>
+    <Description>Priority-ordered asset loading for Kolvir: one manager that decides when a load starts, the transport and decoder seam an application registers, and an availability gate the transport owns.</Description>
   </PropertyGroup>
 
   <ItemGroup>

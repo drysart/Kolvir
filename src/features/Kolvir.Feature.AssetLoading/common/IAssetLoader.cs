@@ -7,11 +7,11 @@ namespace Kolvir.Feature.AssetLoading;
 /// <para>
 /// A loader is not a fetch. It is the per-consumer half of one - it carries that consumer's
 /// <see cref="Priority"/> and that consumer's cancellation token - and it is cheap to make. Two
-/// controls that want the same bytes get two handles, not one: sharing one instance would make them
-/// fight over a single priority and a single cancellation, so one control being disposed would
-/// cancel the other's image (dev-docs/ASSET-LOADING.md section 4.1). The sharing that saves the
-/// bytes belongs underneath, in the factory that wrote the URI logic, which refcounts one fetch and
-/// completes every handle held over it.
+/// controls that want the same bytes get two handles, and now two fetches as well: a transport hands
+/// out a stream, a stream has a position, and two decoders over one would interleave
+/// (dev-docs/ASSET-LOADING.md section 4.1 and dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D7). What is
+/// shared is nothing at all, which is what makes one control being disposed unable to disturb
+/// another's request.
 /// </para>
 /// <para>
 /// An instance is used by one request at a time. <see cref="IAssetLoadManager"/> rejects a second
@@ -84,7 +84,7 @@ public interface IAssetLoader
     void RemovePriorityChangedHandler(Action<object> handler);
 
     /// <summary>
-    /// Whether a load may start right now, according to whoever knows - a capacity the factory is
+    /// Whether a load may start right now, according to whoever knows - a capacity the transport is
     /// holding, a memory budget, or nothing at all.
     /// </summary>
     /// <remarks>
@@ -113,7 +113,7 @@ public interface IAssetLoader
     /// <returns>A token that removes the handler when it is disposed.</returns>
     /// <remarks>
     /// <para>
-    /// The notification means "ask again", not "here is your slot". A factory raises it on the
+    /// The notification means "ask again", not "here is your slot". A transport raises it on the
     /// request whose own capacity opened - its own domain, its own format - rather than on every
     /// queued request, or every scroll would re-walk the whole queue for a slot that was never
     /// theirs (section 4.2).
@@ -122,7 +122,7 @@ public interface IAssetLoader
     /// <b>It is expected to be raised from the thread that finished a fetch.</b> An <c>https</c>
     /// loader completes on a pool thread, decrements its per-domain count and says so from there, and
     /// that is the contract working as designed: the manager moves the notification onto the UI
-    /// thread itself, so a factory may raise it from wherever the count moved. Raising it on the UI
+    /// thread itself, so a transport may raise it from wherever the count moved. Raising it on the UI
     /// thread when you can simply skips that post.
     /// </para>
     /// <para>
@@ -151,8 +151,8 @@ public interface IAssetLoader
     /// A task that completes when the load has produced its result, with that result, or faults with
     /// the reason it failed. The manager observes it and hands the outcome to the caller; the task
     /// is also what tells the manager the load has ended, so a task that never completes is a
-    /// request that never leaves the running state. The value belongs to that one caller - a factory
-    /// shares the fetch, never one decoded value between two handles (section 4.1) - which is what
+    /// request that never leaves the running state. The value belongs to that one caller - a
+    /// transport never shares one decoded value between two handles (section 4.1) - which is what
     /// lets the manager dispose it when there is no caller left to receive it (section 3.9).
     /// </returns>
     /// <remarks>

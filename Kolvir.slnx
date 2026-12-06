@@ -36,6 +36,7 @@
     <Project Path="src/features/Kolvir.Feature.AnimatedWebp/Kolvir.Feature.AnimatedWebp.csproj" />
     <Project Path="src/features/Kolvir.Feature.AssetLoading/Kolvir.Feature.AssetLoading.csproj" />
     <Project Path="src/features/Kolvir.Feature.AssetLoading.Http/Kolvir.Feature.AssetLoading.Http.csproj" />
+    <Project Path="src/features/Kolvir.Feature.AssetLoading.Imaging/Kolvir.Feature.AssetLoading.Imaging.csproj" />
     <Project Path="src/features/Kolvir.Feature.Animations/Kolvir.Feature.Animations.csproj" />
     <Project Path="src/features/Kolvir.Feature.Automation/Kolvir.Feature.Automation.csproj" />
     <Project Path="src/features/Kolvir.Feature.Audio/Kolvir.Feature.Audio.csproj" />

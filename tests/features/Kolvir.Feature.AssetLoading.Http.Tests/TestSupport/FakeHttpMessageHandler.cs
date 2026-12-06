@@ -71,6 +71,13 @@ internal sealed class FakeRequest
     public void Respond(HttpStatusCode status, byte[] body) =>
         _response.TrySetResult(new HttpResponseMessage(status) { Content = new ByteArrayContent(body) });
 
+    /// <summary>Answers the request with a body the test can watch being closed.</summary>
+    /// <param name="status">The status code to answer with.</param>
+    /// <param name="content">The body. A <see cref="StreamContent"/> disposes the stream it wraps when
+    /// the response is disposed, which is what makes "the body was closed" observable.</param>
+    public void Respond(HttpStatusCode status, HttpContent content) =>
+        _response.TrySetResult(new HttpResponseMessage(status) { Content = content });
+
     /// <summary>Stops the request the way an aborted connection does.</summary>
     private void Cancel() => _response.TrySetCanceled(Token);
 }
@@ -121,6 +128,11 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
     /// <summary>Answers one recorded request.</summary>
     /// <param name="index">Which request, in arrival order.</param>
     public void Respond(int index) => Requests[index].Respond(StatusCode, Body);
+
+    /// <summary>Answers one recorded request with a body the test supplies.</summary>
+    /// <param name="index">Which request, in arrival order.</param>
+    /// <param name="content">The body.</param>
+    public void RespondWith(int index, HttpContent content) => Requests[index].Respond(StatusCode, content);
 
     /// <summary>Answers every request that is still waiting.</summary>
     public void RespondToEverything()

@@ -1,30 +1,36 @@
+using Kolvir.Feature.AssetLoading.Imaging;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Kolvir.Feature.AssetLoading.Http.Tests;
 
 /// <summary>
-/// The registration: one call, what it puts in the container, what the factory claims, and the
-/// transport options an application supplies (dev-docs/ASSET-LOADING.md section 2.2).
+/// The registration: one call, what it puts in the container, what the transport claims, and the
+/// options an application supplies (dev-docs/ASSET-LOADING.md section 2.2 and
+/// dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D11).
 /// </summary>
 [TestClass]
 [TestCategory("Feature")]
 [TestCategory("AssetLoading.Http")]
-public sealed class HttpAssetLoaderRegistrationTests : HttpAssetLoadingTestBase
+public sealed class HttpAssetTransportRegistrationTests : HttpAssetLoadingTestBase
 {
     [TestMethod]
-    public void OneCallRegistersTheManagerTheOptionsAndTheFactory()
+    public void OneCallRegistersTheManagerTheOptionsTheTransportAndTheDecoder()
     {
-        var options = new HttpAssetLoaderOptions();
+        var options = new HttpAssetTransportOptions();
         using ServiceProvider provider = CreateProvider(options, new FakeHttpMessageHandler());
 
-        Assert.AreSame(options, provider.GetRequiredService<HttpAssetLoaderOptions>(), "the caller's object is the one in the container");
+        Assert.AreSame(options, provider.GetRequiredService<HttpAssetTransportOptions>(), "the caller's object is the one in the container");
         Assert.IsNotNull(provider.GetRequiredService<IAssetLoadManager>(), "the manager is registered by the one call");
-        Assert.AreEqual(1, provider.GetServices<IAssetLoaderFactory>().Count(), "one factory, not one per registration");
-        Assert.IsInstanceOfType<HttpAssetLoaderFactory>(provider.GetServices<IAssetLoaderFactory>().Single());
+        Assert.AreEqual(1, provider.GetServices<IAssetTransport>().Count(), "one transport, not one per registration");
+        Assert.IsInstanceOfType<HttpAssetTransport>(provider.GetServices<IAssetTransport>().Single());
+        Assert.AreEqual(
+            1,
+            provider.GetServices<IAssetDecoder>().Count(),
+            "and one decoder, which is the half that turns the body into an image");
     }
 
     [TestMethod]
-    public void CallingTheRegistrationTwiceLeavesOneFactory()
+    public void CallingTheRegistrationTwiceLeavesOneTransportAndOneDecoder()
     {
         var services = new ServiceCollection();
         services.AddSingleton<IImageDataFactory>(static _ => new ImageDataFactory());
@@ -35,15 +41,16 @@ public sealed class HttpAssetLoaderRegistrationTests : HttpAssetLoadingTestBase
 
         Assert.AreEqual(
             1,
-            provider.GetServices<IAssetLoaderFactory>().Count(),
-            "TryAddEnumerable recognises the factory's implementation type, so the second call adds nothing");
+            provider.GetServices<IAssetTransport>().Count(),
+            "TryAddEnumerable recognises the transport's implementation type, so the second call adds nothing");
+        Assert.AreEqual(1, provider.GetServices<IAssetDecoder>().Count(), "and the decoder is added once too");
         Assert.IsNotNull(provider.GetRequiredService<IAssetLoadManager>(), "and AddAssetLoading() stays idempotent too");
     }
 
     [TestMethod]
-    public void TheFactoryClaimsAbsoluteHttpAndHttpsUrisOnly()
+    public void TheTransportClaimsAbsoluteHttpAndHttpsUrisOnly()
     {
-        using ServiceProvider provider = CreateProvider(new HttpAssetLoaderOptions(), new FakeHttpMessageHandler());
+        using ServiceProvider provider = CreateProvider(new HttpAssetTransportOptions(), new FakeHttpMessageHandler());
         IAssetLoaderProvider loaders = Loaders(provider);
 
         Assert.IsTrue(loaders.TryCreateAssetLoader<ImageData>("https://example.test/a.png", out _), "https is claimed");
@@ -61,7 +68,7 @@ public sealed class HttpAssetLoaderRegistrationTests : HttpAssetLoadingTestBase
     public async Task AClaimedUriIsLoadedThroughTheManagerAsImageData()
     {
         var handler = new FakeHttpMessageHandler();
-        using ServiceProvider provider = CreateProvider(new HttpAssetLoaderOptions(), handler);
+        using ServiceProvider provider = CreateProvider(new HttpAssetTransportOptions(), handler);
 
         ImageData image = await Load(provider, "https://example.test/logo.png");
 
@@ -74,7 +81,7 @@ public sealed class HttpAssetLoaderRegistrationTests : HttpAssetLoadingTestBase
     public async Task TheLoaderSendsAProductUserAgentByDefault()
     {
         var handler = new FakeHttpMessageHandler();
-        using ServiceProvider provider = CreateProvider(new HttpAssetLoaderOptions(), handler);
+        using ServiceProvider provider = CreateProvider(new HttpAssetTransportOptions(), handler);
 
         await Load(provider, "https://example.test/a.png");
 
@@ -86,7 +93,7 @@ public sealed class HttpAssetLoaderRegistrationTests : HttpAssetLoadingTestBase
     public async Task ACustomUserAgentReplacesTheDefault()
     {
         var handler = new FakeHttpMessageHandler();
-        using ServiceProvider provider = CreateProvider(new HttpAssetLoaderOptions { UserAgent = "MyApp/2.1" }, handler);
+        using ServiceProvider provider = CreateProvider(new HttpAssetTransportOptions { UserAgent = "MyApp/2.1" }, handler);
 
         await Load(provider, "https://example.test/a.png");
 
@@ -98,7 +105,7 @@ public sealed class HttpAssetLoaderRegistrationTests : HttpAssetLoadingTestBase
     {
         var handler = new FakeHttpMessageHandler();
         using var client = new HttpClient(handler);
-        var options = new HttpAssetLoaderOptions { HttpClient = client };
+        var options = new HttpAssetTransportOptions { HttpClient = client };
 
         using ServiceProvider provider = CreateProvider(options);
 
@@ -115,7 +122,7 @@ public sealed class HttpAssetLoaderRegistrationTests : HttpAssetLoadingTestBase
     {
         var handler = new FakeHttpMessageHandler();
         using var client = new HttpClient(handler);
-        var options = new HttpAssetLoaderOptions { HttpClient = client, MessageHandler = handler };
+        var options = new HttpAssetTransportOptions { HttpClient = client, MessageHandler = handler };
 
         using ServiceProvider provider = CreateProvider(options);
 

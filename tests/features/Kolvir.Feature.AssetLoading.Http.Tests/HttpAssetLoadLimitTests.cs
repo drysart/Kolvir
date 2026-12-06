@@ -14,7 +14,7 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
     [TestMethod]
     public async Task ThePerHostLimitStopsASecondRequestToThatHostAndNotOneToAnother()
     {
-        var options = new HttpAssetLoaderOptions { MaxConcurrentRequests = 10, MaxConcurrentRequestsPerHost = 1 };
+        var options = new HttpAssetTransportOptions { MaxConcurrentRequests = 10, MaxConcurrentRequestsPerHost = 1 };
         var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
         using ServiceProvider provider = CreateProvider(options, handler);
 
@@ -44,7 +44,7 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
     [TestMethod]
     public async Task TheTotalLimitStopsARequestToAnotherHost()
     {
-        var options = new HttpAssetLoaderOptions { MaxConcurrentRequests = 1, MaxConcurrentRequestsPerHost = 10 };
+        var options = new HttpAssetTransportOptions { MaxConcurrentRequests = 1, MaxConcurrentRequestsPerHost = 10 };
         var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
         using ServiceProvider provider = CreateProvider(options, handler);
 
@@ -69,7 +69,7 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
     [TestMethod]
     public async Task RaisingTheTotalLimitAtRuntimeAdmitsQueuedWork()
     {
-        var options = new HttpAssetLoaderOptions { MaxConcurrentRequests = 1, MaxConcurrentRequestsPerHost = 10 };
+        var options = new HttpAssetTransportOptions { MaxConcurrentRequests = 1, MaxConcurrentRequestsPerHost = 10 };
         var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
         using ServiceProvider provider = CreateProvider(options, handler);
 
@@ -93,7 +93,7 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
     [TestMethod]
     public async Task RaisingThePerHostLimitAdmitsThatHostsQueuedWorkAndLeavesTheOtherHostAlone()
     {
-        var options = new HttpAssetLoaderOptions { MaxConcurrentRequests = 3, MaxConcurrentRequestsPerHost = 1 };
+        var options = new HttpAssetTransportOptions { MaxConcurrentRequests = 3, MaxConcurrentRequestsPerHost = 1 };
         var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
         using ServiceProvider provider = CreateProvider(options, handler);
 
@@ -125,7 +125,7 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
     [TestMethod]
     public async Task TheGateReservesNothingAndAnswersTheSameQuestionTheSameWay()
     {
-        var options = new HttpAssetLoaderOptions { MaxConcurrentRequests = 1, MaxConcurrentRequestsPerHost = 1 };
+        var options = new HttpAssetTransportOptions { MaxConcurrentRequests = 1, MaxConcurrentRequestsPerHost = 1 };
         var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
         using ServiceProvider provider = CreateProvider(options, handler);
         IAssetLoaderProvider loaders = Loaders(provider);
@@ -153,7 +153,7 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
     [TestMethod]
     public async Task LoweringALimitAdmitsNothingNewAndAbortsNothingInFlight()
     {
-        var options = new HttpAssetLoaderOptions { MaxConcurrentRequests = 2, MaxConcurrentRequestsPerHost = 2 };
+        var options = new HttpAssetTransportOptions { MaxConcurrentRequests = 2, MaxConcurrentRequestsPerHost = 2 };
         var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
         using ServiceProvider provider = CreateProvider(options, handler);
 
