@@ -34,6 +34,10 @@
     <ProjectReference Include="..\..\..\src\core\Kolvir\Kolvir.csproj" />
     <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
     <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.Audio.Mp3\Kolvir.Feature.Audio.Mp3.csproj" />
+
+    <!-- The plan's rule that artwork decodes through the image factory, asserted here: a format
+         package's tests are the only place the two seams can meet. -->
+    <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.AnimatedGif\Kolvir.Feature.AnimatedGif.csproj" />
   </ItemGroup>
 
 </Project>

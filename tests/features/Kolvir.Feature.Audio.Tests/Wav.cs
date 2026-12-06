@@ -116,6 +116,61 @@ internal static class Wav
         return stream.ToArray();
     }
 
+    /// <summary>A mono 16-bit file with a <c>LIST/INFO</c> chunk in front of its audio, which is where a WAV states its tags.</summary>
+    /// <param name="samples">The samples to write.</param>
+    /// <param name="fields">The INFO fields, in the order the file will hold them.</param>
+    public static byte[] PcmWithInfo(short[] samples, int sampleRate, params (string Id, string Value)[] fields)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+
+        writer.Write(Encoding.ASCII.GetBytes("RIFF"));
+        writer.Write(0);
+        writer.Write(Encoding.ASCII.GetBytes("WAVE"));
+
+        WriteChunk(writer, "fmt ", 16, inner =>
+            WriteFormat(inner, sampleRate, channels: 1, bitsPerSample: 16, formatTag: 1, extensible: false));
+
+        // The LIST size is the list type plus every sub-chunk, each word aligned - written before the
+        // payload because a RIFF chunk header always precedes it.
+        int listSize = 4;
+
+        foreach (var (_, value) in fields)
+        {
+            int length = Encoding.Latin1.GetByteCount(value) + 1;
+
+            listSize += 8 + length + (length % 2);
+        }
+
+        WriteChunk(writer, "LIST", listSize, inner =>
+        {
+            inner.Write(Encoding.ASCII.GetBytes("INFO"));
+
+            foreach (var (id, value) in fields)
+            {
+                var text = Encoding.Latin1.GetBytes(value);
+                int length = text.Length + 1;
+
+                WriteChunk(inner, id, length, payload =>
+                {
+                    payload.Write(text);
+                    payload.Write((byte)0);
+                });
+
+                if (length % 2 != 0)
+                {
+                    inner.Write((byte)0);
+                }
+            }
+        });
+
+        WriteChunk(writer, "data", samples.Length * sizeof(short), inner => WriteSamples(inner, samples, 16));
+
+        Finish(writer);
+
+        return stream.ToArray();
+    }
+
     private static byte[] Build(
         int dataBytes,
         int sampleRate,

@@ -110,9 +110,11 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
 
         bool scanForDuration = options is not AudioLoadOptions load || load.ScanForDuration;
 
+        var (source, tags) = ReadTags(stream);
+
         // The file does not own the stream, which is the contract the load makes: NLayer's stream
         // constructor leaves it open, and Dispose only closes a file it opened itself.
-        using var file = new NLayer.MpegFile(stream);
+        using var file = new NLayer.MpegFile(source);
 
         int channels = file.Channels;
         int sampleRate = file.SampleRate;
@@ -144,14 +146,141 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
                 throw AudioFormatException.TooLargeToBuffer(AudioClipFactory.DefaultBufferLimit);
             }
 
-            return Fill(file, (int)frames, channels, sampleRate);
+            return Fill(file, (int)frames, channels, sampleRate, tags);
         }
 
-        return Accumulate(file, channels, sampleRate);
+        return Accumulate(file, channels, sampleRate, tags);
+    }
+
+    /// <summary>
+    /// Reads the tags in front of the audio, and hands back a stream a decoder can read from the top.
+    /// </summary>
+    /// <param name="stream">The stream as the factory handed it over, positioned at the beginning.</param>
+    /// <returns>
+    /// A stream that still yields every byte - the tag included, because NLayer expects to see it - and
+    /// the fields the tag carried.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// A tag has to be read before the decoder starts, because the decoder is given the stream from the
+    /// beginning and would otherwise consume the tag as audio. The bytes that were looked at are
+    /// therefore replayed in front of the rest, which costs one copy of the tag and nothing else.
+    /// </para>
+    /// <para>
+    /// <b>A stream that can seek is not wrapped.</b> Rewinding it past the tag keeps NLayer's own
+    /// ability to walk the file for a length, and taking that away would silently cost every CBR file
+    /// its exact duration. A stream that cannot seek is replayed, and never scanned - which is the
+    /// difference the two paths are for.
+    /// </para>
+    /// </remarks>
+    private static (Stream Source, AudioTags Tags) ReadTags(Stream stream)
+    {
+        var head = new byte[10];
+        int have = ReadUpTo(stream, head);
+
+        if (have < 10 || !Id3Tags.IsId3v2Header(head))
+        {
+            // No v2 tag: the 128 bytes at the end are the other place a file states its fields, and a
+            // file that cannot say where its end is has to go without.
+            var fallback = Id3v1Tags(stream);
+
+            if (stream.CanSeek)
+            {
+                stream.Position = 0;
+
+                return (stream, fallback);
+            }
+
+            return (new PrefixedStream(head.AsMemory(0, have), stream), fallback);
+        }
+
+        int length = Id3Tags.DeclaredLength(head);
+
+        if (length < 0 || length > Id3Tags.MaxTagBytes)
+        {
+            // An absurd length is a broken header rather than a tag worth reading, and guessing at it
+            // would mean reading the audio into memory to look for its end.
+            if (stream.CanSeek)
+            {
+                stream.Position = 0;
+
+                return (stream, AudioTags.Empty);
+            }
+
+            return (new PrefixedStream(head.AsMemory(0, have), stream), AudioTags.Empty);
+        }
+
+        var tag = new byte[length];
+
+        head.CopyTo(tag, 0);
+
+        // A file that ends inside its own tag is a file a player can still show what it has of.
+        int read = have + ReadUpTo(stream, tag.AsSpan(have));
+        var tags = Id3Tags.Read(tag.AsSpan(0, read));
+
+        if (stream.CanSeek)
+        {
+            stream.Position = 0;
+
+            return (stream, tags);
+        }
+
+        return (new PrefixedStream(tag.AsMemory(0, read), stream), tags);
+    }
+
+    /// <summary>The fields an <c>ID3v1</c> tag carries, when the file can say where its end is.</summary>
+    private static AudioTags Id3v1Tags(Stream stream)
+    {
+        if (!stream.CanSeek)
+        {
+            return AudioTags.Empty;
+        }
+
+        long position = stream.Position;
+
+        try
+        {
+            if (stream.Length < Id3Tags.Id3v1Length)
+            {
+                return AudioTags.Empty;
+            }
+
+            var tail = new byte[Id3Tags.Id3v1Length];
+
+            stream.Position = stream.Length - Id3Tags.Id3v1Length;
+
+            int read = ReadUpTo(stream, tail);
+
+            return read == Id3Tags.Id3v1Length ? Id3Tags.ReadV1(tail) : AudioTags.Empty;
+        }
+        finally
+        {
+            stream.Position = position;
+        }
+    }
+
+    /// <summary>Reads until the buffer is full or the stream ends, and says how much arrived.</summary>
+    private static int ReadUpTo(Stream stream, Span<byte> buffer)
+    {
+        int read = 0;
+
+        while (read < buffer.Length)
+        {
+            int count = stream.Read(buffer[read..]);
+
+            if (count <= 0)
+            {
+                break;
+            }
+
+            read += count;
+        }
+
+        return read;
     }
 
     /// <summary>Decodes exactly the frames the header declared, and refuses a stream that stops short.</summary>
-    private static AudioClipData Fill(NLayer.MpegFile file, int frames, int channels, int sampleRate)
+    private static AudioClipData Fill(NLayer.MpegFile file, int frames, int channels, int sampleRate, AudioTags tags)
     {
         var buffer = new AudioBuffer(channels, frames, sampleRate);
         var scratch = new float[Math.Min(frames, BlockSamples) * channels];
@@ -188,7 +317,7 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
             throw new InvalidDataException("The stream ended before the frames its header declares.");
         }
 
-        return new AudioClipData(buffer, codec: CodecName);
+        return new AudioClipData(buffer, tags, CodecName);
     }
 
     /// <summary>
@@ -244,6 +373,7 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
         }
 
         var peeked = peek.AsSpan(0, read);
+        var tags = Id3Tags.Read(peeked);
         int offset = Mp3FrameHeader.FindFirstFrame(peeked, out var frame);
 
         if (offset < 0)
@@ -272,7 +402,7 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
             source = new PrefixedStream(peek.AsMemory(0, read), stream);
         }
 
-        return new Mp3StreamDecoder(source, stream, frame, tag);
+        return new Mp3StreamDecoder(source, stream, frame, tag, tags);
     }
 
     /// <summary>
@@ -283,7 +413,7 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
     /// until the last frame has arrived, so the samples are accumulated and copied once into the
     /// buffer that is finally allocated.
     /// </remarks>
-    private static AudioClipData Accumulate(NLayer.MpegFile file, int channels, int sampleRate)
+    private static AudioClipData Accumulate(NLayer.MpegFile file, int channels, int sampleRate, AudioTags tags)
     {
         long limit = AudioClipFactory.DefaultBufferLimit;
 
@@ -336,6 +466,6 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamPr
             CollectionsMarshal.AsSpan(planes[channel]).CopyTo(buffer.GetChannelData(channel));
         }
 
-        return new AudioClipData(buffer, codec: CodecName);
+        return new AudioClipData(buffer, tags, CodecName);
     }
 }

@@ -41,6 +41,9 @@ public sealed class WavAudioFormatProvider : AudioFormatProvider
     /// <summary>A <c>fmt </c> chunk larger than this is a broken file rather than a format list.</summary>
     private const int MaxFormatChunk = 64 * 1024;
 
+    /// <summary>A <c>LIST</c> chunk larger than this is not a set of INFO fields.</summary>
+    private const int MaxInfoChunk = 1024 * 1024;
+
     // The twelve bytes of every KSDATAFORMAT_SUBTYPE_* GUID after its four-byte format tag portion:
     // the tag says PCM or float, and this says it is one of the media-foundation audio subtypes.
     private static readonly byte[] SubFormatTail =
@@ -95,6 +98,7 @@ public sealed class WavAudioFormatProvider : AudioFormatProvider
         int sampleRate = 0;
         int bitsPerSample = 0;
         bool haveFormat = false;
+        var tags = AudioTags.Empty;
 
         while (true)
         {
@@ -149,7 +153,24 @@ public sealed class WavAudioFormatProvider : AudioFormatProvider
                         throw new InvalidDataException("The stream has audio data before its format.");
                     }
 
-                    return Build(stream, format, channels, sampleRate, bitsPerSample, chunkSize);
+                    return Build(stream, format, channels, sampleRate, bitsPerSample, chunkSize, tags);
+
+                case "LIST":
+                    // A LIST chunk is where a WAV carries its INFO fields - the name, the artist, the
+                    // album - and it is the only place it does. One too large to be a set of names is
+                    // stepped over rather than read.
+                    if (chunkSize < 0 || chunkSize > MaxInfoChunk)
+                    {
+                        break;
+                    }
+
+                    if (chunkSize > 0)
+                    {
+                        tags = ReadInfo(stream, chunkSize);
+                        SkipPadding(stream, chunkSize);
+                    }
+
+                    break;
 
                 default:
                     // 'LIST', 'fact', 'cue ' and everything else: a WAV file may carry them and this
@@ -174,6 +195,163 @@ public sealed class WavAudioFormatProvider : AudioFormatProvider
             : "The stream has no format chunk.");
     }
 
+    /// <summary>
+    /// Reads a <c>LIST</c> chunk's <c>INFO</c> fields, which is where a WAV states its tags.
+    /// </summary>
+    /// <param name="stream">The stream, positioned at the chunk's payload.</param>
+    /// <param name="chunkSize">How many bytes the chunk holds.</param>
+    /// <returns>The fields it carried, empty when it carried none this provider knows.</returns>
+    /// <remarks>
+    /// The layout is a list type (<c>INFO</c>) followed by sub-chunks of four-character ids and
+    /// NUL-terminated strings in the file's own code page. Every size is treated as a claim: a
+    /// sub-chunk that runs past the list ends the read with the fields already found, which is what
+    /// keeps a damaged file a file with fewer tags rather than an exception.
+    /// </remarks>
+    private static AudioTags ReadInfo(Stream stream, int chunkSize)
+    {
+        var payload = new byte[chunkSize];
+
+        // A stream may hand back fewer bytes than it was asked for, so the payload is read in a loop:
+        // this is the same rule the prefix reader follows.
+        int have = 0;
+
+        while (have < payload.Length)
+        {
+            int count = stream.Read(payload, have, payload.Length - have);
+
+            if (count <= 0)
+            {
+                break;
+            }
+
+            have += count;
+        }
+
+        if (have < 4
+            || payload[0] != (byte)'I'
+            || payload[1] != (byte)'N'
+            || payload[2] != (byte)'F'
+            || payload[3] != (byte)'O')
+        {
+            return AudioTags.Empty;
+        }
+
+        string? title = null;
+        string? artist = null;
+        string? album = null;
+        string? comment = null;
+        string? composer = null;
+        string? genre = null;
+        int? year = null;
+        int? track = null;
+
+        int at = 4;
+
+        while (at + 8 <= payload.Length)
+        {
+            string id = System.Text.Encoding.ASCII.GetString(payload, at, 4);
+            int size = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(at + 4));
+
+            if (size < 0 || at + 8 + size > payload.Length)
+            {
+                break;
+            }
+
+            string? value = Latin1Text(payload.AsSpan(at + 8, size));
+
+            // The fields are the ones the plan names: INAM is the title, IART the artist, IPRD the
+            // album, and the rest are the same five a player's window shows.
+            switch (id)
+            {
+                case "INAM":
+                    title ??= value;
+                    break;
+                case "IART":
+                    artist ??= value;
+                    break;
+                case "IPRD":
+                    album ??= value;
+                    break;
+                case "ICMT":
+                    comment ??= value;
+                    break;
+                case "ICRD":
+                    year ??= Year(value);
+                    break;
+                case "IGNR":
+                    genre ??= value;
+                    break;
+                case "ITRK":
+                    track ??= Number(value);
+                    break;
+                case "IMUS":
+                    composer ??= value;
+                    break;
+            }
+
+            // Sub-chunks are word aligned, so an odd one is followed by a pad byte.
+            at += 8 + size + (size % 2);
+        }
+
+        if (title is null && artist is null && album is null && comment is null && composer is null
+            && genre is null && year is null && track is null)
+        {
+            return AudioTags.Empty;
+        }
+
+        return new AudioTags
+        {
+            Title = title,
+            Artist = artist,
+            Album = album,
+            Comment = comment,
+            Composer = composer,
+            Genre = genre,
+            Year = year,
+            TrackNumber = track,
+        };
+    }
+
+    /// <summary>A NUL-terminated Latin-1 string, trimmed of the padding a writer may have left.</summary>
+    private static string? Latin1Text(ReadOnlySpan<byte> data)
+    {
+        int end = data.IndexOf((byte)0);
+
+        if (end >= 0)
+        {
+            data = data[..end];
+        }
+
+        var chars = new char[data.Length];
+
+        for (int at = 0; at < data.Length; at++)
+        {
+            chars[at] = (char)data[at];
+        }
+
+        string text = new string(chars).Trim();
+
+        return text.Length == 0 ? null : text;
+    }
+
+    /// <summary>The year a date field starts with, which <c>ICRD</c> usually is.</summary>
+    private static int? Year(string? text) =>
+        text is { Length: >= 4 } && int.TryParse(text[..4], out int year) ? year : null;
+
+    /// <summary>The leading number of a "3/12"-shaped field.</summary>
+    private static int? Number(string? text)
+    {
+        if (text is null)
+        {
+            return null;
+        }
+
+        int slash = text.IndexOf('/');
+        string value = (slash < 0 ? text : text[..slash]).Trim();
+
+        return int.TryParse(value, out int number) && number > 0 ? number : null;
+    }
+
     /// <summary>Reads the samples of a <c>data</c> chunk, whose size may or may not be known.</summary>
     private static AudioClipData Build(
         Stream stream,
@@ -181,7 +359,8 @@ public sealed class WavAudioFormatProvider : AudioFormatProvider
         int channels,
         int sampleRate,
         int bitsPerSample,
-        int dataBytes)
+        int dataBytes,
+        AudioTags tags)
     {
         var encoding = Validate(format, bitsPerSample, out int bytesPerSample);
         int frameBytes = bytesPerSample * channels;
@@ -195,7 +374,7 @@ public sealed class WavAudioFormatProvider : AudioFormatProvider
                 throw new InvalidDataException("The stream has no audio frames.");
             }
 
-            return PcmDecoder.FillNew(
+            var filled = PcmDecoder.FillNew(
                 stream,
                 encoding,
                 frameBytes,
@@ -204,12 +383,20 @@ public sealed class WavAudioFormatProvider : AudioFormatProvider
                 frames,
                 CodecName,
                 "The 'data' chunk runs past the end of the stream.");
+
+            return WithTags(filled, tags);
         }
 
         // The writer did not know how long the audio would be, so neither does this: the frames are
         // accumulated and copied once into the buffer that is finally allocated.
-        return PcmDecoder.Accumulate(stream, encoding, frameBytes, channels, sampleRate, CodecName);
+        return WithTags(PcmDecoder.Accumulate(stream, encoding, frameBytes, channels, sampleRate, CodecName), tags);
     }
+
+    /// <summary>The decoded data with the fields the file stated about itself attached.</summary>
+    private static AudioClipData WithTags(AudioClipData data, AudioTags tags) =>
+        tags.Title is null && tags.Artist is null && tags.Album is null && tags.Year is null
+            ? data
+            : new AudioClipData(data.Buffer, tags, data.Codec);
 
     /// <summary>
     /// Refuses the widths and formats this provider cannot decode, and says how each sample is stored.

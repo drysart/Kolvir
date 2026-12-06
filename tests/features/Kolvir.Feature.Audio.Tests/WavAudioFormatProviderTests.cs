@@ -170,4 +170,45 @@ public sealed class WavAudioFormatProviderTests
 
         return Wav.FromRaw(bytes, bitsPerSample: 32, formatTag: 3);
     }
+
+    [TestMethod]
+    public void AListInfoChunkBecomesTheClipsTags()
+    {
+        // A WAV states its fields in a LIST/INFO chunk in front of the audio, which is the only place
+        // it does - and the clip carries them the same way an MP3 clip carries its own.
+        var file = Wav.PcmWithInfo(
+            new short[8],
+            sampleRate: 8000,
+            ("INAM", "A Title"),
+            ("IART", "An Artist"),
+            ("IPRD", "An Album"),
+            ("ICMT", "A comment"),
+            ("ICRD", "2004-05-01"),
+            ("IGNR", "Jazz"),
+            ("ITRK", "4/9"),
+            ("IMUS", "A Composer"));
+
+        using var engine = new AudioEngine(platform: null, manual: true);
+        using var clip = engine.Load(new MemoryStream(file));
+
+        Assert.AreEqual("A Title", clip.Tags.Title);
+        Assert.AreEqual("An Artist", clip.Tags.Artist);
+        Assert.AreEqual("An Album", clip.Tags.Album);
+        Assert.AreEqual("A comment", clip.Tags.Comment);
+        Assert.AreEqual(2004, clip.Tags.Year);
+        Assert.AreEqual("Jazz", clip.Tags.Genre);
+        Assert.AreEqual(4, clip.Tags.TrackNumber);
+        Assert.AreEqual("A Composer", clip.Tags.Composer);
+        Assert.AreEqual(8, clip.Frames, "the audio is still where it was");
+    }
+
+    [TestMethod]
+    public void AFileWithNoInfoChunkHasNoTags()
+    {
+        using var engine = new AudioEngine(platform: null, manual: true);
+        using var clip = engine.Load(new MemoryStream(Wav.Pcm(new short[8])));
+
+        Assert.IsNull(clip.Tags.Title);
+        Assert.IsNull(clip.Tags.Artwork);
+    }
 }

@@ -48,9 +48,16 @@ internal sealed class Mp3StreamDecoder : IAudioStreamDecoder
     /// </param>
     /// <param name="format">The frame header parsed from the peeked bytes.</param>
     /// <param name="tag">The variable-bitrate tag, when the first frame carried one.</param>
-    public Mp3StreamDecoder(Stream source, Stream stream, Mp3FrameHeader.Frame format, Mp3FrameHeader.VbrTag? tag)
+    /// <param name="tags">The fields the file states about itself, read from the tag in front of the audio.</param>
+    public Mp3StreamDecoder(
+        Stream source,
+        Stream stream,
+        Mp3FrameHeader.Frame format,
+        Mp3FrameHeader.VbrTag? tag,
+        AudioTags tags)
     {
         _stream = stream;
+        Tags = tags;
         _channels = format.Channels;
         _sampleRate = format.SampleRate;
 
@@ -82,12 +89,11 @@ internal sealed class Mp3StreamDecoder : IAudioStreamDecoder
     /// <inheritdoc />
     public TimeSpan? Duration => _duration;
 
-    /// <inheritdoc />
-    /// <remarks>
-    /// Empty, as MPEG audio has no tag reading yet: a name and a cover arrive with the tag stage, and
-    /// an empty set is the honest answer until then rather than a field saying "unknown".
-    /// </remarks>
-    public AudioTags Tags => AudioTags.Empty;
+    /// <summary>
+    /// The fields the file stated about itself, read from the tag in front of the audio - which the
+    /// decoder has already seen, and which is why tags are available before a sample is played.
+    /// </summary>
+    public AudioTags Tags { get; }
 
     /// <inheritdoc />
     public string Codec => "MP3";
