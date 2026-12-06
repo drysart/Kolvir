@@ -90,5 +90,5 @@ public sealed class RawPcmFormatProviderTests
         Assert.AreEqual(bytes.Length, forward.BytesRead, "the source is read once, and only once");
     }
 
-    private static float SampleAt(AudioClip clip, int index) => clip.Buffer.GetChannelData(0)[index];
+    private static float SampleAt(AudioClip clip, int index) => clip.Buffer!.GetChannelData(0)[index];
 }

@@ -205,6 +205,6 @@ public sealed class AudioClipFactoryTests
         var pcm = engine.Load(new MemoryStream(new byte[] { 0x10, 0x00, 0x20, 0x00 }), RawMono);
 
         Assert.AreEqual(2, pcm.Frames);
-        Assert.AreEqual(0x10 / 32768f, pcm.Buffer.GetChannelData(0)[0], 1e-7);
+        Assert.AreEqual(0x10 / 32768f, pcm.Buffer!.GetChannelData(0)[0], 1e-7);
     }
 }

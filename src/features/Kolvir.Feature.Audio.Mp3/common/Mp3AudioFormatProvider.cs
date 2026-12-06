@@ -23,8 +23,15 @@ namespace Kolvir.Feature.Audio.Mp3;
 /// package reference rather than the audio feature's, so an application that plays a WAV restores
 /// neither it nor anything it brings.
 /// </para>
+/// <para>
+/// <b>It can stream as well as load.</b> MPEG frames are independent enough to decode forwards, so this
+/// provider implements <see cref="IAudioStreamProvider"/> and <c>OpenAsync</c> plays a file of any
+/// length without holding it. Its streamed duration is the frame count the file declares, or null -
+/// never a scan, because a scan is the whole file decoded, which is the work streaming exists to
+/// avoid.
+/// </para>
 /// </remarks>
-public sealed class Mp3AudioFormatProvider : AudioFormatProvider
+public sealed class Mp3AudioFormatProvider : AudioFormatProvider, IAudioStreamProvider
 {
     /// <summary>The provider an application registers, and the one <c>AddMp3Audio()</c> registers.</summary>
     public static Mp3AudioFormatProvider Shared { get; } = new();
@@ -33,6 +40,16 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider
 
     /// <summary>How many interleaved floats are decoded at a time.</summary>
     private const int BlockSamples = 4096;
+
+    /// <summary>
+    /// How many bytes an open reads before it hands the stream to the decoder: enough for an
+    /// <c>ID3v2</c> tag of a few kilobytes and the first frame behind it, which is where the length is.
+    /// </summary>
+    /// <remarks>
+    /// A tag larger than this costs the streamed duration and nothing else - the audio still plays,
+    /// because the decoder reads the tag itself when it gets there.
+    /// </remarks>
+    private const int PeekLength = 4096;
 
     /// <inheritdoc />
     public override string Name => CodecName;
@@ -172,6 +189,90 @@ public sealed class Mp3AudioFormatProvider : AudioFormatProvider
         }
 
         return new AudioClipData(buffer, codec: CodecName);
+    }
+
+    /// <summary>
+    /// Opens a decoder over a stream this provider claimed, with the length read from the first frame
+    /// rather than from a scan.
+    /// </summary>
+    /// <param name="stream">The stream, positioned at the beginning, which this does not own.</param>
+    /// <param name="extensionHint">A file extension, which decides nothing.</param>
+    /// <param name="options">The load's knobs, which an open ignores except for the declaration test.</param>
+    /// <param name="cancellationToken">Cancels the open, which is checked before the first byte.</param>
+    /// <returns>The decoder, which the clip disposes.</returns>
+    /// <exception cref="ArgumentException">The caller declared a format, which this provider cannot be selected by.</exception>
+    /// <exception cref="OperationCanceledException">The open was cancelled before it finished.</exception>
+    /// <exception cref="AudioFormatException">The claimed bytes hold no MPEG frame.</exception>
+    /// <remarks>
+    /// The peek is what makes the duration possible without the scan: an MPEG file states its frame
+    /// count in a tag inside its first frame, so reading a few kilobytes is enough to answer, and the
+    /// bytes read are replayed in front of the decoder so nothing is lost. A file with no such tag
+    /// reports no duration, and the audio plays either way.
+    /// </remarks>
+    public async ValueTask<IAudioStreamDecoder> OpenAsync(
+        Stream stream,
+        string? extensionHint,
+        IAudioFormatOptions? options,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+
+        if (options is not null && options.GetType() != typeof(AudioLoadOptions))
+        {
+            throw new ArgumentException(
+                $"{Name} has no options of its own, so {options.GetType().Name} cannot be applied.",
+                nameof(options));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var peek = new byte[PeekLength];
+        int read = 0;
+
+        while (read < peek.Length)
+        {
+            int count = await stream
+                .ReadAsync(peek.AsMemory(read, peek.Length - read), cancellationToken)
+                .ConfigureAwait(false);
+
+            if (count == 0)
+            {
+                break;
+            }
+
+            read += count;
+        }
+
+        var peeked = peek.AsSpan(0, read);
+        int offset = Mp3FrameHeader.FindFirstFrame(peeked, out var frame);
+
+        if (offset < 0)
+        {
+            throw new AudioFormatException(Name);
+        }
+
+        Mp3FrameHeader.VbrTag? tag = null;
+
+        if (Mp3FrameHeader.TryReadVbrTag(peeked, offset, frame, out var declared))
+        {
+            tag = declared;
+        }
+
+        // A stream that can seek is handed over as it is, rewound past the peek: wrapping it would
+        // take the seek away from the decoder, and seeking a file is exactly what a player asks for.
+        Stream source;
+
+        if (stream.CanSeek)
+        {
+            stream.Position = 0;
+            source = stream;
+        }
+        else
+        {
+            source = new PrefixedStream(peek.AsMemory(0, read), stream);
+        }
+
+        return new Mp3StreamDecoder(source, stream, frame, tag);
     }
 
     /// <summary>

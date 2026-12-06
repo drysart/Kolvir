@@ -209,5 +209,5 @@ internal static class Wav
 
     /// <summary>The sample at <paramref name="index"/> of a decoded clip, as a float in its own plane.</summary>
     public static float SampleAt(AudioClip clip, int index, int channel = 0) =>
-        clip.Buffer.GetChannelData(channel)[index];
+        clip.Buffer!.GetChannelData(channel)[index];
 }

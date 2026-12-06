@@ -85,7 +85,7 @@ public sealed class AudioClipTests
         using var stream = new MemoryStream(file);
 
         var clip = engine.Load(stream);
-        var buffer = clip.Buffer;
+        var buffer = clip.Buffer!;
 
         clip.Dispose();
 

@@ -228,6 +228,197 @@ public sealed class AudioClipFactory
         return Load(stream, extensionHint: null, options);
     }
 
+    /// <summary>
+    /// Opens a stream as a clip that decodes as it plays, rather than holding all of it.
+    /// </summary>
+    /// <param name="stream">
+    /// The stream to read from its beginning. <b>This call takes ownership of it</b>: the clip disposes
+    /// it, unless the options say <c>LeaveOpen</c>.
+    /// </param>
+    /// <param name="options">
+    /// What the caller knows that the bytes do not say, or null to recognise the format from the start
+    /// of the stream. It is also where <c>LeaveOpen</c> and <c>ScanForDuration</c> live.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the open, which is checked before the first byte is read.</param>
+    /// <returns>
+    /// The clip, whose <see cref="AudioClip.IsStreamed"/> says whether it is decoded on demand or was
+    /// decoded whole because its format cannot stream.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> is null.</exception>
+    /// <exception cref="OperationCanceledException">The open was cancelled before it finished.</exception>
+    /// <exception cref="AudioFormatException">
+    /// No provider recognised the stream or the declared format, or the provider that claimed it could
+    /// not open it.
+    /// </exception>
+    /// <remarks>
+    /// <para>
+    /// <b>The claim search is the same one <c>Load</c> runs</b>, and it is what decides who is asked to
+    /// stream: a provider that implements <see cref="IAudioStreamProvider"/> opens a decoder, and one
+    /// that does not is asked for a whole decode instead. That is why this never fails on a format
+    /// <c>Load</c> can read, and why <see cref="AudioClip.IsStreamed"/> is the truth about the clip
+    /// rather than about the call.
+    /// </para>
+    /// <para>
+    /// <b>It is genuinely non-blocking only when the stream's own read is.</b> Reading through
+    /// <see cref="Stream.ReadAsync(Memory{byte}, CancellationToken)"/> is what lets the token abort a
+    /// read that never delivers, and a stream that ignores the token and blocks inside
+    /// <see cref="Stream.Read(byte[], int, int)"/> blocks this call - which is a property of that
+    /// stream, and is stated here rather than promised away.
+    /// </para>
+    /// <para>
+    /// The stream is not disposed when the open fails: it was never read into a clip, so ownership is
+    /// still the caller's.
+    /// </para>
+    /// </remarks>
+    public ValueTask<AudioClip> OpenAsync(
+        Stream stream,
+        IAudioFormatOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+
+        return OpenCoreAsync(stream, extensionHint: null, options, cancellationToken);
+    }
+
+    /// <summary>Opens a file as a clip that decodes as it plays.</summary>
+    /// <param name="path">The file to read, which the clip keeps open until it is disposed.</param>
+    /// <param name="options">What the caller declared, or null to recognise the format from the bytes.</param>
+    /// <param name="cancellationToken">Cancels the open, which is checked before the first byte is read.</param>
+    /// <returns>The clip, which owns the file.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="path"/> is null.</exception>
+    /// <exception cref="OperationCanceledException">The open was cancelled before it finished.</exception>
+    /// <exception cref="AudioFormatException">The file could not be read as audio.</exception>
+    /// <remarks>
+    /// The file is opened asynchronously and read through that path, so a slow disk does not hold a
+    /// thread while the clip waits for its first bytes. The extension is passed to the winning provider
+    /// as a hint and decides nothing.
+    /// </remarks>
+    public async ValueTask<AudioClip> OpenFromPathAsync(
+        string path,
+        IAudioFormatOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        var stream = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 4096,
+            useAsync: true);
+
+        try
+        {
+            return await OpenCoreAsync(stream, Path.GetExtension(path), options, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // The open failed, so nothing took the file: this call opened it, so this call closes it.
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async ValueTask<AudioClip> OpenCoreAsync(
+        Stream stream,
+        string? extensionHint,
+        IAudioFormatOptions? options,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (stream.CanSeek)
+        {
+            stream.Position = 0;
+        }
+
+        var (header, headerLength) = await ReadPrefixAsync(stream, cancellationToken).ConfigureAwait(false);
+
+        Stream source;
+
+        if (stream.CanSeek)
+        {
+            stream.Position = 0;
+            source = stream;
+        }
+        else
+        {
+            // The same prefix replay a load uses: an open still has to recognise the bytes, and a
+            // live stream cannot be rewound to look at them again.
+            source = new PrefixStream(header.AsMemory(0, headerLength), stream);
+        }
+
+        var declaration = options is null || options.GetType() == typeof(AudioLoadOptions) ? null : options;
+        var provider = Find(header.AsSpan(0, headerLength), declaration);
+
+        if (provider is null)
+        {
+            throw options is not null
+                ? AudioFormatException.OptionsNotUnderstood(options.GetType())
+                : AudioFormatException.Unrecognised();
+        }
+
+        bool leaveOpen = options is AudioLoadOptions load && load.LeaveOpen;
+        string? hint = Normalise(extensionHint);
+
+        if (provider is IAudioStreamProvider streaming)
+        {
+            IAudioStreamDecoder decoder;
+
+            try
+            {
+                decoder = await streaming.OpenAsync(source, hint, options, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or AudioFormatException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                throw new AudioFormatException(provider.Name, ex, declaration?.GetType());
+            }
+
+            return new AudioClip(_engine, decoder, stream, ownsStream: !leaveOpen);
+        }
+
+        // This format cannot stream, so the open decodes it whole: the same call, the same rules, and
+        // a clip whose IsStreamed is false rather than a load that failed.
+        AudioClipData data;
+        try
+        {
+            data = provider.Create(source, hint, options)
+                ?? throw new AudioFormatException(provider.Name);
+        }
+        catch (AudioFormatException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            throw new AudioFormatException(provider.Name, ex, declaration?.GetType());
+        }
+
+        long decodedBytes = (long)data.Buffer.Length * data.Buffer.NumberOfChannels * sizeof(float);
+
+        if (decodedBytes > BufferLimit)
+        {
+            data.Buffer.Dispose();
+            throw AudioFormatException.TooLargeToBuffer(BufferLimit);
+        }
+
+        // Nothing here needs the stream any more. Ownership was taken by this call, so it goes now
+        // rather than being quietly held by a clip that never reads it again.
+        if (!leaveOpen)
+        {
+            stream.Dispose();
+        }
+
+        return new AudioClip(_engine, data);
+    }
+
     private AudioClip Load(Stream stream, string? extensionHint, IAudioFormatOptions? options)
     {
         byte[] header;
@@ -328,6 +519,34 @@ public sealed class AudioClipFactory
         while (read < header.Length)
         {
             int count = stream.Read(header, read, header.Length - read);
+            if (count == 0)
+            {
+                break;
+            }
+
+            read += count;
+        }
+
+        return (header, read);
+    }
+
+    /// <summary>
+    /// Reads the bytes a provider is shown, asynchronously and cancellably, which is the whole
+    /// difference between an open that can be abandoned and one that cannot.
+    /// </summary>
+    private static async ValueTask<(byte[] Bytes, int Length)> ReadPrefixAsync(
+        Stream stream,
+        CancellationToken cancellationToken)
+    {
+        var header = new byte[HeaderLength];
+        int read = 0;
+
+        while (read < header.Length)
+        {
+            int count = await stream
+                .ReadAsync(header.AsMemory(read, header.Length - read), cancellationToken)
+                .ConfigureAwait(false);
+
             if (count == 0)
             {
                 break;

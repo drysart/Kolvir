@@ -57,6 +57,7 @@ public sealed class Voice : IDisposable
     private readonly bool _loops;
 
     private AudioBufferSourceNode? _source;
+    private StreamSourceNode? _stream;
     private Action<Voice>? _finished;
     private long _anchorTimestamp;
     private TimeSpan _anchorPosition;
@@ -93,6 +94,30 @@ public sealed class Voice : IDisposable
         context.SinkLost += OnSinkLost;
     }
 
+    /// <summary>Creates a voice over a streaming source, which is the same voice with other samples.</summary>
+    internal Voice(
+        AudioClip clip,
+        AudioDeviceInfo device,
+        AudioContext context,
+        StreamSourceNode source,
+        GainNode gain,
+        bool loop,
+        float volume)
+    {
+        _clip = clip;
+        _device = device;
+        _context = context;
+        _stream = source;
+        _gain = gain;
+        _loops = loop;
+        _volume = Clamp(volume);
+        _anchorTimestamp = UndoClock.Current.GetTimestamp();
+        _state = State.Playing;
+
+        source.Ended += OnSourceEnded;
+        context.SinkLost += OnSinkLost;
+    }
+
     /// <summary>Whether the voice repeats until it is stopped.</summary>
     public bool Loops => _loops;
 
@@ -110,9 +135,30 @@ public sealed class Voice : IDisposable
     /// </summary>
     /// <remarks>
     /// A UI asks before it enables a scrubber, which is the only way the refusal
-    /// <see cref="Seek"/> makes when it cannot move is not a surprise.
+    /// <see cref="Seek"/> makes when it cannot move is not a surprise. A decoded clip can always be
+    /// seeked; a streamed one only if its stream can go back.
     /// </remarks>
     public bool CanSeek => _clip.CanSeek;
+
+    /// <summary>
+    /// Whether the sound is currently waiting for the decoder to catch up: a streamed clip whose ring
+    /// ran dry played silence in the last block.
+    /// </summary>
+    /// <remarks>
+    /// Polled rather than notified, and that is deliberate: at 344 quanta a second an event per
+    /// underrun would flood <see cref="Application.BeginInvoke"/>, and the thing that wants to know is
+    /// a spinner that is already redrawing. Always false for a decoded clip, which cannot run dry.
+    /// </remarks>
+    public bool IsBuffering => _stream?.IsBuffering ?? false;
+
+    /// <summary>
+    /// How many blocks this voice has played as silence because its decoder had not caught up.
+    /// </summary>
+    /// <remarks>
+    /// A count rather than a rate, so a player can show that the connection is struggling without
+    /// keeping its own history. Always zero for a decoded clip.
+    /// </remarks>
+    public long Underruns => _stream?.Underruns ?? 0;
 
     /// <summary>
     /// Why the voice stopped, or null while it is still playing.
@@ -137,7 +183,11 @@ public sealed class Voice : IDisposable
             {
                 return _state switch
                 {
-                    State.Finished => PlaybackEndReason.Completed,
+                    // A streamed clip that reaches the end of its input has not completed a known
+                    // length; it has run out, which is a different fact and a different word.
+                    State.Finished => _clip.IsStreamed
+                        ? PlaybackEndReason.StreamEnded
+                        : PlaybackEndReason.Completed,
                     State.Stopped or State.Disposed => PlaybackEndReason.Stopped,
                     State.Faulted => PlaybackEndReason.Faulted,
                     _ => null,
@@ -184,11 +234,34 @@ public sealed class Voice : IDisposable
     /// what "continue from here" means. A paused voice just moves: <see cref="Resume"/> then plays
     /// from the new place. A voice that has already ended has nothing to move.
     /// </para>
+    /// <para>
+    /// A streamed voice asks its decoder instead, which is a command to the feeder rather than a cross
+    /// thread call: the sound pauses, the decoder seeks and the ring refills, and playback continues
+    /// from the new position. A short gap is the price, and <see cref="IsBuffering"/> is how a UI knows
+    /// it is happening.
+    /// </para>
     /// </remarks>
     public void Seek(TimeSpan position)
     {
         if (!_clip.CanSeek)
         {
+            return;
+        }
+
+        if (_stream is { } stream)
+        {
+            lock (_gate)
+            {
+                if (_state is not (State.Playing or State.Paused))
+                {
+                    return;
+                }
+
+                _anchorPosition = ClampPosition(position);
+                _anchorTimestamp = UndoClock.Current.GetTimestamp();
+            }
+
+            stream.Seek(ClampPosition(position));
             return;
         }
 
@@ -336,6 +409,7 @@ public sealed class Voice : IDisposable
     public void Pause()
     {
         AudioBufferSourceNode? source;
+        StreamSourceNode? stream;
         double now;
 
         lock (_gate)
@@ -349,7 +423,17 @@ public sealed class Voice : IDisposable
             _anchorTimestamp = UndoClock.Current.GetTimestamp();
             _state = State.Paused;
             source = _source;
+            stream = _stream;
             now = _context.CurrentTime;
+        }
+
+        if (stream is not null)
+        {
+            // A park consumes nothing and plays silence, so the position stops where it was and a
+            // stream that cannot seek resumes without one - which is what makes pausing a live stream
+            // possible at all.
+            stream.Pause();
+            return;
         }
 
         if (source is null)
@@ -385,6 +469,20 @@ public sealed class Voice : IDisposable
             offset = _anchorPosition;
         }
 
+        if (_stream is { } stream)
+        {
+            // A stop is not an end, so a streamed voice continues on the same decoder - no seek, no
+            // lost audio, and it works on a stream that cannot seek.
+            lock (_gate)
+            {
+                _state = State.Playing;
+                _anchorTimestamp = UndoClock.Current.GetTimestamp();
+            }
+
+            stream.Resume();
+            return;
+        }
+
         RestartAt(offset);
     }
 
@@ -414,7 +512,7 @@ public sealed class Voice : IDisposable
             _state = State.Playing;
             previous = _source;
 
-            source = new AudioBufferSourceNode(_context, _clip.Buffer) { Loop = _loops };
+            source = new AudioBufferSourceNode(_context, _clip.Buffer!) { Loop = _loops };
             _source = source;
         }
 
@@ -444,6 +542,7 @@ public sealed class Voice : IDisposable
     public void Stop()
     {
         AudioBufferSourceNode? source;
+        StreamSourceNode? stream;
         bool autoDispose;
 
         lock (_gate)
@@ -456,8 +555,21 @@ public sealed class Voice : IDisposable
             _anchorPosition = PositionLocked();
             _state = State.Stopped;
             source = _source;
+            stream = _stream;
             _source = null;
+            _stream = null;
             autoDispose = _detached;
+        }
+
+        if (stream is not null)
+        {
+            stream.Ended -= OnSourceEnded;
+            stream.Stop();
+            stream.Dispose();
+
+            // The clip learns the voice is gone, so a second Start is allowed - and rewinds a stream
+            // that can, which is what makes stopping and starting a track behave.
+            _clip.EndStream(stream);
         }
 
         if (source is not null)
@@ -480,6 +592,7 @@ public sealed class Voice : IDisposable
     public void Dispose()
     {
         AudioBufferSourceNode? source;
+        StreamSourceNode? stream;
 
         lock (_gate)
         {
@@ -491,10 +604,20 @@ public sealed class Voice : IDisposable
             _disposed = true;
             _state = State.Disposed;
             source = _source;
+            stream = _stream;
             _source = null;
+            _stream = null;
         }
 
         _context.SinkLost -= OnSinkLost;
+
+        if (stream is not null)
+        {
+            stream.Ended -= OnSourceEnded;
+            stream.Stop();
+            stream.Dispose();
+            _clip.EndStream(stream);
+        }
 
         if (source is not null)
         {
@@ -536,7 +659,7 @@ public sealed class Voice : IDisposable
         Deliver(handler, autoDispose);
     }
 
-    /// <summary>Delivers the end of the clip to the application, on the UI thread.</summary>
+        /// <summary>Delivers the end of the clip to the application, on the UI thread.</summary>
     private void End(bool lost)
     {
         Action<Voice>? handler;
@@ -550,6 +673,12 @@ public sealed class Voice : IDisposable
             }
 
             _anchorPosition = PositionLocked();
+
+            // A pass that reached the end of its input has spent the stream, whether the source knows
+            // it yet or not: the node that stopped exactly on the last frame never made the read that
+            // discovers the end, and a second Start on it would otherwise play silence for ever.
+            _stream?.MarkInputEnded();
+
             _state = lost ? State.Lost : State.Finished;
             handler = _finished;
             autoDispose = _detached;
@@ -582,7 +711,28 @@ public sealed class Voice : IDisposable
     }
 
     /// <summary>The source reports the end, from the render thread.</summary>
-    private void OnSourceEnded() => End(lost: false);
+    private void OnSourceEnded()
+    {
+        if (_stream is { } stream)
+        {
+            // A decoder that failed reports an end as well, and the reason has to survive: a track
+            // that stopped because the network broke is not a track that finished.
+            string? failure = stream.Failure;
+
+            _clip.EndStream(stream);
+
+            if (failure is not null)
+            {
+                Fault(failure);
+                return;
+            }
+
+            End(lost: false);
+            return;
+        }
+
+        End(lost: false);
+    }
 
     /// <summary>The context reports that its stream failed, from the render thread.</summary>
     private void OnSinkLost() => End(lost: true);
@@ -601,6 +751,14 @@ public sealed class Voice : IDisposable
         if (_state == State.Finished)
         {
             return _clip.Duration ?? _anchorPosition;
+        }
+
+        if (_stream is { } stream)
+        {
+            // A streamed voice reports frames it actually handed to the graph, not a clock estimate:
+            // when an underrun stalls the feeder the clock keeps running past the audio, and a
+            // progress bar driven by it would keep moving while nothing was heard.
+            return ClampPosition(stream.Position);
         }
 
         var advance = UndoClock.Current.GetElapsedTime(_anchorTimestamp);
