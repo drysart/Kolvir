@@ -479,6 +479,104 @@ public sealed class TextLayoutRequestTests : HeadlessTestBase
     }
 
     /// <summary>
+    /// A label that was given a size is not fitted to its text, so a text change is a repaint of its
+    /// own rectangle and nothing else: no pass, and no surface-wide damage.
+    /// </summary>
+    /// <remarks>
+    /// This is the animated pages' readout: a fixed box printing a position twenty times a second.
+    /// Asking for a pass on every text change made each tick rebuild the whole window, which is what
+    /// the debug paint showed on those pages.
+    /// </remarks>
+    [TestMethod]
+    public void AFixedSizeLabelTextChangeAsksForNoPass()
+    {
+        using var font = TestFont.Pin();
+
+        var label = new Label(Narrow)
+        {
+            AutoSize = false,
+            Bounds = new SKRect(10f, 10f, 130f, 30f),
+        };
+
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        root.Controls.Add(label);
+
+        using var scene = HeadlessScene.Create(root, 240f, 80f);
+        scene.Host.PartialUpdates = true;
+        scene.Paint();
+
+        int passes = 0;
+        using var subscription = UiHost.AddLayoutCompletedHandler(host =>
+        {
+            if (ReferenceEquals(host, scene.Host))
+            {
+                passes++;
+            }
+        });
+
+        label.Text = Wide;
+
+        SKPoint origin = label.GetPositionInHost();
+        var labelRect = new SKRectI(
+            (int)MathF.Floor(origin.X),
+            (int)MathF.Floor(origin.Y),
+            (int)MathF.Ceiling(origin.X + label.Width),
+            (int)MathF.Ceiling(origin.Y + label.Height));
+
+        Assert.AreEqual(0, passes, "a label with a size of its own asks for no pass");
+        Assert.AreEqual(
+            labelRect,
+            scene.Host.PendingUpdateBounds,
+            "the damage is the label's rectangle, not the surface");
+
+        scene.Paint();
+
+        Assert.AreEqual(0, passes, "and the frame that follows runs none");
+        Assert.AreEqual(
+            labelRect,
+            scene.Host.LastFrameArea,
+            "so that frame - and the debug flash over it - covers the label and nothing else");
+    }
+
+    /// <summary>
+    /// A control with no size of its own can still be given one by a container that measures it, so
+    /// its text change keeps asking for the pass.
+    /// </summary>
+    /// <remarks>
+    /// The conservative half of the rule: the setter can tell that a control sizes itself to its
+    /// content, and that it has a size of its own, but not what an arbitrary container does with a
+    /// child that has neither. Asking for the pass there costs a frame nobody needed; not asking
+    /// costs a clipped control that never grows.
+    /// </remarks>
+    [TestMethod]
+    public void AControlWithNoSizeOfItsOwnStillAsksForAPass()
+    {
+        using var font = TestFont.Pin();
+
+        var label = new Label(Narrow) { AutoSize = false };
+
+        var root = new Panel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        root.Controls.Add(label);
+
+        using var scene = HeadlessScene.Create(root, 240f, 80f);
+        scene.Paint();
+
+        int passes = 0;
+        using var subscription = UiHost.AddLayoutCompletedHandler(host =>
+        {
+            if (ReferenceEquals(host, scene.Host))
+            {
+                passes++;
+            }
+        });
+
+        label.Text = Wide;
+        scene.Paint();
+
+        Assert.AreEqual(1, passes, "a control that may be fitted by its container still asks");
+    }
+
+    /// <summary>
     /// An auto-sized label inside an auto-sized panel inside a docked root: the shape every page of
     /// the sample uses for a strip whose content grows.
     /// </summary>

@@ -1416,6 +1416,15 @@ That makes one rule the whole of what a property author has to remember:
 
 > **A setter that can change what its control measures at must call `RequestLayout()`.**
 
+The rule cuts both ways: a setter whose change *cannot* alter a size must not ask for the pass, and
+the control has to be able to tell. `Control.Text` is the one that had to learn it. It asked on every
+change, on the reasoning that text decides the size of any control that fits itself to its content -
+which is true of a `Label` that auto-sizes and false of one that was given a box. A fixed readout that
+prints a value twenty times a second turned every tick into a whole-window pass and repaint, on a
+label that never changed size. The setter now asks when the control is `AutoSize`, has an `auto`
+length, or has no size of its own and may be fitted by whatever contains it; a control that was given
+its size repaints and nothing more.
+
 `RequestLayout` walks to the root, and asks the host to mark its next frame as needing the pass. It
 is internal, deferred and coalesced: every change between two paints costs one flag and one pass, for
 the tree that is actually drawn. With no host there is nothing on screen to arrange and no frame to
@@ -1443,7 +1452,7 @@ are arranged differently on purpose, and the reasons are below the table.
 
 | Setter | What it does |
 | --- | --- |
-| `Control.Text` | `Invalidate()`, then `RequestLayout()` - deferred, one pass per frame |
+| `Control.Text` | `Invalidate()`, then `RequestLayout()` - deferred, one pass per frame - when the control can be sized by its content (`AutoSize`, an `auto` length, or no size of its own). A control with a size of its own repaints only |
 | `Control.AutoSize`, `Padding`, `TextBoxSpec` | `Invalidate()`, then `RequestLayout()` - the same shape as `Text`. Before the sweep each stopped at `Invalidate()` |
 | `Control.MinimumSize`, `MaximumSize` | `Invalidate()`, then `RequestLayout()`, guarded on the normalized value. Before the sweep they only stored the value: no invalidation, no request, not even a repaint |
 | `Label.WrapText` | `Invalidate()`, then `RequestLayout()`, guarded on the value held. Before the sweep it was a bare auto-property: a change neither re-measured nor repainted |
