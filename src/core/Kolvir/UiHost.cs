@@ -1691,6 +1691,13 @@ public sealed class UiHost
             var bounds = whole ? area : region.Bounds;
             canvas.ClipRect(new SKRect(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom));
         }
+        else if (region.IsEmpty)
+        {
+            // A requested frame with no damage in it: the retained surface is already correct, so
+            // nothing is painted. Skia has no boundary path for an empty region - GetBoundaryPath
+            // returns null rather than an empty path - so the empty clip is a zero-size rectangle.
+            canvas.ClipRect(SKRect.Empty);
+        }
         else
         {
             using var boundary = region.GetBoundaryPath();

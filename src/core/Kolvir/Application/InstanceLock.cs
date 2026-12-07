@@ -1,4 +1,5 @@
 using System.IO.Pipes;
+using System.Net.Sockets;
 using System.Text;
 
 namespace Kolvir;
@@ -202,8 +203,13 @@ public sealed class InstanceLock : IDisposable
                     PipeTransmissionMode.Byte,
                     PipeOptions.None);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception)
             {
+                // The claim is held but the pipe cannot be created, and that is never a reason to
+                // end the process: the application still runs, it just cannot be forwarded to. The
+                // name can fail for reasons that have nothing to do with this code - a stale pipe,
+                // a platform refusing the name, or a key long enough to push a Unix domain socket
+                // path past its 104-byte limit, which the temporary directory counts against.
                 return;
             }
 
@@ -212,16 +218,19 @@ public sealed class InstanceLock : IDisposable
                 _server = server;
             }
 
+            byte[]? payload = null;
+
             try
             {
                 server.WaitForConnection();
-
-                var payload = ReadAll(server);
-                _secondInstance?.Invoke(this, new SecondInstanceEventArgs(Split(payload)));
+                payload = ReadAll(server);
             }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or UnauthorizedAccessException or SocketException)
             {
-                // Dispose closes the server to end the wait; anything else means the client left.
+                // Dispose closes the server to end the wait, which surfaces as
+                // ObjectDisposedException on Windows but as SocketException (ECANCELED) on Unix.
+                // Anything else means the client left before sending. This runs on a background
+                // thread, so an exception escaping here would terminate the whole process.
             }
             finally
             {
@@ -231,6 +240,12 @@ public sealed class InstanceLock : IDisposable
                 }
 
                 server.Dispose();
+            }
+
+            // Outside the guard above, so a handler that throws still surfaces as it always has.
+            if (payload is not null)
+            {
+                _secondInstance?.Invoke(this, new SecondInstanceEventArgs(Split(payload)));
             }
         }
     }
