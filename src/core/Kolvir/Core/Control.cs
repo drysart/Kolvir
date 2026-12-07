@@ -91,7 +91,12 @@ public class Control : IDisposable
     private bool _layoutPending;
     private int _layoutPasses;
     private bool _invalidateDeferred;
-    private bool _repaintAfterLayout;
+
+    // The damage a running pass has produced so far, in this control's client coordinates. It is a
+    // single union rather than a region: a container arranging thousands of unchanged children must
+    // not allocate anything per child, and a union of integer rectangles is the cheapest form the
+    // accumulated request can take. Null means the pass has produced no damage.
+    private SKRectI? _layoutDamage;
     private bool _disposed;
     private UiHost? _host;
     private ControlCollection? _controls;
@@ -3273,15 +3278,17 @@ public class Control : IDisposable
     }
 
     /// <summary>
-    /// Runs one layout pass, folding the repaints it causes into the one this control does at the
+    /// Runs one layout pass, collecting the repaints it causes and invalidating their union at the
     /// end of it.
     /// </summary>
     /// <remarks>
     /// Arranging a child moves it, and a child that moves asks for the area it left to be
     /// repainted, so a pass over many children would otherwise walk up the parent chain once per
     /// child - which is what made a scrolling container with a large content extent slow to scroll.
-    /// No frame can be painted while the pass is running anyway, and the pass is going to repaint
-    /// what it arranged, so the requests are answered by one repaint of this control instead.
+    /// No frame can be painted while the pass is running anyway, so the requests are collected into
+    /// <see cref="_layoutDamage"/> and sent once, for the union, when the pass ends. A control whose
+    /// bounds did not change makes no request at all, so a pass that moves nothing invalidates
+    /// nothing.
     /// </remarks>
     private void RunLayout()
     {
@@ -3302,10 +3309,16 @@ public class Control : IDisposable
         {
             _layoutPasses--;
 
-            if (_layoutPasses == 0 && _repaintAfterLayout)
+            if (_layoutPasses == 0 && _layoutDamage is { } damage)
             {
-                _repaintAfterLayout = false;
-                Invalidate();
+                _layoutDamage = null;
+
+                if (damage.Width > 0 && damage.Height > 0)
+                {
+                    InvalidatePaint(
+                        new SKRect(damage.Left, damage.Top, damage.Right, damage.Bottom),
+                        invalidateChildren: true);
+                }
             }
         }
     }
@@ -3326,7 +3339,6 @@ public class Control : IDisposable
         // against the wider content area instead measures a wrapping child at a width it does not
         // have, so it reports fewer lines than it draws and its height comes out short.
         var content = _resolveArea ?? ContentRect;
-        bool resolved = false;
 
         for (int i = 0; i < children.Count; i++)
         {
@@ -3337,12 +3349,10 @@ public class Control : IDisposable
                 continue;
             }
 
-            resolved |= child.ResolveRequest(content);
-        }
-
-        if (resolved)
-        {
-            Invalidate();
+            // A request that changes the child's bounds already damages its old and new areas in
+            // ApplyBounds. Invalidating this whole container for every pass that resolved anything
+            // was what made a pass with no movement damage the container anyway.
+            child.ResolveRequest(content);
         }
     }
 
@@ -3773,14 +3783,30 @@ public class Control : IDisposable
     /// <param name="invalidateChildren">True to repaint the controls inside the area as well.</param>
     private void InvalidatePaint(SKRect rect, bool invalidateChildren)
     {
-        // The region is only built once the request is known to be worth making. A control that
-        // moves asks for a repaint from inside its parent's layout pass, and that request is
-        // always answered by the repaint the pass ends with, so building one here first meant a
-        // container arranging thousands of children allocated a native region per child per pass
-        // to throw every one of them away.
         var area = ToRectI(Geometry.Normalize(rect));
-        if (area.Width <= 0 || area.Height <= 0 || DeferToParent())
+        if (area.Width <= 0 || area.Height <= 0)
         {
+            return;
+        }
+
+        // A batch that is changing the tree in bulk asks for a repaint per child it touches, and
+        // no frame can be painted until the batch is done, so the requests are folded into the one
+        // ResumeLayout makes rather than walked up the parent chain one at a time.
+        if (_layoutSuspends > 0)
+        {
+            _invalidateDeferred = true;
+            return;
+        }
+
+        // A request that arrives while this control is arranging its children belongs to that
+        // pass: it is collected and sent once, for the union, when the pass ends. Checking it here,
+        // before a region is built, is what keeps a container arranging thousands of children from
+        // allocating a native region per child per pass - the request costs one integer-rectangle
+        // union and nothing else. LayoutDamageFor applies the filter and backdrop rules that the
+        // region path below would otherwise apply.
+        if (_layoutPasses > 0)
+        {
+            AccumulateLayoutDamage(LayoutDamageFor(area));
             return;
         }
 
@@ -3798,8 +3824,14 @@ public class Control : IDisposable
     {
         ArgumentNullException.ThrowIfNull(region);
 
-        if (region.IsEmpty || DeferToParent())
+        if (region.IsEmpty)
         {
+            return;
+        }
+
+        if (_layoutSuspends > 0)
+        {
+            _invalidateDeferred = true;
             return;
         }
 
@@ -3850,6 +3882,15 @@ public class Control : IDisposable
 
         if (area.IsEmpty)
         {
+            return;
+        }
+
+        // This control is arranging, so the request is part of its pass: collect the prepared area
+        // and let RunLayout send the union when the pass ends. Nothing goes up the parent chain per
+        // child, which is the cost this accumulation exists to avoid.
+        if (_layoutPasses > 0)
+        {
+            AccumulateLayoutDamage(area.Bounds);
             return;
         }
 
@@ -3951,12 +3992,8 @@ public class Control : IDisposable
 
         // Deliberately not deferred while this control's own layout is suspended: the deferral
         // repaints the client area it ends up with, and the whole point of this call is the area
-        // the control has left. A control being arranged is its parent's business anyway.
-        if (FoldIntoParentLayout())
-        {
-            return;
-        }
-
+        // the control has left. A control being arranged is its parent's business anyway: the
+        // parent collects this request into its running pass like any other it receives.
         using var region = new SKRegion(ToRectI(area));
 
         if (Parent is { } parent)
@@ -3970,42 +4007,56 @@ public class Control : IDisposable
     }
 
     /// <summary>
-    /// Answers whether something already scheduled will repaint this control, which makes the
-    /// request being made now unnecessary.
+    /// Records an area this control's running layout pass has to repaint, in this control's client
+    /// coordinates.
     /// </summary>
-    /// <returns>True when the request can be dropped, having been recorded if it still matters.</returns>
-    private bool DeferToParent()
+    /// <remarks>
+    /// A union of integer rectangles rather than a region on purpose: a pass that arranges ten
+    /// thousand unchanged children adds nothing here, and one native region per child would be the
+    /// cost this accumulation exists to avoid. Over-damage is safe; under-damage is a smear.
+    /// </remarks>
+    private void AccumulateLayoutDamage(SKRectI area)
     {
-        // A batch that is changing the tree in bulk asks for a repaint per child it touches, and
-        // no frame can be painted until the batch is done, so the requests are folded into the one
-        // ResumeLayout makes rather than walked up the parent chain one at a time.
-        if (_layoutSuspends > 0)
+        if (area.Width <= 0 || area.Height <= 0)
         {
-            _invalidateDeferred = true;
-            return true;
+            return;
         }
 
-        // The same for a request that arrives while the parent is arranging its children: that
-        // pass is what moves them, so it is answered by the repaint the pass ends with rather than
-        // by a walk up the tree per child. A container that clips its children has nothing on
-        // screen outside its own client area, which is the area that repaint covers.
-        return FoldIntoParentLayout();
+        _layoutDamage = _layoutDamage is { } existing
+            ? SKRectI.Union(existing, area)
+            : area;
     }
 
     /// <summary>
-    /// Folds a repaint request into the layout pass the parent is running, which is what keeps a
-    /// container that arranges many children from walking up the parent chain once per child.
+    /// The area of this control that a request has to repaint while its layout pass is running.
     /// </summary>
-    /// <returns>True when the parent's pass will answer the request, so there is nothing left to do.</returns>
-    private bool FoldIntoParentLayout()
+    /// <remarks>
+    /// Clipped to the client area, and widened to all of it when this control carries a filter or a
+    /// backdrop filter whose output reaches past the pixel it is given - the same two rules the
+    /// region path applies, and for the same reason: such a control cannot be repainted in pieces.
+    /// A request with <c>invalidateChildren: false</c> is not narrowed around opaque children here;
+    /// the whole rectangle is kept, which costs a repaint of those children rather than a pixel.
+    /// </remarks>
+    private SKRectI LayoutDamageFor(SKRectI area)
     {
-        if (Parent is not { _layoutPasses: > 0 } arranging)
+        var client = ToRectI(ClientRect);
+
+        int left = Math.Max(area.Left, client.Left);
+        int top = Math.Max(area.Top, client.Top);
+        int right = Math.Min(area.Right, client.Right);
+        int bottom = Math.Min(area.Bottom, client.Bottom);
+
+        if (right <= left || bottom <= top)
         {
-            return false;
+            return SKRectI.Empty;
         }
 
-        arranging._repaintAfterLayout = true;
-        return true;
+        if (_filter is { HasMargin: true } || _backdrop is { Reach: > 0f })
+        {
+            return client;
+        }
+
+        return new SKRectI(left, top, right, bottom);
     }
 
     /// <summary>Rounds a rectangle out to the whole pixels that cover it.</summary>
