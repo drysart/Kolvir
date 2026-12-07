@@ -45,6 +45,14 @@ public sealed class HeadlessDemoAutomationTests
             return;
         }
 
+        if (OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive(
+                "the sample is a real AppKit application on macOS: it needs a window server and cannot "
+                + "run as the headless automation host this test drives");
+            return;
+        }
+
         int port = DemoProcess.FreePort();
         var output = new StringBuilder();
 

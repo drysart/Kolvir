@@ -72,15 +72,19 @@ internal static class ModeReplies
     /// </summary>
     internal static void AssertRefused(JsonElement error, Modes modes)
     {
+        // Which refusal this is follows the modes the session published, because they are the same
+        // question asked in advance: a build with no native path refuses the mode itself, and a
+        // platform that has the path but will not let this process use it - macOS without the input
+        // or screen permission - refuses it as unavailable. The difference is the one a client has
+        // to act on: the first never works here, the second works once a person grants it.
+        string expected = modes.Native
+            ? AutomationErrorCodes.NativeUnavailable
+            : AutomationErrorCodes.ModeNotSupported;
+
         Assert.AreEqual(
-            AutomationErrorCodes.ModeNotSupported,
+            expected,
             error.GetProperty("code").GetString(),
             "the code is what a client dispatches on, and the whole point of publishing the modes");
-
-        Assert.IsFalse(
-            modes.Native,
-            "this suite binds the feature's portable assembly, so native cannot be performed here - if "
-            + "that ever changes, this test is asserting the wrong outcome rather than failing on a code");
 
         string message = error.GetProperty("message").GetString() ?? string.Empty;
 
@@ -90,9 +94,14 @@ internal static class ModeReplies
 
         // The one prose fact the format contracts to, and the reason it is asserted at all: a refusal
         // for a platform that cannot do the mode names that platform, so the reader learns where the
-        // request would work. Everything else about the sentence is the writer's business.
-        Assert.IsTrue(
-            message.Contains(modes.Platform, StringComparison.OrdinalIgnoreCase),
-            $"the refusal names the platform \"{modes.Platform}\": {message}");
+        // request would work. A refusal that is about this process rather than the platform - macOS
+        // without the permission, or with no window in the window server - names that instead, because
+        // the platform is not the fact the reader has to act on. Everything else is the writer's business.
+        if (expected == AutomationErrorCodes.ModeNotSupported)
+        {
+            Assert.IsTrue(
+                message.Contains(modes.Platform, StringComparison.OrdinalIgnoreCase),
+                $"the refusal names the platform \"{modes.Platform}\": {message}");
+        }
     }
 }
