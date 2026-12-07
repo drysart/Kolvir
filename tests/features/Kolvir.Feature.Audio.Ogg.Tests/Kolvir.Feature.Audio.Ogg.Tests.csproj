@@ -9,7 +9,7 @@
        assembly stays runnable wherever a build runs. -->
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>$(KolvirApplicationTargetFramework)</TargetFramework>
 
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>

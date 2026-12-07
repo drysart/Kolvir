@@ -1,5 +1,42 @@
 <Project>
 
+  <!-- The target framework an application built on this machine gets. It is one property rather than
+       a condition repeated in every project because two things now depend on it agreeing with
+       itself: the sample, and the suites that test the library it draws with.
+
+       The suites have to build for the same framework as the application they stand in for, or they
+       are testing a different binary than the one that ships. SkiaSharp publishes a separate
+       assembly per target framework - net10.0 and net10.0-macos26.0 are different builds of the
+       same version - so a suite on net10.0 exercises the code Linux uses while a macOS application
+       runs something else entirely. That is not theoretical: an empty damage region handing a null
+       SKPath to ClipPath threw in the macOS build and the suite never saw it.
+
+       Windows also has a framework-skewed SkiaSharp, and Linux takes the portable one, so each
+       platform's suites follow its application rather than a single framework shared by all. -->
+  <PropertyGroup>
+    <KolvirApplicationTargetFramework Condition="$([MSBuild]::IsOSPlatform('windows'))">net10.0-windows</KolvirApplicationTargetFramework>
+    <KolvirApplicationTargetFramework Condition="$([MSBuild]::IsOSPlatform('osx'))">net10.0-macos</KolvirApplicationTargetFramework>
+    <KolvirApplicationTargetFramework Condition="'$(KolvirApplicationTargetFramework)' == ''">net10.0</KolvirApplicationTargetFramework>
+  </PropertyGroup>
+
+  <!-- A suite that follows the application framework onto macOS has to carry what the macOS SDK asks
+       of any app bundle before it will produce a test host at all - a bundle identifier, a runtime
+       identifier, a self-contained build and an untrimmed link step - and it has to skip Xcode's
+       version gate the way the sample does, because the workload insists on the exact Xcode
+       major.minor it shipped against and refuses to build code a newer Xcode compiles and runs
+       perfectly.
+
+       All of this is read here, at evaluation time, rather than from a targets file: these are
+       properties the SDK's own targets test before they run, so setting them any later has no
+       effect. The AppKit suites set the same ones in their project files, and win, because a project
+       body is evaluated after this. -->
+  <PropertyGroup Condition="'$(KolvirApplicationTargetFramework)' == 'net10.0-macos'
+                             and $(MSBuildProjectName.Contains('.Tests'))">
+    <ValidateXcodeVersion>false</ValidateXcodeVersion>
+    <ApplicationId>dev.kolvir.test.$(MSBuildProjectName)</ApplicationId>
+    <LinkMode>None</LinkMode>
+  </PropertyGroup>
+
   <!-- Package metadata that every project shares. It lives here because it is identical across the
        projects and because the alternative is what the SDK falls back to: a package on a feed whose
        description reads "Package Description". Only packable projects are affected - the sample, the

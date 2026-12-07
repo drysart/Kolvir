@@ -16,7 +16,7 @@
        project resolves its `net10.0` inner build and the graph never reaches another platform. -->
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>$(KolvirApplicationTargetFramework)</TargetFramework>
 
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>

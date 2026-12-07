@@ -9,7 +9,11 @@
        emitted classes through the build, which is the thing worth testing about them, so it cannot
        also hold a reference to the assembly that emitted them. -->
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+      <!-- Deliberately the portable framework rather than $(KolvirApplicationTargetFramework): this suite
+       compiles source with Roslyn and never loads the library's rendering stack, so which framework an
+       application runs on says nothing about it. Parts of Roslyn are not reachable from a platform
+       framework either - Accessibility.Public, for one. -->
+  <TargetFramework>net10.0</TargetFramework>
 
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>

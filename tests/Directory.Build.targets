@@ -1,0 +1,23 @@
+<Project>
+
+  <!-- This file adds to the repository's own targets rather than replacing them: MSBuild uses the
+       nearest Directory.Build.targets it finds, so the parent has to be imported by hand. Losing it
+       silently drops the build assets that import Kolvir's own targets - the HDR switch among them -
+       which is a failure that only shows up as a test asserting the wrong default.
+
+       The runtime identifier is set here rather than in Directory.Build.props because the SDK
+       defines NETCoreSdkPortableRuntimeIdentifier after the props are evaluated: reading it there
+       yields an empty string, and an empty runtime identifier on a self-contained macOS build leaves
+       the native link step without a target architecture. -->
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.targets', '$(MSBuildThisFileDirectory)..'))" />
+
+  <!-- The macOS SDK will not produce a test host for an app bundle without a runtime identifier and a
+       self-contained build. Only the suites that follow the application onto macOS need them; the
+       AppKit suites set the same properties in their own project files and win, because a project
+       body is evaluated after this. -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0-macos' and '$(IsTestProject)' == 'true'">
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</RuntimeIdentifier>
+    <SelfContained Condition="'$(SelfContained)' == ''">true</SelfContained>
+  </PropertyGroup>
+
+</Project>
