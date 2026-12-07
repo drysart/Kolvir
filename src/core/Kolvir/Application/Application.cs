@@ -12,8 +12,9 @@ namespace Kolvir;
 /// <para>
 /// The application is the composition root: it builds the service container from the backend's
 /// platform services plus the application's own registrations, then runs the backend's loop. Every
-/// public member is UI-thread only; <see cref="Invoke"/> and <see cref="BeginInvoke"/> are the only
-/// cross-thread entry points. For the duration of <see cref="Run()"/> a
+/// public member is UI-thread only, except <see cref="DebugPaint"/>; <see cref="Invoke"/> and
+/// <see cref="BeginInvoke"/> are the only cross-thread entry points. For the duration of
+/// <see cref="Run()"/> a
 /// <see cref="System.Threading.SynchronizationContext"/> is installed over those two, so an
 /// <c>await</c> in application code resumes on the UI thread; it is removed when the loop ends.
 /// </para>
@@ -60,6 +61,13 @@ public sealed partial class Application : IDisposable
     private bool _tornDown;
     private bool _teardownScheduled;
 
+    // The debug paint is written by any thread and read by the UI thread on every paint, so the
+    // duration and the on/off flag are two fields published in an order rather than a lock. The
+    // tick count is written before the flag is raised, and the flag is lowered before the count is
+    // touched again, so a reader that sees the flag set also sees the duration written with it.
+    private long _debugPaintTicks;
+    private int _debugPaintEnabled;
+
     /// <summary>Creates the application with default <see cref="ApplicationOptions"/>.</summary>
     /// <param name="backend">The platform half. The application owns it and shuts it down.</param>
     public Application(IApplicationBackend backend)
@@ -87,6 +95,7 @@ public sealed partial class Application : IDisposable
         Options = options;
         _uiThreadId = Environment.CurrentManagedThreadId;
         InstanceKey = ResolveInstanceKey(options);
+        DebugPaint = ReadDebugPaintSetting();
         Current = this;
 
         backend.Initialize(this);
@@ -163,6 +172,88 @@ public sealed partial class Application : IDisposable
 
     /// <summary>The options this application was created with.</summary>
     public ApplicationOptions Options { get; }
+
+    /// <summary>
+    /// How long each partial repaint's red frame is held, or null to paint no debug frames at all.
+    /// </summary>
+    /// <value>A positive duration while the debug paint is on; null while it is off.</value>
+    /// <remarks>
+    /// <para>
+    /// While this is set, <see cref="UiHost.Paint"/> paints the invalidated area flat red for one
+    /// frame before painting its content over it, which shows what a partial repaint actually
+    /// covers. Whole-surface paints are never tinted.
+    /// </para>
+    /// <para>
+    /// The value starts from the <c>KOLVIR_DEBUG_PAINT</c> environment variable, read once when the
+    /// application is constructed: unset, empty, <c>0</c>, <c>false</c>, or an integer that is not
+    /// positive means null; <c>1</c>, <c>true</c> or anything else that is not an integer means
+    /// 80 ms; any other positive integer is that many milliseconds. The application can change the property
+    /// at any time afterwards, from any thread, and the host reads it on every paint - so the next
+    /// partial repaint follows the new value without a restart. Turning it off while a red frame is
+    /// on screen still lets the content frame that was scheduled to replace it run.
+    /// </para>
+    /// <para>
+    /// A host painted without an application - a standalone <see cref="UiHost"/>, as a headless
+    /// render uses - reads no setting and paints no red frame.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// The assigned value is zero or negative. null is the way to turn it off.
+    /// </exception>
+    public TimeSpan? DebugPaint
+    {
+        get => Volatile.Read(ref _debugPaintEnabled) == 0
+            ? null
+            : TimeSpan.FromTicks(Interlocked.Read(ref _debugPaintTicks));
+        set
+        {
+            if (value is not { } hold)
+            {
+                Volatile.Write(ref _debugPaintEnabled, 0);
+                return;
+            }
+
+            if (hold <= TimeSpan.Zero)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(value),
+                    hold,
+                    "The debug paint hold must be positive or null.");
+            }
+
+            Interlocked.Exchange(ref _debugPaintTicks, hold.Ticks);
+            Volatile.Write(ref _debugPaintEnabled, 1);
+        }
+    }
+
+    /// <summary>The hold <c>KOLVIR_DEBUG_PAINT</c> selects when it is switched on without a duration.</summary>
+    private static TimeSpan DefaultDebugPaintHold => TimeSpan.FromMilliseconds(80);
+
+    /// <summary>Reads <c>KOLVIR_DEBUG_PAINT</c> once, when the application is constructed.</summary>
+    /// <remarks>
+    /// The variable is in milliseconds because that is what an environment variable can hold; the
+    /// property itself is a <see cref="TimeSpan"/>. A number that is not positive switches the
+    /// debug paint off rather than being clamped, so <c>0</c> and a negative both mean null.
+    /// </remarks>
+    private static TimeSpan? ReadDebugPaintSetting()
+    {
+        var value = Environment.GetEnvironmentVariable("KOLVIR_DEBUG_PAINT");
+
+        if (string.IsNullOrEmpty(value) || value is "0" or "false")
+        {
+            return null;
+        }
+
+        // "1" is the switch, not a one-millisecond hold: a red frame that fast would never be seen.
+        if (value is "1")
+        {
+            return DefaultDebugPaintHold;
+        }
+
+        return int.TryParse(value, out var hold)
+            ? hold > 0 ? TimeSpan.FromMilliseconds(hold) : null
+            : DefaultDebugPaintHold;
+    }
 
     /// <summary>
     /// What identifies the application to the platform's single-instance mechanism:
