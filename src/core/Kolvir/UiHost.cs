@@ -3287,18 +3287,16 @@ public sealed class UiHost
         _selecting = false;
         _draggingSelection = false;
 
-        bool changed = !_selection.IsEmpty;
+        // No host-wide repaint: `Clear` damages every control the control-level selection covered,
+        // `RaiseSelectionCleared` makes the previous owner repaint itself, and the new owner
+        // repaints from the caret activation or selection that called this. The blanket
+        // `Invalidate()` that used to follow those three repainted the whole window for an owner
+        // change that had nothing on screen outside the two controls.
         _selection.Clear();
 
         if (!ReferenceEquals(previous, owner))
         {
-            changed = true;
             previous?.RaiseSelectionCleared();
-        }
-
-        if (changed)
-        {
-            Invalidate();
         }
     }
 

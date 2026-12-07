@@ -3776,8 +3776,21 @@ public class Control : IDisposable
     }
 
     /// <summary>
-    /// The paint half of <see cref="Invalidate(SKRegion, bool)"/>, for a caller whose change provably
-    /// cannot alter any size and which therefore does not clear the measure epoch.
+    /// Requests a repaint of this control and everything it contains, without assuming its size
+    /// may have changed.
+    /// </summary>
+    /// <remarks>
+    /// For a caller whose change provably cannot alter any measurement - the host's selection
+    /// highlight is painted inside the control and decides no size - which keeps a running drag
+    /// from dropping the remembered measurement of the two controls it crosses on every pointer
+    /// move.
+    /// </remarks>
+    internal void InvalidatePaintOnly() => InvalidatePaint(ClientRect, invalidateChildren: true);
+
+    /// <summary>
+    /// The paint half of <see cref="Invalidate(SKRect, bool)"/> and of
+    /// <see cref="InvalidatePaintOnly"/>, for a caller whose change provably cannot alter any size
+    /// and which therefore does not clear the measure epoch.
     /// </summary>
     /// <param name="rect">The area to repaint, in this control's coordinates.</param>
     /// <param name="invalidateChildren">True to repaint the controls inside the area as well.</param>

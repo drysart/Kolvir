@@ -3371,6 +3371,17 @@ A text box also builds its own menu - **Undo** and **Redo** when the box has an 
 **Copy** falls back to `host.CopySelection()` when the box has no selection of its own, which is
 what makes copying a multi-control selection work no matter which control was right-clicked.
 
+**A selection change damages the controls it touched.** The host's selection is not an overlay of its
+own: each control paints the part of it that covers the control, inside its own client rectangle, so a
+selection change repaints those controls and nothing else - the ones it covered before *and* the ones
+it covers after, because a selection that shrank has to repaint the area it left, the same way a
+control that moved repaints where it used to be. `ClaimSelection` therefore does not repaint the
+window: the previous owner repaints itself from `RaiseSelectionCleared`, and the new owner repaints
+itself from the caret activation or selection that claimed it, which is what keeps a click into a text
+box from flashing the whole frame. A touched control that can no longer be reached - detached, hidden
+or moved to another window since the change began - cannot turn a request into damage, so that change
+falls back to a whole-surface repaint: correct and slow rather than local and stale.
+
 ### Context menus
 
 `host.ProcessContextMenu(point)` builds an `ContextMenu` and hands it to the presenter

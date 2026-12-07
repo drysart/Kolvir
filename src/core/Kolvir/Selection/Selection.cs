@@ -16,12 +16,17 @@ public sealed class Selection
     private readonly UiHost _host;
     private readonly List<Control> _order = new();
     private readonly List<SelectionRange> _ranges = new();
+
+    // The controls the last mutation covered, remembered before it replaced _ranges: the damage a
+    // change causes is the old area and the new one, and the old ranges are gone by the time
+    // NotifyChanged can look at them.
+    private readonly List<Control> _touchedBefore = new();
     private SelectionPosition _anchor;
     private SelectionPosition _focus;
 
     internal Selection(UiHost host) => _host = host;
 
-    /// <summary>Adds a handler that runs after the selection changed. The host repaints before raising it.</summary>
+    /// <summary>Adds a handler that runs after the selection changed. The controls it touched are repainted before it is raised.</summary>
     public IDisposable AddChangedHandler(Action<object> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
@@ -143,6 +148,8 @@ public sealed class Selection
             return;
         }
 
+        CaptureTouched();
+
         _anchor = default;
         _focus = default;
         _ranges.Clear();
@@ -186,6 +193,7 @@ public sealed class Selection
 
     private void Rebuild()
     {
+        CaptureTouched();
         _ranges.Clear();
 
         if (_anchor.IsEmpty || _focus.IsEmpty)
@@ -288,7 +296,96 @@ public sealed class Selection
 
     private void NotifyChanged()
     {
-        _host.Invalidate();
+        DamageTouched();
         _changed?.Invoke(this);
+    }
+
+    /// <summary>
+    /// Remembers the controls the selection covers, before a mutation replaces the ranges.
+    /// </summary>
+    /// <remarks>
+    /// A control appears once however many slices it contributes, and the ordering is irrelevant:
+    /// this is a set of surfaces to repaint, not the selection itself.
+    /// </remarks>
+    private void CaptureTouched()
+    {
+        _touchedBefore.Clear();
+
+        foreach (var range in _ranges)
+        {
+            if (range.Control is { } control && !_touchedBefore.Contains(control))
+            {
+                _touchedBefore.Add(control);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Repaints every control this change touched: the ones it covered before and the ones it
+    /// covers now.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A control paints its own selection highlight inside its own client rectangle, so repainting
+    /// the whole control is what is both sufficient and correct - the control is the thing that
+    /// knows which part of itself changed. There is no host-wide overlay to keep in step, which is
+    /// why this does not have to be the whole surface.
+    /// </para>
+    /// <para>
+    /// Old and new both matter: a selection that shrank has to repaint the area it left, exactly
+    /// the way a control that moved repaints where it used to be.
+    /// </para>
+    /// </remarks>
+    private void DamageTouched()
+    {
+        bool damaged = true;
+
+        foreach (var control in _touchedBefore)
+        {
+            damaged &= TryDamage(control);
+        }
+
+        foreach (var range in _ranges)
+        {
+            if (range.Control is { } control && !_touchedBefore.Contains(control))
+            {
+                damaged &= TryDamage(control);
+            }
+        }
+
+        // Cleared before the handlers run, so a handler that changes the selection again gets its
+        // own before-set rather than this one's leftovers.
+        _touchedBefore.Clear();
+
+        if (!damaged)
+        {
+            // Correct-and-slow beats local-and-stale: see TryDamage.
+            _host.Invalidate();
+        }
+    }
+
+    /// <summary>
+    /// Repaints one control, or reports that the request cannot reach this host's surface.
+    /// </summary>
+    /// <remarks>
+    /// A control that was detached, hidden or moved to another window since the change began
+    /// cannot turn a repaint request into damage: the request travels up a parent chain that no
+    /// longer arrives at this surface, is clipped away by a container that stopped showing its
+    /// content, or lands on a different one. The pixels it would have covered would be left
+    /// showing the old highlight, so the caller answers that with a whole-surface repaint instead.
+    /// The check is the same reachability the focus and selection walks use, so a control that is
+    /// on screen right now always takes the local path.
+    /// </remarks>
+    private bool TryDamage(Control control)
+    {
+        if (!ReferenceEquals(control.Host, _host) || !control.IsReachable)
+        {
+            return false;
+        }
+
+        // A selection change cannot alter any measurement - the highlight is drawn inside the
+        // control - so the repaint must not drop the remembered size the way Invalidate() does.
+        control.InvalidatePaintOnly();
+        return true;
     }
 }
