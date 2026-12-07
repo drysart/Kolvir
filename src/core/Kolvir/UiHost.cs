@@ -156,6 +156,13 @@ public sealed class UiHost
     private bool _layoutPending;
     private readonly List<Control> _arrangeQueue = new();
 
+    // A frame was asked for since the last paint, even when no damage is known yet. A layout
+    // request is exactly that shape: the pass that decides the damage runs inside the frame, so
+    // there is nothing to add to the dirty region when the frame is asked for. It is separate from
+    // the dirty region because a requested frame whose pass moves nothing must paint nothing, while
+    // a frame the backend asks for unprompted must still produce a complete frame.
+    private bool _frameRequested;
+
     // The debug paint's live damage: one entry per invalidation, and the moment its red is due to
     // go. A null region means the whole surface, resolved when it is drawn rather than when it was
     // asked for, so a client resize during a hold never leaves an entry describing the old surface.
@@ -640,6 +647,11 @@ public sealed class UiHost
         }
 
         _clientSize = new SKSize(width, height);
+
+        // A resize is one of the few changes that really is the whole surface: the root's rectangle
+        // and every layout under it changed, and the clear colour now covers pixels that did not
+        // exist a moment ago. Layout damage is local, but a resize is not a layout.
+        Invalidate();
         RequestLayout();
     }
 
@@ -656,17 +668,29 @@ public sealed class UiHost
     /// costs a flag, and the pass runs once, for the tree that is actually drawn.
     /// </para>
     /// <para>
-    /// The invalidate is the whole surface rather than one control's area, because a pass can move
-    /// anything: a control that narrowed by one character shifts every control beside it, and the
-    /// pixels they left behind are not part of any rectangle the control that changed knows about.
-    /// That is the same bargain <see cref="SetClientSize"/> makes for a resize, and it is why
-    /// <see cref="PartialUpdates"/> saves nothing on a frame like this one.
+    /// The request asks for a frame but records no damage: the pass that decides what moved runs
+    /// inside that frame, and it accumulates the areas its controls left and now cover. A pass that
+    /// moves nothing therefore damages nothing, and a pass that moves three controls damages their
+    /// neighbourhoods rather than the window. Only the things that are not layout - a resize, a
+    /// theme change, the first paint after a tree arrives - still invalidate the whole surface.
     /// </para>
     /// </remarks>
     internal void RequestLayout()
     {
         _layoutPending = true;
-        Invalidate();
+        RequestFrame();
+    }
+
+    /// <summary>Asks for a frame without recording any damage, coalescing repeat requests.</summary>
+    private void RequestFrame()
+    {
+        if (_frameRequested)
+        {
+            return;
+        }
+
+        _frameRequested = true;
+        _invalidated?.Invoke(this);
     }
 
     /// <summary>
@@ -700,6 +724,10 @@ public sealed class UiHost
                 bar.AttachHost(this);
             }
 
+            // A bar arriving or leaving is a structural change, not a layout move: a bar removed
+            // from a window with no tree is not arranged again, so nothing else would repaint the
+            // area it covered. The pass below then damages only what it actually moved.
+            Invalidate();
             RequestLayout();
         }
     }
@@ -732,7 +760,9 @@ public sealed class UiHost
             _arrangeQueue.Add(control);
         }
 
-        Invalidate();
+        // The pass is what decides which children moved, so asking for a frame is all this can do
+        // here; the areas its arrangement leaves and covers are collected by the pass itself.
+        RequestFrame();
     }
 
     /// <summary>Runs the layouts that were asked for since the last frame.</summary>
@@ -919,18 +949,33 @@ public sealed class UiHost
 
     /// <summary>The area the next paint will cover, in logical pixels.</summary>
     /// <remarks>
+    /// <para>
     /// A backend that can present part of its surface uses this to ask for a repaint of just that
-    /// area. It covers everything when nothing has been invalidated since the last paint, so a
-    /// paint always produces a complete frame even when the backend asks for one unprompted.
+    /// area. It is the dirty region when one is known - a control that moved damages its old and
+    /// new rectangles, not the window - and the whole surface while a frame is pending but its
+    /// damage is not known yet, which is the state between a layout request and the pass that runs
+    /// inside the frame. It is empty when nothing is pending at all.
+    /// </para>
+    /// <para>
+    /// A paint the backend asks for unprompted - no invalidation and no request of ours - still
+    /// produces a complete frame, so a caller that paints anyway is never handed stale pixels.
+    /// </para>
     /// </remarks>
     public SKRectI PendingUpdateBounds =>
-        _dirtyAll || _dirty.IsEmpty ? SurfaceBounds : _dirty.Bounds;
+        _dirtyAll
+            ? SurfaceBounds
+            : !_dirty.IsEmpty
+                ? _dirty.Bounds
+                : _frameRequested || _layoutPending
+                    ? SurfaceBounds
+                    : SKRectI.Empty;
 
     /// <summary>
-    /// Whether anything has been invalidated since the last paint. Lets a backend skip the work of
-    /// asking the platform for a repaint when it would only be handed a complete frame back.
+    /// Whether anything has been invalidated or asked for since the last paint. Lets a backend skip
+    /// the work of asking the platform for a repaint when it would only be handed a complete frame
+    /// back, and lets a pump paint the frame a deferred layout is waiting for.
     /// </summary>
-    public bool IsUpdatePending => _dirtyAll || !_dirty.IsEmpty;
+    public bool IsUpdatePending => _dirtyAll || !_dirty.IsEmpty || _frameRequested || _layoutPending;
 
     /// <summary>The whole drawable area, rounded out to whole pixels.</summary>
     private SKRectI SurfaceBounds =>
@@ -1220,6 +1265,13 @@ public sealed class UiHost
 
     private SKRectI PaintCore(SKCanvas canvas, bool full)
     {
+        // Why this frame is here, captured before the pass runs and before a frame-starting handler
+        // can ask for another one. The distinction matters when the pass produces no damage: a frame
+        // this host asked for has nothing to show and paints nothing, while a frame the backend
+        // asked for unprompted still has to produce a complete picture.
+        bool requested = _frameRequested;
+        _frameRequested = false;
+
         // Whatever a frame-starting handler changes is laid out and drawn by this frame: it runs before
         // the layout pass and before the dirty region is taken. That is what makes it the place for
         // work that has been deferred to "the next frame" - a virtual-DOM render, for instance.
@@ -1266,7 +1318,11 @@ public sealed class UiHost
             ExpireDebugFlashes(raiseInvalidated: false);
         }
 
-        var whole = full || !PartialUpdates || _dirtyAll || _dirty.IsEmpty;
+        // A requested frame with no damage in it is a layout pass that moved nothing: the retained
+        // surface is already correct, so the clip is empty and nothing is painted. A frame nobody
+        // asked for still covers everything, which is the guarantee an unprompted paint has always
+        // made.
+        var whole = full || !PartialUpdates || _dirtyAll || (_dirty.IsEmpty && !requested);
 
         // A frosted control's pixels are a function of the surface behind it, so damage anywhere
         // within its reach changes them even when nothing about the control itself changed - and
@@ -1714,6 +1770,9 @@ public sealed class UiHost
 
         if (raiseInvalidated)
         {
+            // Damage is already in the dirty region, so the flag only has to describe the request
+            // for IsUpdatePending and for the whole/empty decision a frame makes.
+            _frameRequested = true;
             _invalidated?.Invoke(this);
         }
     }

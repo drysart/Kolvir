@@ -1431,6 +1431,17 @@ the tree that is actually drawn. With no host there is nothing on screen to arra
 defer to, so it does nothing - attaching the tree lays it out, because the window assigns
 `UiHost.Root` and that runs a pass before the first frame.
 
+**The pass damages only what it moved.** Arranging a control writes its bounds, and the write
+compares the new rectangle with the one the last pass gave it: unchanged is not a move and asks for
+nothing, changed queues the old rectangle and the new one - a control that moved leaves its old area
+for whatever is genuinely behind it. A running pass collects those rectangles into a union and
+invalidates it once, when the pass ends, so a pass that moves three controls repaints their
+neighbourhoods rather than the window, and a pass that moves nothing repaints nothing. The
+accumulation is a rectangle union and not a region, so a container arranging thousands of unchanged
+children adds no allocation per child. A resize, a theme change and the first paint after a tree is
+attached still invalidate the whole surface: those are not layout moves, and the contents of the
+window really did change.
+
 `Invalidate()` is not a substitute and never was. It drops this control's remembered measurement and
 repaints it, which is the half a control can do for itself; it asks nothing above the control to
 look at it again. Text is where that showed: `Label` sizes itself to its string, so a longer string is
