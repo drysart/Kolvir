@@ -385,6 +385,84 @@ public sealed class ImageAnimationTests : HeadlessTestBase
     }
 
     /// <summary>
+    /// A frame is a repaint of the image's own rectangle and never a reason to lay anything out -
+    /// including on a control that sizes itself to its source, where the size is the canvas's and a
+    /// frame does not change it.
+    /// </summary>
+    /// <remarks>
+    /// The damage is read from the host, which is what a backend presents: a full-surface repair
+    /// here would mean every animation frame rebuilt the window, which is the defect the demo's
+    /// animated pages showed with the debug paint on.
+    /// </remarks>
+    [TestMethod]
+    public void AFrameAdvanceDamagesOnlyTheImageRectEvenWhenItSizesItself()
+    {
+        var backend = new TestApplicationBackend();
+        using var source = new StepSource([100, 200, 300, 100]) { Loops = true };
+        using var data = new ImageData(source);
+
+        var image = new CountingImage
+        {
+            AutoSize = true,
+            MinimumSize = new SKSize(40f, 40f),
+            Source = data,
+        };
+
+        var column = new StackPanel
+        {
+            Dock = DockStyle.Fill,
+            Spacing = 2f,
+            Padding = Thickness.Empty,
+        };
+
+        column.Controls.Add(image);
+        column.Controls.Add(new Label("Filler") { AutoSize = false, Height = 12f });
+
+        using var scene = HeadlessScene.Create(backend, column, 160f, 80f);
+
+        scene.RunWhileShown(() =>
+        {
+            scene.Paint();
+
+            int measures = image.Measures;
+            int layouts = image.Layouts;
+            int passes = 0;
+
+            using var subscription = UiHost.AddLayoutCompletedHandler(host =>
+            {
+                if (ReferenceEquals(host, scene.Host))
+                {
+                    passes++;
+                }
+            });
+
+            SKPoint origin = image.GetPositionInHost();
+            var imageRect = new SKRectI(
+                (int)MathF.Floor(origin.X),
+                (int)MathF.Floor(origin.Y),
+                (int)MathF.Ceiling(origin.X + image.Width),
+                (int)MathF.Ceiling(origin.Y + image.Height));
+
+            data.Play();
+            _clock.Advance(100);
+            backend.Timer.Fire();
+            backend.Drain();
+
+            Assert.AreEqual(
+                imageRect,
+                scene.Host.PendingUpdateBounds,
+                "a frame damages exactly the image's rectangle");
+            Assert.AreNotEqual(
+                new SKRectI(0, 0, 160, 80),
+                scene.Host.PendingUpdateBounds,
+                "and never the whole surface");
+            Assert.AreEqual(measures, image.Measures, "a frame measures nothing");
+            Assert.AreEqual(layouts, image.Layouts, "arranges nothing");
+            Assert.AreEqual(0, passes, "and asks the tree for no pass at all");
+        });
+    }
+
+    /// <summary>
     /// An image control that counts the passes over it, so a test can say a tick made none.
     /// </summary>
     private sealed class CountingImage : Image

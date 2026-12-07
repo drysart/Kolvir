@@ -1093,7 +1093,22 @@ public class Control : IDisposable
             // and only a request can bring that about. Text decides the size of every control that
             // sizes itself to its content, so a longer string is a wider control - and one that was
             // never asked to measure again would go on clipping it.
-            RequestLayout();
+            //
+            // A control that sizes itself to its content - AutoSize, or an auto length answered by a
+            // measure - can still be widened by new text, and so can one that has no size of its own
+            // and is left to whatever its container gives it; those keep asking. A control that was
+            // given its size - a number, a share, a percentage - measures at that size whatever its
+            // text says, so new text cannot move anything around it. Asking anyway made every
+            // fixed-size readout update a whole-window frame: a page printing a number twenty times a
+            // second laid the tree out and repainted the window that often for a label that never
+            // changed size.
+            if (AutoSize
+                || !HasOwnSize
+                || LengthIsMeasured(vertical: true)
+                || LengthIsMeasured(vertical: false))
+            {
+                RequestLayout();
+            }
         }
     }
 

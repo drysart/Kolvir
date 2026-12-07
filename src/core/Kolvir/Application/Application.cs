@@ -174,27 +174,29 @@ public sealed partial class Application : IDisposable
     public ApplicationOptions Options { get; }
 
     /// <summary>
-    /// How long each partial repaint's red frame is held, or null to paint no debug frames at all.
+    /// How long every invalidation is held flat red, or null to paint no red at all.
     /// </summary>
     /// <value>A positive duration while the debug paint is on; null while it is off.</value>
     /// <remarks>
     /// <para>
-    /// While this is set, <see cref="UiHost.Paint"/> paints the invalidated area flat red for one
-    /// frame before painting its content over it, which shows what a partial repaint actually
-    /// covers. Whole-surface paints are never tinted.
+    /// While this is set, every invalidation the control tree raises is painted flat red on top of
+    /// the finished frame and stays red for this long, then repainted as content. Nothing is
+    /// exempt: a whole-window invalidation - a theme change, a focus move, a selection - is held
+    /// red over the whole surface exactly as a single control's rectangle is, which is what makes
+    /// the red a complete answer to "what did that action repaint".
     /// </para>
     /// <para>
     /// The value starts from the <c>KOLVIR_DEBUG_PAINT</c> environment variable, read once when the
     /// application is constructed: unset, empty, <c>0</c>, <c>false</c>, or an integer that is not
     /// positive means null; <c>1</c>, <c>true</c> or anything else that is not an integer means
-    /// 80 ms; any other positive integer is that many milliseconds. The application can change the property
-    /// at any time afterwards, from any thread, and the host reads it on every paint - so the next
-    /// partial repaint follows the new value without a restart. Turning it off while a red frame is
-    /// on screen still lets the content frame that was scheduled to replace it run.
+    /// 80 ms; any other positive integer is that many milliseconds. The application can change the
+    /// property at any time afterwards, from any thread. The host reads it on every invalidation and
+    /// every paint, so new damage follows the new hold without a restart; clearing it also clears
+    /// the red already on screen.
     /// </para>
     /// <para>
     /// A host painted without an application - a standalone <see cref="UiHost"/>, as a headless
-    /// render uses - reads no setting and paints no red frame.
+    /// render uses - reads no setting and holds nothing red.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">
@@ -210,6 +212,7 @@ public sealed partial class Application : IDisposable
             if (value is not { } hold)
             {
                 Volatile.Write(ref _debugPaintEnabled, 0);
+                DrainDebugPaint();
                 return;
             }
 
@@ -256,6 +259,45 @@ public sealed partial class Application : IDisposable
     }
 
     /// <summary>
+    /// Tells every open window that the debug paint has been switched off, so the red it is holding
+    /// is replaced by the content underneath rather than left stranded.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The setting is written from any thread, so a caller off the UI thread has the work posted to
+    /// it. A paint that happens anyway drains too - see <see cref="UiHost.Paint"/> - so a queue that
+    /// never runs, as in a headless render, still cannot leave red behind.
+    /// </para>
+    /// <para>
+    /// Nothing is done when there are no windows: the constructor reads the environment variable
+    /// through the public property, before <see cref="Current"/> exists and before any window does.
+    /// </para>
+    /// </remarks>
+    private void DrainDebugPaint()
+    {
+        if (_windows.Count == 0)
+        {
+            return;
+        }
+
+        if (CheckAccess())
+        {
+            DrainDebugPaintOnWindows();
+            return;
+        }
+
+        BeginInvoke(DrainDebugPaintOnWindows);
+    }
+
+    private void DrainDebugPaintOnWindows()
+    {
+        foreach (var window in _windows.ToArray())
+        {
+            window.Host.DrainDebugFlashesForSetting();
+        }
+    }
+
+    /// <summary>
     /// What identifies the application to the platform's single-instance mechanism:
     /// <see cref="ApplicationOptions.InstanceKey"/>, or <see cref="ApplicationOptions.ApplicationName"/>,
     /// or the entry assembly's name.
@@ -271,6 +313,18 @@ public sealed partial class Application : IDisposable
 
     /// <summary>True from the moment <see cref="Run()"/> enters until it has returned.</summary>
     public bool IsRunning => _running;
+
+    /// <summary>
+    /// True once teardown has started, so nothing may ask the backend for new work.
+    /// </summary>
+    /// <remarks>
+    /// The windows are disposed before the provider and the backend are, so a handler that runs
+    /// during that window still sees <see cref="Current"/> and a live backend. This is what a
+    /// feature asks before starting something it would only have to cancel - the debug paint's
+    /// expiry wait, for instance, which would otherwise be created against a backend that is about
+    /// to release it.
+    /// </remarks>
+    internal bool IsTearingDown => _tornDown;
 
     /// <summary>
     /// True once <see cref="Exit()"/> has been asked for, until a window refuses that exit or the
