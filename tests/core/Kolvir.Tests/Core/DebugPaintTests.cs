@@ -667,6 +667,110 @@ public sealed class DebugPaintTests : HeadlessTestBase
         Assert.AreEqual(0, CountColor(surface, Damage, SKColors.Red), "and never paints red");
     }
 
+    /// <summary>
+    /// An invalidation that arrives after the window closed is ignored: the host has no surface to
+    /// flash and nothing left to wait for, and a diagnostic must not throw.
+    /// </summary>
+    [TestMethod]
+    public void AnInvalidationAfterTheWindowClosesIsIgnored()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+        var (backend, scene) = NewTimerScene();
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface();
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        host.Invalidate(Damage);
+        Paint(host, surface);
+        Assert.AreEqual(1, host.DebugFlashCount, "the damage is held red");
+
+        scene.Window.Close();
+
+        Assert.AreEqual(0, host.DebugFlashCount, "closing drains the list");
+        Assert.IsFalse(backend.Timer.IsRunning, "and releases the wait");
+
+        host.Invalidate(Damage);
+        Paint(host, surface);
+
+        Assert.AreEqual(0, host.DebugFlashCount, "a closed host records nothing");
+        Assert.IsFalse(backend.Timer.IsRunning, "and schedules nothing");
+    }
+
+    /// <summary>
+    /// The same after the application itself is gone: the host outlives it, and an invalidation on
+    /// the way out must be a no-op rather than a disposed timer.
+    /// </summary>
+    [TestMethod]
+    public void AnInvalidationAfterTheApplicationIsDisposedIsIgnored()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+        var (backend, scene) = NewTimerScene();
+        var host = scene.Host;
+        using var surface = NewSurface();
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        host.Invalidate(Damage);
+        Paint(host, surface);
+        Assert.AreEqual(1, host.DebugFlashCount, "the damage is held red");
+
+        scene.Dispose();
+
+        Assert.AreEqual(0, host.DebugFlashCount, "teardown drops it");
+        Assert.IsFalse(backend.Timer.IsRunning, "and releases the wait");
+
+        host.Invalidate(Damage);
+        Paint(host, surface);
+
+        Assert.AreEqual(0, host.DebugFlashCount, "with no application there is no setting to record against");
+        Assert.IsFalse(backend.Timer.IsRunning, "and nothing is scheduled");
+    }
+
+    /// <summary>
+    /// A control invalidating from a closing or disposing handler is a normal shape: the close that
+    /// the first one asked for is drained, and the second is recorded nowhere.
+    /// </summary>
+    [TestMethod]
+    public void AnInvalidationFromAHandlerRunningDuringTeardownIsIgnored()
+    {
+        Environment.SetEnvironmentVariable(Variable, null);
+
+        var page = new Panel();
+        var (backend, scene) = NewTimerScene(page);
+        using var _ = scene;
+        var host = scene.Host;
+        using var surface = NewSurface();
+
+        Paint(host, surface);
+        scene.Application.DebugPaint = TimeSpan.FromSeconds(5);
+
+        int closing = 0;
+        int disposing = 0;
+
+        using var closingToken = scene.Window.AddClosingHandler((_, _) =>
+        {
+            closing++;
+            host.Invalidate(Damage);
+        });
+
+        using var disposingToken = page.AddDisposingHandler(_ =>
+        {
+            disposing++;
+            host.Invalidate(Damage);
+        });
+
+        scene.Window.Close();
+
+        Assert.AreEqual(1, closing, "the closing handler ran while the host was still live");
+        Assert.AreEqual(1, disposing, "and the disposing handler ran during the teardown");
+        Assert.AreEqual(0, host.DebugFlashCount, "closing drains everything the handlers asked for");
+        Assert.IsFalse(backend.Timer.IsRunning, "and nothing is left scheduled");
+    }
+
     /// <summary>A scene over a backend whose one timer the test fires by hand.</summary>
     private (TestApplicationBackend Backend, HeadlessScene Scene) NewTimerScene(
         Control? root = null,

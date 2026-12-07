@@ -315,6 +315,18 @@ public sealed partial class Application : IDisposable
     public bool IsRunning => _running;
 
     /// <summary>
+    /// True once teardown has started, so nothing may ask the backend for new work.
+    /// </summary>
+    /// <remarks>
+    /// The windows are disposed before the provider and the backend are, so a handler that runs
+    /// during that window still sees <see cref="Current"/> and a live backend. This is what a
+    /// feature asks before starting something it would only have to cancel - the debug paint's
+    /// expiry wait, for instance, which would otherwise be created against a backend that is about
+    /// to release it.
+    /// </remarks>
+    internal bool IsTearingDown => _tornDown;
+
+    /// <summary>
     /// True once <see cref="Exit()"/> has been asked for, until a window refuses that exit or the
     /// application is torn down.
     /// </summary>

@@ -161,7 +161,16 @@ public sealed class UiHost
     // asked for, so a client resize during a hold never leaves an entry describing the old surface.
     // The list is UI-thread-only, like the dirty region it mirrors.
     private readonly LinkedList<DebugFlash> _debugFlashes = new();
+
+    // The only reference to the expiry wait, and the only value any code may dispose: RetireDebugTimer
+    // disposes it and clears the field in that order, so a non-null timer is always live. The list and
+    // both fields are UI-thread-only, like the dirty region they mirror.
     private Timer? _debugFlashTimer;
+
+    // Set once the window closes. A closed host has no surface to flash, so it records nothing more;
+    // a control invalidating from a closing or disposing handler is a normal shape and must not
+    // resurrect the list - or schedule a wait on a backend that is about to be released.
+    private bool _debugFlashesStopped;
 
     // The theme font generation the tree was last laid out for. A control resolves its font when it
     // measures and paints, so a theme font change needs no rebuild - only another layout pass, which
@@ -456,8 +465,10 @@ public sealed class UiHost
     {
         DetachWindow();
 
-        // The surface is going away with the window, so nothing is left to keep red; the timer goes
-        // with it rather than ticking at a host that will never be presented again.
+        // The surface is going away with the window, so nothing is left to keep red, and nothing
+        // more is recorded: a disposing control invalidating from its own teardown is a normal
+        // shape, and it must not rebuild the list or schedule a wait at a window with no surface.
+        _debugFlashesStopped = true;
         DrainDebugFlashes(raiseInvalidated: false);
 
         _root?.UpdateDisplayed();
@@ -1240,7 +1251,7 @@ public sealed class UiHost
         }
 
         // Read per paint, not cached: the application owns the switch and may change it at any time.
-        var debugHold = Application.Current?.DebugPaint;
+        TimeSpan? debugHold = DebugPaintHold;
 
         // Settle the list before the frame decides how much to paint. With the setting off there is
         // no red left to keep, and an entry whose hold has run out is content again; both join the
@@ -1349,12 +1360,27 @@ public sealed class UiHost
     /// <summary>How many invalidations the debug paint is holding red right now. A test seam.</summary>
     internal int DebugFlashCount => _debugFlashes.Count;
 
+    /// <summary>
+    /// The hold in force, or null when nothing should be recorded.
+    /// </summary>
+    /// <remarks>
+    /// A closed host and an application that has begun tearing down both answer null. The second
+    /// matters because teardown disposes windows before the backend: a handler running in between
+    /// would otherwise start a wait that the backend is about to release.
+    /// </remarks>
+    private TimeSpan? DebugPaintHold =>
+        !_debugFlashesStopped && Application.Current is { IsTearingDown: false } application
+            ? application.DebugPaint
+            : null;
+
     /// <summary>Records one invalidation, taking ownership of <paramref name="region"/>.</summary>
     /// <param name="region">The area to hold red, or null for the whole surface.</param>
     private void RecordDebugFlash(SKRegion? region)
     {
-        if (Application.Current?.DebugPaint is not { } hold)
+        if (DebugPaintHold is not { } hold)
         {
+            // This call owns what it passed in, and nothing is going to keep it.
+            region?.Dispose();
             return;
         }
 
@@ -1458,7 +1484,7 @@ public sealed class UiHost
     /// <summary>Aims the expiry timer at the head of the list, or releases it when the list is empty.</summary>
     private void RescheduleDebugTimer()
     {
-        if (_debugFlashes.First is not { } head)
+        if (_debugFlashesStopped || _debugFlashes.First is not { } head)
         {
             RetireDebugTimer();
             return;
@@ -1476,9 +1502,28 @@ public sealed class UiHost
             remaining = MaxDebugFlashDelay;
         }
 
+        // RetireDebugTimer is the only thing that disposes the field and it clears it as it does,
+        // so a non-null timer is live. The check is the guard that keeps that invariant honest: a
+        // timer disposed by anything else is dropped here rather than started.
+        if (_debugFlashTimer is { IsDisposed: true })
+        {
+            _debugFlashTimer = null;
+        }
+
         _debugFlashTimer ??= CreateDebugFlashTimer();
-        _debugFlashTimer.Interval = remaining;
-        _debugFlashTimer.Start();
+
+        try
+        {
+            _debugFlashTimer.Interval = remaining;
+            _debugFlashTimer.Start();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Backstop for a wait that went away between the guard above and the start - a backend
+            // released by a teardown this host did not hear about first. A diagnostic may lose a
+            // flash; it may never take the application down.
+            RetireDebugTimer();
+        }
     }
 
     /// <summary>Releases the expiry wait. A host holds one only while something is red.</summary>
@@ -1573,7 +1618,7 @@ public sealed class UiHost
     /// </remarks>
     internal void DrainDebugFlashesForSetting()
     {
-        if (Application.Current?.DebugPaint is null)
+        if (DebugPaintHold is null)
         {
             DrainDebugFlashes(raiseInvalidated: true);
         }
