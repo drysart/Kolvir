@@ -94,28 +94,32 @@ Version 1, checked by `kolvir_audio_abi_version()` before anything else.
 ## Worklets
 
 `KolvirWorkletProcess` is the preferred path: a native function called in place on the render
-thread, with no CLR involved. A C# worklet is possible — the render thread would call back through
+thread, with no CLR involved. A C# worklet is possible — the render thread calls back through
 `[UnmanagedCallersOnly]` into a `GCHandle` trampoline — and that documented limitation is exactly
-what the table above measures. Two things that path must do and this prototype does not:
+what the table above measures.
+
+The managed side of it is `src/features/Kolvir.Feature.Audio/common/Native/`: `ManagedWorklet` is
+the trampoline, `KolvirWorkletCall` is a `ref struct` view over the block, and `KolvirAudioEngine`
+owns the handle and the worklet's lifetime. Two things the trampoline has to do, and does:
 
 - **Contain exceptions.** An exception escaping an `[UnmanagedCallersOnly]` method aborts the
-  process. The trampoline must catch, latch a fault, and uninstall itself.
+  process. The trampoline catches, latches the fault, and stops entering the CLR; the engine goes on
+  rendering.
 - **Warm up before `Start()`.** The first call into managed code on a fresh thread pays for JIT and
-  thread attach; on a render thread that is a dropout, not a delay. Render one block once before
-  starting.
+  thread attach; on a render thread that is a dropout, not a delay. `InstallWorklet` runs the
+  worklet once against a scratch block, on the caller's thread, before the engine is started.
 
 ## Not done
 
 This is an exploration branch. Deliberately absent:
 
-- MSBuild glue to build the crate and copy `runtimes/<rid>/native/` next to the managed assembly,
-  and a `rust-toolchain.toml` pin.
-- CI: no `cargo test`, no header-freshness check, no per-RID artifact build.
+- A `rust-toolchain.toml` pin, and per-RID artifact builds.
+- CI runs the crate only through the managed tests it backs: there is no `cargo test` step for the
+  layout tests and no header-freshness check against the checked-in `kolvir_audio.h`.
 - The `cpal` device sink has not been exercised against hardware, so latency reporting and callback
   sizing are unverified.
-- No managed binding: `csharp/Probe` is measurement code with hand-written P/Invokes, not the API
-  surface this would ship behind.
-- `AudioProcessor` / `AudioWorkletNode` are untouched. Nothing in `src/features/Kolvir.Feature.Audio`
-  knows this crate exists.
+- The managed binding is a prototype's API surface, not the one this would ship behind: there is no
+  `AudioProcessor` / `AudioWorkletNode` shape over it yet, and nothing in the graph selects it.
+  `KolvirAudioEngine` and the worklet path are reached only by the tests.
 
 Decide whether to move forward before any of the above is written.
