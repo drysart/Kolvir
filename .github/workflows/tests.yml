@@ -73,16 +73,21 @@ jobs:
       # The audio feature compiles the Rust render thread with its own build assets, so every leg
       # needs a toolchain: the audio feature's own suite runs here and loads the crate it builds, and
       # the asset-loading decoder's suite references the feature, so the crate is in that build graph
-      # either way. Pinned to the version the development machines use, because
-      # dev-docs/NATIVE-PACKAGING-PLAN.md makes a toolchain that moves a deliberate change rather than
-      # a default.
+      # either way. The version is not written here: native/kolvir-audio/rust-toolchain.toml is what
+      # rustup reads when cargo runs inside the crate, so this step reads the channel out of that file
+      # and installs the toolchain it names. Installing the matching channel up front is what keeps
+      # rustup from resolving it lazily at the first cargo call - which it still does, with a
+      # deprecation warning and a download in the middle of a build step.
       #
       # No GITHUB_PATH line: the feature's build assets look for cargo in the rustup profile before
       # falling back to the PATH, which is the same lookup a developer's machine needs because rustup
       # does not touch an already-running shell either.
       - name: Install Rust
         shell: bash
-        run: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
+        run: |
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)"$/\1/p' native/kolvir-audio/rust-toolchain.toml)
+          echo "Installing the pinned toolchain: $CHANNEL"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$CHANNEL"
 
       # cpal's Linux backend links ALSA and its build script finds it through pkg-config, which the
       # Ubuntu image does not guarantee.
@@ -96,6 +101,39 @@ jobs:
       - name: Install the macOS workload
         if: runner.os == 'macOS'
         run: dotnet workload install macos
+
+      # The crate's own suite, which the managed tests cannot reach: it pins every boundary struct's
+      # size and field offsets by hand, and that pinned set is what the C# side is written against. A
+      # layout that drifted there would show up in a worklet as a wrong number, months later, on one
+      # platform - which is why every leg runs this rather than one of them: the promise is about a
+      # struct's size on that leg's pointer width.
+      #
+      # PATH is set here rather than by the install step, for the reason the comment above gives: a
+      # rustup install does not touch an already-running shell, and a workflow step is one. The run is
+      # from the crate directory rather than with --manifest-path, because that is where rustup looks
+      # for the toolchain file.
+      - name: Test the audio crate
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd native/kolvir-audio
+          cargo test --release --locked
+
+      # kolvir_audio.h is generated from src/lib.rs and checked in, and the managed side is written
+      # against the checked-in copy: a function whose signature changed without the header following
+      # is a mismatch that no compiler on either side reports, because each half is valid on its own.
+      # One leg regenerates it and diffs, so drift fails the build. Line endings are normalised
+      # because the header is stored with LF and checked out with CRLF on a Windows machine, which
+      # has to be able to run the same check.
+      - name: Check the C header is current
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo install cbindgen --locked --version 0.29.4
+          cd native/kolvir-audio
+          cbindgen --crate kolvir-audio --config cbindgen.toml --output "$RUNNER_TEMP/kolvir_audio.h"
+          diff -u <(tr -d '\r' < kolvir_audio.h) <(tr -d '\r' < "$RUNNER_TEMP/kolvir_audio.h")
 
       # Restoring the test projects restores the library, the headless backend and the feature with
       # them. It is a separate step so a restore failure is distinguishable from a test failure in

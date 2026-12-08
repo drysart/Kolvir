@@ -66,10 +66,11 @@ cbindgen --config cbindgen.toml --output kolvir_audio.h
 dotnet run -c Release --project csharp/Probe -- target/release/kolvir_audio.dll
 ```
 
-Built and measured with rustc 1.100.1. `std::mem::offset_of!` (used by the layout tests) needs
-1.77; nothing else is newer than that. `cbindgen` regenerates the C header from `src/lib.rs`; the
-header is checked in so the ABI is reviewable, and it must be regenerated whenever the structs
-change.
+The toolchain is pinned in `rust-toolchain.toml`, which rustup reads when cargo runs inside this
+directory, and the test workflow installs the channel it names rather than restating it.
+`std::mem::offset_of!` (used by the layout tests) needs rustc 1.77; nothing else here is newer than
+that. `cbindgen` regenerates the C header from `src/lib.rs`; the header is checked in so the ABI is
+reviewable, it must be regenerated whenever the structs change, and CI fails when it has not been.
 
 ## The ABI
 
@@ -109,13 +110,21 @@ owns the handle and the worklet's lifetime. Two things the trampoline has to do,
   thread attach; on a render thread that is a dropout, not a delay. `InstallWorklet` runs the
   worklet once against a scratch block, on the caller's thread, before the engine is started.
 
+## What keeps it honest
+
+- `rust-toolchain.toml` pins the toolchain, and the test workflow reads the channel out of that file
+  rather than restating it, so cargo and the pinned channel cannot disagree.
+- The crate's own suite runs on all three CI legs (`cargo test --release --locked`), because the
+  struct sizes it pins by hand are a promise about that leg's pointer width.
+- `kolvir_audio.h` is generated from `src/lib.rs` and checked in, so one leg regenerates it with a
+  pinned cbindgen and diffs - drift between the header and the code fails the build instead of
+  surfacing as a wrong number in a worklet.
+
 ## Not done
 
 This is an exploration branch. Deliberately absent:
 
-- A `rust-toolchain.toml` pin, and per-RID artifact builds.
-- CI runs the crate only through the managed tests it backs: there is no `cargo test` step for the
-  layout tests and no header-freshness check against the checked-in `kolvir_audio.h`.
+- Per-RID artifact builds, and the packages `dev-docs/NATIVE-PACKAGING-PLAN.md` describes.
 - The `cpal` device sink has not been exercised against hardware, so latency reporting and callback
   sizing are unverified.
 - The managed binding is a prototype's API surface, not the one this would ship behind: there is no
