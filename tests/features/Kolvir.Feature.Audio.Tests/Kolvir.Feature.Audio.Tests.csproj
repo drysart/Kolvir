@@ -32,6 +32,15 @@
     </PackageReference>
   </ItemGroup>
 
+  <!-- That application draws through the headless backend, so the suite needs SkiaSharp's native
+       library. SkiaSharp's own package carries the Win32 and macOS ones - measured in this project's
+       output folder: `runtimes/win-x64/native` and `runtimes/osx/native` are both there - but not the
+       Linux one, which is a package of its own. Without it the class that builds an application fails
+       its setup on Linux and every test in it fails behind that. -->
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Linux'))">
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.154.0" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\core\Kolvir\Kolvir.csproj" />
     <ProjectReference Include="..\..\..\src\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
