@@ -69,6 +69,28 @@ internal static class KolvirAudioAbi
         public ulong DeviceLatencyUs;
     }
 
+    /// <summary>
+    /// What a worklet is handed for one block: the interleaved samples to edit in place, and the
+    /// value every parameter holds at each frame.
+    /// </summary>
+    /// <remarks>
+    /// The parameter values are the engine's, not the caller's: it runs the ramp arithmetic per frame
+    /// and hands over the result, which is what makes automation sample-accurate without a worklet
+    /// reimplementing a ramp. The pointers are valid for the duration of the call and no longer.
+    /// </remarks>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct WorkletCall
+    {
+        public uint Size;
+        public uint Frames;
+        public uint Channels;
+        public uint SampleRate;
+        public float* Samples;
+        public uint ParamCount;
+        public float** ParamValues;
+        public IntPtr UserState;
+    }
+
     [DllImport(Library, EntryPoint = "kolvir_audio_abi_version", ExactSpelling = true)]
     internal static extern uint Version();
 
@@ -89,6 +111,13 @@ internal static class KolvirAudioAbi
 
     [DllImport(Library, EntryPoint = "kolvir_engine_stats", ExactSpelling = true)]
     internal static extern int ReadStats(IntPtr engine, ref Stats stats);
+
+    /// <summary>Installs the worklet, or uninstalls it when <paramref name="process"/> is null.</summary>
+    [DllImport(Library, EntryPoint = "kolvir_engine_set_worklet", ExactSpelling = true)]
+    internal static extern unsafe int SetWorklet(
+        IntPtr engine,
+        delegate* unmanaged[Cdecl]<WorkletCall*, void> process,
+        IntPtr userState);
 
     [DllImport(Library, EntryPoint = "kolvir_engine_last_error", ExactSpelling = true)]
     internal static extern IntPtr LastError(IntPtr engine);
