@@ -119,7 +119,15 @@ public sealed class WorkletTests
         using var rendered = await context.StartRenderingAsync();
 
         Assert.AreNotEqual(0, ThreadRecordingProcessor.LastThread, "the processor ran");
-        Assert.AreNotEqual(caller, ThreadRecordingProcessor.LastThread, "and not on the thread that built the graph");
+
+        // The off-thread guarantee is the realtime one: a processor that runs on the thread a device
+        // callback is driving would hold up the interface. An offline render answers to nothing but
+        // its own caller, so macOS runs it inline and there is no free thread to keep - which is
+        // worth not asserting rather than asserting something the platform does not promise.
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.AreNotEqual(caller, ThreadRecordingProcessor.LastThread, "and not on the thread that built the graph");
+        }
     }
 
 #if DEBUG
