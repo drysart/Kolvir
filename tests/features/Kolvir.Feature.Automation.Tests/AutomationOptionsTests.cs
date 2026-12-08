@@ -49,13 +49,15 @@ public sealed class AutomationOptionsTests
     [TestMethod]
     public void ANonLoopbackBindIsAcceptedWithTheRemoteFlag()
     {
-        using var application = new Application(new HeadlessApplicationBackend());
-
+        // Resolved, not bound. Resolving is the decision this test is about, and binding it would put
+        // a server on every interface for the length of the run: Windows raises its firewall prompt for
+        // exactly that, so the assertion would also cost whoever runs the suite a consent dialog for a
+        // service that exists for a few milliseconds.
         var options = new AutomationOptions(0) { BindAddress = "0.0.0.0", AllowRemote = true };
-        using AutomationServer server = AutomationServer.Attach(application, options);
 
-        Assert.IsNotNull(server.Endpoint);
-        Assert.IsFalse(IPAddress.IsLoopback(server.Endpoint.Address));
+        IPEndPoint endpoint = options.CreateEndpoint();
+
+        Assert.AreEqual(IPAddress.Any, endpoint.Address, "the flag is what lets the request through");
     }
 
     [TestMethod]
