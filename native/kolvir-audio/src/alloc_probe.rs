@@ -1,25 +1,41 @@
-//! Counts every allocation Rust makes, so "the render thread does not allocate" is asserted
-//! rather than believed.
+//! Counts every allocation the render thread makes, so "the render thread does not allocate" is
+//! asserted rather than believed.
 //!
-//! The counter is global rather than per thread. That is a prototype shortcut with a stated
-//! assumption: one render thread is inside `render` at a time, and no other Rust code is
-//! allocating while it is. Both hold here because the only Rust threads are the render thread and
-//! the control calls the application makes from its own thread, which are not concurrent with a
-//! render in this probe.
+//! The counters are thread-local, and that is a correction rather than a preference. They used to be
+//! global, with a stated assumption: one render is in progress at a time and no other Rust code
+//! allocates while it is. `cargo test` broke the second half of that - libtest runs the tests on
+//! parallel threads, so another test's `Vec` landed inside the render's window and the assertion
+//! failed on two of the three CI legs. The first run of the crate's own suite is what found it.
+//!
+//! Counting per thread also asks the question that was always meant: what the render thread
+//! allocated, not what the process did.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static COUNT: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// True while this thread is inside the render body.
+    ///
+    /// A `Cell` with a `const` initializer, deliberately: this is read from inside the allocator, and
+    /// a thread-local that had to allocate or register a destructor before it could be read would be
+    /// counting itself.
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+
+    /// How many allocations this thread made while `COUNTING` was true.
+    static COUNT: Cell<u64> = const { Cell::new(0) };
+}
 
 pub struct CountingAllocator;
 
 #[inline]
 fn note() {
-    if COUNTING.load(Ordering::Relaxed) {
-        COUNT.fetch_add(1, Ordering::Relaxed);
-    }
+    // `try_with` rather than `with`: inside a global allocator a panic is not an option, and the only
+    // way either call fails is a thread whose TLS has already been torn down.
+    let _ = COUNTING.try_with(|counting| {
+        if counting.get() {
+            let _ = COUNT.try_with(|count| count.set(count.get() + 1));
+        }
+    });
 }
 
 unsafe impl GlobalAlloc for CountingAllocator {
@@ -46,12 +62,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+/// Starts counting on the calling thread, from zero. Called on the render thread, from `render`.
 pub fn begin() {
-    COUNT.store(0, Ordering::Relaxed);
-    COUNTING.store(true, Ordering::Relaxed);
+    let _ = COUNT.try_with(|count| count.set(0));
+    let _ = COUNTING.try_with(|counting| counting.set(true));
 }
 
+/// Stops counting on the calling thread and returns what it counted.
 pub fn end() -> u64 {
-    COUNTING.store(false, Ordering::Relaxed);
-    COUNT.load(Ordering::Relaxed)
+    let _ = COUNTING.try_with(|counting| counting.set(false));
+    COUNT.try_with(Cell::get).unwrap_or(0)
 }

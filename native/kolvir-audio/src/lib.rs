@@ -383,6 +383,54 @@ mod tests {
     }
 
     #[test]
+    fn another_threads_allocations_are_not_attributed_to_the_render_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // The probe counted process-wide once, which was only sound while nothing else allocated.
+        // `cargo test` runs the other tests on their own threads, so a `Vec` built beside a render was
+        // counted inside it and the render thread was reported as having allocated - which is how this
+        // was found: the first CI run of this suite failed on two of three legs, with a library that
+        // renders silence. This keeps an allocating thread busy for the whole render, which is the
+        // condition that broke it.
+        let stop = Arc::new(AtomicBool::new(false));
+        let churn = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                let mut keep: Vec<Vec<u8>> = Vec::new();
+
+                while !stop.load(Ordering::Relaxed) {
+                    keep.push(vec![0u8; 64]);
+
+                    if keep.len() > 256 {
+                        keep.clear();
+                    }
+                }
+            }
+        });
+
+        let engine = null_engine();
+        engine.start().expect("the null sink starts");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        engine.stop();
+
+        stop.store(true, Ordering::Relaxed);
+        churn.join().expect("the churning thread finishes");
+
+        let stats = engine.stats();
+
+        assert!(
+            stats.blocks > 1,
+            "expected several blocks, got {}",
+            stats.blocks
+        );
+        assert_eq!(
+            stats.render_allocs, 0,
+            "another thread's allocations were counted against the render thread"
+        );
+    }
+
+    #[test]
     fn a_handle_that_is_not_ours_is_rejected() {
         let engine = null_engine();
 
