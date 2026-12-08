@@ -44,7 +44,9 @@ concurrency:
 
 env:
   # The suite is deterministic by construction - a hand-driven clock, one embedded font, no network -
-  # so a rerun should not change the result, and a flaky run is a bug to fix rather than a retry.
+  # so a rerun should not change the result, and a flaky run is a bug to fix rather than a retry. The
+  # one exception to the construction is the audio suite's native worklet tests, which wait on a
+  # render thread paced by the C ABI; those lines say why, where they wait.
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
@@ -69,10 +71,11 @@ jobs:
           dotnet-version: '10.0.x'
 
       # The audio feature compiles the Rust render thread with its own build assets, so every leg
-      # needs a toolchain even though none of them runs the audio suite: the asset-loading decoder's
-      # suite references the feature, and the crate is therefore in that build graph. Pinned to the
-      # version the development machines use, because dev-docs/NATIVE-PACKAGING-PLAN.md makes a
-      # toolchain that moves a deliberate change rather than a default.
+      # needs a toolchain: the audio feature's own suite runs here and loads the crate it builds, and
+      # the asset-loading decoder's suite references the feature, so the crate is in that build graph
+      # either way. Pinned to the version the development machines use, because
+      # dev-docs/NATIVE-PACKAGING-PLAN.md makes a toolchain that moves a deliberate change rather than
+      # a default.
       #
       # No GITHUB_PATH line: the feature's build assets look for cargo in the rustup profile before
       # falling back to the PATH, which is the same lookup a developer's machine needs because rustup
@@ -115,6 +118,7 @@ jobs:
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Tests/Kolvir.Feature.AssetLoading.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Http.Tests/Kolvir.Feature.AssetLoading.Http.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Audio.Tests/Kolvir.Feature.AssetLoading.Audio.Tests.csproj --nologo
+          dotnet restore tests/features/Kolvir.Feature.Audio.Tests/Kolvir.Feature.Audio.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.Automation.Tests/Kolvir.Feature.Automation.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.Badges.Tests/Kolvir.Feature.Badges.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.WoffFonts.Tests/Kolvir.Feature.WoffFonts.Tests.csproj --nologo
@@ -214,6 +218,24 @@ jobs:
           dotnet test tests/features/Kolvir.Feature.AssetLoading.Audio.Tests/Kolvir.Feature.AssetLoading.Audio.Tests.csproj --no-restore --nologo \
             --filter "TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
             --logger "trx;LogFileName=assetloading.audio.trx" \
+            --results-directory "$RUNNER_TEMP/test-results" \
+            --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+
+      # The audio feature's own suite: the graph, its nodes, the engine seam, and - since the render
+      # thread was prototyped in Rust - the worklet that thread calls back into. The graph half is
+      # hand-driven like every other leg: the realtime driver renders only when a test pumps it, so a
+      # block is rendered rather than waited for. The native half is this file's one stated exception.
+      # It starts a render thread the C ABI paces on the null device, which needs no sound card on a
+      # runner and has no clock this side can inject, so those lines wait - each one marked
+      # `wall-clock-exempt:` with its reason, which is how dev-docs/TESTING-RUNBOOK.md asks for a wait
+      # rather than a paragraph claiming there are none.
+      - name: Test the audio feature
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test tests/features/Kolvir.Feature.Audio.Tests/Kolvir.Feature.Audio.Tests.csproj --no-restore --nologo \
+            --filter "TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
+            --logger "trx;LogFileName=audio.trx" \
             --results-directory "$RUNNER_TEMP/test-results" \
             --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
 

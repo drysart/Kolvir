@@ -210,10 +210,11 @@ than a flake to retry:
   `HeadlessScene`-based tests install `TestClock` - a clock in `tests/shared/Kolvir.TestSupport` that
   only moves when the test calls `Advance`. A control that measures a gap - the spinner and the
   marquee bar behind their frame floors - takes a `TimeProvider` too, which a test replaces so the
-  gap is the one it chose. There is no `Thread.Sleep` anywhere under `tests/`, no `Task.Delay`, and
-  no assertion that depends on wall-clock time - and `Conventions/TestTimeRuleTests` in the core
-  suite fails if one comes back, naming the file and line. The rule, its escape hatch for the few
-  measurements that cannot be deterministic, and what the scan cannot see are in
+  gap is the one it chose. Nothing under `tests/` waits on the clock or measures it except the four
+  lines that say why they have to - the audio suite's native render thread is paced by the C ABI, so
+  no test-side clock can drive it - and `Conventions/TestTimeRuleTests` in the core suite fails on
+  either, naming the file and line. The rule, its escape hatch for the few measurements that cannot
+  be deterministic, and what the scan cannot see are in
   [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md#deterministic-tests).
 - **The font is pinned.** `TestFont` loads the demo application's embedded IBM Plex Sans from
   `../src/demo/Kolvir.Demo.App/Fonts`, so a measured width, a wrap point or a caret position is the same
@@ -260,6 +261,12 @@ dotnet test tests/features/Kolvir.Feature.Automation.Tests/Kolvir.Feature.Automa
 ```
 
 All nine portable suites are what the `Tests` workflow dispatches, on all three platforms.
+
+`Kolvir.Feature.Audio.Tests` renders the way the rest of the matrix does - its realtime driver produces a
+block only when the test asks for one - with one part that cannot: its native half starts the Rust render
+thread on the null device, which no test-side clock can pace, so four of its lines wait and say why with a
+`wall-clock-exempt:` reason. Nothing there needs a sound card, and the same folder holds the crate's ABI
+tests, which fail on a struct layout the two languages disagree about.
 
 `Kolvir.Feature.Automation.Tests` is the exception to "no test needs a desktop", and it is a
 deliberate one: everything it runs by default is headless - the protocol as bytes and JSON, the
