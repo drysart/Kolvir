@@ -71,6 +71,10 @@ public sealed class KolvirAudioAbiTests
             Assert.AreEqual(0, KolvirAudioAbi.SetParamRamp(engine, ref gain), "a ramp on a real parameter is accepted");
             Assert.AreEqual(0, KolvirAudioAbi.Start(engine), "the null sink starts");
 
+            // wall-clock-exempt: the render thread is paced by the native sink against real time and
+            // has no clock this side can inject into it, so waiting is the only way to observe a block.
+            // What is asserted is that the thread ran at all and did not allocate - not how long any
+            // block took, which is the number the prototype's own probe measures.
             Thread.Sleep(150);
 
             KolvirAudioAbi.Stop(engine);
