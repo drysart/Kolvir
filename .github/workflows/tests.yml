@@ -68,6 +68,25 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # The audio feature compiles the Rust render thread with its own build assets, so every leg
+      # needs a toolchain even though none of them runs the audio suite: the asset-loading decoder's
+      # suite references the feature, and the crate is therefore in that build graph. Pinned to the
+      # version the development machines use, because dev-docs/NATIVE-PACKAGING-PLAN.md makes a
+      # toolchain that moves a deliberate change rather than a default.
+      #
+      # No GITHUB_PATH line: the feature's build assets look for cargo in the rustup profile before
+      # falling back to the PATH, which is the same lookup a developer's machine needs because rustup
+      # does not touch an already-running shell either.
+      - name: Install Rust
+        shell: bash
+        run: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
+
+      # cpal's Linux backend links ALSA and its build script finds it through pkg-config, which the
+      # Ubuntu image does not guarantee.
+      - name: Install ALSA headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
       # The feature packages build for the platform the job is on, so the macOS leg compiles the
       # net10.0-macos inner builds and the AppKit backend behind them, and that needs the macOS
       # workload. The packaging job installs the same one for the same reason.
