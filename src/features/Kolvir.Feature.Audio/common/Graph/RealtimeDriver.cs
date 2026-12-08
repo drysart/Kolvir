@@ -106,7 +106,13 @@ internal sealed class RealtimeDriver : IAudioDriver
             }
 
             _suspend = null;
-            _resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            // Held in a local as well as the field: the loop thread completes this and clears the
+            // field without the lock - it cannot take one from the audio callback - so reading the
+            // field back below races a wake that is already returning. The field is the loop's copy
+            // of the same object, not the only one.
+            TaskCompletionSource resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _resume = resume;
             _running = true;
 
             if (_thread is null)
@@ -121,7 +127,7 @@ internal sealed class RealtimeDriver : IAudioDriver
             }
 
             _wake.Set();
-            return _resume.Task;
+            return resume.Task;
         }
     }
 

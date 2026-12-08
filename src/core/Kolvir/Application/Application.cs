@@ -352,6 +352,15 @@ public sealed partial class Application : IDisposable
     /// <summary>The exit code <see cref="Run()"/> returns, or will return once it is called.</summary>
     public int ExitCode => _exitCode;
 
+    /// <summary>The first failure the native boundary recorded, for a host driven without <see cref="Run()"/>.</summary>
+    /// <remarks>
+    /// <see cref="Run()"/> rethrows this itself, which is what makes a paint or an input failure fatal
+    /// in an application that has a message pump. A test drives the model without ever calling
+    /// <see cref="Run()"/>, so nothing would observe the fault: the failing frame would stop painting
+    /// and the test would read the surface left over from the frame before it, and pass.
+    /// </remarks>
+    internal Exception? RecordedFault => _fault?.SourceException;
+
     /// <summary>
     /// The application's main window, or null when it has none. This is identity, never a
     /// requirement: it is the default owner for modal windows, the window <see cref="Activate"/>

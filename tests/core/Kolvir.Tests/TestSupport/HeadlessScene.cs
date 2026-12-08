@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using SkiaSharp;
 using Kolvir;
 using Kolvir.Backend.Headless;
@@ -251,9 +252,22 @@ internal sealed class HeadlessScene : IDisposable
     }
 
     /// <summary>Closes the window and disposes the application, in that order.</summary>
+    /// <remarks>
+    /// A failure inside <c>UiHost.Guard</c> reaches <see cref="Application.HandleNativeBoundary"/>
+    /// rather than unwinding into the native frame that called it, and
+    /// <see cref="Application.Run()"/> is what rethrows the recorded fault afterwards. A test never
+    /// runs that loop, so the fault is rethrown here instead: otherwise the frame that failed simply
+    /// leaves the previous frame's pixels on the surface, every assertion about them passes, and the
+    /// suite reports a window that does not paint as a window that does.
+    /// </remarks>
     public void Dispose()
     {
         Window.Close();
         _application.Dispose();
+
+        if (_application.RecordedFault is { } fault)
+        {
+            ExceptionDispatchInfo.Capture(fault).Throw();
+        }
     }
 }
