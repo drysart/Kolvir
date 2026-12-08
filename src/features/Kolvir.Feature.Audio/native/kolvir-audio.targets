@@ -1,0 +1,65 @@
+<Project>
+
+  <!-- Builds the Rust render thread for the host and puts the library beside whatever consumed it.
+
+       Imported by Directory.Build.targets, because this repository's projects reference the feature
+       by project and a ProjectReference imports nothing. A NuGet consumer gets the packaged
+       equivalent instead, and this file does nothing there: the crate directory does not exist in a
+       package, which is the first condition on the target.
+
+       It runs only for something that can be executed - an application or a test host - that
+       references the feature. A library that references it has nothing to load a native from, and
+       running cargo once per referencing project would be four invocations for one artifact. -->
+
+  <PropertyGroup>
+    <!-- Overridable, so a machine that keeps its toolchain somewhere else can say so. -->
+    <KolvirAudioCrateDirectory Condition="'$(KolvirAudioCrateDirectory)' == ''">$(MSBuildThisFileDirectory)../../../../native/kolvir-audio/</KolvirAudioCrateDirectory>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <!-- cargo is not on PATH on a machine where only rustup has run, so the profile directory is
+         checked before falling back to whatever the shell happens to have. KolvirCargoPath wins
+         over both. -->
+    <_KolvirAudioCargo Condition="'$(KolvirCargoPath)' != ''">$(KolvirCargoPath)</_KolvirAudioCargo>
+    <_KolvirAudioCargo Condition="'$(_KolvirAudioCargo)' == '' and Exists('$(USERPROFILE)\.cargo\bin\cargo.exe')">$(USERPROFILE)\.cargo\bin\cargo.exe</_KolvirAudioCargo>
+    <_KolvirAudioCargo Condition="'$(_KolvirAudioCargo)' == '' and Exists('$(HOME)/.cargo/bin/cargo')">$(HOME)/.cargo/bin/cargo</_KolvirAudioCargo>
+    <_KolvirAudioCargo Condition="'$(_KolvirAudioCargo)' == ''">cargo</_KolvirAudioCargo>
+
+    <!-- The artifact is chosen by the host rather than by the target framework: the engine runs
+         wherever the test host or the application runs, so a net10.0 test project on Windows still
+         needs the Windows library. NETCoreSdkRuntimeIdentifier is the SDK's own name for the host
+         and is defined by the time this file is imported; RuntimeIdentifier is not, because it is
+         empty for the portable builds this repository uses for tests and for the demo.
+
+         cargo names the artifact per platform, and the package and the loader keep that name:
+         kolvir_audio.dll on Windows, libkolvir_audio.dylib and libkolvir_audio.so elsewhere. -->
+    <_KolvirAudioHostRid Condition="'$(_KolvirAudioHostRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_KolvirAudioHostRid>
+    <_KolvirAudioArtifactFileName Condition="$([System.String]::Copy('$(_KolvirAudioHostRid)').StartsWith('win-'))">kolvir_audio.dll</_KolvirAudioArtifactFileName>
+    <_KolvirAudioArtifactFileName Condition="$([System.String]::Copy('$(_KolvirAudioHostRid)').StartsWith('osx-'))">libkolvir_audio.dylib</_KolvirAudioArtifactFileName>
+    <_KolvirAudioArtifactFileName Condition="'$(_KolvirAudioArtifactFileName)' == ''">libkolvir_audio.so</_KolvirAudioArtifactFileName>
+    <_KolvirAudioArtifact>$(KolvirAudioCrateDirectory)target/release/$(_KolvirAudioArtifactFileName)</_KolvirAudioArtifact>
+  </PropertyGroup>
+
+  <Target Name="_KolvirBuildAudioNative"
+          Condition="Exists('$(KolvirAudioCrateDirectory)Cargo.toml')
+                     and '@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true'
+                     and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe' or '$(IsTestProject)' == 'true')"
+          BeforeTargets="Build">
+
+    <!-- No Inputs/Outputs on this target: cargo already decides whether anything changed, and a
+         no-op build is a fraction of a second. A second notion of "up to date" here would be one
+         more thing that can disagree with cargo about it. -->
+    <Exec Command="&quot;$(_KolvirAudioCargo)&quot; build --release --locked --quiet"
+          WorkingDirectory="$(KolvirAudioCrateDirectory)" />
+
+    <Error Condition="!Exists('$(_KolvirAudioArtifact)')"
+           Text="cargo reported success but $(_KolvirAudioArtifact) is missing, so the render thread cannot be loaded. Check the crate's [lib] crate-type and the host RID ($(_KolvirAudioHostRid))." />
+
+    <!-- Beside the executable, which is the first place KolvirAudioNative looks and the only place
+         a portable build's default probing looks. A runtimes/&lt;rid&gt;/native tree is copied by the
+         SDK but never put on the search path - dev-docs/NATIVE-PACKAGING-PLAN.md D4 has the
+         measurement - so it would not be found there. -->
+    <Copy SourceFiles="$(_KolvirAudioArtifact)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>

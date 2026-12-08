@@ -1,0 +1,23 @@
+# Link flags the macOS artifact needs in order to be shippable.
+#
+# Both were measured on macvm rather than assumed, and neither is visible from the source:
+#
+#   * cargo's default install name is an absolute path into the build machine's target/release,
+#     so the built library carries /Users/<builder>/... with it. A package must not ship that.
+#   * a macOS .app bundle re-identifies every dylib it publishes with install_name_tool, and that
+#     fails with "larger updated load commands do not fit" unless the library was linked with
+#     header pad. An application that merely references the feature then cannot publish at all.
+#
+# dev-docs/NATIVE-PACKAGING-PLAN.md (D6) records both measurements.
+
+[target.aarch64-apple-darwin]
+rustflags = [
+    "-C", "link-arg=-Wl,-install_name,@rpath/libkolvir_audio.dylib",
+    "-C", "link-arg=-Wl,-headerpad_max_install_names",
+]
+
+[target.x86_64-apple-darwin]
+rustflags = [
+    "-C", "link-arg=-Wl,-install_name,@rpath/libkolvir_audio.dylib",
+    "-C", "link-arg=-Wl,-headerpad_max_install_names",
+]
