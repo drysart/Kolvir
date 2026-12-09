@@ -325,7 +325,7 @@ internal static unsafe class Program
     {
         var libraryPath = args.Length > 0
             ? args[0]
-            : Path.Combine(AppContext.BaseDirectory, "kolvir_audio.dll");
+            : DefaultLibraryPath();
 
         if (!File.Exists(libraryPath))
         {
@@ -703,6 +703,25 @@ internal static unsafe class Program
         {
             NativeAudio.Destroy(engine);
         }
+    }
+
+    private static string DefaultLibraryPath()
+    {
+        // cargo names the artifact per platform, and the feature's build assets copy that name beside
+        // this executable. Looking for all three keeps the probe runnable wherever it was built.
+        string[] names = ["kolvir_audio.dll", "libkolvir_audio.dylib", "libkolvir_audio.so"];
+
+        foreach (var name in names)
+        {
+            var candidate = Path.Combine(AppContext.BaseDirectory, name);
+
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return Path.Combine(AppContext.BaseDirectory, names[0]);
     }
 
     private static string LastError(IntPtr engine)
