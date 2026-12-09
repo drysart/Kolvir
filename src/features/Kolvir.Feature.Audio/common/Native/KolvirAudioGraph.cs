@@ -70,9 +70,13 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     /// </summary>
     /// <param name="kind">Which node, one of <c>KolvirAudioAbi.Node*</c>.</param>
     /// <param name="width">Ports for a splitter or a merger; ignored by every other node.</param>
-    internal int AddNode(uint kind, int width = 1)
+    /// <param name="maxDelay">
+    /// The line length for a delay, in seconds; ignored by every other node. Its memory is allocated
+    /// on this thread, because the render thread may not allocate.
+    /// </param>
+    internal int AddNode(uint kind, int width = 1, float maxDelay = 0)
     {
-        var slot = KolvirAudioAbi.AddNode(_control, kind, (uint)width);
+        var slot = KolvirAudioAbi.AddNode(_control, kind, (uint)width, maxDelay);
 
         return slot >= 0
             ? slot

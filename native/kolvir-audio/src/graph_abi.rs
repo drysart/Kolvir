@@ -9,7 +9,7 @@
 use std::os::raw::c_void;
 use std::slice;
 
-use crate::graph::{Control, FilterType, Graph, NodeKind, MAX_CHANNELS_PER_PORT};
+use crate::graph::{Config, Control, FilterType, Graph, NodeKind, MAX_CHANNELS_PER_PORT};
 
 /// The graph's construction arguments.
 #[repr(C)]
@@ -40,6 +40,10 @@ pub const KOLVIR_NODE_MERGER: u32 = 4;
 /// `StereoPannerNode`: one parameter - pan - and a stereo pair whatever arrives.
 pub const KOLVIR_NODE_PANNER: u32 = 5;
 
+/// `DelayNode`: one parameter - a delay time in seconds - and a line whose length is a construction
+/// argument rather than a constant.
+pub const KOLVIR_NODE_DELAY: u32 = 6;
+
 /// The return codes every entry point uses.
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = -1;
@@ -53,6 +57,7 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
         KOLVIR_NODE_SPLITTER => Some(NodeKind::Splitter),
         KOLVIR_NODE_MERGER => Some(NodeKind::Merger),
         KOLVIR_NODE_PANNER => Some(NodeKind::Panner),
+        KOLVIR_NODE_DELAY => Some(NodeKind::Delay),
         _ => None,
     }
 }
@@ -153,13 +158,23 @@ pub unsafe extern "C" fn kolvir_graph_destination(graph: *mut Graph) -> i32 {
 
 /// Adds a node and returns its slot, which becomes valid at the next quantum boundary.
 ///
-/// `width` is how many ports a splitter or a merger is built with, and is ignored by every other kind.
+/// `width` is how many ports a splitter or a merger is built with, and `max_delay` is how long a delay
+/// line is in seconds - the upper bound of its one parameter. Both are ignored by every other kind, and
+/// a caller that passes neither gets a node built one port wide with no delay at all.
+///
+/// A delay's memory is allocated here, on the calling thread, and not at the boundary: the render
+/// thread may not allocate, and a line is far too large to reserve for every slot in the graph.
 ///
 /// # Safety
 /// `control` must be a pointer [`kolvir_graph_control`] returned, and the graph it belongs to must be
 /// live.
 #[no_mangle]
-pub unsafe extern "C" fn kolvir_graph_add_node(control: *mut Control, kind: u32, width: u32) -> i32 {
+pub unsafe extern "C" fn kolvir_graph_add_node(
+    control: *mut Control,
+    kind: u32,
+    width: u32,
+    max_delay: f32,
+) -> i32 {
     let Some(control) = demand(control) else {
         return INVALID_ARGUMENT;
     };
@@ -168,7 +183,16 @@ pub unsafe extern "C" fn kolvir_graph_add_node(control: *mut Control, kind: u32,
         return INVALID_ARGUMENT;
     };
 
-    match control.reserve(kind, width as usize) {
+    if !max_delay.is_finite() || max_delay < 0.0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let config = Config {
+        width: width as usize,
+        max_delay,
+    };
+
+    match control.reserve(kind, config) {
         Some(slot) => slot as i32,
         None => REFUSED,
     }

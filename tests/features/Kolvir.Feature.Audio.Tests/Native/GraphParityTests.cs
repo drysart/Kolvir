@@ -396,6 +396,196 @@ public sealed class GraphParityTests
         return result;
     }
 
+    [TestMethod]
+    public void ADelayShiftsItsInputTheSameWayOnBothSides()
+    {
+        // A ramp rather than a constant, because a constant through a delay of any length is the same
+        // constant: only something that changes can tell one read position from another. The delays
+        // are a quantum, more than a quantum, halfway between two samples, and exactly the line's
+        // maximum.
+        foreach (var delayFrames in new[] { 0.0, 1.0, 200.0, 200.5, 480.0 })
+        {
+            var managed = RenderManagedDelay(0.01f, delayFrames);
+            var native = RenderNativeDelay(0.01f, delayFrames);
+
+            CollectionAssert.AreEqual(managed, native, $"a delay of {delayFrames} frames");
+        }
+    }
+
+    [TestMethod]
+    public void ADelayTimeThatRampsBendsTheLineTheSameWayOnBothSides()
+    {
+        var managed = RenderManagedDelay(0.01f, 100.0, rampDelayTime: true);
+        var native = RenderNativeDelay(0.01f, 100.0, rampDelayTime: true);
+
+        CollectionAssert.AreEqual(managed, native, "a delay time ramping from 100 to 300 frames");
+
+        // A delay that stepped rather than interpolating would line up only where the ramp is a whole
+        // number of frames, so the comparison has to be about a signal that actually moved.
+        Assert.AreNotEqual(native[0], native[Frames - 1], "the render is not a constant");
+    }
+
+    [TestMethod]
+    public void ADelayBeyondItsLineIsClampedTheSameWayOnBothSides()
+    {
+        // The line is 96 frames long and the caller asks for half a second. The managed parameter
+        // clamps to the line; without the same ceiling the native line would read 0.5 seconds of
+        // nothing and the two would diverge in silence rather than in sound.
+        var managed = RenderManagedDelay(0.002f, SampleRate * 0.5);
+        var native = RenderNativeDelay(0.002f, SampleRate * 0.5);
+
+        CollectionAssert.AreEqual(managed, native, "a delay longer than its line");
+        Assert.AreNotEqual(0.0f, native[300], "the signal arrives, 96 frames late");
+    }
+
+    [TestMethod]
+    public void AStereoDelayKeepsItsChannelsApartTheSameWayOnBothSides()
+    {
+        var managed = RenderManagedStereoDelay();
+        var native = RenderNativeStereoDelay();
+
+        CollectionAssert.AreEqual(managed, native, "a stereo delay");
+        Assert.AreNotEqual(native[400], native[401], "the two channels carry different signals");
+    }
+
+    /// <summary>A ramping source into a delay of <paramref name="delayFrames"/> frames, and the render.</summary>
+    private static float[] RenderManagedDelay(float maxDelayTime, double delayFrames, bool rampDelayTime = false)
+    {
+        using var context = new OfflineAudioContext(1, Frames, SampleRate);
+
+        var source = new ConstantSourceNode(context);
+        var delay = new DelayNode(context, maxDelayTime);
+
+        source.Connect(delay).Connect(context.Destination);
+        RampTheSource(source, delay, delayFrames, rampDelayTime);
+
+        source.Start();
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 1, Frames);
+    }
+
+    private static float[] RenderNativeDelay(float maxDelayTime, double delayFrames, bool rampDelayTime = false)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var delay = graph.AddNode(KolvirAudioAbi.NodeDelay, maxDelay: maxDelayTime);
+
+        Assert.IsTrue(graph.Connect(source, delay));
+        Assert.IsTrue(graph.Connect(delay, KolvirAudioGraph.Destination));
+
+        RampTheSource(graph, source, delay, delayFrames, rampDelayTime);
+
+        var result = new float[Frames];
+        graph.Render(result);
+
+        return result;
+    }
+
+    /// <summary>The same events on both sides, so the comparison is about the delay and not the ramp.</summary>
+    private static void RampTheSource(
+        ConstantSourceNode source,
+        DelayNode delay,
+        double delayFrames,
+        bool rampDelayTime)
+    {
+        var end = Frames / (double)SampleRate;
+
+        source.Offset.SetValueAtTime(0f, 0.0);
+        source.Offset.LinearRampToValueAtTime(1f, end);
+
+        if (rampDelayTime)
+        {
+            delay.DelayTime.SetValueAtTime((float)(delayFrames / SampleRate), 0.0);
+            delay.DelayTime.LinearRampToValueAtTime((float)(3 * delayFrames / SampleRate), end);
+        }
+        else
+        {
+            delay.DelayTime.Value = (float)(delayFrames / SampleRate);
+        }
+    }
+
+    private static void RampTheSource(
+        KolvirAudioGraph graph,
+        int source,
+        int delay,
+        double delayFrames,
+        bool rampDelayTime)
+    {
+        var end = Frames / (double)SampleRate;
+
+        Assert.IsTrue(graph.SetValueAtTime(source, KolvirAudioAbi.NodeParam, 0f, 0.0));
+        Assert.IsTrue(graph.LinearRampToValueAtTime(source, KolvirAudioAbi.NodeParam, 1f, end));
+
+        if (rampDelayTime)
+        {
+            Assert.IsTrue(graph.SetValueAtTime(delay, KolvirAudioAbi.NodeParam, (float)(delayFrames / SampleRate), 0.0));
+            Assert.IsTrue(graph.LinearRampToValueAtTime(delay, KolvirAudioAbi.NodeParam, (float)(3 * delayFrames / SampleRate), end));
+        }
+        else
+        {
+            Assert.IsTrue(graph.SetValue(delay, KolvirAudioAbi.NodeParam, (float)(delayFrames / SampleRate)));
+        }
+    }
+
+    private static float[] RenderManagedStereoDelay()
+    {
+        using var context = new OfflineAudioContext(2, Frames, SampleRate);
+
+        var left = new ConstantSourceNode(context);
+        var right = new ConstantSourceNode(context);
+        var source = new ChannelMergerNode(context, numberOfInputs: 2);
+        var delay = new DelayNode(context, 0.01);
+
+        left.Offset.SetValueAtTime(0f, 0.0);
+        left.Offset.LinearRampToValueAtTime(1f, Frames / (double)SampleRate);
+        right.Offset.Value = -0.4f;
+        delay.DelayTime.Value = 128f / SampleRate;
+
+        left.Connect(source, output: 0, input: 0);
+        right.Connect(source, output: 0, input: 1);
+        source.Connect(delay).Connect(context.Destination);
+        left.Start();
+        right.Start();
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 2, Frames);
+    }
+
+    private static float[] RenderNativeStereoDelay()
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 2);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var left = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var right = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var source = graph.AddNode(KolvirAudioAbi.NodeMerger, width: 2);
+        var delay = graph.AddNode(KolvirAudioAbi.NodeDelay, maxDelay: 0.01f);
+
+        Assert.IsTrue(graph.SetValueAtTime(left, KolvirAudioAbi.NodeParam, 0f, 0.0));
+        Assert.IsTrue(graph.LinearRampToValueAtTime(left, KolvirAudioAbi.NodeParam, 1f, Frames / (double)SampleRate));
+        Assert.IsTrue(graph.SetValue(right, KolvirAudioAbi.NodeParam, -0.4f));
+        Assert.IsTrue(graph.SetValue(delay, KolvirAudioAbi.NodeParam, 128f / SampleRate));
+
+        Assert.IsTrue(graph.Connect(left, 0, source, 0));
+        Assert.IsTrue(graph.Connect(right, 0, source, 1));
+        Assert.IsTrue(graph.Connect(source, delay));
+        Assert.IsTrue(graph.Connect(delay, KolvirAudioGraph.Destination));
+
+        var result = new float[Frames * 2];
+        graph.Render(result);
+
+        return result;
+    }
+
     /// <summary>Builds a constant into a gain into the destination, and renders it.</summary>
     private static float[] RenderManaged(
         int channels,

@@ -54,6 +54,12 @@
 #define KOLVIR_NODE_PANNER 5
 
 /**
+ * `DelayNode`: one parameter - a delay time in seconds - and a line whose length is a construction
+ * argument rather than a constant.
+ */
+#define KOLVIR_NODE_DELAY 6
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -330,7 +336,12 @@ int32_t kolvir_graph_destination(struct Graph *graph);
 /**
  * Adds a node and returns its slot, which becomes valid at the next quantum boundary.
  *
- * `width` is how many ports a splitter or a merger is built with, and is ignored by every other kind.
+ * `width` is how many ports a splitter or a merger is built with, and `max_delay` is how long a delay
+ * line is in seconds - the upper bound of its one parameter. Both are ignored by every other kind, and
+ * a caller that passes neither gets a node built one port wide with no delay at all.
+ *
+ * A delay's memory is allocated here, on the calling thread, and not at the boundary: the render
+ * thread may not allocate, and a line is far too large to reserve for every slot in the graph.
  *
  * # Safety
  * `control` must be a pointer [`kolvir_graph_control`] returned, and the graph it belongs to must be
@@ -338,7 +349,8 @@ int32_t kolvir_graph_destination(struct Graph *graph);
  */
 int32_t kolvir_graph_add_node(struct Control *control,
                               uint32_t kind,
-                              uint32_t width);
+                              uint32_t width,
+                              float max_delay);
 
 /**
  * Connects one node's output port to another's input port.

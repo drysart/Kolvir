@@ -5,7 +5,7 @@
 //! has to be disposed with the nodes rather than before them. A native command carries numbers, so a
 //! command in flight holds nothing alive and a graph can be torn down without draining first.
 
-use crate::graph::{FilterType, Interpretation, NodeKind};
+use crate::graph::{Config, FilterType, Interpretation, NodeKind};
 
 /// What a command does when its turn comes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,6 +69,9 @@ pub struct Command {
     /// How many ports a splitter or a merger is built with, or a node's explicit channel count.
     pub width: u32,
 
+    /// How long a delay line is, in seconds: the upper bound of its one parameter.
+    pub max_delay: f32,
+
     /// The value a parameter takes.
     pub value: f32,
 
@@ -90,18 +93,20 @@ impl Command {
             port: 0,
             target_port: 0,
             width: 0,
+            max_delay: 0.0,
             value: 0.0,
             time: 0.0,
             time_constant: 0.0,
         }
     }
 
-    /// Asks for a slot to hold a node of `kind`, `width` ports wide.
-    pub const fn register(slot: usize, kind: NodeKind, width: usize) -> Self {
+    /// Asks for a slot to hold a node of `kind`, built with `config`.
+    pub const fn register(slot: usize, kind: NodeKind, config: Config) -> Self {
         Self {
             node: slot as u32,
             detail: kind as u32,
-            width: width as u32,
+            width: config.width as u32,
+            max_delay: config.max_delay,
             ..Self::empty()
         }
     }

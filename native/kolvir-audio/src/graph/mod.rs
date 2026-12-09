@@ -6,10 +6,10 @@
 //! whole thing usable from an application thread rather than only from a test.
 //!
 //! Ported today: `AudioNodeCore`'s planes and edges, `GraphRenderer`'s walk and parameter fill,
-//! `AudioParamTimeline`'s evaluation, `CommandRing`, the command application `ApplyCommands` does, and
-//! three processors - `ConstantSourceNode`, `GainNode` and `BiquadFilterNode`.
-//! Not ported, and named where it matters: the channel mixer beyond mono up-mix, per-port channel
-//! counts, cycles, and fifteen of the eighteen nodes.
+//! `AudioParamTimeline`'s evaluation, `CommandRing`, the command application `ApplyCommands` does, the
+//! channel mixer, and seven processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
+//! `StereoPannerNode`, `DelayNode`, `ChannelSplitterNode` and `ChannelMergerNode`.
+//! Not ported, and named where it matters: cycles, and eleven of the eighteen nodes.
 
 pub mod automation;
 pub mod command;
@@ -21,6 +21,7 @@ use command::{Command, CommandKind};
 pub use mixer::Interpretation;
 use ring::{Ring, DRAIN_LIMIT, RING_CAPACITY};
 
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Frames in one render quantum: the specification's 128, the same on every machine for ever.
@@ -93,13 +94,60 @@ pub enum NodeKind {
     Merger,
     /// Equal-power panning: one mono or stereo input in, stereo out.
     Panner,
+    /// A delay line with a fixed maximum length and a delay time that may move while it runs.
+    Delay,
+}
+
+/// What a node was built with, beyond its kind.
+///
+/// Two nodes take an argument at construction that nothing else can infer from the graph: a splitter
+/// and a merger are built with a port count, and a delay is built with a length that is also the upper
+/// bound of its one parameter. Both are needed before the node exists, so both travel with the
+/// registration.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Config {
+    /// How many ports a splitter or a merger is built with. Ignored by every other kind.
+    pub width: usize,
+    /// How long a delay line is, in seconds. Ignored by every other kind.
+    pub max_delay: f32,
+}
+
+impl Config {
+    /// A config for a node built one port wide, which is every node but a delay.
+    pub const fn plain() -> Self {
+        Self {
+            width: 1,
+            max_delay: 0.0,
+        }
+    }
+
+    /// A config built `width` ports wide.
+    pub const fn width(width: usize) -> Self {
+        Self {
+            width,
+            max_delay: 0.0,
+        }
+    }
+
+    /// A config for a delay line up to `max_delay` seconds long.
+    pub const fn delay(max_delay: f32) -> Self {
+        Self {
+            width: 1,
+            max_delay,
+        }
+    }
 }
 
 impl NodeKind {
     /// How many input ports a node of this kind has when it is built `width` wide.
     pub fn input_ports(self, width: usize) -> usize {
         match self {
-            Self::Destination | Self::Gain | Self::Biquad | Self::Splitter | Self::Panner => 1,
+            Self::Destination
+            | Self::Gain
+            | Self::Biquad
+            | Self::Splitter
+            | Self::Panner
+            | Self::Delay => 1,
             Self::Constant => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
         }
@@ -109,13 +157,21 @@ impl NodeKind {
     pub fn output_ports(self, width: usize) -> usize {
         match self {
             Self::Destination => 0,
-            Self::Constant | Self::Gain | Self::Biquad | Self::Merger | Self::Panner => 1,
+            Self::Constant
+            | Self::Gain
+            | Self::Biquad
+            | Self::Merger
+            | Self::Panner
+            | Self::Delay => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
         }
     }
 
     /// The range one of this node's parameters accepts, per the managed `AudioParam`'s own bounds.
-    fn param_range(self, index: usize, sample_rate: u32) -> Range {
+    ///
+    /// A delay's ceiling is the line's own length rather than anything about the graph, which is why
+    /// the node's `Config` is an argument here and not only a sample rate.
+    fn param_range(self, index: usize, sample_rate: u32, config: Config) -> Range {
         match (self, index) {
             // A gain and an offset are unbounded in the managed node.
             (Self::Gain, 0) | (Self::Constant, 0) => Range::UNBOUNDED,
@@ -126,8 +182,21 @@ impl NodeKind {
             (Self::Biquad, 2) => Range::new(-770.0, 770.0),
             (Self::Biquad, 3) => Range::new(-40.0, 40.0),
             (Self::Panner, 0) => Range::new(-1.0, 1.0),
+            (Self::Delay, 0) => Range::new(0.0, config.max_delay.max(0.0)),
             _ => Range::UNBOUNDED,
         }
+    }
+
+    /// How many samples one channel of a delay line must hold to produce `max_delay` seconds of delay
+    /// at `sample_rate`.
+    ///
+    /// The quantum and two samples of slack are the room a delay needs to read behind its own write
+    /// head, and they are the managed line's own sizing rather than a tidier one: a capacity that
+    /// differs by a sample moves every read position in the line.
+    pub fn delay_capacity(max_delay: f32, sample_rate: u32) -> usize {
+        ((max_delay.max(0.0) * sample_rate as f32).ceil() as usize)
+            + FRAMES_PER_QUANTUM
+            + 2
     }
 }
 
@@ -173,6 +242,7 @@ impl NodeKind {
             4 => Some(Self::Splitter),
             5 => Some(Self::Merger),
             6 => Some(Self::Panner),
+            7 => Some(Self::Delay),
             _ => None,
         }
     }
@@ -180,7 +250,7 @@ impl NodeKind {
     fn param_count(self) -> usize {
         match self {
             Self::Destination => 0,
-            Self::Gain | Self::Constant | Self::Panner => 1,
+            Self::Gain | Self::Constant | Self::Panner | Self::Delay => 1,
             Self::Splitter | Self::Merger => 0,
             // frequency, detune, Q, gain
             Self::Biquad => 4,
@@ -194,6 +264,8 @@ impl NodeKind {
             (Self::Gain, 0) | (Self::Constant, 0) => 1.0,
             // Centred.
             (Self::Panner, 0) => 0.0,
+            // No delay at all, which passes its input straight through.
+            (Self::Delay, 0) => 0.0,
             // 350 Hz at no detune, Q of 1, no shelf gain: the specification's low-pass defaults.
             (Self::Biquad, 0) => 350.0,
             (Self::Biquad, 1) => 0.0,
@@ -233,6 +305,39 @@ pub struct Edge {
     pub target_port: u8,
 }
 
+/// A delay line's samples, and where in them the node is writing.
+///
+/// The samples are not owned here. A delay can be three hundred seconds long, which is far too much
+/// to reserve for every slot in a graph, and a render thread may not allocate - so the graph's control
+/// half allocates the line when the node is asked for and owns it from then on, and the node holds a
+/// pointer to it. The control half never touches the samples again, which is what makes writing them
+/// here a race with nothing.
+#[derive(Clone, Copy)]
+struct DelayState {
+    samples: *mut f32,
+    /// How many samples one channel's ring holds.
+    capacity: usize,
+    /// The longest delay in samples: the capacity less the quantum and the lookahead it needs.
+    max_frames: usize,
+    /// Where the next sample of every channel's ring is written.
+    write: usize,
+}
+
+impl DelayState {
+    const NONE: Self = Self {
+        samples: std::ptr::null_mut(),
+        capacity: 0,
+        max_frames: 0,
+        write: 0,
+    };
+
+    /// Whether a line has been attached, which a node registered as a delay always has and a node
+    /// whose line was refused a slot might not.
+    fn is_attached(&self) -> bool {
+        !self.samples.is_null()
+    }
+}
+
 /// One node: its parameters, the values they took for the quantum being rendered, its port planes,
 /// the edges feeding it, and whatever state its processor carries between quanta.
 pub struct Node {
@@ -260,6 +365,8 @@ pub struct Node {
     coefficients: [f64; 5],
     /// Per channel `x1, x2, y1, y2`: a stereo filter is two filters sharing one set of coefficients.
     history: Vec<f64>,
+    /// The delay line, once one is attached.
+    delay: DelayState,
 }
 
 /// How a node decides how wide its input is, as `ChannelCountMode`.
@@ -310,22 +417,19 @@ impl Node {
             filter_type: FilterType::Lowpass,
             coefficients: [1.0, 0.0, 0.0, 0.0, 0.0],
             history: vec![0.0; MAX_CHANNELS_PER_PORT * 4],
+            delay: DelayState::NONE,
         }
-    }
-
-    /// Fills a slot with a node of `kind`, as if it had just been created.
-    ///
-    /// `width` is the port count a splitter or a merger is built with, and is ignored by every other
-    /// node. Laying the ports out here rather than at render time is what keeps a registration from
-    /// allocating: the arena exists, so materializing is a handful of writes into it.
-    fn materialize(&mut self, kind: NodeKind, width: usize) {
-        self.materialize_at(kind, width, 48_000)
     }
 
     /// Fills a slot with a node of `kind`, told what the graph's sample rate is so a parameter's
     /// bounds - a filter's frequency tops out at Nyquist - are the ones the managed node would use.
-    fn materialize_at(&mut self, kind: NodeKind, width: usize, sample_rate: u32) {
-        let width = width.clamp(1, MAX_PORTS);
+    ///
+    /// `config` is what the node was built with beyond its kind: a splitter's port count, a delay's
+    /// length. Laying the ports out here rather than at render time is what keeps a registration from
+    /// allocating: the arena exists, so materializing is a handful of writes into it.
+    fn materialize_at(&mut self, kind: NodeKind, config: Config, sample_rate: u32) {
+        let width = config.width.clamp(1, MAX_PORTS);
+        let config = Config { width, ..config };
 
         self.kind = Some(kind);
         self.incoming.clear();
@@ -336,9 +440,12 @@ impl Node {
         self.mode = ChannelCountMode::Max;
         self.channel_count = 2;
         self.interpretation = Interpretation::Speakers;
+        // A slot that held a delay keeps no line and no head: the line belongs to the registration
+        // that asked for it, and `attach_delay` is what hands the new one over.
+        self.delay = DelayState::NONE;
 
         for (index, range) in self.param_ranges.iter_mut().enumerate() {
-            *range = kind.param_range(index, sample_rate);
+            *range = kind.param_range(index, sample_rate, config);
         }
 
         for sample in self.history.iter_mut() {
@@ -355,6 +462,21 @@ impl Node {
         }
 
         self.layout(kind, width);
+    }
+
+    /// Hands this node the delay line the control half allocated for it.
+    ///
+    /// The line is the registration's, so a slot that already had one must have been materialized
+    /// again - which clears the old head rather than continuing it.
+    fn attach_delay(&mut self, samples: *mut f32, capacity: usize) {
+        self.delay = DelayState {
+            samples,
+            capacity,
+            // The managed line's own arithmetic: the capacity less the quantum, less two samples of
+            // lookahead. A delay is clamped to this before it is ever read.
+            max_frames: capacity.saturating_sub(FRAMES_PER_QUANTUM + 2),
+            write: 0,
+        };
     }
 
     /// One parameter's value, clamped the way the managed `AudioParam` clamps it.
@@ -609,29 +731,103 @@ pub struct Control {
     commands: Ring<Command>,
     next_slot: AtomicUsize,
     node_capacity: usize,
+    sample_rate: u32,
+    /// One delay line per slot, allocated here because a render thread may not allocate and a line
+    /// is far too large to reserve for every slot up front.
+    ///
+    /// Written by this thread only, and only for a slot before the registration that names it is
+    /// enqueued; the samples themselves are written by the render thread only. Both are what make the
+    /// cell necessary and sufficient rather than a hole in the safety story.
+    delay_lines: UnsafeCell<Vec<Option<DelayLine>>>,
 }
+
+/// One node's delay line: an allocation nobody but the render thread touches.
+///
+/// The samples are handed out as a pointer because that is what the render half stores and writes;
+/// the cell is what says so honestly, since a `&[f32]` a caller could reach would promise the values
+/// never change.
+struct DelayLine {
+    samples: UnsafeCell<Box<[f32]>>,
+    capacity: usize,
+}
+
+impl DelayLine {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+
+        Self {
+            // Every channel of the widest a port can be, which is what the managed line allocates:
+            // a delay's width comes from its input, so the line cannot be sized to whatever happens to
+            // arrive at it.
+            samples: UnsafeCell::new(
+                vec![0.0; MAX_CHANNELS_PER_PORT * capacity].into_boxed_slice(),
+            ),
+            capacity,
+        }
+    }
+
+    /// Where one channel's ring starts, for the render thread.
+    fn samples(&self) -> *mut f32 {
+        // SAFETY: the render thread is the only writer and the control thread never reads the
+        // samples, so the pointer is never used while a reference to them is live.
+        unsafe { (*self.samples.get()).as_mut_ptr() }
+    }
+}
+
+// SAFETY: the samples are written only by the render thread, after the registration that named the
+// line has been published through the ring, and the control thread touches only the pointer and the
+// capacity - which are immutable once the line exists.
+unsafe impl Sync for DelayLine {}
 
 // SAFETY: the ring carries the synchronisation, the counter is atomic, and the capacity is immutable
 // after construction. There is nothing here a second thread could observe half-written.
 unsafe impl Sync for Control {}
 
 impl Control {
-    fn new(node_capacity: usize) -> Self {
+    fn new(node_capacity: usize, sample_rate: u32) -> Self {
         Self {
             commands: Ring::with_capacity(Command::empty, RING_CAPACITY),
             next_slot: AtomicUsize::new(0),
             node_capacity,
+            sample_rate,
+            delay_lines: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
         }
     }
 
-    /// Claims a slot for a node of `kind`, `width` ports wide, without materializing it.
+    /// Gives one slot a delay line, size for `capacity` samples per channel.
+    ///
+    /// The old line, if any, is dropped here - on this thread, where an allocation or a free is a
+    /// thing that may happen.
+    fn install_delay(&self, slot: usize, capacity: usize) {
+        // SAFETY: this thread is the only writer, and the slot it writes is one no registration has
+        // yet been enqueued for - so the render thread cannot be reading it.
+        let lines = unsafe { &mut *self.delay_lines.get() };
+
+        if let Some(entry) = lines.get_mut(slot) {
+            *entry = Some(DelayLine::new(capacity));
+        }
+    }
+
+    /// One slot's delay line: where it starts, and how many samples make up one channel of it.
+    fn delay_of(&self, slot: usize) -> Option<(*mut f32, usize)> {
+        // SAFETY: only this thread writes the vector, and it does so before the registration is
+        // enqueued, so an entry read here is one this thread has already published.
+        let lines = unsafe { &*self.delay_lines.get() };
+
+        lines
+            .get(slot)
+            .and_then(|line| line.as_ref())
+            .map(|line| (line.samples(), line.capacity))
+    }
+
+    /// Claims a slot for a node of `kind`, built with `config`, without materializing it.
     ///
     /// The slot is a valid name for an edge immediately: the queue is first in, first out, so the
     /// render thread registers the slot before it sees any edge to it.
     ///
     /// # Returns
     /// The slot, or None when the graph has no room left or the queue is full.
-    pub fn reserve(&self, kind: NodeKind, width: usize) -> Option<usize> {
+    pub fn reserve(&self, kind: NodeKind, config: Config) -> Option<usize> {
         let slot = self.next_slot.fetch_add(1, Ordering::AcqRel);
 
         if slot >= self.node_capacity {
@@ -639,9 +835,16 @@ impl Control {
             return None;
         }
 
-        if !self.commands.push(Command::register(slot, kind, width)) {
+        // Before the command that will use it: the release on the queue is what publishes the line,
+        // and a registration the render thread sees is one whose line it can already see.
+        if kind == NodeKind::Delay {
+            self.install_delay(slot, NodeKind::delay_capacity(config.max_delay, self.sample_rate));
+        }
+
+        if !self.commands.push(Command::register(slot, kind, config)) {
             // A claimed slot nothing will fill would leave a hole in the numbering that every later
-            // registration would have to step over, so give it back.
+            // registration would have to step over, so give it back - and its line with it.
+            self.install_delay(slot, 1);
             self.next_slot.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
@@ -750,7 +953,7 @@ impl Graph {
         assert!(node_capacity > 1, "a graph needs the destination and room for one more");
 
         let mut graph = Self {
-            control: Box::into_raw(Box::new(Control::new(node_capacity))),
+            control: Box::into_raw(Box::new(Control::new(node_capacity, sample_rate))),
             sample_rate,
             channels,
             nodes: (0..node_capacity).map(|_| Node::placeholder()).collect(),
@@ -834,13 +1037,18 @@ impl Graph {
     /// This is the single-threaded form: it materializes the node here. [`Self::reserve_node`] is the
     /// form an application thread uses, and it defers the materialization to the render thread.
     pub fn add_node(&mut self, kind: NodeKind) -> usize {
-        self.add_node_of_width(kind, 1)
+        self.add_node_of_config(kind, Config::plain())
     }
 
     /// Claims a slot for a node of `kind` with `width` ports, materializing it here.
     ///
     /// `width` is what a splitter or a merger is built with, and is ignored by every other node.
     pub fn add_node_of_width(&mut self, kind: NodeKind, width: usize) -> usize {
+        self.add_node_of_config(kind, Config::width(width))
+    }
+
+    /// Claims a slot for a node built with `config`, materializing it here.
+    pub fn add_node_of_config(&mut self, kind: NodeKind, config: Config) -> usize {
         let slot = self.slots;
 
         assert!(slot < self.nodes.len(), "the graph is out of node slots");
@@ -850,7 +1058,23 @@ impl Graph {
             "a node cannot be added directly while slots are reserved and waiting for a quantum"
         );
 
-        self.nodes[slot].materialize_at(kind, width, self.sample_rate);
+        let delay = if kind == NodeKind::Delay {
+            // The line is the control half's, even here: one owner for one lifetime rule.
+            self.control().install_delay(
+                slot,
+                NodeKind::delay_capacity(config.max_delay, self.sample_rate),
+            );
+            self.control().delay_of(slot)
+        } else {
+            None
+        };
+
+        self.nodes[slot].materialize_at(kind, config, self.sample_rate);
+
+        if let Some((samples, capacity)) = delay {
+            self.nodes[slot].attach_delay(samples, capacity);
+        }
+
         self.slots += 1;
         self.control().next_slot.store(self.slots, Ordering::Release);
         self.order_dirty = true;
@@ -873,12 +1097,20 @@ impl Graph {
     /// This is the application thread's form: it touches the queue and a counter, never the nodes, so
     /// it cannot race the walk. See [`Control::reserve`].
     pub fn reserve_node(&self, kind: NodeKind) -> Option<usize> {
-        self.control().reserve(kind, 1)
+        self.control().reserve(kind, Config::plain())
     }
 
     /// Claims a slot for a node of `kind` with `width` ports, from an application thread.
     pub fn reserve_node_of_width(&self, kind: NodeKind, width: usize) -> Option<usize> {
-        self.control().reserve(kind, width)
+        self.control().reserve(kind, Config::width(width))
+    }
+
+    /// Claims a slot for a node built with `config`, from an application thread.
+    ///
+    /// A delay's line is allocated here, on this thread, before the registration is enqueued: the
+    /// render thread attaches it and never allocates anything.
+    pub fn reserve_node_of_config(&self, kind: NodeKind, config: Config) -> Option<usize> {
+        self.control().reserve(kind, config)
     }
 
     /// Asks for an edge between two nodes' first ports, from an application thread. See
@@ -997,8 +1229,33 @@ impl Graph {
                     return;
                 }
 
+                let config = Config {
+                    width: command.width as usize,
+                    max_delay: command.max_delay,
+                };
+
+                // Read before the node is borrowed, because the control half and the nodes are
+                // different memory and only one of them may be held mutably at a time.
+                let delay = if kind == NodeKind::Delay {
+                    self.control().delay_of(node)
+                } else {
+                    None
+                };
+
                 let sample_rate = self.sample_rate;
-                self.nodes[node].materialize_at(kind, command.width as usize, sample_rate);
+                self.nodes[node].materialize_at(kind, config, sample_rate);
+
+                match delay {
+                    Some((samples, capacity)) => self.nodes[node].attach_delay(samples, capacity),
+
+                    // A delay whose line was refused keeps no line at all, and renders silence
+                    // rather than whatever the slot held before. It is counted, because a registration
+                    // without the memory it asked for is a caller's bug and not a state to recover in.
+                    None if kind == NodeKind::Delay => self.refused += 1,
+
+                    None => {}
+                }
+
                 self.slots += 1;
                 self.order_dirty = true;
             }
@@ -1416,6 +1673,71 @@ impl Graph {
                         node.arena[right + frame] =
                             (in_right + (in_left * (position * QUARTER_TURN).sin())) as f32;
                     }
+                }
+
+                NodeKind::Delay => {
+                    // Written first, then read behind the write head - so a delay of zero is the
+                    // sample just written and the node is a passthrough rather than a silent one.
+                    // The head advances by a quantum whether or not a channel was written, which is
+                    // the managed line's arithmetic and the reason a line keeps running while its
+                    // input is silent.
+                    let delay = node.delay;
+
+                    if !delay.is_attached() {
+                        continue;
+                    }
+
+                    let channels = node.outputs[0].channels();
+                    let in_plane = node.inputs[0].plane as usize;
+                    let out_plane = node.outputs[0].plane as usize;
+                    let capacity = delay.capacity;
+                    let max_frames = delay.max_frames as f32;
+                    let rate = sample_rate as f32;
+
+                    for channel in 0..channels {
+                        let from = (in_plane + channel) * FRAMES_PER_QUANTUM;
+                        let to = (out_plane + channel) * FRAMES_PER_QUANTUM;
+
+                        // SAFETY: the line holds `capacity` samples for each of the widest a port can
+                        // be. The control half allocated it before this registration was enqueued and
+                        // owns it for as long as the graph lives, only the render thread writes it,
+                        // and `channel` is below the port's width - so every index below is inside.
+                        let ring = unsafe { delay.samples.add(channel * capacity) };
+                        let mut write = delay.write;
+
+                        for frame in 0..FRAMES_PER_QUANTUM {
+                            // The managed line clamps the delay in frames rather than in seconds, so a
+                            // delay time beyond the line's length is its length and not the parameter's
+                            // ceiling twice through.
+                            let frames = (node.values[frame] * rate).clamp(0.0, max_frames) as f64;
+
+                            unsafe { *ring.add(write) = node.arena[from + frame] };
+
+                            let mut read = write as f64 - frames;
+
+                            while read < 0.0 {
+                                read += capacity as f64;
+                            }
+
+                            let index = read as usize;
+                            let fraction = read - index as f64;
+                            let first = index % capacity;
+                            let second = if first + 1 == capacity { 0 } else { first + 1 };
+
+                            // SAFETY: both are below `capacity`, which is the stride the line holds.
+                            let (a, b) = unsafe { (*ring.add(first), *ring.add(second)) };
+
+                            // In `f64` and cast once, which is the managed line's own arithmetic: a
+                            // `f32` interpolation differs in the last place and would be a parity
+                            // failure nobody could explain.
+                            node.arena[to + frame] =
+                                (a as f64 + (((b as f64) - (a as f64)) * fraction)) as f32;
+
+                            write = if write + 1 == capacity { 0 } else { write + 1 };
+                        }
+                    }
+
+                    node.delay.write = (delay.write + FRAMES_PER_QUANTUM) % capacity;
                 }
             }
         }
@@ -2118,6 +2440,131 @@ mod tests {
         graph.render_quantum();
 
         assert!((graph.block()[0] - 0.5).abs() < 1e-7, "got {}", graph.block()[0]);
+    }
+
+    #[test]
+    fn a_delay_of_zero_passes_its_input_through() {
+        let mut graph = graph_with_delay(0.01, 0.0);
+
+        graph.render_quantum();
+
+        assert_eq!(1.0, graph.block()[0], "written and read back at the same slot");
+    }
+
+    #[test]
+    fn a_delay_of_half_a_sample_is_the_average_of_two_neighbours() {
+        // The first frame reads half of the sample just written and half of the one before it, which
+        // the line has never written - so a constant arrives at half amplitude for exactly one frame.
+        let mut graph = graph_with_delay(0.01, 0.5 / RATE as f32);
+
+        graph.render_quantum();
+
+        assert_eq!(0.5, graph.block()[0], "half a sample back");
+        assert_eq!(1.0, graph.block()[1], "and the rest of the quantum");
+    }
+
+    #[test]
+    fn a_quantum_of_delay_lands_in_the_next_one() {
+        let mut graph = graph_with_delay(0.01, FRAMES_PER_QUANTUM as f32 / RATE as f32);
+
+        graph.render_quantum();
+        assert_eq!(0.0, graph.block()[0], "a line starts empty");
+
+        graph.render_quantum();
+        assert_eq!(1.0, graph.block()[0], "and has the quantum before it now");
+    }
+
+    #[test]
+    fn the_head_advances_while_the_input_is_silent() {
+        // Two quanta of delay, so what comes out now was written two quanta ago whatever the input has
+        // done since. A line that stopped running while its input was silent would lose the tail.
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        let delay = graph.add_node_of_config(
+            NodeKind::Delay,
+            Config::delay(2.0 * FRAMES_PER_QUANTUM as f32 / RATE as f32),
+        );
+
+        graph.connect(source, delay).expect("connects");
+        graph.connect(delay, DESTINATION).expect("connects");
+        graph.enqueue_set_value(delay, 0, 2.0 * FRAMES_PER_QUANTUM as f32 / RATE as f32);
+
+        graph.render_quantum();
+        graph.render_quantum();
+        assert_eq!(0.0, graph.block()[0], "a line two quanta long is still empty");
+
+        // From here on the input is silence, and what comes out is what was written before it.
+        graph.enqueue_set_value(source, 0, 0.0);
+
+        graph.render_quantum();
+        assert_eq!(1.0, graph.block()[0], "the first quantum, out of a silent input");
+
+        graph.render_quantum();
+        assert_eq!(1.0, graph.block()[0], "and the second, still out of silence");
+
+        graph.render_quantum();
+        assert_eq!(0.0, graph.block()[0], "and then nothing");
+    }
+
+    #[test]
+    fn a_stereo_delay_keeps_its_two_channels_apart() {
+        let mut graph = Graph::new(RATE, 2);
+        let left = graph.add_node(NodeKind::Constant);
+        let right = graph.add_node(NodeKind::Constant);
+        let source = graph.add_node_of_width(NodeKind::Merger, 2);
+        let delay = graph.add_node_of_config(
+            NodeKind::Delay,
+            Config::delay(FRAMES_PER_QUANTUM as f32 / RATE as f32),
+        );
+
+        graph.enqueue_set_value(left, 0, 0.5);
+        graph.enqueue_set_value(right, 0, -0.25);
+        graph.enqueue_set_value(delay, 0, FRAMES_PER_QUANTUM as f32 / RATE as f32);
+
+        graph.enqueue_connect_ports(left, 0, source, 0);
+        graph.enqueue_connect_ports(right, 0, source, 1);
+        graph.connect(source, delay).expect("connects");
+        graph.connect(delay, DESTINATION).expect("connects");
+
+        graph.render_quantum();
+        graph.render_quantum();
+
+        assert_eq!(0.5, graph.block()[0], "the left");
+        assert_eq!(-0.25, graph.block()[1], "and the right");
+    }
+
+    #[test]
+    fn a_delay_whose_line_is_allocated_before_the_registration_renders_without_allocating() {
+        // The registration arrives during the walk, which is the one place that may not allocate: the
+        // line is the control half's, made here, and the walk only attaches it.
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        let delay = graph
+            .reserve_node_of_config(NodeKind::Delay, Config::delay(0.05))
+            .expect("a slot");
+
+        graph.enqueue_connect(source, delay);
+        graph.enqueue_connect(delay, DESTINATION);
+
+        crate::alloc_probe::begin();
+        graph.render_quantum();
+        let allocations = crate::alloc_probe::end();
+
+        assert_eq!(0, allocations, "the render thread allocated");
+        assert_eq!(3, graph.node_count(), "the destination, the source and the delay");
+    }
+
+    fn graph_with_delay(max_delay: f32, delay_time: f32) -> Graph {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        let delay = graph.add_node_of_config(NodeKind::Delay, Config::delay(max_delay));
+
+        graph.connect(source, delay).expect("connects");
+        graph.connect(delay, DESTINATION).expect("connects");
+
+        graph.enqueue_set_value(delay, 0, delay_time);
+
+        graph
     }
 
     #[test]
