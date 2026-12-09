@@ -196,7 +196,10 @@ The point of it is `GraphParityTests` in the audio suite: the same graph built o
 tolerance**. Six cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono source
 in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps across the
 render, and a shelf reading both gain and Q - and all six agree exactly on Windows x64 and macOS
-arm64. That is the harness the port scope says has to exist before any node is ported, and it now
+arm64. Every one of them now builds its graph through the command ring, so a mutation that arrived late
+or out of order would show up as a wrong sample rather than as a missing node.
+
+That is the harness the port scope says has to exist before any node is ported, and it now
 does.
 
 Two things that harness taught, both of which would have been a wrong number later:
@@ -208,9 +211,47 @@ Two things that harness taught, both of which would have been a wrong number lat
   was not: at Q = 1 a 350 Hz high-pass needs about 94 time constants, so it needs 85 ms rather than
   10.7 ms to reject DC.
 
-Deliberately not here, and where the next slice starts: the command ring (this graph is mutated
-directly from the control side, which is safe in a test and not in an application), the rest of the
-channel mixer, per-port channel counts, cycles, and sixteen of the eighteen nodes.
+Deliberately not here, and where the next slice starts: the rest of the channel mixer, per-port channel
+counts, cycles, and fifteen of the eighteen nodes.
+
+## The command ring
+
+Slice S0 left the graph mutable only from the side that renders it, which is safe in a test and not in
+an application: a UI thread adding an edge while the render thread walked was a race. The queue is
+ported now, and the two halves of a graph are separate allocations:
+
+- `Control` is the application thread's half - the queue, the slot counter, and nothing else. Every
+  entry point that changes a graph takes one, and a pointer to it is what `kolvir_graph_control` hands
+  out.
+- The graph is the render thread's half: the slots, the planes, the walk, the block.
+- They do not overlap, so `&Control` on one thread and `&mut Graph` on the other are references to
+  disjoint memory rather than a data race the type system could not see. That is the whole reason the
+  control half is a pointer into its own box.
+
+The rules are the managed ring's, because the reason for them is the render thread's deadline: fixed
+size, single producer, single consumer, at most 64 commands applied per quantum so a caller in a loop
+cannot starve the walk, and **drops rather than blocks** when full. A command is counted twice over -
+dropped when the queue had no room, refused when the render thread could not apply it - and both counts
+are on the ABI, because a dropped topology command is a missing edge.
+
+Three things are the port's rather than the C#'s, and all three are about not allocating on the render
+thread:
+
+- **Every slot is allocated at construction.** A node arriving at a boundary is a kind stamped into
+  memory that already exists, because materializing one would allocate its planes. A graph therefore
+  costs its full node capacity up front - about 128 KB of planes for 64 nodes at two channels - and an
+  edge is a push into capacity its node reserved when it was built.
+- **An assignment is a command, not a write.** `AudioParam.Value` moves the intrinsic and schedules a
+  step where the graph is, which the render thread applies at the boundary it sees it.
+- **A timeline is a fixed array.** `compact_for_step_at` drops the events a step supersedes, which is
+  what keeps a dragged slider from filling a parameter: sixty assignments a second would exhaust a
+  bounded timeline in a second otherwise, and the managed implementation fills its array until it
+  reaches its 4096th event and throws.
+
+The evidence that it works is `CommandRingTests`: a change waits for a boundary, a command naming a
+node that does not exist is refused rather than guessed at, a full queue drops exactly what it cannot
+hold, and - the one that matters - an application thread assigns 20,000 times while the render thread
+renders, and every frame is still a number a gain in [0, 1] could produce.
 
 ## What keeps it honest
 

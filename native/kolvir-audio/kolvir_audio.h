@@ -49,9 +49,60 @@
 #define MAX_CHANNELS_PER_PORT 16
 
 /**
+ * The most parameters any node has, which is a filter's frequency, detune, Q and gain.
+ */
+#define MAX_PARAMS_PER_NODE 4
+
+/**
+ * How many nodes a graph holds unless its options say otherwise.
+ *
+ * Every slot is allocated at construction and every slot's planes exist from then on, because
+ * materializing a node on the render thread would be an allocation on the render thread. A graph of
+ * this size costs about 128 KB of planes at two channels and 256 frames.
+ */
+#define DEFAULT_NODE_CAPACITY 64
+
+/**
+ * How many edges one node accepts.
+ */
+#define EDGE_CAPACITY 16
+
+/**
  * The index of the destination, which every graph has from construction.
  */
 #define DESTINATION 0
+
+/**
+ * The most events one parameter carries.
+ *
+ * The managed timeline grows an array and throws past 4096; a render thread that may not allocate
+ * needs a number at construction. Sixty-four is far beyond scheduled automation and far below the
+ * managed limit, so what keeps an assignment from running off the end is not the size but
+ * [`Timeline::compact_for_step_at`] - an event beyond the capacity is refused and counted rather than
+ * thrown, which is the only part of this a caller has to know.
+ */
+#define EVENT_CAPACITY 64
+
+/**
+ * How many commands fit before the newest is dropped, one slot of which is the empty marker.
+ */
+#define RING_CAPACITY 256
+
+/**
+ * The most commands one quantum applies, so a control thread in a loop cannot starve the walk.
+ */
+#define DRAIN_LIMIT 64
+
+/**
+ * Everything an application thread is allowed to touch, and the reason the two halves are separate.
+ *
+ * A graph is used from two threads at once: the application claims slots, makes edges and schedules
+ * parameters, while the render thread walks. Nothing in this struct is touched by the walk, so a
+ * shared reference to it and a unique reference to the render half are references to disjoint memory
+ * rather than a data race - which is the whole reason it is one struct and not fields spread across
+ * the graph.
+ */
+typedef struct Control Control;
 
 typedef struct Engine Engine;
 
@@ -137,6 +188,10 @@ typedef struct KolvirGraphOptionsV1 {
     uint32_t size;
     uint32_t sample_rate;
     uint32_t channels;
+    /**
+     * How many nodes the graph may ever hold, the destination included. Zero asks for the default.
+     */
+    uint32_t node_capacity;
 } KolvirGraphOptionsV1;
 
 /**
@@ -214,6 +269,24 @@ const char *kolvir_engine_last_error(struct Engine *engine);
 struct Graph *kolvir_graph_create(const struct KolvirGraphOptionsV1 *options);
 
 /**
+ * The application thread's half of a graph.
+ *
+ * Every entry point that changes a graph takes this rather than the graph, because the two halves are
+ * touched by two threads: the render thread owns the nodes, the planes, the walk and the block, and
+ * this owns the queue and the slot counter. Taking a reference to one while the other thread uses the
+ * other is a reference to disjoint memory, which is what makes mutating a rendering graph sound
+ * rather than lucky.
+ *
+ * The lifetime rule is the graph's: a control pointer is valid until `kolvir_graph_destroy`, and no
+ * thread may be inside either half when that happens. Stopping the render thread first is the
+ * caller's job, and is what the engine's `kolvir_stop` does.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer, or null.
+ */
+struct Control *kolvir_graph_control(struct Graph *graph);
+
+/**
  * Destroys a graph. Null is a no-op, so a failed create needs no branch.
  *
  * # Safety
@@ -230,37 +303,47 @@ void kolvir_graph_destroy(struct Graph *graph);
 int32_t kolvir_graph_destination(struct Graph *graph);
 
 /**
- * Adds a node and returns its index, or a negative code.
+ * Adds a node and returns its slot, which becomes valid at the next quantum boundary.
  *
  * # Safety
- * `graph` must be a live graph pointer.
+ * `control` must be a pointer [`kolvir_graph_control`] returned, and the graph it belongs to must be
+ * live.
  */
-int32_t kolvir_graph_add_node(struct Graph *graph, uint32_t kind);
+int32_t kolvir_graph_add_node(struct Control *control,
+                              uint32_t kind);
 
 /**
  * Connects one node's output to another's input.
  *
  * # Safety
- * `graph` must be a live graph pointer.
+ * `control` must be a live control pointer.
  */
-int32_t kolvir_graph_connect(struct Graph *graph, int32_t source, int32_t destination);
+int32_t kolvir_graph_connect(struct Control *control, int32_t source, int32_t destination);
 
 /**
- * Sets a parameter's value in force before anything is scheduled on it, which is what an assignment
- * to `AudioParam.Value` does when no automation is pending.
+ * Removes one edge between two nodes.
  *
  * # Safety
- * `graph` must be a live graph pointer.
+ * `control` must be a live control pointer.
  */
-int32_t kolvir_node_set_value(struct Graph *graph, int32_t node, uint32_t param, float value);
+int32_t kolvir_graph_disconnect(struct Control *control, int32_t source, int32_t destination);
+
+/**
+ * Sets a parameter's value as soon as the render thread sees it, which is what an assignment to
+ * `AudioParam.Value` does.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_value(struct Control *control, int32_t node, uint32_t param, float value);
 
 /**
  * Steps a parameter to a value at a time and holds it.
  *
  * # Safety
- * `graph` must be a live graph pointer.
+ * `control` must be a live control pointer.
  */
-int32_t kolvir_node_set_value_at_time(struct Graph *graph,
+int32_t kolvir_node_set_value_at_time(struct Control *control,
                                       int32_t node,
                                       uint32_t param,
                                       float value,
@@ -270,9 +353,9 @@ int32_t kolvir_node_set_value_at_time(struct Graph *graph,
  * Ramps a parameter to a value at a time, from where the value would otherwise be.
  *
  * # Safety
- * `graph` must be a live graph pointer.
+ * `control` must be a live control pointer.
  */
-int32_t kolvir_node_linear_ramp_to_value_at_time(struct Graph *graph,
+int32_t kolvir_node_linear_ramp_to_value_at_time(struct Control *control,
                                                  int32_t node,
                                                  uint32_t param,
                                                  float value,
@@ -298,8 +381,32 @@ uint32_t kolvir_graph_channels(struct Graph *graph);
  * Chooses a biquad's response, by the managed `BiquadFilterType`'s value.
  *
  * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_filter_type(struct Control *control, int32_t node, uint32_t filter_type);
+
+/**
+ * How many commands have been dropped because the queue was full.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+uint64_t kolvir_graph_dropped_commands(struct Control *control);
+
+/**
+ * How many commands are waiting for the render thread.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+uint32_t kolvir_graph_pending_commands(struct Control *control);
+
+/**
+ * Commands the render thread refused because the graph was not in a state to apply them.
+ *
+ * # Safety
  * `graph` must be a live graph pointer.
  */
-int32_t kolvir_node_set_filter_type(struct Graph *graph, int32_t node, uint32_t filter_type);
+uint64_t kolvir_graph_refused_commands(struct Graph *graph);
 
 #endif  /* KOLVIR_AUDIO_H */

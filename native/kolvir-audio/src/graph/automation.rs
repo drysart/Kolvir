@@ -24,20 +24,56 @@ pub struct Event {
     pub time_constant: f64,
 }
 
+/// The most events one parameter carries.
+///
+/// The managed timeline grows an array and throws past 4096; a render thread that may not allocate
+/// needs a number at construction. Sixty-four is far beyond scheduled automation and far below the
+/// managed limit, so what keeps an assignment from running off the end is not the size but
+/// [`Timeline::compact_for_step_at`] - an event beyond the capacity is refused and counted rather than
+/// thrown, which is the only part of this a caller has to know.
+pub const EVENT_CAPACITY: usize = 64;
+
 /// A parameter's events plus the value in force before the first of them.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Timeline {
-    events: Vec<Event>,
+    events: [Event; EVENT_CAPACITY],
+    len: usize,
     intrinsic: f32,
+    refused: u32,
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
 }
 
 impl Timeline {
     /// A parameter with no events, whose value is `intrinsic` until something is scheduled.
     pub fn new(intrinsic: f32) -> Self {
         Self {
-            events: Vec::new(),
+            events: [Event {
+                kind: EventKind::SetValue,
+                time: 0.0,
+                value: 0.0,
+                time_constant: 0.0,
+            }; EVENT_CAPACITY],
+            len: 0,
             intrinsic,
+            refused: 0,
         }
+    }
+
+    /// How many events were refused for want of room.
+    pub fn refused(&self) -> u32 {
+        self.refused
+    }
+
+    /// Forgets every event, which is what a node slot does when it is reused.
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.intrinsic = 0.0;
+        self.refused = 0;
     }
 
     /// The value in force before the first event.
@@ -52,12 +88,17 @@ impl Timeline {
 
     /// How many events this parameter carries.
     pub fn len(&self) -> usize {
-        self.events.len()
+        self.len
+    }
+
+    /// True when nothing is scheduled.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// The events, in time order.
     pub fn events(&self) -> &[Event] {
-        &self.events
+        &self.events[..self.len]
     }
 
     /// Steps to a value at a time and holds it.
@@ -92,21 +133,74 @@ impl Timeline {
 
     /// The value this parameter has at one time.
     pub fn evaluate(&self, time: f64) -> f32 {
-        evaluate(&self.events, self.intrinsic, time)
+        evaluate(self.events(), self.intrinsic, time)
     }
 
     /// Inserts an event, keeping the list ordered by time; equal times keep insertion order.
     ///
-    /// A `Vec` insert is a move, so this never runs on the render thread - the control side builds a
-    /// list and the render side reads it, the way the C# side swaps an immutable array.
-    fn insert(&mut self, event: Event) {
-        let mut position = self.events.len();
+    /// # Returns
+    /// False when the timeline already holds [`EVENT_CAPACITY`] events, in which case the event is
+    /// refused and counted. A scheduling caller that runs off the end of a parameter is a bug worth
+    /// seeing rather than a command that quietly did not happen.
+    pub fn insert(&mut self, event: Event) -> bool {
+        if self.len == EVENT_CAPACITY {
+            self.refused += 1;
+            return false;
+        }
+
+        let mut position = self.len;
 
         while position > 0 && self.events[position - 1].time > event.time {
             position -= 1;
         }
 
-        self.events.insert(position, event);
+        // A move within a fixed array: the render thread may do this, which a `Vec` insert is not.
+        self.events.copy_within(position..self.len, position + 1);
+        self.events[position] = event;
+        self.len += 1;
+
+        true
+    }
+
+    /// Forgets every event a step at `time` supersedes.
+    ///
+    /// The render thread applies commands at a quantum boundary and evaluates from `time` forward, so
+    /// an event strictly before `time` can no longer be observed - except the last of them, which is
+    /// the base a later ramp starts from and the value in force until the next event. An event *at*
+    /// `time` is superseded outright by the step being inserted, because equal times keep insertion
+    /// order and the new one is last.
+    ///
+    /// This is what keeps an assignment bounded. Assigning `AudioParam.Value` schedules a step now;
+    /// without compaction a UI thread doing that every frame - or a burst of them arriving in the same
+    /// quantum - would fill a parameter's timeline in seconds and it would stop responding. The
+    /// managed implementation does exactly that until it reaches its 4096th event and throws.
+    pub fn compact_for_step_at(&mut self, time: f64) {
+        let len = self.len;
+
+        let mut before = 0;
+        while before < len && self.events[before].time < time {
+            before += 1;
+        }
+
+        let mut after = before;
+        while after < len && self.events[after].time <= time {
+            after += 1;
+        }
+
+        let keep = if before > 0 { 1 } else { 0 };
+
+        // The last event before `time` is the one worth keeping, and it may not be at index 0.
+        if before > 1 {
+            self.events[0] = self.events[before - 1];
+        }
+
+        let tail = len - after;
+
+        if tail > 0 {
+            self.events.copy_within(after..len, keep);
+        }
+
+        self.len = keep + tail;
     }
 }
 

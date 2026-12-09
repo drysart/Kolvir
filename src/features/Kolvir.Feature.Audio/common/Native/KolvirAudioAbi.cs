@@ -175,6 +175,9 @@ internal static class KolvirAudioAbi
         public uint Size;
         public uint SampleRate;
         public uint Channels;
+
+        /// <summary>How many nodes the graph may ever hold. Zero asks the crate for its default.</summary>
+        public uint NodeCapacity;
     }
 
     [DllImport(Library, EntryPoint = "kolvir_graph_create", ExactSpelling = true)]
@@ -183,20 +186,31 @@ internal static class KolvirAudioAbi
     [DllImport(Library, EntryPoint = "kolvir_graph_destroy", ExactSpelling = true)]
     internal static extern void DestroyGraph(IntPtr graph);
 
+    /// <summary>
+    /// The application thread's half of the graph: everything that changes it takes this, and only
+    /// rendering takes the graph. The two are separate allocations in the crate, which is what makes
+    /// mutating a graph that is rendering sound rather than a race.
+    /// </summary>
+    [DllImport(Library, EntryPoint = "kolvir_graph_control", ExactSpelling = true)]
+    internal static extern IntPtr GraphControl(IntPtr graph);
+
     [DllImport(Library, EntryPoint = "kolvir_graph_add_node", ExactSpelling = true)]
-    internal static extern int AddNode(IntPtr graph, uint kind);
+    internal static extern int AddNode(IntPtr control, uint kind);
 
     [DllImport(Library, EntryPoint = "kolvir_graph_connect", ExactSpelling = true)]
-    internal static extern int ConnectNodes(IntPtr graph, int source, int destination);
+    internal static extern int ConnectNodes(IntPtr control, int source, int destination);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_disconnect", ExactSpelling = true)]
+    internal static extern int DisconnectNodes(IntPtr control, int source, int destination);
 
     [DllImport(Library, EntryPoint = "kolvir_node_set_value", ExactSpelling = true)]
-    internal static extern int SetParamValue(IntPtr graph, int node, uint param, float value);
+    internal static extern int SetParamValue(IntPtr control, int node, uint param, float value);
 
     [DllImport(Library, EntryPoint = "kolvir_node_set_value_at_time", ExactSpelling = true)]
-    internal static extern int SetParamValueAtTime(IntPtr graph, int node, uint param, float value, double time);
+    internal static extern int SetParamValueAtTime(IntPtr control, int node, uint param, float value, double time);
 
     [DllImport(Library, EntryPoint = "kolvir_node_linear_ramp_to_value_at_time", ExactSpelling = true)]
-    internal static extern int RampParamToValueAtTime(IntPtr graph, int node, uint param, float value, double time);
+    internal static extern int RampParamToValueAtTime(IntPtr control, int node, uint param, float value, double time);
 
     [DllImport(Library, EntryPoint = "kolvir_graph_render", ExactSpelling = true)]
     internal static extern unsafe int RenderGraph(IntPtr graph, float* output, uint frames);
@@ -205,5 +219,17 @@ internal static class KolvirAudioAbi
     internal static extern uint GraphChannelCount(IntPtr graph);
 
     [DllImport(Library, EntryPoint = "kolvir_node_set_filter_type", ExactSpelling = true)]
-    internal static extern int SetFilterType(IntPtr graph, int node, uint filterType);
+    internal static extern int SetFilterType(IntPtr control, int node, uint filterType);
+
+    /// <summary>Commands the queue refused because it was full. A topology command dropped is a missing edge.</summary>
+    [DllImport(Library, EntryPoint = "kolvir_graph_dropped_commands", ExactSpelling = true)]
+    internal static extern ulong DroppedCommands(IntPtr control);
+
+    /// <summary>Commands waiting for the next quantum boundary.</summary>
+    [DllImport(Library, EntryPoint = "kolvir_graph_pending_commands", ExactSpelling = true)]
+    internal static extern uint PendingCommands(IntPtr control);
+
+    /// <summary>Commands the render thread could not apply, such as one naming a node that is gone.</summary>
+    [DllImport(Library, EntryPoint = "kolvir_graph_refused_commands", ExactSpelling = true)]
+    internal static extern ulong RefusedCommands(IntPtr graph);
 }

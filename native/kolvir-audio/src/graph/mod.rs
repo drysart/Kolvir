@@ -1,18 +1,25 @@
-//! The native graph: ports, planes, a walk, and the two nodes this slice ports.
+//! The native graph: ports, planes, a walk, the queue an application thread mutates it through, and
+//! the nodes this slice ports.
 //!
 //! This is slice S0 of `dev-docs/NATIVE-AUDIO-PORT-SCOPE.md` - the render walk, the port planes, the
-//! parameter resolution and the automation they read. It is deliberately the smallest thing that can
-//! be compared against the managed implementation sample for sample, because that comparison is what
-//! turns the port's estimates into measurements.
+//! parameter resolution and the automation they read - plus the command ring, which is what makes the
+//! whole thing usable from an application thread rather than only from a test.
 //!
 //! Ported today: `AudioNodeCore`'s planes and edges, `GraphRenderer`'s walk and parameter fill,
-//! `AudioParamTimeline`'s evaluation, and two processors - `ConstantSourceNode` and `GainNode`.
+//! `AudioParamTimeline`'s evaluation, `CommandRing`, the command application `ApplyCommands` does, and
+//! three processors - `ConstantSourceNode`, `GainNode` and `BiquadFilterNode`.
 //! Not ported, and named where it matters: the channel mixer beyond mono up-mix, per-port channel
-//! counts, cycles, the command ring (`Commands` in the C#), and the other sixteen nodes.
+//! counts, cycles, and fifteen of the eighteen nodes.
 
 pub mod automation;
+pub mod command;
+pub mod ring;
 
 use automation::Timeline;
+use command::{Command, CommandKind};
+use ring::{Ring, DRAIN_LIMIT, RING_CAPACITY};
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Frames in one render quantum: the specification's 128, the same on every machine for ever.
 pub const FRAMES_PER_QUANTUM: usize = 128;
@@ -20,7 +27,21 @@ pub const FRAMES_PER_QUANTUM: usize = 128;
 /// The widest one port of one node can be, as `AudioGraphConstants.MaxChannelsPerPort`.
 pub const MAX_CHANNELS_PER_PORT: usize = 16;
 
+/// The most parameters any node has, which is a filter's frequency, detune, Q and gain.
+pub const MAX_PARAMS_PER_NODE: usize = 4;
+
+/// How many nodes a graph holds unless its options say otherwise.
+///
+/// Every slot is allocated at construction and every slot's planes exist from then on, because
+/// materializing a node on the render thread would be an allocation on the render thread. A graph of
+/// this size costs about 128 KB of planes at two channels and 256 frames.
+pub const DEFAULT_NODE_CAPACITY: usize = 64;
+
+/// How many edges one node accepts.
+pub const EDGE_CAPACITY: usize = 16;
+
 /// What a node does with its input.
+#[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NodeKind {
     /// Mixes its input into the interleaved block the caller reads.
@@ -34,6 +55,7 @@ pub enum NodeKind {
 }
 
 /// The eight responses a biquad can take, in the order the managed `BiquadFilterType` declares them.
+#[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FilterType {
     Lowpass,
@@ -64,6 +86,17 @@ impl FilterType {
 }
 
 impl NodeKind {
+    /// The kind an ABI or a command carries.
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Destination),
+            1 => Some(Self::Gain),
+            2 => Some(Self::Constant),
+            3 => Some(Self::Biquad),
+            _ => None,
+        }
+    }
+
     fn param_count(self) -> usize {
         match self {
             Self::Destination => 0,
@@ -121,8 +154,9 @@ impl Plane {
 /// One node: its parameters, the values they took for the quantum being rendered, its planes, the
 /// nodes feeding it, and whatever state its processor carries between quanta.
 pub struct Node {
-    kind: NodeKind,
-    params: Vec<Timeline>,
+    /// None until a `Register` command materializes the slot, or forever for an unused one.
+    kind: Option<NodeKind>,
+    params: [Timeline; MAX_PARAMS_PER_NODE],
     values: Vec<f32>,
     input: Plane,
     output: Plane,
@@ -135,37 +169,71 @@ pub struct Node {
 }
 
 impl Node {
-    fn new(kind: NodeKind, channels: usize) -> Self {
-        let count = kind.param_count();
-
+    /// A slot holding nothing, sized for the widest node.
+    ///
+    /// Every slot a graph will ever use is one of these from construction, because a slot that had to
+    /// allocate its planes when a node arrived would allocate on the render thread.
+    fn placeholder(channels: usize) -> Self {
         Self {
-            kind,
-            params: (0..count)
-                .map(|index| Timeline::new(kind.param_default(index)))
-                .collect(),
-            values: vec![0.0; count * FRAMES_PER_QUANTUM],
+            kind: None,
+            params: [Timeline::new(0.0); MAX_PARAMS_PER_NODE],
+            values: vec![0.0; MAX_PARAMS_PER_NODE * FRAMES_PER_QUANTUM],
             input: Plane::new(channels),
             output: Plane::new(channels),
-            incoming: Vec::new(),
+            incoming: Vec::with_capacity(EDGE_CAPACITY),
             filter_type: FilterType::Lowpass,
             coefficients: [1.0, 0.0, 0.0, 0.0, 0.0],
             history: vec![0.0; channels * 4],
         }
     }
 
-    /// What this node does with its input.
-    pub fn kind(&self) -> NodeKind {
+    /// Fills a slot with a node of `kind`, as if it had just been created.
+    fn materialize(&mut self, kind: NodeKind) {
+        self.kind = Some(kind);
+        self.incoming.clear();
+        self.filter_type = FilterType::Lowpass;
+        self.coefficients = [1.0, 0.0, 0.0, 0.0, 0.0];
+
+        for sample in self.history.iter_mut() {
+            *sample = 0.0;
+        }
+
+        for (index, param) in self.params.iter_mut().enumerate() {
+            param.clear();
+            param.set_intrinsic(if index < kind.param_count() {
+                kind.param_default(index)
+            } else {
+                0.0
+            });
+        }
+    }
+
+    /// What this node does with its input, or None for a slot nothing has been registered in.
+    pub fn kind(&self) -> Option<NodeKind> {
         self.kind
     }
 
     /// How many parameters this node has.
     pub fn param_count(&self) -> usize {
-        self.params.len()
+        self.kind.map(NodeKind::param_count).unwrap_or(0)
     }
 
     /// One parameter's scheduled changes, for the control side to schedule on.
     pub fn param_mut(&mut self, index: usize) -> Option<&mut Timeline> {
+        if index >= self.param_count() {
+            return None;
+        }
+
         self.params.get_mut(index)
+    }
+
+    /// One parameter's scheduled changes, for a reader.
+    pub fn param(&self, index: usize) -> Option<&Timeline> {
+        if index >= self.param_count() {
+            return None;
+        }
+
+        self.params.get(index)
     }
 
     /// Which response this node has, for the control side to choose.
@@ -191,9 +259,20 @@ impl Node {
 
 /// The graph: a destination, the nodes, and the order the walk visits them in.
 pub struct Graph {
+    /// The application thread's half, in its own allocation.
+    ///
+    /// A pointer rather than a field, and that is the whole point: the render thread holds `&mut
+    /// Graph` for the length of a quantum while the application thread holds `&Control`, and because
+    /// the two are separate allocations those references do not overlap. A field would make the pair
+    /// a data race the type system could not see.
+    control: *mut Control,
     sample_rate: u32,
     channels: usize,
     nodes: Vec<Node>,
+    /// How many slots have been claimed, which is also the length of the live prefix of `nodes`.
+    slots: usize,
+    /// Commands that arrived for a state the render thread was not in, refused and counted.
+    refused: u64,
     order: Vec<usize>,
     visited: Vec<bool>,
     stack: Vec<(usize, usize)>,
@@ -203,32 +282,172 @@ pub struct Graph {
     frames_rendered: u64,
 }
 
+/// Everything an application thread is allowed to touch, and the reason the two halves are separate.
+///
+/// A graph is used from two threads at once: the application claims slots, makes edges and schedules
+/// parameters, while the render thread walks. Nothing in this struct is touched by the walk, so a
+/// shared reference to it and a unique reference to the render half are references to disjoint memory
+/// rather than a data race - which is the whole reason it is one struct and not fields spread across
+/// the graph.
+pub struct Control {
+    commands: Ring<Command>,
+    next_slot: AtomicUsize,
+    node_capacity: usize,
+}
+
+// SAFETY: the ring carries the synchronisation, the counter is atomic, and the capacity is immutable
+// after construction. There is nothing here a second thread could observe half-written.
+unsafe impl Sync for Control {}
+
+impl Control {
+    fn new(node_capacity: usize) -> Self {
+        Self {
+            commands: Ring::with_capacity(Command::empty, RING_CAPACITY),
+            next_slot: AtomicUsize::new(0),
+            node_capacity,
+        }
+    }
+
+    /// Claims a slot for a node of `kind`, without materializing it.
+    ///
+    /// The slot is a valid name for an edge immediately: the queue is first in, first out, so the
+    /// render thread registers the slot before it sees any edge to it.
+    ///
+    /// # Returns
+    /// The slot, or None when the graph has no room left or the queue is full.
+    pub fn reserve(&self, kind: NodeKind) -> Option<usize> {
+        let slot = self.next_slot.fetch_add(1, Ordering::AcqRel);
+
+        if slot >= self.node_capacity {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        if !self.commands.push(Command::register(slot, kind)) {
+            // A claimed slot nothing will fill would leave a hole in the numbering that every later
+            // registration would have to step over, so give it back.
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        Some(slot)
+    }
+
+    /// Asks for an edge. Returns false when the queue was full.
+    pub fn connect(&self, source: usize, destination: usize) -> bool {
+        self.commands.push(Command::connect(source, destination))
+    }
+
+    /// Asks for an edge to be removed. Returns false when the queue was full.
+    pub fn disconnect(&self, source: usize, destination: usize) -> bool {
+        self.commands.push(Command::disconnect(source, destination))
+    }
+
+    /// Asks for a parameter to step to a value as soon as it arrives.
+    pub fn set_value(&self, node: usize, param: usize, value: f32) -> bool {
+        self.commands.push(Command::set_intrinsic(node, param, value))
+    }
+
+    /// Asks for a parameter to step to a value at a time.
+    pub fn set_value_at(&self, node: usize, param: usize, value: f32, time: f64) -> bool {
+        self.commands.push(Command::set_value(node, param, value, time))
+    }
+
+    /// Asks for a parameter to ramp to a value, arriving at a time.
+    pub fn linear_ramp(&self, node: usize, param: usize, value: f32, time: f64) -> bool {
+        self.commands.push(Command::linear_ramp(node, param, value, time))
+    }
+
+    /// Asks for a parameter to approach a value from a time.
+    pub fn set_target(
+        &self,
+        node: usize,
+        param: usize,
+        value: f32,
+        time: f64,
+        time_constant: f64,
+    ) -> bool {
+        self.commands.push(Command::set_target(node, param, value, time, time_constant))
+    }
+
+    /// Asks for a filter's response to change.
+    pub fn set_filter_type(&self, node: usize, filter_type: FilterType) -> bool {
+        self.commands.push(Command::set_filter_type(node, filter_type))
+    }
+
+    /// How many commands are waiting for the render thread.
+    pub fn pending(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Commands dropped because the queue was full.
+    pub fn dropped(&self) -> u64 {
+        self.commands.dropped()
+    }
+}
+
 /// The index of the destination, which every graph has from construction.
 pub const DESTINATION: usize = 0;
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        // SAFETY: the control half was leaked out of a box when the graph was built, nothing else
+        // frees it, and a graph that is being dropped is one no thread is inside.
+        unsafe { drop(Box::from_raw(self.control)) };
+    }
+}
 
 impl Graph {
     /// Builds a graph whose destination mixes `channels` channels at `sample_rate`.
     pub fn new(sample_rate: u32, channels: usize) -> Self {
+        Self::with_capacity(sample_rate, channels, DEFAULT_NODE_CAPACITY)
+    }
+
+    /// Builds a graph with room for `node_capacity` nodes.
+    ///
+    /// Every slot is allocated here, once, which is the price of a render thread that may not
+    /// allocate: a node arriving at a quantum boundary is a kind stamped into an existing slot.
+    pub fn with_capacity(sample_rate: u32, channels: usize, node_capacity: usize) -> Self {
         assert!(channels > 0 && channels <= MAX_CHANNELS_PER_PORT, "0 < channels <= 16");
         assert!(sample_rate > 0, "a graph needs a sample rate");
+        assert!(node_capacity > 1, "a graph needs the destination and room for one more");
 
         let mut graph = Self {
+            control: Box::into_raw(Box::new(Control::new(node_capacity))),
             sample_rate,
             channels,
-            nodes: Vec::new(),
-            order: Vec::new(),
-            visited: vec![false; 1],
-            stack: Vec::new(),
+            nodes: (0..node_capacity).map(|_| Node::placeholder(channels)).collect(),
+            slots: 0,
+            refused: 0,
+            order: Vec::with_capacity(node_capacity),
+            visited: vec![false; node_capacity],
+            stack: Vec::with_capacity(node_capacity),
             scratch: vec![0.0; channels * FRAMES_PER_QUANTUM],
             block: vec![0.0; channels * FRAMES_PER_QUANTUM],
             order_dirty: true,
             frames_rendered: 0,
         };
 
-        graph.nodes.push(Node::new(NodeKind::Destination, channels));
+        graph.add_node(NodeKind::Destination);
         graph.rebuild_order();
 
         graph
+    }
+
+    /// The half an application thread may use without disturbing the walk.
+    ///
+    /// Handing this out is what lets an application mutate a graph that is rendering: the borrower
+    /// can claim slots and schedule parameters, and cannot reach a node plane, a walk order or the
+    /// block.
+    pub fn control(&self) -> &Control {
+        // SAFETY: the control half is a live allocation for as long as the graph is, and it is never
+        // mutated through the graph - its own methods take `&self`.
+        unsafe { &*self.control }
+    }
+
+    /// The control half's own allocation, for the ABI to hand out as a pointer.
+    pub fn control_pointer(&self) -> *mut Control {
+        self.control
     }
 
     /// The rate this graph renders at.
@@ -243,6 +462,11 @@ impl Graph {
 
     /// How many nodes the graph holds, the destination included.
     pub fn node_count(&self) -> usize {
+        self.slots
+    }
+
+    /// How many more nodes the graph has room for.
+    pub fn node_capacity(&self) -> usize {
         self.nodes.len()
     }
 
@@ -256,40 +480,252 @@ impl Graph {
         &self.block
     }
 
-    /// Adds a node and returns its index, which is what edges and parameters are named by.
+    /// Commands that have arrived for a state the render thread could not apply them in.
+    pub fn refused_commands(&self) -> u64 {
+        self.refused
+    }
+
+    /// Claims a slot and returns its index, which is what edges and parameters are named by.
+    ///
+    /// This is the single-threaded form: it materializes the node here. [`Self::reserve_node`] is the
+    /// form an application thread uses, and it defers the materialization to the render thread.
     pub fn add_node(&mut self, kind: NodeKind) -> usize {
-        self.nodes.push(Node::new(kind, self.channels));
+        let slot = self.slots;
+
+        assert!(slot < self.nodes.len(), "the graph is out of node slots");
+        assert_eq!(
+            self.control().next_slot.load(Ordering::Acquire),
+            slot,
+            "a node cannot be added directly while slots are reserved and waiting for a quantum"
+        );
+
+        self.nodes[slot].materialize(kind);
+        self.slots += 1;
+        self.control().next_slot.store(self.slots, Ordering::Release);
         self.order_dirty = true;
 
-        // Grow everything the render path touches here, on the control side. A render that had to
-        // grow a vector would be an allocation on the thread the whole exercise exists to keep clear.
-        self.visited.resize(self.nodes.len(), false);
-
-        if self.order.capacity() < self.nodes.len() {
-            self.order.reserve(self.nodes.len());
-        }
-
-        if self.stack.capacity() < self.nodes.len() {
-            self.stack.reserve(self.nodes.len());
-        }
-
-        self.nodes.len() - 1
+        slot
     }
 
     /// One node, for the control side to schedule on.
     pub fn node(&self, index: usize) -> Option<&Node> {
-        self.nodes.get(index)
+        self.nodes.get(index).filter(|_| index < self.slots)
     }
 
     /// One node, mutably.
     pub fn node_mut(&mut self, index: usize) -> Option<&mut Node> {
-        self.nodes.get_mut(index)
+        self.nodes.get_mut(index).filter(|_| index < self.slots)
+    }
+
+    /// Claims a slot for a node of `kind`, without materializing it.
+    ///
+    /// This is the application thread's form: it touches the queue and a counter, never the nodes, so
+    /// it cannot race the walk. See [`Control::reserve`].
+    pub fn reserve_node(&self, kind: NodeKind) -> Option<usize> {
+        self.control().reserve(kind)
+    }
+
+    /// Asks for an edge, from an application thread. See [`Control::connect`].
+    pub fn enqueue_connect(&self, source: usize, destination: usize) -> bool {
+        self.control().connect(source, destination)
+    }
+
+    /// Asks for an edge to be removed, from an application thread. See [`Control::disconnect`].
+    pub fn enqueue_disconnect(&self, source: usize, destination: usize) -> bool {
+        self.control().disconnect(source, destination)
+    }
+
+    /// Asks for a parameter to step to a value as soon as the render thread sees it.
+    pub fn enqueue_set_value(&self, node: usize, param: usize, value: f32) -> bool {
+        self.control().set_value(node, param, value)
+    }
+
+    /// Asks for a parameter to step to a value at a time.
+    pub fn enqueue_set_value_at(&self, node: usize, param: usize, value: f32, time: f64) -> bool {
+        self.control().set_value_at(node, param, value, time)
+    }
+
+    /// Asks for a parameter to ramp to a value. See [`Control::linear_ramp`].
+    pub fn enqueue_linear_ramp(&self, node: usize, param: usize, value: f32, time: f64) -> bool {
+        self.control().linear_ramp(node, param, value, time)
+    }
+
+    /// Asks for a parameter to approach a value. See [`Control::set_target`].
+    pub fn enqueue_set_target(
+        &self,
+        node: usize,
+        param: usize,
+        value: f32,
+        time: f64,
+        time_constant: f64,
+    ) -> bool {
+        self.control().set_target(node, param, value, time, time_constant)
+    }
+
+    /// Asks for a filter's response to change. See [`Control::set_filter_type`].
+    pub fn enqueue_filter_type(&self, node: usize, filter_type: FilterType) -> bool {
+        self.control().set_filter_type(node, filter_type)
+    }
+
+    /// How many commands are waiting for the render thread.
+    pub fn pending_commands(&self) -> usize {
+        self.control().pending()
+    }
+
+    /// Commands that have been dropped because the queue was full.
+    pub fn dropped_commands(&self) -> u64 {
+        self.control().dropped()
+    }
+
+    /// Applies the oldest commands, at most `limit` of them, and returns how many were applied.
+    ///
+    /// Nothing here allocates: a slot is a kind stamped into memory that already exists, an edge is a
+    /// push into capacity a node reserved when it was built, and an event is a move inside a fixed
+    /// array. What is left when the limit is reached waits for the next quantum, so a control thread
+    /// in a loop cannot starve the walk.
+    pub fn apply_commands(&mut self, limit: usize) -> usize {
+        let now = self.frames_rendered as f64 / self.sample_rate as f64;
+        let mut applied = 0;
+
+        while applied < limit {
+            let Some(command) = self.control().commands.pop() else {
+                break;
+            };
+
+            applied += 1;
+            self.apply(command, now);
+        }
+
+        applied
+    }
+
+    /// Applies one command.
+    fn apply(&mut self, command: Command, now: f64) {
+        let node = command.node as usize;
+
+        match command.kind {
+            CommandKind::Register => {
+                let Some(kind) = NodeKind::from_u32(command.detail) else {
+                    self.refused += 1;
+                    return;
+                };
+
+                // Slots are claimed in order by one producer, so the next registration is the next
+                // slot. Anything else means a command was lost or reordered, which is worth a count
+                // rather than a guess.
+                if node != self.slots || node >= self.nodes.len() {
+                    self.refused += 1;
+                    return;
+                }
+
+                self.nodes[node].materialize(kind);
+                self.slots += 1;
+                self.order_dirty = true;
+            }
+
+            CommandKind::Connect => {
+                let other = command.other as usize;
+
+                if node >= self.slots || other >= self.slots || node == other {
+                    self.refused += 1;
+                    return;
+                }
+
+                if self.nodes[other].incoming.len() == EDGE_CAPACITY {
+                    self.refused += 1;
+                    return;
+                }
+
+                self.nodes[other].incoming.push(node);
+                self.order_dirty = true;
+            }
+
+            CommandKind::Disconnect => {
+                let other = command.other as usize;
+
+                if node >= self.slots || other >= self.slots {
+                    self.refused += 1;
+                    return;
+                }
+
+                let incoming = &mut self.nodes[other].incoming;
+
+                // One edge, the newest, as the managed disconnect removes one at a time.
+                if let Some(position) = incoming.iter().rposition(|source| *source == node) {
+                    incoming.remove(position);
+                    self.order_dirty = true;
+                } else {
+                    self.refused += 1;
+                }
+            }
+
+            CommandKind::SetIntrinsic => {
+                match self.timeline_mut(node, command.detail as usize) {
+                    Some(timeline) => {
+                        // Compaction first: the events this supersedes are behind the render thread's
+                        // clock, and dropping them is what keeps an assignment from filling the
+                        // timeline.
+                        timeline.compact_for_step_at(now);
+                        timeline.set_intrinsic(command.value);
+                        timeline.set_value_at_time(command.value, now);
+                    }
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::SetValue => {
+                match self.timeline_mut(node, command.detail as usize) {
+                    Some(timeline) => {
+                        timeline.set_value_at_time(command.value, command.time);
+                    }
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::LinearRamp => {
+                match self.timeline_mut(node, command.detail as usize) {
+                    Some(timeline) => {
+                        timeline.linear_ramp_to_value_at_time(command.value, command.time);
+                    }
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::SetTarget => {
+                match self.timeline_mut(node, command.detail as usize) {
+                    Some(timeline) => {
+                        timeline.set_target_at_time(
+                            command.value,
+                            command.time,
+                            command.time_constant,
+                        );
+                    }
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::SetFilterType => {
+                let filter_type = FilterType::from_u32(command.detail);
+
+                match (self.node_mut(node), filter_type) {
+                    (Some(entry), Some(filter_type)) if entry.kind == Some(NodeKind::Biquad) => {
+                        entry.set_filter_type(filter_type);
+                    }
+                    _ => self.refused += 1,
+                }
+            }
+        }
+    }
+
+    /// One node's parameter, when the node and the parameter both exist.
+    fn timeline_mut(&mut self, node: usize, param: usize) -> Option<&mut Timeline> {
+        self.node_mut(node)?.param_mut(param)
     }
 
     /// Chooses a biquad's response. A node of another kind ignores it.
     pub fn set_filter_type(&mut self, index: usize, filter_type: FilterType) -> bool {
         match self.nodes.get_mut(index) {
-            Some(node) if node.kind == NodeKind::Biquad => {
+            Some(node) if node.kind == Some(NodeKind::Biquad) => {
                 node.set_filter_type(filter_type);
                 true
             }
@@ -302,12 +738,16 @@ impl Graph {
     /// Repeated connections sum, as the specification has them: two edges between the same pair are
     /// twice the signal, which is what makes a fan-in of one source into itself-audible.
     pub fn connect(&mut self, source: usize, destination: usize) -> Result<(), &'static str> {
-        if source >= self.nodes.len() || destination >= self.nodes.len() {
+        if source >= self.slots || destination >= self.slots {
             return Err("node index out of range");
         }
 
         if source == destination {
             return Err("a node cannot feed itself");
+        }
+
+        if self.nodes[destination].incoming.len() == EDGE_CAPACITY {
+            return Err("too many edges into one node");
         }
 
         self.nodes[destination].incoming.push(source);
@@ -318,6 +758,10 @@ impl Graph {
 
     /// Renders one quantum into the block.
     pub fn render_quantum(&mut self) {
+        // What the application thread asked for arrives here, at a boundary, and nothing else about
+        // the graph changes during the walk.
+        self.apply_commands(DRAIN_LIMIT);
+
         if self.order_dirty {
             self.rebuild_order();
         }
@@ -345,9 +789,17 @@ impl Graph {
             let node = &mut self.nodes[index];
             node.input.samples.copy_from_slice(&self.scratch);
 
+            let Some(kind) = node.kind else {
+                // A slot nothing registered in. It is never in the order - an edge to it cannot be
+                // applied before its registration - but a graph that walked one anyway must not
+                // render whatever the slot held before.
+                node.output.samples.fill(0.0);
+                continue;
+            };
+
             // Parameters are resolved here, per frame, which is what makes automation
             // sample-accurate without a node interpolating anything.
-            for param in 0..node.params.len() {
+            for param in 0..kind.param_count() {
                 let base = param * FRAMES_PER_QUANTUM;
 
                 for frame in 0..FRAMES_PER_QUANTUM {
@@ -356,7 +808,7 @@ impl Graph {
                 }
             }
 
-            match node.kind {
+            match kind {
                 NodeKind::Constant => {
                     for channel in 0..channels {
                         let base = channel * FRAMES_PER_QUANTUM;
@@ -679,6 +1131,126 @@ mod tests {
         for sample in graph.block() {
             assert_eq!(*sample, 0.25);
         }
+    }
+
+    #[test]
+    fn a_node_reserved_from_the_control_side_arrives_at_the_next_quantum() {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+
+        // The application thread's path: the slot is claimed now and the node exists at the boundary.
+        let gain = graph.reserve_node(NodeKind::Gain).expect("a slot was reserved");
+
+        assert_eq!(2, graph.node_count(), "nothing has been materialized yet");
+        assert_eq!(1, graph.pending_commands(), "the registration is queued");
+
+        assert!(graph.enqueue_connect(source, gain));
+        assert!(graph.enqueue_connect(gain, DESTINATION));
+        assert!(graph.enqueue_set_value(source, 0, 1.0));
+        assert!(graph.enqueue_set_value(gain, 0, 0.25));
+
+        graph.render_quantum();
+
+        assert_eq!(3, graph.node_count(), "and now it exists");
+        assert_eq!(0, graph.pending_commands());
+        assert_eq!(0, graph.refused_commands());
+
+        for sample in graph.block() {
+            assert_eq!(*sample, 0.25);
+        }
+    }
+
+    #[test]
+    fn a_quantum_applies_at_most_its_share_of_the_queue() {
+        // A control thread that never stops adding cannot starve the walk: whatever is left waits for
+        // the next quantum rather than being applied over this one.
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+
+        for _ in 0..100 {
+            assert!(graph.enqueue_set_value(source, 0, 0.5));
+        }
+
+        graph.render_quantum();
+        assert_eq!(100 - DRAIN_LIMIT, graph.pending_commands());
+
+        graph.render_quantum();
+        assert_eq!(0, graph.pending_commands(), "the rest fit in the second quantum");
+    }
+
+    #[test]
+    fn a_command_for_a_node_that_does_not_exist_is_refused_and_counted() {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+
+        assert!(graph.enqueue_connect(source, 99));
+        assert!(graph.enqueue_set_value(99, 0, 1.0));
+
+        graph.render_quantum();
+
+        assert_eq!(2, graph.refused_commands(), "both were refused rather than guessed at");
+        assert_eq!(0, graph.pending_commands());
+    }
+
+    #[test]
+    fn a_full_queue_drops_and_counts_rather_than_growing() {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+
+        for _ in 0..(RING_CAPACITY + 44) {
+            graph.enqueue_set_value(source, 0, 1.0);
+        }
+
+        assert_eq!(45, graph.dropped_commands(), "the queue held 255 of the 300");
+    }
+
+    #[test]
+    fn assigning_a_parameter_over_and_over_keeps_its_timeline_short() {
+        // The case that would otherwise break a slider: an assignment schedules a step now, so without
+        // compaction a UI thread would fill a parameter's timeline in seconds and it would stop
+        // responding. The managed implementation does exactly that until it throws at 4096 events.
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        graph.connect(source, DESTINATION).expect("connects");
+
+        for round in 0..20 {
+            for step in 0..DRAIN_LIMIT {
+                assert!(graph.enqueue_set_value(source, 0, (step as f32 + 1.0) / 100.0));
+            }
+
+            graph.render_quantum();
+
+            let events = graph.node(source).unwrap().param(0).unwrap().len();
+            assert!(events <= 2, "round {round} left {events} events behind");
+        }
+
+        // The last assignment is the one in force, which is what a slider being dragged means.
+        let last = DRAIN_LIMIT as f32 / 100.0;
+        assert!((graph.block()[0] - last).abs() < 1e-6, "got {}", graph.block()[0]);
+    }
+
+    #[test]
+    fn applying_commands_does_not_allocate() {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+
+        crate::alloc_probe::begin();
+
+        for round in 0..4 {
+            let gain = graph.reserve_node(NodeKind::Gain).expect("a slot");
+            assert!(graph.enqueue_connect(source, gain));
+            assert!(graph.enqueue_connect(gain, DESTINATION));
+            assert!(graph.enqueue_set_value(gain, 0, 0.5 + (round as f32 * 0.1)));
+
+            // Growing the walk order is the other half of applying a command, and it allocates just
+            // as badly if the order had to grow on this thread.
+            graph.render_quantum();
+        }
+
+        let allocated = crate::alloc_probe::end();
+
+        assert_eq!(allocated, 0, "a quantum allocated while applying commands");
+        assert_eq!(6, graph.node_count(), "the destination, the constant and four gains");
     }
 
     #[test]

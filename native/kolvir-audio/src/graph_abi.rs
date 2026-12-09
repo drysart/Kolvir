@@ -9,7 +9,7 @@
 use std::os::raw::c_void;
 use std::slice;
 
-use crate::graph::{FilterType, Graph, NodeKind, MAX_CHANNELS_PER_PORT};
+use crate::graph::{Control, FilterType, Graph, NodeKind, MAX_CHANNELS_PER_PORT};
 
 /// The graph's construction arguments.
 #[repr(C)]
@@ -18,6 +18,8 @@ pub struct KolvirGraphOptionsV1 {
     pub size: u32,
     pub sample_rate: u32,
     pub channels: u32,
+    /// How many nodes the graph may ever hold, the destination included. Zero asks for the default.
+    pub node_capacity: u32,
 }
 
 /// `GainNode`: one parameter, `gain`.
@@ -43,6 +45,21 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
     }
 }
 
+/// The control half a pointer names, or None when it names nothing.
+///
+/// # Safety
+/// `control` must be null or a pointer [`kolvir_graph_control`] returned from a live graph.
+unsafe fn demand<'a>(control: *mut Control) -> Option<&'a Control> {
+    if control.is_null() {
+        return None;
+    }
+
+    // SAFETY: the caller promises this is a control pointer from a live graph. A shared reference is
+    // right rather than a unique one: every method behind it takes `&self`, and the render thread
+    // holds one at the same time.
+    Some(unsafe { &*control })
+}
+
 /// Creates an empty graph: one destination node at index 0, and nothing else.
 ///
 /// # Safety
@@ -65,7 +82,37 @@ pub unsafe extern "C" fn kolvir_graph_create(options: *const KolvirGraphOptionsV
         return std::ptr::null_mut();
     }
 
-    Box::into_raw(Box::new(Graph::new(options.sample_rate, channels)))
+    let capacity = if options.node_capacity == 0 {
+        crate::graph::DEFAULT_NODE_CAPACITY
+    } else {
+        options.node_capacity as usize
+    };
+
+    Box::into_raw(Box::new(Graph::with_capacity(options.sample_rate, channels, capacity)))
+}
+
+/// The application thread's half of a graph.
+///
+/// Every entry point that changes a graph takes this rather than the graph, because the two halves are
+/// touched by two threads: the render thread owns the nodes, the planes, the walk and the block, and
+/// this owns the queue and the slot counter. Taking a reference to one while the other thread uses the
+/// other is a reference to disjoint memory, which is what makes mutating a rendering graph sound
+/// rather than lucky.
+///
+/// The lifetime rule is the graph's: a control pointer is valid until `kolvir_graph_destroy`, and no
+/// thread may be inside either half when that happens. Stopping the render thread first is the
+/// caller's job, and is what the engine's `kolvir_stop` does.
+///
+/// # Safety
+/// `graph` must be a live graph pointer, or null.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_control(graph: *mut Graph) -> *mut Control {
+    if graph.is_null() {
+        return std::ptr::null_mut();
+    }
+
+    // The field is a pointer to the control half's own allocation, so reading it is all this does.
+    unsafe { (*graph).control_pointer() }
 }
 
 /// Destroys a graph. Null is a no-op, so a failed create needs no branch.
@@ -92,121 +139,151 @@ pub unsafe extern "C" fn kolvir_graph_destination(graph: *mut Graph) -> i32 {
     }
 }
 
-/// Adds a node and returns its index, or a negative code.
+/// Adds a node and returns its slot, which becomes valid at the next quantum boundary.
 ///
 /// # Safety
-/// `graph` must be a live graph pointer.
+/// `control` must be a pointer [`kolvir_graph_control`] returned, and the graph it belongs to must be
+/// live.
 #[no_mangle]
-pub unsafe extern "C" fn kolvir_graph_add_node(graph: *mut Graph, kind: u32) -> i32 {
-    if graph.is_null() {
+pub unsafe extern "C" fn kolvir_graph_add_node(control: *mut Control, kind: u32) -> i32 {
+    let Some(control) = demand(control) else {
         return INVALID_ARGUMENT;
-    }
+    };
 
     let Some(kind) = node_kind(kind) else {
         return INVALID_ARGUMENT;
     };
 
-    let graph = unsafe { &mut *graph };
-
-    graph.add_node(kind) as i32
+    match control.reserve(kind) {
+        Some(slot) => slot as i32,
+        None => REFUSED,
+    }
 }
 
 /// Connects one node's output to another's input.
 ///
 /// # Safety
-/// `graph` must be a live graph pointer.
+/// `control` must be a live control pointer.
 #[no_mangle]
-pub unsafe extern "C" fn kolvir_graph_connect(graph: *mut Graph, source: i32, destination: i32) -> i32 {
-    if graph.is_null() || source < 0 || destination < 0 {
+pub unsafe extern "C" fn kolvir_graph_connect(control: *mut Control, source: i32, destination: i32) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if source < 0 || destination < 0 {
         return INVALID_ARGUMENT;
     }
 
-    let graph = unsafe { &mut *graph };
-
-    match graph.connect(source as usize, destination as usize) {
-        Ok(()) => OK,
-        Err(_) => REFUSED,
+    if control.connect(source as usize, destination as usize) {
+        OK
+    } else {
+        REFUSED
     }
 }
 
-/// Sets a parameter's value in force before anything is scheduled on it, which is what an assignment
-/// to `AudioParam.Value` does when no automation is pending.
+/// Removes one edge between two nodes.
 ///
 /// # Safety
-/// `graph` must be a live graph pointer.
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_disconnect(
+    control: *mut Control,
+    source: i32,
+    destination: i32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if source < 0 || destination < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.disconnect(source as usize, destination as usize) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Sets a parameter's value as soon as the render thread sees it, which is what an assignment to
+/// `AudioParam.Value` does.
+///
+/// # Safety
+/// `control` must be a live control pointer.
 #[no_mangle]
 pub unsafe extern "C" fn kolvir_node_set_value(
-    graph: *mut Graph,
+    control: *mut Control,
     node: i32,
     param: u32,
     value: f32,
 ) -> i32 {
-    if graph.is_null() || node < 0 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
         return INVALID_ARGUMENT;
     }
 
-    let graph = unsafe { &mut *graph };
-
-    match graph.node_mut(node as usize).and_then(|node| node.param_mut(param as usize)) {
-        Some(timeline) => {
-            timeline.set_intrinsic(value);
-            OK
-        }
-        None => INVALID_ARGUMENT,
+    if control.set_value(node as usize, param as usize, value) {
+        OK
+    } else {
+        REFUSED
     }
 }
 
 /// Steps a parameter to a value at a time and holds it.
 ///
 /// # Safety
-/// `graph` must be a live graph pointer.
+/// `control` must be a live control pointer.
 #[no_mangle]
 pub unsafe extern "C" fn kolvir_node_set_value_at_time(
-    graph: *mut Graph,
+    control: *mut Control,
     node: i32,
     param: u32,
     value: f32,
     time: f64,
 ) -> i32 {
-    if graph.is_null() || node < 0 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
         return INVALID_ARGUMENT;
     }
 
-    let graph = unsafe { &mut *graph };
-
-    match graph.node_mut(node as usize).and_then(|node| node.param_mut(param as usize)) {
-        Some(timeline) => {
-            timeline.set_value_at_time(value, time);
-            OK
-        }
-        None => INVALID_ARGUMENT,
+    if control.set_value_at(node as usize, param as usize, value, time) {
+        OK
+    } else {
+        REFUSED
     }
 }
 
 /// Ramps a parameter to a value at a time, from where the value would otherwise be.
 ///
 /// # Safety
-/// `graph` must be a live graph pointer.
+/// `control` must be a live control pointer.
 #[no_mangle]
 pub unsafe extern "C" fn kolvir_node_linear_ramp_to_value_at_time(
-    graph: *mut Graph,
+    control: *mut Control,
     node: i32,
     param: u32,
     value: f32,
     time: f64,
 ) -> i32 {
-    if graph.is_null() || node < 0 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
         return INVALID_ARGUMENT;
     }
 
-    let graph = unsafe { &mut *graph };
-
-    match graph.node_mut(node as usize).and_then(|node| node.param_mut(param as usize)) {
-        Some(timeline) => {
-            timeline.linear_ramp_to_value_at_time(value, time);
-            OK
-        }
-        None => INVALID_ARGUMENT,
+    if control.linear_ramp(node as usize, param as usize, value, time) {
+        OK
+    } else {
+        REFUSED
     }
 }
 
@@ -246,14 +323,18 @@ pub unsafe extern "C" fn kolvir_graph_channels(graph: *mut Graph) -> u32 {
 /// Chooses a biquad's response, by the managed `BiquadFilterType`'s value.
 ///
 /// # Safety
-/// `graph` must be a live graph pointer.
+/// `control` must be a live control pointer.
 #[no_mangle]
 pub unsafe extern "C" fn kolvir_node_set_filter_type(
-    graph: *mut Graph,
+    control: *mut Control,
     node: i32,
     filter_type: u32,
 ) -> i32 {
-    if graph.is_null() || node < 0 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
         return INVALID_ARGUMENT;
     }
 
@@ -261,13 +342,48 @@ pub unsafe extern "C" fn kolvir_node_set_filter_type(
         return INVALID_ARGUMENT;
     };
 
-    let graph = unsafe { &mut *graph };
-
-    if graph.set_filter_type(node as usize, filter_type) {
+    if control.set_filter_type(node as usize, filter_type) {
         OK
     } else {
         REFUSED
     }
+}
+
+/// How many commands have been dropped because the queue was full.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_dropped_commands(control: *mut Control) -> u64 {
+    match demand(control) {
+        Some(control) => control.dropped(),
+        None => 0,
+    }
+}
+
+/// How many commands are waiting for the render thread.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_pending_commands(control: *mut Control) -> u32 {
+    match demand(control) {
+        Some(control) => control.pending() as u32,
+        None => 0,
+    }
+}
+
+/// Commands the render thread refused because the graph was not in a state to apply them.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_refused_commands(graph: *mut Graph) -> u64 {
+    if graph.is_null() {
+        return 0;
+    }
+
+    unsafe { (*graph).refused_commands() }
 }
 
 /// Unused, and kept out of the header: the ABI carries no `void*` yet, and this is what keeps the
