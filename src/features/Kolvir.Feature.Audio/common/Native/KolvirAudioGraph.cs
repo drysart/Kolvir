@@ -317,9 +317,14 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     /// </remarks>
     internal int AddStreamSource(int channels, int sourceRate, long loopFrames = 0, bool looping = false)
     {
-        if (channels < 1 || sourceRate < 1)
+        if (channels < 1)
         {
-            throw new ArgumentOutOfRangeException(nameof(channels), "a stream needs at least one channel and a rate");
+            throw new ArgumentOutOfRangeException(nameof(channels), channels, "a stream has at least one channel");
+        }
+
+        if (sourceRate < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sourceRate), sourceRate, "a stream has a rate");
         }
 
         var slot = KolvirAudioAbi.AddStreamSource(
