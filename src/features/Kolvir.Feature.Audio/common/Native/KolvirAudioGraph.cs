@@ -148,6 +148,33 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     internal bool SetOscillatorWave(int node, uint waveform) =>
         Enqueue(KolvirAudioAbi.SetOscillatorWave(_control, node, waveform), "waveform");
 
+    /// <summary>Adds a convolver whose impulse response travels with it, and returns its slot.</summary>
+    /// <param name="channels">How many planes <paramref name="samples"/> holds; more than two are ignored.</param>
+    /// <param name="frames">How many samples are in each plane.</param>
+    /// <param name="sampleRate">The rate the response was recorded at, which bounds its length.</param>
+    /// <param name="samples">Planar: one plane of <paramref name="frames"/> after another.</param>
+    /// <param name="normalize">Whether to scale each channel to unit energy.</param>
+    /// <remarks>
+    /// The partitions are transformed on this thread, because a response is megabytes and the render
+    /// thread may not allocate one. A response is given at construction rather than replaced later,
+    /// because replacing one while the graph runs is the mailbox the wave shaper's curve already uses
+    /// and this node does not have yet.
+    /// </remarks>
+    internal int AddConvolver(int channels, int frames, int sampleRate, float[] samples, bool normalize)
+    {
+        var slot = KolvirAudioAbi.AddConvolver(
+            _control,
+            (uint)channels,
+            (uint)frames,
+            (uint)sampleRate,
+            samples,
+            normalize ? 1u : 0u);
+
+        return slot >= 0
+            ? slot
+            : throw new InvalidOperationException("the graph has no room for another node");
+    }
+
     /// <summary>Asks an oscillator to play a waveform given as Fourier coefficients.</summary>
     /// <param name="node">The oscillator's slot.</param>
     /// <param name="real">The cosine coefficients; index 0 is the ignored DC term.</param>

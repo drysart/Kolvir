@@ -158,6 +158,9 @@ internal static class KolvirAudioAbi
     /// <summary>No input, band-limited tables the caller chooses, and the same clock.</summary>
     internal const uint NodeOscillator = 11;
 
+    /// <summary>One input, one output, and an impulse response that arrives with the node.</summary>
+    internal const uint NodeConvolver = 12;
+
     /// <summary>
     /// The four standard waveforms, by the managed <see cref="OscillatorType"/>'s own values. That
     /// they agree is asserted by a test rather than assumed, because an enum's order is not an ABI.
@@ -266,6 +269,15 @@ internal static class KolvirAudioAbi
 
     [DllImport(Library, EntryPoint = "kolvir_graph_add_oscillator", ExactSpelling = true)]
     internal static extern int AddOscillator(IntPtr control, uint waveform);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_add_convolver", ExactSpelling = true)]
+    internal static extern int AddConvolver(
+        IntPtr control,
+        uint channels,
+        uint frames,
+        uint sampleRate,
+        float[] samples,
+        uint normalize);
 
     [DllImport(Library, EntryPoint = "kolvir_node_set_oscillator_wave", ExactSpelling = true)]
     internal static extern int SetOscillatorWave(IntPtr control, int node, uint waveform);

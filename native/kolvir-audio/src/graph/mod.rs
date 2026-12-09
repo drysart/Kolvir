@@ -24,6 +24,7 @@ use command::{Command, CommandKind};
 pub use mixer::Interpretation;
 use ring::{Ring, DRAIN_LIMIT, RING_CAPACITY};
 
+use crate::fft::Fft;
 use crate::wavetable::{WaveTableBank, Waveform, MAX_PARTIALS};
 
 use std::cell::UnsafeCell;
@@ -116,6 +117,8 @@ pub enum NodeKind {
     BufferSource,
     /// Reads a band-limited table at a frequency, which is a tone rather than a recording.
     Oscillator,
+    /// Convolves its input with an impulse response, partitioned at the render quantum.
+    Convolver,
 }
 
 /// What a node was built with, beyond its kind.
@@ -170,7 +173,8 @@ impl NodeKind {
             | Self::Delay
             | Self::Iir
             | Self::WaveShaper
-            | Self::Compressor => 1,
+            | Self::Compressor
+            | Self::Convolver => 1,
             Self::Constant | Self::BufferSource | Self::Oscillator => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
         }
@@ -190,7 +194,8 @@ impl NodeKind {
             | Self::WaveShaper
             | Self::Compressor
             | Self::BufferSource
-            | Self::Oscillator => 1,
+            | Self::Oscillator
+            | Self::Convolver => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
         }
     }
@@ -291,6 +296,7 @@ impl NodeKind {
             10 => Some(Self::Compressor),
             11 => Some(Self::BufferSource),
             12 => Some(Self::Oscillator),
+            13 => Some(Self::Convolver),
             _ => None,
         }
     }
@@ -300,6 +306,8 @@ impl NodeKind {
             Self::Destination => 0,
             Self::Gain | Self::Constant | Self::Panner | Self::Delay => 1,
             Self::Splitter | Self::Merger | Self::Iir | Self::WaveShaper => 0,
+            // A convolver has no parameters: its response is the whole of what it is.
+            Self::Convolver => 0,
             // frequency, detune, Q, gain
             Self::Biquad => 4,
             // threshold, knee, ratio, attack, release
@@ -484,6 +492,64 @@ impl SourceState {
     }
 }
 
+/// How long a convolver's impulse response may be, in seconds.
+///
+/// The managed node's own limit, and it is a limit for a reason: a response is cut into partitions of
+/// one quantum each and every partition is a spectrum, so ten seconds at 44.1 kHz is 1,724 partitions
+/// and roughly 3.5 MB per channel. The specification sets no limit at all; accepting an hour-long file
+/// and failing on the allocation would be worse than saying no.
+pub const MAX_IMPULSE_SECONDS: f64 = 10.0;
+
+/// The widest a convolver's response and output are, which the managed node fixes at a stereo pair.
+pub const MAX_CONVOLVER_CHANNELS: usize = 2;
+
+/// A convolver's transform size: one block in, one block of overlap out.
+///
+/// The response is partitioned at exactly the render quantum, which is what makes the node's own
+/// latency zero - the output for block `n` uses the transform of block `n` immediately - and it is why
+/// this is twice the quantum rather than something a caller chooses.
+pub const CONVOLVER_SIZE: usize = FRAMES_PER_QUANTUM * 2;
+
+/// An impulse response, transformed into partitions, and the tail line its contributions accumulate in.
+///
+/// Like a buffer source's samples this is allocated by the control half, because the walk may not
+/// allocate and a response is megabytes. Unlike them it is also *written* by the walk: the tail line is
+/// the node's running sum, shifted one block every quantum. The separation is the same one the delay
+/// line uses - the response arrays are immutable once built and the tail is the walk's alone - which is
+/// what makes a shared pointer to one sound.
+struct ConvolverData {
+    /// The transform the partitions were made with, which the walk reuses for the incoming block. It
+    /// is a field here rather than shared with the graph because it belongs to the response's lifetime
+    /// and costs two kilobytes beside the megabytes beside it.
+    transform: Fft,
+    /// How many quanta of response there are.
+    partitions: usize,
+    /// How many channels the response has, one or two: a mono response convolves every input channel.
+    channels: usize,
+    /// `channels * partitions` spectra, each `CONVOLVER_SIZE` values.
+    response_real: Box<[f32]>,
+    response_imaginary: Box<[f32]>,
+    /// `MAX_CONVOLVER_CHANNELS` tail lines, each `partitions * FRAMES_PER_QUANTUM +
+    /// FRAMES_PER_QUANTUM` samples.
+    ///
+    /// A cell because the walk writes it and the control half only ever hands out the pointer: a
+    /// `&[f32]` a caller could reach would promise the values never change.
+    tail: UnsafeCell<Box<[f32]>>,
+}
+
+impl ConvolverData {
+    /// The tail line's first sample, for the render thread.
+    fn tail(&self) -> *mut f32 {
+        // SAFETY: the render thread is the only writer and the control half never reads the samples,
+        // so the pointer is never used while a reference to them is live.
+        unsafe { (*self.tail.get()).as_mut_ptr() }
+    }
+}
+
+// SAFETY: the response arrays are written only by the control half, before the registration that
+// names them is published through the ring, and never again. The tail is the render thread's alone.
+unsafe impl Sync for ConvolverData {}
+
 /// An `OscillatorNode`'s tables and the phase it reads them at.
 ///
 /// The bank is the control half's, like a buffer: it is built before the command that names it and
@@ -514,6 +580,26 @@ impl OscState {
 
     fn is_attached(&self) -> bool {
         !self.bank.is_null()
+    }
+}
+
+/// A `ConvolverNode`'s response, once one is attached.
+///
+/// A convolver without one passes its input straight through, which is what the managed node does
+/// before its `Buffer` is given - so an unattached node is not a silent one, and `is_attached` is a
+/// question about which of two behaviours the node is in rather than about whether it can render.
+#[derive(Clone, Copy)]
+struct ConvolverState {
+    data: *mut ConvolverData,
+}
+
+impl ConvolverState {
+    const NONE: Self = Self {
+        data: std::ptr::null_mut(),
+    };
+
+    fn is_attached(&self) -> bool {
+        !self.data.is_null()
     }
 }
 
@@ -599,6 +685,12 @@ pub struct Node {
     source: SourceState,
     /// An oscillator's tables and where in them it is, once one is attached.
     oscill: OscState,
+    /// A convolver's response, once one is attached.
+    convolver: ConvolverState,
+    /// A convolver's four working spectra, of `CONVOLVER_SIZE` each: the transformed block, and the
+    /// product being inverted. The node's own, because they are a few kilobytes rather than megabytes
+    /// - the response itself is the control half's.
+    convolver_scratch: Vec<f32>,
 }
 
 /// How a node decides how wide its input is, as `ChannelCountMode`.
@@ -662,6 +754,8 @@ impl Node {
             reduction: 0.0,
             source: SourceState::NONE,
             oscill: OscState::NONE,
+            convolver: ConvolverState::NONE,
+            convolver_scratch: vec![0.0; 4 * CONVOLVER_SIZE],
         }
     }
 
@@ -695,6 +789,11 @@ impl Node {
         // beginning, unstarted, which is what a freshly built node is.
         self.source = SourceState::NONE;
         self.oscill = OscState::NONE;
+        self.convolver = ConvolverState::NONE;
+
+        for sample in self.convolver_scratch.iter_mut() {
+            *sample = 0.0;
+        }
 
         for sample in self.iir_x.iter_mut() {
             *sample = 0.0;
@@ -770,6 +869,11 @@ impl Node {
     /// than as a click back to the start of the cycle.
     fn attach_wave(&mut self, bank: *const WaveTableBank) {
         self.oscill.bank = bank;
+    }
+
+    /// Hands this node a convolver's response.
+    fn attach_convolver(&mut self, data: *mut ConvolverData) {
+        self.convolver = ConvolverState { data };
     }
 
     /// Takes a new curve, and gives up the one this node was shaping with.
@@ -1257,6 +1361,9 @@ pub struct Control {
     /// One buffer per slot, for a source node. Like a delay's line it is far too large to reserve for
     /// every slot, and like the coefficients it arrives before the registration and never changes.
     buffers: UnsafeCell<Vec<Option<AudioBufferData>>>,
+    /// One impulse response per slot, transformed into partitions here. Far too large to reserve for
+    /// every slot, and it arrives before the registration that names it.
+    convolvers: UnsafeCell<Vec<Option<Box<ConvolverData>>>>,
     /// The wavetables an oscillator reads, built here because a render thread may not allocate and a
     /// bank is far too large to reserve for every slot.
     ///
@@ -1324,6 +1431,7 @@ impl Control {
             iir: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             curves: UnsafeCell::new(CurveMailbox::new()),
             buffers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
+            convolvers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             waves: UnsafeCell::new(WaveBanks::new()),
             osc_waves: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             pushed: AtomicU64::new(0),
@@ -1462,6 +1570,163 @@ impl Control {
         let banks = unsafe { &mut *self.waves.get() };
 
         banks.builtin(self.sample_rate, waveform)
+    }
+
+    /// Transforms an impulse response into partitions, for one slot.
+    ///
+    /// `samples` is planar: `channels` planes of `frames` samples each. Every channel is scaled to unit
+    /// energy unless `normalize` says not to, which is the managed node's own rule - a response is a
+    /// shape rather than a level - and it is applied here, once, rather than per sample by the walk.
+    ///
+    /// A response longer than ten seconds is refused rather than allocated: its partitions are
+    /// megabytes, and the specification's unlimited length is a way to run out of memory.
+    fn install_convolver(
+        &self,
+        slot: usize,
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        samples: &[f32],
+        normalize: bool,
+    ) -> bool {
+        if frames == 0 || channels == 0 || rate == 0 {
+            return false;
+        }
+
+        if frames as f64 / rate as f64 > MAX_IMPULSE_SECONDS {
+            return false;
+        }
+
+        let Some(count) = channels.checked_mul(frames) else {
+            return false;
+        };
+
+        if samples.len() < count {
+            return false;
+        }
+
+        let Some(transform) = Fft::new(CONVOLVER_SIZE) else {
+            return false;
+        };
+
+        let channels = channels.min(MAX_CONVOLVER_CHANNELS);
+        let partitions = frames.div_ceil(FRAMES_PER_QUANTUM);
+        let spectra = channels * partitions * CONVOLVER_SIZE;
+        let mut response_real = vec![0.0f32; spectra].into_boxed_slice();
+        let mut response_imaginary = vec![0.0f32; spectra].into_boxed_slice();
+
+        let mut real = vec![0.0f32; CONVOLVER_SIZE];
+        let mut imaginary = vec![0.0f32; CONVOLVER_SIZE];
+
+        for channel in 0..channels {
+            let plane = &samples[channel * frames..(channel + 1) * frames];
+            let mut energy = 0.0f64;
+
+            for sample in plane {
+                // The managed accumulator's own types: each term is a `f32` widened, and the sum is an
+                // `f64` because a long response's energy does not fit one.
+                energy += *sample as f64 * *sample as f64;
+            }
+
+            let gain = if normalize && energy > 0.0 {
+                1.0 / energy.sqrt()
+            } else {
+                1.0
+            };
+
+            for partition in 0..partitions {
+                real.fill(0.0);
+                imaginary.fill(0.0);
+
+                let offset = partition * FRAMES_PER_QUANTUM;
+
+                for index in 0..FRAMES_PER_QUANTUM {
+                    if offset + index < frames {
+                        real[index] = (plane[offset + index] as f64 * gain) as f32;
+                    }
+                }
+
+                if !transform.forward(&mut real, &mut imaginary) {
+                    return false;
+                }
+
+                let start = ((channel * partitions) + partition) * CONVOLVER_SIZE;
+
+                response_real[start..start + CONVOLVER_SIZE].copy_from_slice(&real);
+                response_imaginary[start..start + CONVOLVER_SIZE].copy_from_slice(&imaginary);
+            }
+        }
+
+        // One tail line per channel, the whole response plus a block of room: a partition's
+        // contribution starts one partition-length further along, so the line has to be able to hold
+        // the last partition's second half before the shift discards it.
+        let line = (partitions * FRAMES_PER_QUANTUM) + FRAMES_PER_QUANTUM;
+
+        let data = ConvolverData {
+            transform,
+            partitions,
+            channels,
+            response_real,
+            response_imaginary,
+            tail: UnsafeCell::new(vec![0.0f32; MAX_CONVOLVER_CHANNELS * line].into_boxed_slice()),
+        };
+
+        // SAFETY: this thread is the only writer, and only for a slot no registration has named yet.
+        let slots = unsafe { &mut *self.convolvers.get() };
+
+        match slots.get_mut(slot) {
+            Some(entry) => {
+                *entry = Some(Box::new(data));
+                true
+            }
+
+            None => false,
+        }
+    }
+
+    /// One slot's response, for the render side to attach when the registration arrives.
+    fn convolver_of(&self, slot: usize) -> Option<*mut ConvolverData> {
+        // SAFETY: only this thread writes the vector, before the registration, so an entry read here
+        // is one this thread has already published.
+        let slots = unsafe { &*self.convolvers.get() };
+
+        slots
+            .get(slot)
+            .and_then(|data| data.as_ref())
+            // SAFETY: the response's arrays are immutable from here on and the tail is behind an
+            // `UnsafeCell`, so a mutable pointer to the whole is a pointer to memory whose only
+            // changeable part says so.
+            .map(|data| data.as_ref() as *const ConvolverData as *mut ConvolverData)
+    }
+
+    /// Claims a slot for a convolver whose response travels with the claim.
+    ///
+    /// The partitions are transformed here, on this thread, because a response is megabytes and the
+    /// render thread may not allocate one.
+    ///
+    /// # Returns
+    /// The slot, or None when the response cannot be used, the graph is full or the queue is.
+    pub fn reserve_convolver(
+        &self,
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        samples: &[f32],
+        normalize: bool,
+    ) -> Option<usize> {
+        let slot = self.claim()?;
+
+        if !self.install_convolver(slot, frames, channels, rate, samples, normalize) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        if !self.push(Command::register(slot, NodeKind::Convolver, Config::plain())) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        Some(slot)
     }
 
     /// Claims a slot for an oscillator playing one of the standard waveforms.
@@ -2181,11 +2446,55 @@ impl Graph {
         Some(slot)
     }
 
+    /// Claims a slot for a convolver with an impulse response, materializing it here.
+    pub fn add_node_of_convolver(
+        &mut self,
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        samples: &[f32],
+        normalize: bool,
+    ) -> Option<usize> {
+        let slot = self.slots;
+
+        assert!(slot < self.nodes.len(), "the graph is out of node slots");
+
+        if !self
+            .control()
+            .install_convolver(slot, frames, channels, rate, samples, normalize)
+        {
+            return None;
+        }
+
+        let data = self.control().convolver_of(slot);
+
+        self.nodes[slot].materialize_at(NodeKind::Convolver, Config::plain(), self.sample_rate);
+        self.nodes[slot].attach_convolver(data?);
+
+        self.slots += 1;
+        self.control().next_slot.store(self.slots, Ordering::Release);
+        self.order_dirty = true;
+
+        Some(slot)
+    }
+
+    /// Claims a slot for a convolver with an impulse response, from an application thread.
+    pub fn reserve_node_of_convolver(
+        &self,
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        samples: &[f32],
+        normalize: bool,
+    ) -> Option<usize> {
+        self.control()
+            .reserve_convolver(frames, channels, rate, samples, normalize)
+    }
+
     /// Asks an oscillator to play one of the standard waveforms at the next quantum boundary.
     pub fn set_oscillator_wave(&self, node: usize, waveform: Waveform) -> bool {
         self.control().set_oscillator_wave(node, waveform)
     }
-
     /// Asks an oscillator to play Fourier coefficients at the next quantum boundary.
     pub fn set_periodic_wave(&self, node: usize, real: &[f32], imag: &[f32]) -> bool {
         self.control().set_periodic_wave(node, real, imag)
@@ -2367,6 +2676,12 @@ impl Graph {
                     None
                 };
 
+                let convolver = if kind == NodeKind::Convolver {
+                    self.control().convolver_of(node)
+                } else {
+                    None
+                };
+
                 let sample_rate = self.sample_rate;
                 self.nodes[node].materialize_at(kind, config, sample_rate);
 
@@ -2403,6 +2718,13 @@ impl Graph {
                     // which is a caller's bug rather than a quiet tone.
                     None if kind == NodeKind::Oscillator => self.refused += 1,
                     None => {}
+                }
+
+                // A convolver with no response is not the same mistake: it passes its input through,
+                // which is what the managed node does until its `Buffer` is given - so a registration
+                // without one is a legal node and not a refusal.
+                if let Some(data) = convolver {
+                    self.nodes[node].attach_convolver(data);
                 }
 
                 self.slots += 1;
@@ -3370,6 +3692,124 @@ impl Graph {
                         // stop: it has no end of its own to run into.
                         node.oscill.finished = true;
                         self.ended += 1;
+                    }
+                }
+
+                NodeKind::Convolver => {
+                    // Uniform partitioned convolution, partitioned at the quantum. The incoming block
+                    // is transformed once, multiplied into each response partition, and each product
+                    // is inverted and *added* into the tail line at that partition's own offset - so a
+                    // partition contributes where its length says rather than where the transform was
+                    // framed. The line is then shifted one block, which is what makes the next
+                    // quantum's output already hold the response's tail.
+                    let convolver = node.convolver;
+                    let channels = node.inputs[0].channels().min(MAX_CONVOLVER_CHANNELS);
+                    let in_plane = node.inputs[0].plane as usize;
+                    let out_plane = node.outputs[0].plane as usize;
+
+                    // SAFETY: the response is the control half's, built before the registration that
+                    // named it and never written again; only its tail, which is the walk's own, moves.
+                    let data = if convolver.is_attached() {
+                        Some(unsafe { &*convolver.data })
+                    } else {
+                        None
+                    };
+
+                    let Some(data) = data else {
+                        // No response is a passthrough, not silence: it is what the managed node does
+                        // until its `Buffer` is given, so a convolver in a graph with no impulse yet is
+                        // a dry signal rather than a dead one.
+                        for channel in 0..channels {
+                            let from = (in_plane + channel) * FRAMES_PER_QUANTUM;
+                            let to = (out_plane + channel) * FRAMES_PER_QUANTUM;
+
+                            for frame in 0..FRAMES_PER_QUANTUM {
+                                node.arena[to + frame] = node.arena[from + frame];
+                            }
+                        }
+
+                        continue;
+                    };
+
+                    let partitions = data.partitions;
+                    let transform = &data.transform;
+                    let line = (partitions * FRAMES_PER_QUANTUM) + FRAMES_PER_QUANTUM;
+                    let scratch = &mut node.convolver_scratch;
+                    let (frame_real, rest) = scratch.split_at_mut(CONVOLVER_SIZE);
+                    let (frame_imaginary, rest) = rest.split_at_mut(CONVOLVER_SIZE);
+                    let (sum_real, sum_imaginary) = rest.split_at_mut(CONVOLVER_SIZE);
+
+                    for channel in 0..channels {
+                        let from = (in_plane + channel) * FRAMES_PER_QUANTUM;
+                        let to = (out_plane + channel) * FRAMES_PER_QUANTUM;
+
+                        // The block, zero-padded to the transform's size: only the first half is this
+                        // quantum's sound, and the second is what the transform needs to be a
+                        // transform of a whole block rather than of a truncated one.
+                        frame_real.fill(0.0);
+                        frame_imaginary.fill(0.0);
+
+                        for frame in 0..FRAMES_PER_QUANTUM {
+                            frame_real[frame] = node.arena[from + frame];
+                        }
+
+                        // A span of exactly the transform's size, so neither of these can refuse; the
+                        // two returns are here because the transform answers rather than panics.
+                        if !transform.forward(frame_real, frame_imaginary) {
+                            continue;
+                        }
+
+                        // A mono response convolves every input channel with the same shape, which is
+                        // the managed node's own reading of a one-channel impulse.
+                        let response = channel.min(data.channels - 1);
+                        let start = response * partitions * CONVOLVER_SIZE;
+
+                        // SAFETY: the tail lines are the render thread's alone - the control half never
+                        // reads them - and the pointer was taken from a response the graph owns for as
+                        // long as it lives. `channel` is below the number of lines because a convolver
+                        // is at most stereo.
+                        let tail = unsafe {
+                            std::slice::from_raw_parts_mut(data.tail().add(channel * line), line)
+                        };
+
+                        for partition in 0..partitions {
+                            let response_start = start + (partition * CONVOLVER_SIZE);
+
+                            // Every index is assigned below, so the managed clear before this loop is
+                            // dead work and is not reproduced.
+                            for index in 0..CONVOLVER_SIZE {
+                                let xr = frame_real[index];
+                                let xi = frame_imaginary[index];
+                                let hr = data.response_real[response_start + index];
+                                let hi = data.response_imaginary[response_start + index];
+
+                                sum_real[index] = (xr * hr) - (xi * hi);
+                                sum_imaginary[index] = (xr * hi) + (xi * hr);
+                            }
+
+                            if !transform.inverse(sum_real, sum_imaginary) {
+                                continue;
+                            }
+
+                            let offset = partition * FRAMES_PER_QUANTUM;
+
+                            for frame in 0..FRAMES_PER_QUANTUM {
+                                tail[offset + frame] += sum_real[frame];
+                                tail[offset + FRAMES_PER_QUANTUM + frame] +=
+                                    sum_real[FRAMES_PER_QUANTUM + frame];
+                            }
+                        }
+
+                        for frame in 0..FRAMES_PER_QUANTUM {
+                            node.arena[to + frame] = tail[frame];
+                        }
+
+                        // The line moves on by one block: what was two blocks away is one block nearer,
+                        // and the room at the end is empty again.
+                        tail.copy_within(FRAMES_PER_QUANTUM.., 0);
+                        let length = tail.len();
+
+                        tail[length - FRAMES_PER_QUANTUM..].fill(0.0);
                     }
                 }
             }
@@ -5175,6 +5615,366 @@ mod tests {
             graph.control().wave_of(second).map(|bank| bank as usize),
             "one bank, two nodes"
         );
+    }
+
+    /// A deterministic input, so what comes out of a convolution can be predicted rather than merely
+    /// bounded: a ramp-modulated square-ish signal with no period a partition could accidentally match.
+    fn convolver_input(frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|frame| {
+                let value = if (frame / 5) % 2 == 0 { 0.5 } else { -0.5 };
+
+                value * (((frame % 97) as f32 / 97.0) - 0.5)
+            })
+            .collect()
+    }
+
+    /// Runs `input` through a convolver with `response` and answers with what came out, one frame at a
+    /// time in one channel. Every value stays inside full scale, so the destination's limiter is not
+    /// what the comparison is testing.
+    fn convolve(input: &[f32], response: &[f32], normalize: bool) -> Vec<f32> {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph
+            .add_node_of_buffer(input.len(), 1, RATE, input)
+            .expect("a source");
+        let convolver = graph
+            .add_node_of_convolver(response.len(), 1, RATE, response, normalize)
+            .expect("a convolver");
+
+        graph.connect(source, convolver).expect("connects");
+        graph.connect(convolver, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        let quanta = input.len() / FRAMES_PER_QUANTUM;
+        let mut out = Vec::with_capacity(input.len());
+
+        for _ in 0..quanta {
+            graph.render_quantum();
+            out.extend_from_slice(graph.block());
+        }
+
+        out
+    }
+
+    /// How far a convolution may be from the arithmetic it performs.
+    ///
+    /// Not zero, and it is the one place in the crate's graph tests where that is true: a transform's
+    /// inverse is not the identity in `f32`, so "convolve with a delta" reproduces its input to about a
+    /// hundredth of a decibel rather than bit for bit. Where two implementations are compared the
+    /// harness still demands equality; this is for asserting a mathematical property of one.
+    const CONVOLUTION: f32 = 1e-5;
+
+    fn assert_close(expected: &[f32], actual: &[f32], message: &str) {
+        assert_eq!(expected.len(), actual.len(), "{message}: length");
+
+        for (index, (expect, got)) in expected.iter().zip(actual).enumerate() {
+            assert!(
+                (expect - got).abs() <= CONVOLUTION,
+                "{message}, frame {index}: {got} for {expect}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_convolver_with_no_response_passes_its_input_through() {
+        // A convolver whose response has not been given is dry rather than silent, which is what the
+        // managed node does: a graph that suddenly went quiet for want of an impulse would be a bug in
+        // the graph rather than a mixing decision.
+        let input = convolver_input(FRAMES_PER_QUANTUM * 2);
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node_of_buffer(input.len(), 1, RATE, &input).expect("a source");
+        let convolver = graph.add_node(NodeKind::Convolver);
+
+        graph.connect(source, convolver).expect("connects");
+        graph.connect(convolver, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        let mut out = Vec::new();
+
+        for _ in 0..2 {
+            graph.render_quantum();
+            out.extend_from_slice(graph.block());
+        }
+
+        assert_eq!(input, out, "the input itself, sample for sample");
+    }
+
+    #[test]
+    fn a_unit_impulse_is_the_identity() {
+        // The whole partitioned machinery, reduced to a passthrough: one partition, a single tap, and
+        // nothing else. A wrong tail offset, a wrong partition multiply or a misplaced shift all move
+        // the signal, so an identity over four quanta is a strong statement about all three.
+        let input = convolver_input(FRAMES_PER_QUANTUM * 4);
+        let mut response = vec![0.0f32; FRAMES_PER_QUANTUM];
+        response[0] = 1.0;
+
+        let out = convolve(&input, &response, false);
+
+        assert_close(&input, &out, "an impulse of one");
+    }
+
+    #[test]
+    fn a_tap_inside_the_first_partition_delays_by_its_own_position() {
+        for tap in [1usize, 37, 127] {
+            let input = convolver_input(FRAMES_PER_QUANTUM * 4);
+            let mut response = vec![0.0f32; FRAMES_PER_QUANTUM];
+            response[tap] = 1.0;
+
+            let out = convolve(&input, &response, false);
+            let mut expected = vec![0.0f32; input.len()];
+
+            expected[tap..].copy_from_slice(&input[..input.len() - tap]);
+
+            assert_close(&expected, &out, &format!("a tap at {tap}"));
+        }
+    }
+
+    #[test]
+    fn a_tap_in_a_later_partition_delays_across_the_quanta_around_it() {
+        // 200 frames is partition one, sample 72: the contribution starts at `partition * 128` and not
+        // at a block boundary, which is the arithmetic that makes partitioning at the quantum exact.
+        let input = convolver_input(FRAMES_PER_QUANTUM * 6);
+        let mut response = vec![0.0f32; 256];
+        response[200] = 1.0;
+
+        let out = convolve(&input, &response, false);
+        let mut expected = vec![0.0f32; input.len()];
+
+        expected[200..].copy_from_slice(&input[..input.len() - 200]);
+
+        assert_close(&expected, &out, "a tap 200 frames in");
+    }
+
+    #[test]
+    fn a_response_can_be_normalized_to_unit_energy_or_left_alone() {
+        // One tap of two, so the response's energy is four: normalizing divides it by its own length in
+        // the signal sense, which turns the tap into one and the convolution into the identity. Left
+        // alone, the same response doubles the signal. The difference between the two runs is the whole
+        // difference between a shape and a level - and the first version of this test expected half the
+        // signal from the normalised one, which is what a tap of two *times* the energy would give.
+        let input = convolver_input(FRAMES_PER_QUANTUM * 2);
+        let mut response = vec![0.0f32; FRAMES_PER_QUANTUM];
+        response[0] = 2.0;
+
+        let normalized = convolve(&input, &response, true);
+        let plain = convolve(&input, &response, false);
+
+        let doubled: Vec<f32> = input.iter().map(|sample| sample * 2.0).collect();
+
+        assert_close(&doubled, &plain, "unscaled");
+        assert_close(&input, &normalized, "a tap of two normalized to unit energy is a tap of one");
+    }
+
+    #[test]
+    fn a_two_tap_response_is_a_filter_with_memory() {
+        // The first case with no closed form to hide behind: out[n] = in[n] + 0.5 * in[n - 1], computed
+        // here the way anyone would and compared with what the partitions produce.
+        let input = convolver_input(FRAMES_PER_QUANTUM * 4);
+        let mut response = vec![0.0f32; FRAMES_PER_QUANTUM];
+        response[0] = 1.0;
+        response[1] = 0.5;
+
+        let out = convolve(&input, &response, false);
+        let expected: Vec<f32> = (0..input.len())
+            .map(|frame| {
+                if frame == 0 {
+                    input[0]
+                } else {
+                    input[frame] + (0.5 * input[frame - 1])
+                }
+            })
+            .collect();
+
+        assert_close(&expected, &out, "one tap and half of the one before it");
+    }
+
+    #[test]
+    fn a_response_that_runs_out_leaves_only_rounding_behind() {
+        // The tail line is shifted and cleared every quantum, so a response that has finished contributes
+        // nothing new - but "nothing" here is the inverse transform's own residue, which is not zero: a
+        // block that should invert to a delayed copy inverts to that copy plus about a hundredth of a
+        // part per million of rounding. That residue is transient rather than permanent, and the test
+        // says both halves of that: small while it passes, and gone once the line has emptied.
+        let mut input = convolver_input(FRAMES_PER_QUANTUM * 6);
+        let mut response = vec![0.0f32; 8];
+        response[3] = 1.0;
+
+        for sample in input[FRAMES_PER_QUANTUM * 2..].iter_mut() {
+            *sample = 0.0;
+        }
+
+        let out = convolve(&input, &response, false);
+        let sounding = (FRAMES_PER_QUANTUM * 2) + 3;
+        let emptied = FRAMES_PER_QUANTUM * 3;
+
+        // The tap is three frames in, so the sound outlives the sound in by three frames: the input
+        // stops at frame 256 and the output at 259.
+        for (frame, sample) in out.iter().enumerate().skip(sounding).take(emptied - sounding) {
+            assert!(
+                sample.abs() < 1e-6,
+                "frame {frame} holds {sample}, which is more than rounding"
+            );
+        }
+
+        for (frame, sample) in out.iter().enumerate().skip(emptied) {
+            assert_eq!(0.0, *sample, "frame {frame} is exact silence, the line having emptied");
+        }
+    }
+
+    #[test]
+    fn a_stereo_response_convolves_each_channel_with_its_own_shape() {
+        // Two planes, one tap each at a different place: the left comes out three frames late and the
+        // right nine, which no mono response could produce.
+        let frames = FRAMES_PER_QUANTUM * 2;
+        let left = convolver_input(frames);
+        let right: Vec<f32> = left.iter().map(|sample| -sample).collect();
+        let mut samples = Vec::with_capacity(frames * 2);
+
+        samples.extend_from_slice(&left);
+        samples.extend_from_slice(&right);
+
+        // Two planes of `frames` each, so the left response delays by nothing and the right by nine.
+        let mut response = vec![0.0f32; frames * 2];
+        response[0] = 1.0;
+        response[frames + 9] = 1.0;
+
+        let mut graph = Graph::new(RATE, 2);
+        let source = graph.add_node_of_buffer(frames, 2, RATE, &samples).expect("a source");
+        let convolver = graph
+            .add_node_of_convolver(frames, 2, RATE, &response, false)
+            .expect("a convolver");
+
+        graph.connect(source, convolver).expect("connects");
+        graph.connect(convolver, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        let mut out = Vec::with_capacity(frames * 2);
+
+        for _ in 0..2 {
+            graph.render_quantum();
+            out.extend_from_slice(graph.block());
+        }
+
+        for frame in 0..frames {
+            let expected_left = left[frame];
+            let expected_right = if frame >= 9 { right[frame - 9] } else { 0.0 };
+
+            assert!(
+                (out[frame * 2] - expected_left).abs() <= CONVOLUTION,
+                "left, frame {frame}: {} for {expected_left}",
+                out[frame * 2]
+            );
+            assert!(
+                (out[(frame * 2) + 1] - expected_right).abs() <= CONVOLUTION,
+                "right, frame {frame}: {} for {expected_right}",
+                out[(frame * 2) + 1]
+            );
+        }
+    }
+
+    #[test]
+    fn a_mono_response_convolves_every_channel_of_a_stereo_input() {
+        // The managed node's own reading of a one-channel impulse: the same shape against both
+        // channels, which is not the specification's four-way matrixing and is what a caller expects
+        // from a mono response.
+        let frames = FRAMES_PER_QUANTUM * 2;
+        let left = convolver_input(frames);
+        let right: Vec<f32> = left.iter().map(|sample| sample * 3.0).collect();
+        let mut samples = Vec::with_capacity(frames * 2);
+
+        samples.extend_from_slice(&left);
+        samples.extend_from_slice(&right);
+
+        let mut response = vec![0.0f32; FRAMES_PER_QUANTUM];
+        response[4] = 1.0;
+
+        let mut graph = Graph::new(RATE, 2);
+        let source = graph.add_node_of_buffer(frames, 2, RATE, &samples).expect("a source");
+        let convolver = graph
+            .add_node_of_convolver(response.len(), 1, RATE, &response, false)
+            .expect("a convolver");
+
+        graph.connect(source, convolver).expect("connects");
+        graph.connect(convolver, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        let mut out = Vec::with_capacity(frames * 2);
+
+        for _ in 0..2 {
+            graph.render_quantum();
+            out.extend_from_slice(graph.block());
+        }
+
+        for frame in 4..frames {
+            assert!(
+                (out[frame * 2] - left[frame - 4]).abs() <= CONVOLUTION,
+                "left, frame {frame}"
+            );
+            assert!(
+                (out[(frame * 2) + 1] - right[frame - 4]).abs() <= CONVOLUTION * 3.0,
+                "right, frame {frame}: {} for {}",
+                out[(frame * 2) + 1],
+                right[frame - 4]
+            );
+        }
+    }
+
+    #[test]
+    fn an_impossible_response_is_refused() {
+        let mut graph = Graph::new(RATE, 1);
+
+        assert!(
+            graph.add_node_of_convolver(0, 1, RATE, &[], true).is_none(),
+            "no frames is not a response"
+        );
+
+        assert!(
+            graph.add_node_of_convolver(4, 0, RATE, &[], true).is_none(),
+            "and no channels is not one either"
+        );
+
+        let long = 1 + (MAX_IMPULSE_SECONDS as usize * RATE as usize);
+        let samples = vec![0.0f32; long];
+
+        assert!(
+            graph.add_node_of_convolver(long, 1, RATE, &samples, true).is_none(),
+            "a response past the ten seconds the node accepts is refused rather than allocated"
+        );
+
+        assert!(
+            graph
+                .add_node_of_convolver(4, 1, RATE, &[1.0, 0.0], true)
+                .is_none(),
+            "a plane shorter than the frames it claims is refused"
+        );
+
+        assert_eq!(1, graph.node_count(), "and none of them claimed a slot");
+    }
+
+    #[test]
+    fn a_convolver_registered_from_the_control_side_renders_without_allocating() {
+        let input = convolver_input(FRAMES_PER_QUANTUM);
+        let mut response = vec![0.0f32; FRAMES_PER_QUANTUM * 2];
+        response[0] = 1.0;
+        response[5] = 0.5;
+
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph
+            .add_node_of_buffer(input.len(), 1, RATE, &input)
+            .expect("a source");
+        let convolver = graph
+            .reserve_node_of_convolver(response.len(), 1, RATE, &response, false)
+            .expect("a slot");
+
+        graph.enqueue_connect(source, convolver);
+        graph.enqueue_connect(convolver, DESTINATION);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        crate::alloc_probe::begin();
+        graph.render_quantum();
+        let allocations = crate::alloc_probe::end();
+
+        assert_eq!(0, allocations, "the render thread allocated");
     }
 
     #[test]

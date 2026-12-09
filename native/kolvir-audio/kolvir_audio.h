@@ -94,6 +94,15 @@
 #define KOLVIR_NODE_OSCILLATOR 11
 
 /**
+ * `ConvolverNode`: one input, one output, and an impulse response that arrives with the node.
+ *
+ * `kolvir_graph_add_node` accepts it, because a convolver with no response is a dry passthrough
+ * rather than a broken node - which is what the managed one is before its `Buffer` is given.
+ * `kolvir_graph_add_convolver` is the entry point that also carries a response.
+ */
+#define KOLVIR_NODE_CONVOLVER 12
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -139,6 +148,30 @@
  * How many edges one node accepts.
  */
 #define EDGE_CAPACITY 16
+
+/**
+ * How long a convolver's impulse response may be, in seconds.
+ *
+ * The managed node's own limit, and it is a limit for a reason: a response is cut into partitions of
+ * one quantum each and every partition is a spectrum, so ten seconds at 44.1 kHz is 1,724 partitions
+ * and roughly 3.5 MB per channel. The specification sets no limit at all; accepting an hour-long file
+ * and failing on the allocation would be worse than saying no.
+ */
+#define MAX_IMPULSE_SECONDS 10.0
+
+/**
+ * The widest a convolver's response and output are, which the managed node fixes at a stereo pair.
+ */
+#define MAX_CONVOLVER_CHANNELS 2
+
+/**
+ * A convolver's transform size: one block in, one block of overlap out.
+ *
+ * The response is partitioned at exactly the render quantum, which is what makes the node's own
+ * latency zero - the output for block `n` uses the transform of block `n` immediately - and it is why
+ * this is twice the quantum rather than something a caller chooses.
+ */
+#define CONVOLVER_SIZE (FRAMES_PER_QUANTUM * 2)
 
 /**
  * The index of the destination, which every graph has from construction.
@@ -577,6 +610,29 @@ int32_t kolvir_node_set_periodic_wave(struct Control *control,
                                       const float *real,
                                       const float *imag,
                                       uint32_t length);
+
+/**
+ * Adds a convolver playing `samples` as its impulse response, and returns its slot.
+ *
+ * The response is planar - `channels` planes of `frames` samples each - and its own rate travels with
+ * it only to bound its length: a response is refused past ten seconds, which is the managed node's
+ * own limit, because its partitions are megabytes and the specification's unlimited length is a way to
+ * run out of memory. More than two channels is accepted and only the first two are used, which is what
+ * the managed node does with a third-channel buffer.
+ *
+ * The partitions are transformed here, on the calling thread: the render thread may not allocate, and
+ * the transform of a response is the one piece of a convolver that is not realtime.
+ *
+ * # Safety
+ * `control` must be a pointer [`kolvir_graph_control`] returned, and `samples` must name at least
+ * `frames * channels` readable `f32`s.
+ */
+int32_t kolvir_graph_add_convolver(struct Control *control,
+                                   uint32_t channels,
+                                   uint32_t frames,
+                                   uint32_t sample_rate,
+                                   const float *samples,
+                                   uint32_t normalize);
 
 /**
  * Connects one node's output port to another's input port.

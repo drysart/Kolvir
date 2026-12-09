@@ -71,6 +71,13 @@ pub const KOLVIR_NODE_BUFFER_SOURCE: u32 = 10;
 #[allow(dead_code)]
 pub const KOLVIR_NODE_OSCILLATOR: u32 = 11;
 
+/// `ConvolverNode`: one input, one output, and an impulse response that arrives with the node.
+///
+/// `kolvir_graph_add_node` accepts it, because a convolver with no response is a dry passthrough
+/// rather than a broken node - which is what the managed one is before its `Buffer` is given.
+/// `kolvir_graph_add_convolver` is the entry point that also carries a response.
+pub const KOLVIR_NODE_CONVOLVER: u32 = 12;
+
 /// The return codes every entry point uses.
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = -1;
@@ -88,6 +95,10 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
         KOLVIR_NODE_IIR => Some(NodeKind::Iir),
         KOLVIR_NODE_WAVE_SHAPER => Some(NodeKind::WaveShaper),
         KOLVIR_NODE_COMPRESSOR => Some(NodeKind::Compressor),
+        // A convolver without a response passes its input through, which is a legal node rather than a
+        // broken one - so this one is nameable here, and the impulse is what
+        // `kolvir_graph_add_convolver` adds.
+        KOLVIR_NODE_CONVOLVER => Some(NodeKind::Convolver),
         // A source needs its buffer, which `kolvir_graph_add_buffer_source` is the only entry point
         // that has, so naming it here would be a node with nothing to play.
         _ => None,
@@ -574,6 +585,53 @@ pub unsafe extern "C" fn kolvir_node_set_periodic_wave(
         OK
     } else {
         REFUSED
+    }
+}
+
+/// Adds a convolver playing `samples` as its impulse response, and returns its slot.
+///
+/// The response is planar - `channels` planes of `frames` samples each - and its own rate travels with
+/// it only to bound its length: a response is refused past ten seconds, which is the managed node's
+/// own limit, because its partitions are megabytes and the specification's unlimited length is a way to
+/// run out of memory. More than two channels is accepted and only the first two are used, which is what
+/// the managed node does with a third-channel buffer.
+///
+/// The partitions are transformed here, on the calling thread: the render thread may not allocate, and
+/// the transform of a response is the one piece of a convolver that is not realtime.
+///
+/// # Safety
+/// `control` must be a pointer [`kolvir_graph_control`] returned, and `samples` must name at least
+/// `frames * channels` readable `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_add_convolver(
+    control: *mut Control,
+    channels: u32,
+    frames: u32,
+    sample_rate: u32,
+    samples: *const f32,
+    normalize: u32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let (channels, frames) = (channels as usize, frames as usize);
+
+    if samples.is_null() || channels == 0 || frames == 0 || sample_rate == 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let Some(count) = channels.checked_mul(frames) else {
+        return INVALID_ARGUMENT;
+    };
+
+    // SAFETY: the caller promises `count` readable floats behind the pointer, and the counts are the
+    // ones it gave.
+    let samples = unsafe { slice::from_raw_parts(samples, count) };
+
+    match control.reserve_convolver(frames, channels, sample_rate, samples, normalize != 0) {
+        Some(slot) => slot as i32,
+        None => REFUSED,
     }
 }
 

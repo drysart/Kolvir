@@ -1312,6 +1312,253 @@ public sealed class GraphParityTests
     }
 
     [TestMethod]
+    public void AConvolverRendersTheSameOnBothSides()
+    {
+        // One partition, one tap: the whole partitioned machinery reduced to a delay, which is the case
+        // where a wrong tail offset or a misplaced shift is a wrong sample rather than a wrong sound.
+        var input = ConvolverInput(1, Frames);
+        var response = new[] { 1f, 0.5f, 0.25f, 0.125f };
+
+        var managed = RenderManagedConvolver(1, input, 1, response, normalize: false);
+        var nativeRendered = RenderNativeConvolver(1, input, 1, response, normalize: false);
+
+        CollectionAssert.AreEqual(managed, nativeRendered, "a four-tap response");
+    }
+
+    [TestMethod]
+    public void AConvolverWithNoResponseIsTheSameOnBothSides()
+    {
+        // A convolver without an impulse is dry rather than silent, which is what the managed node does
+        // before its `Buffer` is given.
+        var input = ConvolverInput(1, Frames);
+
+        var managed = RenderManagedConvolver(1, input, 0, [], normalize: true);
+        var nativeRendered = RenderNativeConvolver(1, input, 0, [], normalize: true);
+
+        CollectionAssert.AreEqual(managed, nativeRendered, "no impulse response");
+    }
+
+    [TestMethod]
+    public void AConvolverWithMoreThanOnePartitionIsTheSameOnBothSides()
+    {
+        // Three hundred frames is three partitions, so a tap in the second and third of them tests the
+        // arithmetic that makes partitioning at the quantum exact: a partition contributes at
+        // `partition * 128` and not at a transform boundary.
+        var input = ConvolverInput(1, Frames * 2);
+        var response = new float[300];
+
+        response[0] = 0.5f;
+        response[137] = 0.3f;
+        response[256] = 0.2f;
+
+        var managed = RenderManagedConvolver(1, input, 1, response, normalize: false);
+        var nativeRendered = RenderNativeConvolver(1, input, 1, response, normalize: false);
+
+        CollectionAssert.AreEqual(managed, nativeRendered, "a response of three partitions");
+    }
+
+    [TestMethod]
+    public void AConvolverNormalizesItsResponseTheSameOnBothSides()
+    {
+        // Unit energy per channel, which is the managed node's own rule rather than the specification's
+        // calibration constant - so the two sides have to agree about a gain that is neither one nor a
+        // rounded-off decibel.
+        var input = ConvolverInput(2, Frames);
+        var response = ConvolverResponse(2, 512);
+
+        var managed = RenderManagedConvolver(2, input, 2, response, normalize: true);
+        var nativeRendered = RenderNativeConvolver(2, input, 2, response, normalize: true);
+
+        CollectionAssert.AreEqual(managed, nativeRendered, "a stereo response at unit energy");
+    }
+
+    [TestMethod]
+    public void AConvolverWithAStereoResponseIsTheSameOnBothSides()
+    {
+        // Two planes that are not each other's mirror: each input channel is convolved with its own.
+        var input = ConvolverInput(2, Frames);
+        var response = new float[128 * 2];
+
+        response[0] = 0.8f;
+        response[3] = 0.4f;
+        response[128 + 1] = 0.6f;
+
+        var managed = RenderManagedConvolver(2, input, 2, response, normalize: false);
+        var nativeRendered = RenderNativeConvolver(2, input, 2, response, normalize: false);
+
+        CollectionAssert.AreEqual(managed, nativeRendered, "left and right responses that differ");
+    }
+
+    [TestMethod]
+    public void AConvolverWithAMonoResponseAndAStereoInputIsTheSameOnBothSides()
+    {
+        // A one-channel response against both channels: the managed node's reading of a mono impulse,
+        // which is not the specification's four-way matrixing.
+        var input = ConvolverInput(2, Frames);
+        var response = new float[] { 0.5f, 0f, 0.5f, 0f, 0.25f };
+
+        var managed = RenderManagedConvolver(2, input, 1, response, normalize: false);
+        var nativeRendered = RenderNativeConvolver(2, input, 1, response, normalize: false);
+
+        CollectionAssert.AreEqual(managed, nativeRendered, "one response, two channels");
+    }
+
+    [TestMethod]
+    public void AConvolverWithALongResponseIsTheSameOnBothSides()
+    {
+        // Sixteen partitions, which is where the cost is and where a tail line of the wrong length would
+        // show up first: the line has to be able to hold the last partition's second half before the
+        // shift discards it.
+        var input = ConvolverInput(1, Frames);
+        var response = ConvolverResponse(1, 2048);
+
+        var managed = RenderManagedConvolver(1, input, 1, response, normalize: true);
+        var nativeRendered = RenderNativeConvolver(1, input, 1, response, normalize: true);
+
+        CollectionAssert.AreEqual(managed, nativeRendered, "a response of sixteen partitions");
+    }
+
+    /// <summary>A deterministic input, planar over <paramref name="channels"/>.</summary>
+    private static float[] ConvolverInput(int channels, int frames)
+    {
+        var samples = new float[frames * channels];
+
+        for (var channel = 0; channel < channels; channel++)
+        {
+            for (var frame = 0; frame < frames; frame++)
+            {
+                var sign = (frame / 5 % 2 == 0 ? 1 : -1) * (channel == 0 ? 1 : -1);
+
+                samples[(channel * frames) + frame] = sign * 0.25f * (((frame % 97) / 97f) - 0.5f);
+            }
+        }
+
+        return samples;
+    }
+
+    /// <summary>A decaying response with a few taps and no period a partition could match by accident.</summary>
+    private static float[] ConvolverResponse(int channels, int frames)
+    {
+        var samples = new float[frames * channels];
+
+        for (var channel = 0; channel < channels; channel++)
+        {
+            for (var frame = 0; frame < frames; frame++)
+            {
+                if (frame % 37 == 0)
+                {
+                    samples[(channel * frames) + frame] = 0.4f * (1f + channel) / (1 + (frame / 37));
+                }
+            }
+        }
+
+        return samples;
+    }
+
+    /// <summary>Renders an input through a managed convolver.</summary>
+    private static float[] RenderManagedConvolver(
+        int channels,
+        float[] input,
+        int responseChannels,
+        float[] response,
+        bool normalize)
+    {
+        using var context = new OfflineAudioContext(channels, Frames, SampleRate);
+
+        var frames = input.Length / channels;
+        using var buffer = new AudioBuffer(channels, frames, SampleRate);
+
+        for (var channel = 0; channel < channels; channel++)
+        {
+            var plane = buffer.GetChannelData(channel);
+
+            for (var frame = 0; frame < frames; frame++)
+            {
+                plane[frame] = input[(channel * frames) + frame];
+            }
+        }
+
+        var source = new AudioBufferSourceNode(context, buffer);
+        var convolver = new ConvolverNode(context)
+        {
+            // The order matters and it is the API's rather than this test's: the setter normalizes with
+            // whatever `Normalize` says at that moment, so setting it afterwards has no effect until the
+            // buffer is given again.
+            Normalize = normalize,
+        };
+
+        if (responseChannels > 0)
+        {
+            var responseFrames = response.Length / responseChannels;
+            using var impulse = new AudioBuffer(responseChannels, responseFrames, SampleRate);
+
+            for (var channel = 0; channel < responseChannels; channel++)
+            {
+                var plane = impulse.GetChannelData(channel);
+
+                for (var frame = 0; frame < responseFrames; frame++)
+                {
+                    plane[frame] = response[(channel * responseFrames) + frame];
+                }
+            }
+
+            convolver.Buffer = impulse;
+        }
+
+        source.Connect(convolver);
+        convolver.Connect(context.Destination);
+        source.Start();
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, channels, Frames);
+    }
+
+    /// <summary>Renders the same input through the same convolver, natively.</summary>
+    private static float[] RenderNativeConvolver(
+        int channels,
+        float[] input,
+        int responseChannels,
+        float[] response,
+        bool normalize)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, channels);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var frames = input.Length / channels;
+        var source = graph.AddBufferSource(channels, frames, SampleRate, input);
+
+        int convolver;
+
+        if (responseChannels > 0)
+        {
+            var responseFrames = response.Length / responseChannels;
+
+            convolver = graph.AddConvolver(
+                responseChannels,
+                responseFrames,
+                SampleRate,
+                response,
+                normalize);
+        }
+        else
+        {
+            convolver = graph.AddNode(KolvirAudioAbi.NodeConvolver);
+        }
+
+        Assert.IsTrue(graph.Connect(source, convolver), "the input reaches the convolver");
+        Assert.IsTrue(graph.Connect(convolver, KolvirAudioGraph.Destination), "and the convolver the mix");
+        Assert.IsTrue(graph.StartSource(source, 0.0), "the source starts");
+
+        var result = new float[Frames * channels];
+        graph.Render(result);
+
+        return result;
+    }
+
+    [TestMethod]
     public void ACycleThroughADelayRendersTheSameOnBothSides()
     {
         // The one thing a topological sort cannot do, and the reason a delay exists: the loop is legal

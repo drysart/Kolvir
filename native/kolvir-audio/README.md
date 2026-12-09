@@ -189,17 +189,17 @@ a *source of load*, this is the managed graph itself, ported against it as the r
   `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
   from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
   C#'s rather than a tidier one;
-- twelve of the seventeen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
+- thirteen of the seventeen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
   responses, with its once-per-quantum coefficient recomputation), `StereoPannerNode`, `DelayNode`,
   `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`, `AudioBufferSourceNode`,
-  `OscillatorNode`, and the routing pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what
-  the port model exists for;
+  `OscillatorNode`, `ConvolverNode`, and the routing pair `ChannelSplitterNode` and
+  `ChannelMergerNode`, which are what the port model exists for;
 - a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
   graph's node list grows and an index is also what an edge is.
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Thirty-four cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Forty-one cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
@@ -211,9 +211,11 @@ curves across both sides of the threshold, four pairs of time constants, a compr
 signal that arrives and leaves, a buffer source in four widths and rates, four combinations of start
 time and offset, three loop regions, a source read at two rates, every standard waveform from an
 oscillator, six combinations of its start and stop, a frequency that ramps across the render, three
-detunes, three frequencies with no table to read, a waveform built from Fourier coefficients, four
-feedback loops through a delay, and a cycle that nothing can break - and all thirty-four agree
-on Windows x64 and macOS arm64. Thirty of them agree *exactly*; the five oscillator cases that
+detunes, three frequencies with no table to read, a waveform built from Fourier coefficients, a
+convolver with one partition, one with three, one with sixteen, one with a stereo response that differs
+by channel, one with a mono response against a stereo input, one normalized and one dry, four
+feedback loops through a delay, and a cycle that nothing can break - and all forty-one agree
+on Windows x64 and macOS arm64. Thirty-six of them agree *exactly*; the five oscillator cases that
 produce sound are compared within the cancellation floor described below, which is the only tolerance
 this harness has ever needed and the only place the two runtimes disagree. Every one of them builds
 its graph through the command ring, so a mutation that arrived late or out of order would show up as a
@@ -374,6 +376,51 @@ runtimes' `cos` and `sin` agree exactly. The bank could not say that, because a 
 harmonic is an argument in the thousands of radians, and there they do not. Same two functions, opposite
 answers, decided entirely by how far round the circle the argument has been.
 
+## The convolver
+
+The transform measured above has its first user: uniform partitioned convolution, partitioned at the
+render quantum. The response is cut into 128-frame pieces, each transformed once as it arrives; every
+quantum the incoming block is transformed once, multiplied into every partition, and each product is
+inverted and **added into a tail line at that partition's own offset**. That last word is the whole
+design: a partition's contribution starts at `partition * 128` rather than at the transform boundary it
+was framed on, which is what makes the node's own latency zero - the output for block `n` uses the
+transform of block `n` immediately - and it is why the tail line is a sliding sum rather than a queue
+of finished blocks.
+
+The memory is the control half's, like a delay's line: ten seconds at 48 kHz is 3,750 partitions and
+about eight megabytes of spectra, which no graph can reserve for every slot and no render thread may
+allocate. The node holds a pointer to it. The one thing that differs from every other payload is that
+*the walk writes into it* - the tail line is the node's running sum, shifted one block per quantum -
+so the tail alone sits behind an `UnsafeCell` and the spectra beside it do not need one.
+
+Four things the tests taught, three of which were my arithmetic rather than the node's:
+
+- **A response that has run out does not leave exact silence.** A block multiplied by a delta's
+  spectrum and inverted comes back as the delayed block *plus* about `7e-9` of rounding where the
+  zeroes should be, so a convolution with a single tap at three frames leaves a residue of that size for
+  the two quanta it takes the tail line to empty. My first test asserted exact zeroes at frame 131 and
+  was wrong. The test now says both halves of the truth: below `1e-6` while the residue passes, and
+  exactly zero once the line has emptied - which it does, because a zero block's transform is exactly
+  zero and adds nothing new.
+- Unit-energy normalization of a one-tap response of two is **the identity**, not half the signal:
+  the energy is four, so the gain is a half, and a tap of two times a half is a tap of one. I had
+  written the expectation as half the signal, which is what a tap of *one* would give after a gain of a
+  half.
+- A stereo response is two planes of `frames`, not one plane of `2 * frames`; the first version of that
+  test passed a mono array as a stereo buffer and the constructor refused it.
+- The output outlives the input by the response's own length, so "silence starts where the input stops"
+  is off by the last tap's position.
+
+And the one that is a decision rather than an arithmetic slip: a response longer than ten seconds is
+**refused**, not allocated. The specification sets no limit at all; accepting an hour-long file and
+failing on the allocation would be a worse answer than saying no, and the refusal is the managed node's
+own limit rather than one invented here.
+
+Replacing a response while the graph runs is deliberately not here yet, and it is the one gap in this
+node: the shape for it exists - the wave shaper's curve mailbox already carries a payload that changes
+mid-render and hands the old one back for reuse - and the convolver would need it generalised from
+`Box<[f32]>` to any box, because its payload is megabytes of spectra rather than a curve.
+
 ## Cycles
 
 A cycle is legal only through a `DelayNode`, and the walk needed nothing new for it: the DFS already
@@ -391,8 +438,8 @@ native refusal is the backstop underneath it. That is a difference a caller can 
 case pins both halves of it: the loop renders identically, and the illegal one is refused on both sides,
 one by an exception and one by a counter.
 
-Deliberately not here, and where the next slice starts: four of the seventeen nodes - the convolver
-and the analyser, which now have the transform they need but not their nodes; the worklet, which is the
+Deliberately not here, and where the next slice starts: three of the seventeen nodes - the analyser,
+which needs the transform it now has but a different answer to concurrency; the worklet, which is the
 one node that calls back into managed code on purpose; and the stream source.
 
 A gap that this list used to carry and that turned out not to exist: a node with two inputs of
