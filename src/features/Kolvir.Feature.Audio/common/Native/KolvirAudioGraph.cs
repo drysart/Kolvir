@@ -156,9 +156,8 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     /// <param name="normalize">Whether to scale each channel to unit energy.</param>
     /// <remarks>
     /// The partitions are transformed on this thread, because a response is megabytes and the render
-    /// thread may not allocate one. A response is given at construction rather than replaced later,
-    /// because replacing one while the graph runs is the mailbox the wave shaper's curve already uses
-    /// and this node does not have yet.
+    /// thread may not allocate one. Replacing a response afterwards is
+    /// <see cref="SetImpulse"/>, which travels the same way.
     /// </remarks>
     internal int AddConvolver(int channels, int frames, int sampleRate, float[] samples, bool normalize)
     {
@@ -224,6 +223,80 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     /// <param name="node">The convolver's slot.</param>
     internal bool ClearImpulse(int node) =>
         Enqueue(KolvirAudioAbi.ClearImpulse(_control, node), "impulse");
+
+    /// <summary>Adds an analyser whose transform takes <paramref name="size"/> points.</summary>
+    /// <param name="size">A power of two from 32 to 32768, as the crate's own bounds.</param>
+    /// <remarks>
+    /// The ring and the transform are allocated here; the spectrum is computed on whichever thread reads
+    /// the meter, which is what keeps a transform off the render thread and out of quanta nobody is
+    /// looking at.
+    /// </remarks>
+    internal int AddAnalyser(int size)
+    {
+        if (size < KolvirAudioAbi.AnalyserMinFftSize || size > KolvirAudioAbi.AnalyserMaxFftSize ||
+            (size & (size - 1)) != 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(size),
+                size,
+                "an analyser's transform is a power of two from 32 to 32768");
+        }
+
+        var slot = KolvirAudioAbi.AddAnalyser(_control, (uint)size);
+
+        return slot >= 0
+            ? slot
+            : throw new InvalidOperationException("the graph has no room for another analyser");
+    }
+
+    /// <summary>Changes how many points an analyser's transform takes, keeping the frames it holds.</summary>
+    internal bool SetAnalyserSize(int node, int size) =>
+        Enqueue(KolvirAudioAbi.SetAnalyserSize(_control, node, (uint)size), "transform size");
+
+    /// <summary>Sets how much of an analyser's previous reading carries into the next, zero to one.</summary>
+    internal bool SetAnalyserSmoothing(int node, double smoothing) =>
+        Enqueue(KolvirAudioAbi.SetAnalyserSmoothing(_control, node, smoothing), "smoothing");
+
+    /// <summary>Sets the two decibels a byte frequency read maps onto zero and onto 255.</summary>
+    internal bool SetAnalyserDecibels(int node, double min, double max) =>
+        Enqueue(KolvirAudioAbi.SetAnalyserDecibels(_control, node, min, max), "decibels");
+
+    /// <summary>
+    /// Reads an analyser's most recent frames, oldest first, into <paramref name="destination"/>.
+    /// </summary>
+    /// <returns>How many frames were written, which is the analyser's transform size.</returns>
+    /// <remarks>
+    /// A read and not a command: it does not wait for a quantum boundary, so a meter shows the sound
+    /// rather than the sound of a millisecond ago. It is also the one call in this wrapper a thread other
+    /// than the owner of the control half may make while the graph renders - the ring is written frame by
+    /// frame and the write index is published once per quantum, so a reader sees a whole quantum or none.
+    /// </remarks>
+    internal int ReadAnalyserTimeDomain(int node, float[] destination) =>
+        CheckRead(KolvirAudioAbi.AnalyserTimeDomain(_handle, node, destination, (uint)destination.Length));
+
+    /// <summary>Reads the same frames as bytes centred on 128.</summary>
+    /// <returns>How many bytes were written.</returns>
+    internal int ReadAnalyserByteTimeDomain(int node, byte[] destination) =>
+        CheckRead(
+            KolvirAudioAbi.AnalyserByteTimeDomain(_handle, node, destination, (uint)destination.Length));
+
+    /// <summary>Reads an analyser's spectrum in decibels, computing it first.</summary>
+    /// <returns>How many bins were written, which is half the transform size.</returns>
+    internal int ReadAnalyserFrequencyData(int node, float[] destination) =>
+        CheckRead(
+            KolvirAudioAbi.AnalyserFrequencyData(_handle, node, destination, (uint)destination.Length));
+
+    /// <summary>Reads the same spectrum as bytes between the analyser's decibel bounds.</summary>
+    /// <returns>How many bins were written.</returns>
+    internal int ReadAnalyserByteFrequencyData(int node, byte[] destination) =>
+        CheckRead(
+            KolvirAudioAbi.AnalyserByteFrequencyData(_handle, node, destination, (uint)destination.Length));
+
+    /// <summary>Reads a return code the way a meter read writes it: a count, or a refusal.</summary>
+    private static int CheckRead(int count) => count > 0
+        ? count
+        : throw new InvalidOperationException(
+            "the analyser refused the read: no such node, or a destination smaller than its transform");
 
     /// <summary>Starts a buffer source at <paramref name="when"/>, from an offset, for a duration.</summary>
     internal bool StartSource(int node, double when, double offset = 0, double duration = 0) =>

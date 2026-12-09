@@ -103,6 +103,14 @@
 #define KOLVIR_NODE_CONVOLVER 12
 
 /**
+ * `AnalyserNode`: one input, one output, and a ring the caller reads between quanta.
+ *
+ * `kolvir_graph_add_node` accepts it, because an analyser with no ring still passes its input
+ * through - `kolvir_graph_add_analyser` is the entry point that also gives it a transform.
+ */
+#define KOLVIR_NODE_ANALYSER 13
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -172,6 +180,16 @@
  * this is twice the quantum rather than something a caller chooses.
  */
 #define CONVOLVER_SIZE (FRAMES_PER_QUANTUM * 2)
+
+/**
+ * The most recent frames an analyser keeps, which is also the largest transform it accepts.
+ */
+#define ANALYSER_CAPACITY 32768
+
+/**
+ * The smallest transform an analyser accepts, as its own `FftSize` bound.
+ */
+#define ANALYSER_MIN_SIZE 32
 
 /**
  * The index of the destination, which every graph has from construction.
@@ -661,6 +679,98 @@ int32_t kolvir_node_set_impulse(struct Control *control,
  * `control` must be a live control pointer.
  */
 int32_t kolvir_node_clear_impulse(struct Control *control, int32_t node);
+
+/**
+ * Claims a node slot for an analyser whose transform takes `size` points.
+ *
+ * The ring and the transform are allocated here; a read computes the spectrum on the calling thread,
+ * which is what keeps a transform off the render thread. `size` must be a power of two between
+ * `ANALYSER_MIN_SIZE` and `ANALYSER_CAPACITY`.
+ *
+ * # Safety
+ * `control` must be a pointer [`kolvir_graph_control`] returned from a live graph.
+ */
+int32_t kolvir_graph_add_analyser(struct Control *control,
+                                  uint32_t size);
+
+/**
+ * Changes how many points an analyser's transform takes, keeping the ring it has.
+ *
+ * The frames the ring already holds are reused, so a window grown this way reads the frames before the
+ * change - which is what makes a size change a change of the meter rather than of the sound.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_analyser_size(struct Control *control,
+                                      int32_t node,
+                                      uint32_t size);
+
+/**
+ * Sets how much of an analyser's previous reading carries into the next, between zero and one.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_analyser_smoothing(struct Control *control, int32_t node, double smoothing);
+
+/**
+ * Sets the two decibels a byte frequency read maps onto zero and onto 255.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_analyser_decibels(struct Control *control,
+                                          int32_t node,
+                                          double min_decibels,
+                                          double max_decibels);
+
+/**
+ * Copies an analyser's most recent frames, oldest first, and answers with how many.
+ *
+ * This is a read and not a command: a meter that waited for a quantum boundary would be showing the
+ * sound of a millisecond ago, and the ring is written in a way a concurrent read is allowed to see.
+ *
+ * # Safety
+ * `destination` must name at least `length` writable floats.
+ */
+int32_t kolvir_node_analyser_time_domain(struct Graph *graph,
+                                         int32_t node,
+                                         float *destination,
+                                         uint32_t length);
+
+/**
+ * Copies an analyser's most recent frames as bytes centred on 128, and answers with how many.
+ *
+ * # Safety
+ * `destination` must name at least `length` writable bytes.
+ */
+int32_t kolvir_node_analyser_byte_time_domain(struct Graph *graph,
+                                              int32_t node,
+                                              uint8_t *destination,
+                                              uint32_t length);
+
+/**
+ * Copies an analyser's spectrum in decibels, computing it first, and answers with how many bins.
+ *
+ * # Safety
+ * `destination` must name at least `length` writable floats.
+ */
+int32_t kolvir_node_analyser_frequency_data(struct Graph *graph,
+                                            int32_t node,
+                                            float *destination,
+                                            uint32_t length);
+
+/**
+ * Copies an analyser's spectrum as bytes between its decibel bounds, and answers with how many bins.
+ *
+ * # Safety
+ * `destination` must name at least `length` writable bytes.
+ */
+int32_t kolvir_node_analyser_byte_frequency_data(struct Graph *graph,
+                                                 int32_t node,
+                                                 uint8_t *destination,
+                                                 uint32_t length);
 
 /**
  * Connects one node's output port to another's input port.

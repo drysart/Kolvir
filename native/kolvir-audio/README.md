@@ -189,17 +189,17 @@ a *source of load*, this is the managed graph itself, ported against it as the r
   `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
   from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
   C#'s rather than a tidier one;
-- thirteen of the seventeen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
+- fourteen of the seventeen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
   responses, with its once-per-quantum coefficient recomputation), `StereoPannerNode`, `DelayNode`,
   `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`, `AudioBufferSourceNode`,
-  `OscillatorNode`, `ConvolverNode`, and the routing pair `ChannelSplitterNode` and
+  `OscillatorNode`, `ConvolverNode`, `AnalyserNode`, and the routing pair `ChannelSplitterNode` and
   `ChannelMergerNode`, which are what the port model exists for;
 - a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
   graph's node list grows and an index is also what an edge is.
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Forty-three cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Forty-eight cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
@@ -214,11 +214,16 @@ oscillator, six combinations of its start and stop, a frequency that ramps acros
 detunes, three frequencies with no table to read, a waveform built from Fourier coefficients, a
 convolver with one partition, one with three, one with sixteen, one with a stereo response that differs
 by channel, one with a mono response against a stereo input, one normalized and one dry, one whose
-response is replaced before it renders and one that gives its response up, four
-feedback loops through a delay, and a cycle that nothing can break - and all forty-three agree
-on Windows x64 and macOS arm64. Thirty-eight of them agree *exactly*; the five oscillator cases that
+response is replaced before it renders and one that gives its response up, three window lengths read
+oldest first, the same window as bytes, a spectrum at three transform sizes from sixty-four points to
+eight thousand, a spectrum read twice under a smoothing constant rather than a default, a byte spectrum
+between two decibel bounds, four
+feedback loops through a delay, and a cycle that nothing can break - and all forty-eight agree
+on Windows x64 and macOS arm64. Forty-one of them agree *exactly*; the five oscillator cases that
 produce sound are compared within the cancellation floor described below, which is the only tolerance
-this harness has ever needed and the only place the two runtimes disagree. Every one of them builds
+this harness has ever needed and the only place the two runtimes disagree, and the two analyser
+spectrum cases are compared to within a decibel's last place for a reason the analyser's own section
+gives. Every one of them builds
 its graph through the command ring, so a mutation that arrived late or out of order would show up as a
 wrong sample rather than as a missing node.
 
@@ -429,6 +434,58 @@ and no frees, so "the render thread does not free" was a promise nobody could fa
 and a test renders an impulse swap under it and requires zero of each. It is a different question from
 the one the other tests ask - a dropped box leaks nothing and produces no wrong sample - so nothing else
 in the harness would have caught it.
+
+## The analyser
+
+The first node whose state is read by a thread that is not the render thread, and the first whose work
+is done when somebody asks rather than when the audio arrives. It passes its input through unchanged -
+a meter that coloured the sound would be a bug in the meter - and keeps a mono copy of the most recent
+frames in a ring: summed and divided by the channel count, because a meter shows one waveform and not
+one per speaker. The spectrum is computed by the thread that reads the meter, which is what keeps a
+344-per-second transform off the render thread and out of quanta nobody is looking at.
+
+Three lifetimes live in one struct, each separated by what protects it:
+
+- **The ring** is written by the walk and read by a caller, one `f32` at a time. Nothing guards it,
+  because reading a slot that is being written is what the specification permits a read to do.
+- **The write index** is an atomic, published at the end of every quantum. The managed node advances it
+  per frame, so a reader there can see a quantum half-written; this **narrows that window deliberately**
+  - a reader sees a whole quantum or none of it - and it is a divergence to know about rather than one
+  to fix.
+- **The spectrum** is published by the control thread through an atomic pointer, and no spectrum is
+  ever freed while the graph lives: a change of size pushes the old one onto a `retired` list. A reader
+  that has loaded a pointer therefore reads settled memory rather than racing a reallocation, which
+  costs a few kilobytes a size change and buys the only property that matters here.
+
+That is a different arrangement from the delay line's, which is the control half's whole and written by
+nobody else, and from the convolver's, whose tail is the walk's alone. This is the first place where
+the two halves both write and a third thread reads.
+
+What the tests taught, and the first two are worth recording because the *node* was right and my
+expectations were not:
+
+- **A time-domain read is oldest first.** `GetFloatTimeDomainData` fills `destination[i]` from
+  `At(size - 1 - i)`, so index zero is the oldest frame of the window and the last is the newest - the
+  order a waveform is drawn in. I had written three assertions on "newest first" and the node disagreed
+  with all of them.
+- **The window is the most recent frames**, not the end of whatever quantum was last rendered. A test
+  that put its interesting samples at the start of a thirty-two-frame buffer read a window of silence,
+  because the window sits at the *end* of the quantum.
+- A stereo pair chosen as `left` and `0.5 - left` has an average that is a constant, so the channel
+  test could not have failed. It compares a ramp against its own reversal now, and asserts the average
+  varies.
+- **A decibel's last place belongs to the libm.** The same bin of the same sine reads -1.5294925 on one
+  side and -1.5294924 on the other: the transform underneath agrees exactly - the "every size" cases
+  above say so - and the two `log10` implementations do not. So `SampleParity.AssertSameDecibels`
+  allows one ulp of the result and nothing more, which is a statement about a reading rather than about
+  the sound.
+
+A byte time-domain read is the same frames scaled by 128 and 127 and clamped - so an overdriven input
+reads as full rather than wrapping - and a byte frequency read maps the two decibel bounds onto zero and
+255, truncating, so a bin may land one byte either side of a boundary. Changing the size gives the node a
+new transform over the ring it already has, which is what makes a size change a change of the meter
+rather than of the sound, and a read is not a command: a meter that waited for a quantum boundary would
+be showing the sound of a millisecond ago.
 
 ## Cycles
 

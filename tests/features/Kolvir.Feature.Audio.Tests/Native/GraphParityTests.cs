@@ -1646,6 +1646,290 @@ public sealed class GraphParityTests
     }
 
     [TestMethod]
+    public void AnAnalyserTimeDomainReadIsTheSameOnBothSides()
+    {
+        // The ring is the input copied, so the comparison is about the window it keeps and the order
+        // it hands the frames back in - oldest first, as the specification's read fills its array.
+        foreach (var size in new[] { 64, 256, 1024 })
+        {
+            var managed = ReadManagedAnalyser(
+                1,
+                size,
+                null,
+                analyser =>
+                {
+                    var destination = new float[size];
+
+                    analyser.GetFloatTimeDomainData(destination);
+
+                    return destination;
+                });
+
+            var native = ReadNativeAnalyser(
+                1,
+                size,
+                null,
+                (graph, node) =>
+                {
+                    var destination = new float[size];
+
+                    Assert.AreEqual(size, graph.ReadAnalyserTimeDomain(node, destination));
+
+                    return destination;
+                });
+
+            CollectionAssert.AreEqual(managed, native, $"a window of {size} frames");
+
+            Assert.IsTrue(
+                managed.Any(sample => sample != 0f),
+                "and the window is not all silence");
+        }
+    }
+
+    [TestMethod]
+    public void AnAnalyserByteTimeDomainReadIsTheSameOnBothSides()
+    {
+        const int size = 128;
+
+        var managed = ReadManagedAnalyser(
+            1,
+            size,
+            null,
+            analyser =>
+            {
+                var destination = new byte[size];
+
+                analyser.GetByteTimeDomainData(destination);
+
+                return destination;
+            });
+
+        var native = ReadNativeAnalyser(
+            1,
+            size,
+            null,
+            (graph, node) =>
+            {
+                var destination = new byte[size];
+
+                Assert.AreEqual(size, graph.ReadAnalyserByteTimeDomain(node, destination));
+
+                return destination;
+            });
+
+        CollectionAssert.AreEqual(managed, native, "centred on 128");
+    }
+
+    [TestMethod]
+    public void AnAnalyserSpectrumIsTheSameOnBothSides()
+    {
+        // The transform is the one the "every size" cases already pin down, so the interesting part is
+        // what surrounds it: the Blackman window, the power, the decibels, and the smoothing the first
+        // reading leans on. The comparison gets the harness's one tolerance because a logarithm's last
+        // place is the libm's rather than the node's.
+        foreach (var size in new[] { 64, 1024, 8192 })
+        {
+            var managed = ReadManagedAnalyser(
+                1,
+                size,
+                null,
+                analyser =>
+                {
+                    var destination = new float[analyser.FrequencyBinCount];
+
+                    analyser.GetFloatFrequencyData(destination);
+
+                    return destination;
+                });
+
+            var native = ReadNativeAnalyser(
+                1,
+                size,
+                null,
+                (graph, node) =>
+                {
+                    var destination = new float[size / 2];
+
+                    Assert.AreEqual(size / 2, graph.ReadAnalyserFrequencyData(node, destination));
+
+                    return destination;
+                });
+
+            Assert.AreEqual(managed.Length, native.Length, $"a transform of {size} points");
+
+            for (var bin = 0; bin < managed.Length; bin++)
+            {
+                SampleParity.AssertSameDecibels(managed[bin], native[bin], $"size {size}, bin {bin}");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void AnAnalyserSpectrumSmoothsAgainstItsPreviousReadOnBothSides()
+    {
+        // Reading twice without rendering in between computes the same spectrum twice, so the second
+        // reading is the smoothing alone - which is the place a different reading of the interpolation
+        // would show without any audio to hide behind.
+        const int size = 256;
+        const double smoothing = 0.25;
+
+        var managed = ReadManagedAnalyser(
+            1,
+            size,
+            analyser => analyser.SmoothingTimeConstant = smoothing,
+            analyser =>
+            {
+                var first = new float[analyser.FrequencyBinCount];
+                var second = new float[analyser.FrequencyBinCount];
+
+                analyser.GetFloatFrequencyData(first);
+                analyser.GetFloatFrequencyData(second);
+
+                Assert.AreNotEqual(first[1], second[1], "and the second reading moved");
+
+                return first.Concat(second).ToArray();
+            });
+
+        var native = ReadNativeAnalyser(
+            1,
+            size,
+            (graph, node) => Assert.IsTrue(graph.SetAnalyserSmoothing(node, smoothing)),
+            (graph, node) =>
+            {
+                var first = new float[size / 2];
+                var second = new float[size / 2];
+
+                graph.ReadAnalyserFrequencyData(node, first);
+                graph.ReadAnalyserFrequencyData(node, second);
+
+                return first.Concat(second).ToArray();
+            });
+
+        for (var index = 0; index < managed.Length; index++)
+        {
+            SampleParity.AssertSameDecibels(managed[index], native[index], $"element {index}");
+        }
+    }
+
+    [TestMethod]
+    public void AnAnalyserByteSpectrumIsTheSameOnBothSides()
+    {
+        // A byte read is the decibels mapped between the two bounds and clamped, so a bin is allowed to
+        // differ by a byte where a float near a boundary rounds to either side of it.
+        const int size = 256;
+
+        var managed = ReadManagedAnalyser(
+            1,
+            size,
+            analyser =>
+            {
+                analyser.SmoothingTimeConstant = 0.0;
+                analyser.MinDecibels = -80.0;
+                analyser.MaxDecibels = -20.0;
+            },
+            analyser =>
+            {
+                var destination = new byte[analyser.FrequencyBinCount];
+
+                analyser.GetByteFrequencyData(destination);
+
+                return destination;
+            });
+
+        var native = ReadNativeAnalyser(
+            1,
+            size,
+            (graph, node) =>
+            {
+                Assert.IsTrue(graph.SetAnalyserSmoothing(node, 0.0));
+                Assert.IsTrue(graph.SetAnalyserDecibels(node, -80.0, -20.0));
+            },
+            (graph, node) =>
+            {
+                var destination = new byte[size / 2];
+
+                Assert.AreEqual(size / 2, graph.ReadAnalyserByteFrequencyData(node, destination));
+
+                return destination;
+            });
+
+        for (var bin = 0; bin < managed.Length; bin++)
+        {
+            Assert.AreEqual(managed[bin], native[bin], 1, $"bin {bin}");
+        }
+
+        Assert.IsTrue(native.Any(value => value == 255), "and something reached the top of the range");
+    }
+
+    /// <summary>
+    /// Renders a sine through an analyser into the destination on the managed side, and answers with
+    /// whatever a read of the meter gives back.
+    /// </summary>
+    /// <param name="channels">How many channels the context mixes.</param>
+    /// <param name="size">The transform size, which is also the length of a time-domain read.</param>
+    /// <param name="configure">Anything to set on the node before it renders.</param>
+    /// <param name="read">The read itself, taken after the render.</param>
+    private static T ReadManagedAnalyser<T>(
+        int channels,
+        int size,
+        Action<AnalyserNode>? configure,
+        Func<AnalyserNode, T> read)
+    {
+        using var context = new OfflineAudioContext(channels, Frames, SampleRate);
+
+        var oscillator = new OscillatorNode(context)
+        {
+            Type = OscillatorType.Sine,
+        };
+
+        var analyser = new AnalyserNode(context)
+        {
+            FftSize = size,
+        };
+
+        oscillator.Frequency.Value = 440f;
+        configure?.Invoke(analyser);
+
+        oscillator.Connect(analyser).Connect(context.Destination);
+        oscillator.Start();
+
+        context.RenderToBuffer().Dispose();
+
+        return read(analyser);
+    }
+
+    /// <summary>The same graph natively, and the same read.</summary>
+    private static T ReadNativeAnalyser<T>(
+        int channels,
+        int size,
+        Action<KolvirAudioGraph, int>? configure,
+        Func<KolvirAudioGraph, int, T> read)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, channels);
+
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var oscillator = graph.AddOscillator(KolvirAudioAbi.WaveSine);
+        var analyser = graph.AddAnalyser(size);
+
+        Assert.IsTrue(graph.SetValue(oscillator, 0, 440f));
+        configure?.Invoke(graph, analyser);
+
+        Assert.IsTrue(graph.Connect(oscillator, analyser));
+        Assert.IsTrue(graph.Connect(analyser, KolvirAudioGraph.Destination));
+        Assert.IsTrue(graph.StartSource(oscillator, 0.0));
+
+        var rendered = new float[Frames * channels];
+
+        graph.Render(rendered);
+        Assert.AreEqual(0u, graph.RefusedCommands, "a legal graph is not refused");
+
+        return read(graph, analyser);
+    }
+
+    [TestMethod]
     public void ACycleThroughADelayRendersTheSameOnBothSides()
     {
         // The one thing a topological sort cannot do, and the reason a delay exists: the loop is legal

@@ -28,7 +28,7 @@ use crate::fft::Fft;
 use crate::wavetable::{WaveTableBank, Waveform, MAX_PARTIALS};
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Frames in one render quantum: the specification's 128, the same on every machine for ever.
 pub const FRAMES_PER_QUANTUM: usize = 128;
@@ -119,6 +119,8 @@ pub enum NodeKind {
     Oscillator,
     /// Convolves its input with an impulse response, partitioned at the render quantum.
     Convolver,
+    /// Passes its input through and keeps a recent copy that a meter can be read from.
+    Analyser,
 }
 
 /// What a node was built with, beyond its kind.
@@ -174,7 +176,8 @@ impl NodeKind {
             | Self::Iir
             | Self::WaveShaper
             | Self::Compressor
-            | Self::Convolver => 1,
+            | Self::Convolver
+            | Self::Analyser => 1,
             Self::Constant | Self::BufferSource | Self::Oscillator => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
         }
@@ -195,7 +198,8 @@ impl NodeKind {
             | Self::Compressor
             | Self::BufferSource
             | Self::Oscillator
-            | Self::Convolver => 1,
+            | Self::Convolver
+            | Self::Analyser => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
         }
     }
@@ -297,6 +301,7 @@ impl NodeKind {
             11 => Some(Self::BufferSource),
             12 => Some(Self::Oscillator),
             13 => Some(Self::Convolver),
+            14 => Some(Self::Analyser),
             _ => None,
         }
     }
@@ -308,6 +313,8 @@ impl NodeKind {
             Self::Splitter | Self::Merger | Self::Iir | Self::WaveShaper => 0,
             // A convolver has no parameters: its response is the whole of what it is.
             Self::Convolver => 0,
+            // Neither does an analyser: what a meter is told is read by the meter, not by the walk.
+            Self::Analyser => 0,
             // frequency, detune, Q, gain
             Self::Biquad => 4,
             // threshold, knee, ratio, attack, release
@@ -509,6 +516,364 @@ pub const MAX_CONVOLVER_CHANNELS: usize = 2;
 /// latency zero - the output for block `n` uses the transform of block `n` immediately - and it is why
 /// this is twice the quantum rather than something a caller chooses.
 pub const CONVOLVER_SIZE: usize = FRAMES_PER_QUANTUM * 2;
+
+/// The most recent frames an analyser keeps, which is also the largest transform it accepts.
+pub const ANALYSER_CAPACITY: usize = 32_768;
+
+/// The smallest transform an analyser accepts, as its own `FftSize` bound.
+pub const ANALYSER_MIN_SIZE: usize = 32;
+
+/// One transform's worth of what a read needs.
+pub struct AnalyserSpectrum {
+    /// The transform's size, which is also how many frames a time-domain read returns.
+    size: usize,
+    transform: Fft,
+    /// The magnitudes of the last read, in decibels, which the smoothing leans on. Written by whoever
+    /// reads the meter, which may be two threads at once - the managed node has the same property, and
+    /// a meter read from two threads is a caller's business rather than a graph's.
+    magnitudes: UnsafeCell<Box<[f32]>>,
+}
+
+impl AnalyserSpectrum {
+    fn new(size: usize) -> Option<Self> {
+        if size < ANALYSER_MIN_SIZE || size > ANALYSER_CAPACITY || !size.is_power_of_two() {
+            return None;
+        }
+
+        Some(Self {
+            size,
+            transform: Fft::new(size)?,
+            magnitudes: UnsafeCell::new(vec![0.0f32; size / 2].into_boxed_slice()),
+        })
+    }
+
+    /// Computes the spectrum of the most recent frames, smoothed against the last read.
+    ///
+    /// Transcribed from the managed `Compute`, including the places where an expression's *types*
+    /// decide the last place: the two products and their sum are `f32` and only the square root is
+    /// taken in `f64`, and the smoothing is `f64` arithmetic over a widened `f32`.
+    fn compute(&self, ring: *const f32, capacity: usize, write: usize, smoothing: f64) {
+        let size = self.size;
+        let mut real = vec![0.0f32; size];
+        let mut imaginary = vec![0.0f32; size];
+
+        for index in 0..size {
+            // The Blackman window's own expression, with each argument inside two turns of zero -
+            // which is the range where the two runtimes' `cos` agree exactly, unlike a phasor's.
+            let turn = std::f64::consts::PI * 2.0 * index as f64 / size as f64;
+            let window = 0.42 - (0.5 * turn.cos()) + (0.08 * (2.0 * turn).cos());
+
+            // SAFETY: the ring is the walk's to write and this is a read of one `f32`; a reader is
+            // allowed to see the quantum being rendered or the one before it, which is what the
+            // specification says a read may do.
+            let sample = unsafe { *ring.add(analyser_index(write, capacity, size - 1 - index)) };
+
+            real[index] = (sample as f64 * window) as f32;
+        }
+
+        if !self.transform.forward(&mut real, &mut imaginary) {
+            return;
+        }
+
+        // SAFETY: the magnitudes are this reader's to write, for the same reason the ring is the
+        // walk's - a meter is a reading and not a mix.
+        let magnitudes = unsafe { &mut *self.magnitudes.get() };
+
+        for bin in 0..magnitudes.len() {
+            let re = real[bin];
+            let im = imaginary[bin];
+            let power = (re * re) + (im * im);
+            let magnitude = (power as f64).sqrt();
+            let decibels = if magnitude > 0.0 {
+                20.0 * (magnitude * 2.0 / size as f64).log10()
+            } else {
+                // The managed floor for silence, which is a reading nobody looks at rather than an
+                // undefined one.
+                -1000.0
+            };
+
+            magnitudes[bin] =
+                ((smoothing * magnitudes[bin] as f64) + ((1.0 - smoothing) * decibels)) as f32;
+        }
+    }
+
+    /// How many bins a read returns.
+    fn bins(&self) -> usize {
+        self.size / 2
+    }
+
+    /// The magnitudes' first element, for a reader that has just computed them.
+    fn magnitudes(&self) -> *mut f32 {
+        // SAFETY: a read of the pointer inside the cell, never of the samples - the same as `ring`.
+        unsafe { (*self.magnitudes.get()).as_mut_ptr() }
+    }
+}
+
+/// An analyser's shared state: the ring the walk writes, and the spectrum a reader asks for.
+///
+/// This is the first node whose state is read by a thread that is not the render thread. The spectrum
+/// is computed when somebody asks for a meter, on the thread that asks, which is what keeps a
+/// transform off the render thread and out of quanta nobody is looking at - and it makes three
+/// different lifetimes in one struct, each separated by what protects it:
+///
+/// - the ring is written by the walk and read by a caller, one `f32` at a time;
+/// - the write index is an atomic published at the end of every quantum, so a reader sees a whole
+///   quantum or none of it rather than half of one;
+/// - the spectrum is published by the control thread through an atomic pointer, and no spectrum is
+///   ever freed while the graph lives - so a reader that has loaded one is reading settled memory
+///   rather than racing a change of size.
+pub struct AnalyserData {
+    /// `ANALYSER_CAPACITY` mono frames, a ring.
+    ring: UnsafeCell<Box<[f32]>>,
+    /// Where the next frame goes.
+    write: AtomicUsize,
+    /// The spectrum reads use, which a change of size replaces.
+    spectrum: AtomicPtr<AnalyserSpectrum>,
+    /// Every spectrum this node has ever had, so the one a reader is inside is never freed under it -
+    /// boxed, because pushing onto the list must not move a spectrum a reader is already inside.
+    /// Written only by the control thread and never read by anybody else.
+    retired: UnsafeCell<Vec<Box<AnalyserSpectrum>>>,
+    /// How much of the previous read carries into the next, as `f32` bits.
+    smoothing: AtomicU32,
+    /// The decibels a byte read maps to zero, and to 255, as `f32` bits.
+    min_decibels: AtomicU32,
+    max_decibels: AtomicU32,
+}
+
+impl AnalyserData {
+    fn new(size: usize) -> Option<Box<Self>> {
+        let spectrum = AnalyserSpectrum::new(size)?;
+
+        Some(Box::new(Self {
+            ring: UnsafeCell::new(vec![0.0f32; ANALYSER_CAPACITY].into_boxed_slice()),
+            write: AtomicUsize::new(0),
+            spectrum: AtomicPtr::new(Box::into_raw(Box::new(spectrum))),
+            retired: UnsafeCell::new(Vec::new()),
+            smoothing: AtomicU32::new(0.8f32.to_bits()),
+            min_decibels: AtomicU32::new((-100.0f32).to_bits()),
+            max_decibels: AtomicU32::new((-30.0f32).to_bits()),
+        }))
+    }
+
+    /// The ring's first sample, for the walk to write and a reader to read.
+    fn ring(&self) -> *mut f32 {
+        // SAFETY: a read of the pointer inside the cell, never of the samples; both threads use the
+        // pointer and neither of them holds a reference to the box.
+        unsafe { (*self.ring.get()).as_mut_ptr() }
+    }
+
+    fn write(&self) -> usize {
+        self.write.load(Ordering::Acquire)
+    }
+
+    fn set_write(&self, write: usize) {
+        self.write.store(write, Ordering::Release);
+    }
+
+    /// The spectrum reads use, or none for a node that was never given one.
+    fn spectrum(&self) -> Option<&AnalyserSpectrum> {
+        let pointer = self.spectrum.load(Ordering::Acquire);
+
+        if pointer.is_null() {
+            return None;
+        }
+
+        // SAFETY: the pointer is one this node published, and no spectrum is ever freed while the graph
+        // lives - which is why `retired` exists.
+        Some(unsafe { &*pointer })
+    }
+
+    /// Replaces the spectrum with one for `size`, keeping the old one alive.
+    fn replace_spectrum(&self, size: usize) -> bool {
+        let Some(spectrum) = AnalyserSpectrum::new(size) else {
+            return false;
+        };
+
+        let pointer = Box::into_raw(Box::new(spectrum));
+
+        // SAFETY: only the control thread writes `retired`, and nothing else reads it.
+        let retired = unsafe { &mut *self.retired.get() };
+        let previous = self.spectrum.swap(pointer, Ordering::AcqRel);
+
+        if !previous.is_null() {
+            // SAFETY: the pointer came from `Box::into_raw` in this method or in `new`, and it is put
+            // back in exactly one place - here.
+            retired.push(unsafe { Box::from_raw(previous) });
+        }
+
+        true
+    }
+
+    fn smoothing(&self) -> f64 {
+        f32::from_bits(self.smoothing.load(Ordering::Acquire)) as f64
+    }
+
+    fn set_smoothing(&self, value: f64) {
+        // The managed setter clamps to the range a time constant may take.
+        let clamped = value.clamp(0.0, 1.0) as f32;
+
+        self.smoothing.store(clamped.to_bits(), Ordering::Release);
+    }
+
+    fn decibels(&self) -> (f64, f64) {
+        (
+            f32::from_bits(self.min_decibels.load(Ordering::Acquire)) as f64,
+            f32::from_bits(self.max_decibels.load(Ordering::Acquire)) as f64,
+        )
+    }
+
+    fn set_decibels(&self, min: f64, max: f64) {
+        // The managed properties are plain `double`s with no clamping, so these are too - and they are
+        // stored as `f32` bits because that is the width a byte read needs.
+        self.min_decibels
+            .store((min as f32).to_bits(), Ordering::Release);
+        self.max_decibels
+            .store((max as f32).to_bits(), Ordering::Release);
+    }
+
+    /// How many frames and bins a read of this analyser returns, which a caller needs before it can
+    /// size a destination.
+    pub fn size(&self) -> Option<usize> {
+        self.spectrum().map(|spectrum| spectrum.size)
+    }
+
+    /// The most recent `size` frames in order, oldest first - which is the order the specification's
+    /// `getFloatTimeDomainData` fills its array in, and the order a waveform is drawn in.
+    fn time_domain(&self, destination: &mut [f32]) -> bool {
+        let Some(spectrum) = self.spectrum() else {
+            return false;
+        };
+
+        let size = spectrum.size;
+
+        if destination.len() < size {
+            return false;
+        }
+
+        let ring = self.ring();
+        let write = self.write();
+
+        for index in 0..size {
+            // SAFETY: one `f32` read, as `compute` does, with the same allowance for the quantum in
+            // flight.
+            destination[index] =
+                unsafe { *ring.add(analyser_index(write, ANALYSER_CAPACITY, size - 1 - index)) };
+        }
+
+        true
+    }
+
+    /// The same frames, scaled to bytes centred on 128.
+    fn byte_time_domain(&self, destination: &mut [u8]) -> bool {
+        let Some(spectrum) = self.spectrum() else {
+            return false;
+        };
+
+        let size = spectrum.size;
+
+        if destination.len() < size {
+            return false;
+        }
+
+        let ring = self.ring();
+        let write = self.write();
+
+        for index in 0..size {
+            // SAFETY: as `time_domain`.
+            let sample =
+                unsafe { *ring.add(analyser_index(write, ANALYSER_CAPACITY, size - 1 - index)) };
+            let value = (128.0f32 + (127.0 * sample)) as i32;
+
+            destination[index] = value.clamp(0, 255) as u8;
+        }
+
+        true
+    }
+
+    /// The spectrum in decibels, smoothed, which is what a meter draws.
+    fn frequency_data(&self, destination: &mut [f32]) -> bool {
+        if !self.compute() {
+            return false;
+        }
+
+        let Some(spectrum) = self.spectrum() else {
+            return false;
+        };
+
+        // SAFETY: this thread computed them a line ago, after `compute` returned; a meter read from two
+        // threads at once is a caller's business rather than a graph's.
+        let magnitudes =
+            unsafe { std::slice::from_raw_parts_mut(spectrum.magnitudes(), spectrum.bins()) };
+
+        if destination.len() < magnitudes.len() {
+            return false;
+        }
+
+        destination[..magnitudes.len()].copy_from_slice(magnitudes);
+
+        true
+    }
+
+    /// The same spectrum, scaled between the two decibel bounds as bytes.
+    fn byte_frequency_data(&self, destination: &mut [u8]) -> bool {
+        if !self.compute() {
+            return false;
+        }
+
+        let Some(spectrum) = self.spectrum() else {
+            return false;
+        };
+
+        // SAFETY: as `frequency_data` - computed here, one line ago.
+        let magnitudes =
+            unsafe { std::slice::from_raw_parts(spectrum.magnitudes(), spectrum.bins()) };
+        let (min, max) = self.decibels();
+        let range = max - min;
+        let range = if range == 0.0 { 1.0 } else { range };
+
+        if destination.len() < magnitudes.len() {
+            return false;
+        }
+
+        for (index, magnitude) in magnitudes.iter().enumerate() {
+            let scaled = 255.0 * (*magnitude as f64 - min) / range;
+
+            destination[index] = (scaled as i32).clamp(0, 255) as u8;
+        }
+
+        true
+    }
+
+    /// Computes the spectrum, which every frequency read does first.
+    fn compute(&self) -> bool {
+        let Some(spectrum) = self.spectrum() else {
+            return false;
+        };
+
+        spectrum.compute(
+            self.ring(),
+            ANALYSER_CAPACITY,
+            self.write(),
+            self.smoothing(),
+        );
+
+        true
+    }
+}
+
+/// Where the frame `age` behind the newest sits in an analyser's ring.
+///
+/// The managed node's own arithmetic, including the loop: an `age` past one turn of the ring wraps
+/// rather than clamping.
+fn analyser_index(write: usize, capacity: usize, age: usize) -> usize {
+    let mut index = write as isize - 1 - age as isize;
+
+    while index < 0 {
+        index += capacity as isize;
+    }
+
+    index as usize
+}
 
 /// An impulse response, transformed into partitions, and the tail line its contributions accumulate in.
 ///
@@ -774,6 +1139,9 @@ pub struct Node {
     /// product being inverted. The node's own, because they are a few kilobytes rather than megabytes
     /// - the response itself is the control half's.
     convolver_scratch: Vec<f32>,
+    /// An analyser's ring and spectrum, which are the control half's: the ring is 128 KB and the
+    /// spectrum is a transform, and a reader needs both.
+    analyser: *const AnalyserData,
 }
 
 /// How a node decides how wide its input is, as `ChannelCountMode`.
@@ -839,6 +1207,7 @@ impl Node {
             oscill: OscState::NONE,
             convolver: None,
             convolver_scratch: vec![0.0; 4 * CONVOLVER_SIZE],
+            analyser: std::ptr::null(),
         }
     }
 
@@ -876,6 +1245,7 @@ impl Node {
         // next free one - so this cannot be dropping a response the walk still holds. It is here for
         // the promise a placeholder makes rather than for a case that happens.
         self.convolver = None;
+        self.analyser = std::ptr::null();
 
         for sample in self.convolver_scratch.iter_mut() {
             *sample = 0.0;
@@ -955,6 +1325,16 @@ impl Node {
     /// than as a click back to the start of the cycle.
     fn attach_wave(&mut self, bank: *const WaveTableBank) {
         self.oscill.bank = bank;
+    }
+
+    /// Hands this node an analyser's ring and spectrum.
+    fn attach_analyser(&mut self, data: *const AnalyserData) {
+        self.analyser = data;
+    }
+
+    /// The analyser state this node was registered with, or none.
+    pub fn analyser_data(&self) -> *const AnalyserData {
+        self.analyser
     }
 
     /// Hands this node a convolver's response - or none - and gives back the one it was using.
@@ -1525,6 +1905,9 @@ pub struct Control {
     /// Responses on their way to a convolver that is already rendering, and the old ones on their way
     /// back to be freed here.
     impulses: UnsafeCell<Mailbox<ConvolverData>>,
+    /// One analyser per slot: a ring the walk writes and a spectrum a reader transforms. Far too large
+    /// to reserve for every slot, and it arrives before the registration that names it.
+    analysers: UnsafeCell<Vec<Option<Box<AnalyserData>>>>,
     /// The wavetables an oscillator reads, built here because a render thread may not allocate and a
     /// bank is far too large to reserve for every slot.
     ///
@@ -1594,6 +1977,7 @@ impl Control {
             buffers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             convolvers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             impulses: UnsafeCell::new(Mailbox::new()),
+            analysers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             waves: UnsafeCell::new(WaveBanks::new()),
             osc_waves: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             pushed: AtomicU64::new(0),
@@ -1775,6 +2159,111 @@ impl Control {
         let slots = unsafe { &mut *self.convolvers.get() };
 
         slots.get_mut(slot).and_then(Option::take)
+    }
+
+    /// Gives one slot an analyser's ring and spectrum, built here.
+    fn install_analyser(&self, slot: usize, size: usize) -> bool {
+        let Some(data) = AnalyserData::new(size) else {
+            return false;
+        };
+
+        // SAFETY: this thread is the only writer, and only for a slot no registration has named yet.
+        let slots = unsafe { &mut *self.analysers.get() };
+
+        match slots.get_mut(slot) {
+            Some(entry) => {
+                *entry = Some(data);
+                true
+            }
+
+            None => false,
+        }
+    }
+
+    /// One slot's analyser, for the render side to attach when the registration arrives.
+    fn analyser_of(&self, slot: usize) -> Option<*const AnalyserData> {
+        // SAFETY: only this thread writes the vector, before the registration, so an entry read here
+        // is one this thread has already published.
+        let slots = unsafe { &*self.analysers.get() };
+
+        slots
+            .get(slot)
+            .and_then(|data| data.as_ref())
+            .map(|data| data.as_ref() as *const AnalyserData)
+    }
+
+    /// One slot's analyser, for a read.
+    ///
+    /// A read is not a command: it happens on whichever thread reads a meter, at whatever moment it
+    /// reads, and it must not wait for a quantum boundary or the meter would be a frame behind the
+    /// sound it describes.
+    fn analyser_for_read(&self, node: usize) -> Option<&AnalyserData> {
+        // SAFETY: the box is the graph's for as long as the graph lives, and every part of it a read
+        // touches is behind a cell or an atomic that says it changes - so a shared reference to the
+        // whole promises only what is true of it.
+        let slots = unsafe { &*self.analysers.get() };
+
+        slots
+            .get(node)
+            .and_then(|data| data.as_ref())
+            .map(|data| data.as_ref())
+    }
+
+    /// Claims a slot for an analyser with a transform of `size` points.
+    ///
+    /// The ring is 128 KB and the transform is a table per size, so both are built here, on this
+    /// thread, and never reserved for every slot.
+    ///
+    /// # Returns
+    /// The slot, or None when the size is not one a transform can take, the graph is full or the queue
+    /// is.
+    pub fn reserve_analyser(&self, size: usize) -> Option<usize> {
+        let slot = self.claim()?;
+
+        if !self.install_analyser(slot, size) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        if !self.push(Command::register(slot, NodeKind::Analyser, Config::plain())) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        Some(slot)
+    }
+
+    /// Changes how many points an analyser's transform takes.
+    ///
+    /// Not a command: the walk never reads the spectrum, so the change is a pointer the reader picks up
+    /// on its next read rather than something that has to wait for a quantum boundary.
+    pub fn set_analyser_size(&self, node: usize, size: usize) -> bool {
+        match self.analyser_for_read(node) {
+            Some(data) => data.replace_spectrum(size),
+            None => false,
+        }
+    }
+
+    /// Changes how much of an analyser's previous reading carries into the next.
+    pub fn set_analyser_smoothing(&self, node: usize, value: f64) -> bool {
+        match self.analyser_for_read(node) {
+            Some(data) => {
+                data.set_smoothing(value);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Changes the decibels an analyser's byte reads map to zero and to 255.
+    pub fn set_analyser_decibels(&self, node: usize, min: f64, max: f64) -> bool {
+        match self.analyser_for_read(node) {
+            Some(data) => {
+                data.set_decibels(min, max);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Claims a slot for a convolver whose response travels with the claim.
@@ -2647,6 +3136,87 @@ impl Graph {
             .reserve_convolver(frames, channels, rate, samples, normalize)
     }
 
+    /// Claims a slot for an analyser whose transform takes `size` points.
+    pub fn reserve_node_of_analyser(&self, size: usize) -> Option<usize> {
+        self.control().reserve_analyser(size)
+    }
+
+    /// Claims a slot for an analyser, materializing it here.
+    pub fn add_node_of_analyser(&mut self, size: usize) -> Option<usize> {
+        let slot = self.slots;
+
+        assert!(slot < self.nodes.len(), "the graph is out of node slots");
+
+        if !self.control().install_analyser(slot, size) {
+            return None;
+        }
+
+        let data = self.control().analyser_of(slot);
+
+        self.nodes[slot].materialize_at(NodeKind::Analyser, Config::plain(), self.sample_rate);
+        self.nodes[slot].attach_analyser(data?);
+
+        self.slots += 1;
+        self.control().next_slot.store(self.slots, Ordering::Release);
+        self.order_dirty = true;
+
+        Some(slot)
+    }
+
+    /// The analyser behind one slot, for a read.
+    pub fn analyser(&self, index: usize) -> Option<&AnalyserData> {
+        if index >= self.slots {
+            return None;
+        }
+
+        let data = self.nodes[index].analyser_data();
+
+        if data.is_null() {
+            return None;
+        }
+
+        // SAFETY: the analyser is the control half's and lives as long as the graph does.
+        Some(unsafe { &*data })
+    }
+
+    /// How many frames and bins a read of the analyser behind one slot returns, or none for a slot
+    /// that is not an analyser.
+    pub fn analyser_size(&self, index: usize) -> Option<usize> {
+        self.analyser(index)?.size()
+    }
+
+    /// Copies an analyser's most recent frames, oldest first.
+    pub fn analyser_time_domain(&self, index: usize, destination: &mut [f32]) -> bool {
+        match self.analyser(index) {
+            Some(data) => data.time_domain(destination),
+            None => false,
+        }
+    }
+
+    /// Copies an analyser's most recent frames as bytes centred on 128.
+    pub fn analyser_byte_time_domain(&self, index: usize, destination: &mut [u8]) -> bool {
+        match self.analyser(index) {
+            Some(data) => data.byte_time_domain(destination),
+            None => false,
+        }
+    }
+
+    /// Copies an analyser's spectrum in decibels, computing it first.
+    pub fn analyser_frequency_data(&self, index: usize, destination: &mut [f32]) -> bool {
+        match self.analyser(index) {
+            Some(data) => data.frequency_data(destination),
+            None => false,
+        }
+    }
+
+    /// Copies an analyser's spectrum as bytes between its two decibel bounds.
+    pub fn analyser_byte_frequency_data(&self, index: usize, destination: &mut [u8]) -> bool {
+        match self.analyser(index) {
+            Some(data) => data.byte_frequency_data(destination),
+            None => false,
+        }
+    }
+
     /// Asks an oscillator to play one of the standard waveforms at the next quantum boundary.
     pub fn set_oscillator_wave(&self, node: usize, waveform: Waveform) -> bool {
         self.control().set_oscillator_wave(node, waveform)
@@ -2857,6 +3427,12 @@ impl Graph {
                     None
                 };
 
+                let analyser = if kind == NodeKind::Analyser {
+                    self.control().analyser_of(node)
+                } else {
+                    None
+                };
+
                 let sample_rate = self.sample_rate;
                 self.nodes[node].materialize_at(kind, config, sample_rate);
 
@@ -2900,6 +3476,15 @@ impl Graph {
                 // without one is a legal node and not a refusal.
                 if let Some(data) = convolver {
                     self.nodes[node].set_convolver(Some(data));
+                }
+
+                match analyser {
+                    Some(data) => self.nodes[node].attach_analyser(data),
+
+                    // An analyser with no ring is a meter that can never be read, which is a caller's
+                    // bug rather than a quiet node.
+                    None if kind == NodeKind::Analyser => self.refused += 1,
+                    None => {}
                 }
 
                 self.slots += 1;
@@ -3903,6 +4488,62 @@ impl Graph {
                         node.oscill.finished = true;
                         self.ended += 1;
                     }
+                }
+
+                NodeKind::Analyser => {
+                    // A meter that coloured the sound would be a bug in the meter, so the output is the
+                    // input sample for sample. What the node does is keep a mono copy of the most recent
+                    // frames for whoever asks - summed and divided here, because a meter shows one
+                    // waveform and not one per speaker.
+                    let channels = node.inputs[0].channels();
+                    let in_plane = node.inputs[0].plane as usize;
+                    let out_plane = node.outputs[0].plane as usize;
+                    let analyser = node.analyser;
+
+                    let data = if analyser.is_null() {
+                        None
+                    } else {
+                        // SAFETY: the analyser is the control half's and lives as long as the graph;
+                        // the walk writes the ring through it and the write index is atomic.
+                        Some(unsafe { &*analyser })
+                    };
+
+                    let Some(data) = data else {
+                        // A registration without a ring is refused and counted, so this is only the
+                        // state of a slot that was never registered as an analyser.
+                        continue;
+                    };
+
+                    let ring = data.ring();
+                    let mut write = data.write();
+
+                    for frame in 0..FRAMES_PER_QUANTUM {
+                        let mut sum = 0.0f32;
+
+                        for channel in 0..channels {
+                            sum += node.arena[((in_plane + channel) * FRAMES_PER_QUANTUM) + frame];
+                        }
+
+                        // SAFETY: the ring is this walk's to write; a reader may be looking at another
+                        // index while it does, which is what the specification permits a read to do.
+                        unsafe { *ring.add(write) = sum / channels as f32 };
+
+                        write = if write + 1 == ANALYSER_CAPACITY {
+                            0
+                        } else {
+                            write + 1
+                        };
+
+                        for channel in 0..channels {
+                            node.arena[((out_plane + channel) * FRAMES_PER_QUANTUM) + frame] =
+                                node.arena[((in_plane + channel) * FRAMES_PER_QUANTUM) + frame];
+                        }
+                    }
+
+                    // Published once, at the end: a reader sees a whole quantum or none of it, never
+                    // half of one. The managed node advances the index per frame, so a reader there
+                    // could see a quantum half-written; this is the same window narrowed.
+                    data.set_write(write);
                 }
 
                 NodeKind::Convolver => {
@@ -6292,6 +6933,308 @@ mod tests {
             !graph.set_impulse(convolver, 128, 1, RATE, &[1.0], false),
             "a plane shorter than the frames it claims"
         );
+    }
+
+    /// A mono buffer of `frames` samples counting up from zero, at the context rate - the shape a read
+    /// can be checked against because every frame is distinguishable from every other.
+    fn ramp(frames: usize) -> Vec<f32> {
+        (0..frames).map(|frame| frame as f32 / frames as f32).collect()
+    }
+
+    /// Runs `input` through an analyser and answers with the graph and the analyser's slot, so a test
+    /// can read a meter after rendering.
+    fn graph_with_analyser(input: &[f32], channels: usize, size: usize) -> (Graph, usize) {
+        let mut graph = Graph::new(RATE, channels);
+        let source = graph
+            .add_node_of_buffer(input.len() / channels, channels, RATE, input)
+            .expect("a source");
+        let analyser = graph.add_node_of_analyser(size).expect("an analyser");
+
+        graph.connect(source, analyser).expect("connects");
+        graph.connect(analyser, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        (graph, analyser)
+    }
+
+    #[test]
+    fn an_analyser_passes_its_input_through() {
+        // The output is the input sample for sample: a meter that coloured the sound would be a bug in
+        // the meter rather than a mixing decision.
+        let input = ramp(FRAMES_PER_QUANTUM);
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node_of_buffer(input.len(), 1, RATE, &input).expect("a source");
+        let analyser = graph.add_node_of_analyser(32).expect("an analyser");
+
+        graph.connect(source, analyser).expect("connects");
+        graph.connect(analyser, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        assert_eq!(input, graph.block(), "the input itself");
+    }
+
+    #[test]
+    fn an_analyser_keeps_the_most_recent_frames_in_order() {
+        // The ring's own layout, read the way the managed `GetFloatTimeDomainData` reads it: the oldest
+        // frame of the window first and the newest last, which is the order a waveform is drawn in.
+        let input = ramp(FRAMES_PER_QUANTUM);
+        let (mut graph, analyser) = graph_with_analyser(&input, 1, 32);
+
+        graph.render_quantum();
+
+        let mut read = [0.0f32; 32];
+
+        assert!(graph.analyser_time_domain(analyser, &mut read));
+
+        for (index, value) in read.iter().enumerate() {
+            assert_eq!(
+                input[FRAMES_PER_QUANTUM - 32 + index],
+                *value,
+                "read {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_analyser_records_the_average_of_its_channels() {
+        // A meter shows one waveform rather than one per speaker, so the ring holds the sum divided by
+        // the count - which is what a stereo signal read as mono has to be. The two channels run in
+        // opposite directions so that a wrong channel, or a wrong index, cannot pass by symmetry.
+        let frames = FRAMES_PER_QUANTUM;
+        let left = ramp(frames);
+        let right: Vec<f32> = left.iter().rev().copied().collect();
+        let mut input = Vec::with_capacity(frames * 2);
+
+        input.extend_from_slice(&left);
+        input.extend_from_slice(&right);
+
+        let (mut graph, analyser) = graph_with_analyser(&input, 2, 32);
+
+        graph.render_quantum();
+
+        let mut read = [0.0f32; 32];
+
+        assert!(graph.analyser_time_domain(analyser, &mut read));
+
+        for (index, value) in read.iter().enumerate() {
+            let frame = FRAMES_PER_QUANTUM - 32 + index;
+            let average = (left[frame] + right[frame]) / 2.0;
+
+            assert!(average > 0.0, "and the average itself is not a constant");
+            assert!(
+                (average - value).abs() < 1e-7,
+                "read {index}: {value} for {average}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_analyser_sizes_its_reads_by_its_transform() {
+        let input = ramp(FRAMES_PER_QUANTUM);
+        let (mut graph, analyser) = graph_with_analyser(&input, 1, 32);
+
+        graph.render_quantum();
+
+        let mut small = [0.0f32; 32];
+
+        assert!(graph.analyser_time_domain(analyser, &mut small));
+        assert_eq!(input[FRAMES_PER_QUANTUM - 32], small[0], "the window's oldest frame");
+
+        assert!(graph.control().set_analyser_size(analyser, 64));
+
+        let mut large = [0.0f32; 64];
+
+        assert!(graph.analyser_time_domain(analyser, &mut large), "the new size reads");
+        assert_eq!(input[FRAMES_PER_QUANTUM - 64], large[0], "a window twice as long");
+        assert_eq!(
+            input[FRAMES_PER_QUANTUM - 1],
+            large[63],
+            "out of the same ring, ending where the short one did"
+        );
+
+        assert!(
+            !graph.control().set_analyser_size(analyser, 48),
+            "which is not a power of two"
+        );
+        assert!(
+            graph.control().set_analyser_size(analyser, 32),
+            "and the old size still works"
+        );
+    }
+
+    #[test]
+    fn a_byte_time_read_is_centred_on_128() {
+        // Silence is 128, full scale is 255, and full negative is 0 - the managed scaling, including
+        // the clamp that makes an overdriven input read as full rather than wrap. The samples go at the
+        // end of the quantum because the window is the most recent frames, and the quantum is silence
+        // before them.
+        let samples = [0.0f32, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 0.25];
+        let mut input = vec![0.0f32; FRAMES_PER_QUANTUM];
+
+        input[FRAMES_PER_QUANTUM - samples.len()..].copy_from_slice(&samples);
+
+        let (mut graph, analyser) = graph_with_analyser(&input, 1, 32);
+
+        graph.render_quantum();
+
+        let mut read = [0u8; 32];
+
+        assert!(graph.analyser_byte_time_domain(analyser, &mut read));
+
+        let expected: Vec<u8> = input[FRAMES_PER_QUANTUM - 32..]
+            .iter()
+            .map(|sample| ((128.0f32 + (127.0 * sample)) as i32).clamp(0, 255) as u8)
+            .collect();
+
+        assert_eq!(expected, read.to_vec(), "the scaling and the clamp");
+    }
+
+    #[test]
+    fn an_analyser_finds_a_tone_in_its_own_bin() {
+        // A sine of four cycles across a thirty-two-point window belongs in bin four, and that is the
+        // one thing a spectrum has to get right before anything else about it matters.
+        let size = 32;
+        let frames = FRAMES_PER_QUANTUM;
+        let mut input = vec![0.0f32; frames];
+
+        for frame in 0..frames {
+            let phase = 2.0 * std::f64::consts::PI * 4.0 * frame as f64 / size as f64;
+
+            input[frame] = (phase.sin() * 0.5) as f32;
+        }
+
+        let (mut graph, analyser) = graph_with_analyser(&input, 1, size);
+
+        graph.render_quantum();
+
+        let mut bins = vec![0.0f32; size / 2];
+
+        assert!(graph.analyser_frequency_data(analyser, &mut bins));
+
+        let loudest = bins
+            .iter()
+            .enumerate()
+            .max_by(|left, right| left.1.partial_cmp(right.1).unwrap())
+            .map(|(bin, _)| bin)
+            .expect("a bin");
+
+        assert_eq!(4, loudest, "the tone's own bin, in {:?}", bins);
+    }
+
+    #[test]
+    fn an_analyser_smooths_against_its_previous_read() {
+        // Every read computes a fresh spectrum and then leans on the one before it, so a constant of
+        // zero answers with the new reading and a constant of a half answers with the mean of the two.
+        // Two different quanta make that a claim a stale spectrum cannot satisfy.
+        let frames = FRAMES_PER_QUANTUM * 2;
+        let mut input = ramp(frames);
+
+        for (frame, sample) in input[FRAMES_PER_QUANTUM..].iter_mut().enumerate() {
+            *sample = ((frame * 7) % 32) as f32 / 32.0;
+        }
+
+        let (mut graph, analyser) = graph_with_analyser(&input, 1, 32);
+
+        let mut first = vec![0.0f32; 16];
+        let mut second = vec![0.0f32; 16];
+        let mut third = vec![0.0f32; 16];
+
+        assert!(graph.control().set_analyser_smoothing(analyser, 0.0));
+        graph.render_quantum();
+        assert!(graph.analyser_frequency_data(analyser, &mut first));
+
+        graph.render_quantum();
+
+        assert!(graph.control().set_analyser_smoothing(analyser, 0.5));
+        assert!(graph.analyser_frequency_data(analyser, &mut second));
+
+        assert!(graph.control().set_analyser_smoothing(analyser, 0.0));
+        assert!(graph.analyser_frequency_data(analyser, &mut third));
+
+        for bin in 0..first.len() {
+            // The mean is `f64` arithmetic in the node and `f32` in the reading, so the sum is taken in
+            // the wider one and rounded once.
+            let mean = ((0.5 * first[bin] as f64) + (0.5 * third[bin] as f64)) as f32;
+
+            assert!(
+                (mean - second[bin]).abs() < 1e-5,
+                "bin {bin}: {} for a mean of {} and {}",
+                second[bin],
+                first[bin],
+                third[bin]
+            );
+        }
+
+        assert_ne!(first, third, "and the two quanta were not the same reading");
+    }
+
+    #[test]
+    fn a_byte_frequency_read_scales_between_its_bounds() {
+        // A byte read maps the two decibel bounds onto zero and 255, clamping outside them. The
+        // smoothing is set to zero first so that the decibels compared against are the ones the byte
+        // read itself computed rather than a reading that leaned on an earlier one.
+        let (mut graph, analyser) = graph_with_analyser(&ramp(FRAMES_PER_QUANTUM), 1, 32);
+
+        graph.render_quantum();
+
+        let mut decibels = vec![0.0f32; 16];
+        let mut bytes = vec![0u8; 16];
+
+        assert!(graph.control().set_analyser_smoothing(analyser, 0.0));
+        assert!(graph.control().set_analyser_decibels(analyser, -100.0, -30.0));
+        assert!(graph.analyser_frequency_data(analyser, &mut decibels));
+        assert!(graph.analyser_byte_frequency_data(analyser, &mut bytes));
+
+        for (bin, value) in bytes.iter().enumerate() {
+            let scaled = 255.0 * (decibels[bin] as f64 + 100.0) / 70.0;
+
+            assert_eq!(
+                (scaled as i32).clamp(0, 255) as u8,
+                *value,
+                "bin {bin}: {value} for {} dB",
+                decibels[bin]
+            );
+        }
+    }
+
+    #[test]
+    fn an_analyser_registered_without_a_ring_is_refused() {
+        let mut graph = Graph::new(RATE, 1);
+        let analyser = graph.reserve_node(NodeKind::Analyser).expect("a slot");
+
+        assert!(graph.enqueue_connect(analyser, DESTINATION));
+        graph.render_quantum();
+
+        assert_eq!(1, graph.refused_commands(), "no ring to write into");
+    }
+
+    #[test]
+    fn an_impossible_transform_size_is_refused() {
+        let mut graph = Graph::new(RATE, 1);
+
+        assert!(graph.add_node_of_analyser(0).is_none());
+        assert!(graph.add_node_of_analyser(31).is_none(), "not a power of two");
+        assert!(graph.add_node_of_analyser(65_536).is_none(), "past the ring");
+        assert!(graph.add_node_of_analyser(32).is_some());
+    }
+
+    #[test]
+    fn an_analyser_registered_from_the_control_side_renders_without_allocating() {
+        let input = ramp(FRAMES_PER_QUANTUM);
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node_of_buffer(input.len(), 1, RATE, &input).expect("a source");
+        let analyser = graph.reserve_node_of_analyser(2_048).expect("a slot");
+
+        graph.enqueue_connect(source, analyser);
+        graph.enqueue_connect(analyser, DESTINATION);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        crate::alloc_probe::begin();
+        graph.render_quantum();
+        let allocations = crate::alloc_probe::end();
+
+        assert_eq!(0, allocations, "the render thread allocated");
     }
 
     #[test]

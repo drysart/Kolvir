@@ -78,6 +78,12 @@ pub const KOLVIR_NODE_OSCILLATOR: u32 = 11;
 /// `kolvir_graph_add_convolver` is the entry point that also carries a response.
 pub const KOLVIR_NODE_CONVOLVER: u32 = 12;
 
+/// `AnalyserNode`: one input, one output, and a ring the caller reads between quanta.
+///
+/// `kolvir_graph_add_node` accepts it, because an analyser with no ring still passes its input
+/// through - `kolvir_graph_add_analyser` is the entry point that also gives it a transform.
+pub const KOLVIR_NODE_ANALYSER: u32 = 13;
+
 /// The return codes every entry point uses.
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = -1;
@@ -99,6 +105,9 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
         // broken one - so this one is nameable here, and the impulse is what
         // `kolvir_graph_add_convolver` adds.
         KOLVIR_NODE_CONVOLVER => Some(NodeKind::Convolver),
+        // An analyser without a ring still passes its input through, so this one is nameable too, and
+        // `kolvir_graph_add_analyser` is what gives it something to read.
+        KOLVIR_NODE_ANALYSER => Some(NodeKind::Analyser),
         // A source needs its buffer, which `kolvir_graph_add_buffer_source` is the only entry point
         // that has, so naming it here would be a node with nothing to play.
         _ => None,
@@ -703,6 +712,248 @@ pub unsafe extern "C" fn kolvir_node_clear_impulse(control: *mut Control, node: 
 
     if control.clear_impulse(node as usize) {
         OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Claims a node slot for an analyser whose transform takes `size` points.
+///
+/// The ring and the transform are allocated here; a read computes the spectrum on the calling thread,
+/// which is what keeps a transform off the render thread. `size` must be a power of two between
+/// `ANALYSER_MIN_SIZE` and `ANALYSER_CAPACITY`.
+///
+/// # Safety
+/// `control` must be a pointer [`kolvir_graph_control`] returned from a live graph.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_add_analyser(control: *mut Control, size: u32) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    match control.reserve_analyser(size as usize) {
+        Some(slot) => slot as i32,
+        None => REFUSED,
+    }
+}
+
+/// Changes how many points an analyser's transform takes, keeping the ring it has.
+///
+/// The frames the ring already holds are reused, so a window grown this way reads the frames before the
+/// change - which is what makes a size change a change of the meter rather than of the sound.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_analyser_size(
+    control: *mut Control,
+    node: i32,
+    size: u32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.set_analyser_size(node as usize, size as usize) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Sets how much of an analyser's previous reading carries into the next, between zero and one.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_analyser_smoothing(
+    control: *mut Control,
+    node: i32,
+    smoothing: f64,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.set_analyser_smoothing(node as usize, smoothing) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Sets the two decibels a byte frequency read maps onto zero and onto 255.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_analyser_decibels(
+    control: *mut Control,
+    node: i32,
+    min_decibels: f64,
+    max_decibels: f64,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.set_analyser_decibels(node as usize, min_decibels, max_decibels) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Copies an analyser's most recent frames, oldest first, and answers with how many.
+///
+/// This is a read and not a command: a meter that waited for a quantum boundary would be showing the
+/// sound of a millisecond ago, and the ring is written in a way a concurrent read is allowed to see.
+///
+/// # Safety
+/// `destination` must name at least `length` writable floats.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_analyser_time_domain(
+    graph: *mut Graph,
+    node: i32,
+    destination: *mut f32,
+    length: u32,
+) -> i32 {
+    if graph.is_null() || node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let graph = unsafe { &*graph };
+    let index = node as usize;
+    let Some(size) = graph.analyser_size(index) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if destination.is_null() || (length as usize) < size {
+        return INVALID_ARGUMENT;
+    }
+
+    let destination = unsafe { slice::from_raw_parts_mut(destination, size) };
+
+    if graph.analyser_time_domain(index, destination) {
+        size as i32
+    } else {
+        REFUSED
+    }
+}
+
+/// Copies an analyser's most recent frames as bytes centred on 128, and answers with how many.
+///
+/// # Safety
+/// `destination` must name at least `length` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_analyser_byte_time_domain(
+    graph: *mut Graph,
+    node: i32,
+    destination: *mut u8,
+    length: u32,
+) -> i32 {
+    if graph.is_null() || node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let graph = unsafe { &*graph };
+    let index = node as usize;
+    let Some(size) = graph.analyser_size(index) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if destination.is_null() || (length as usize) < size {
+        return INVALID_ARGUMENT;
+    }
+
+    let destination = unsafe { slice::from_raw_parts_mut(destination, size) };
+
+    if graph.analyser_byte_time_domain(index, destination) {
+        size as i32
+    } else {
+        REFUSED
+    }
+}
+
+/// Copies an analyser's spectrum in decibels, computing it first, and answers with how many bins.
+///
+/// # Safety
+/// `destination` must name at least `length` writable floats.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_analyser_frequency_data(
+    graph: *mut Graph,
+    node: i32,
+    destination: *mut f32,
+    length: u32,
+) -> i32 {
+    if graph.is_null() || node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let graph = unsafe { &*graph };
+    let index = node as usize;
+    let Some(size) = graph.analyser_size(index) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let bins = size / 2;
+
+    if destination.is_null() || (length as usize) < bins {
+        return INVALID_ARGUMENT;
+    }
+
+    let destination = unsafe { slice::from_raw_parts_mut(destination, bins) };
+
+    if graph.analyser_frequency_data(index, destination) {
+        bins as i32
+    } else {
+        REFUSED
+    }
+}
+
+/// Copies an analyser's spectrum as bytes between its decibel bounds, and answers with how many bins.
+///
+/// # Safety
+/// `destination` must name at least `length` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_analyser_byte_frequency_data(
+    graph: *mut Graph,
+    node: i32,
+    destination: *mut u8,
+    length: u32,
+) -> i32 {
+    if graph.is_null() || node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let graph = unsafe { &*graph };
+    let index = node as usize;
+    let Some(size) = graph.analyser_size(index) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let bins = size / 2;
+
+    if destination.is_null() || (length as usize) < bins {
+        return INVALID_ARGUMENT;
+    }
+
+    let destination = unsafe { slice::from_raw_parts_mut(destination, bins) };
+
+    if graph.analyser_byte_frequency_data(index, destination) {
+        bins as i32
     } else {
         REFUSED
     }

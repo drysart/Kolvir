@@ -161,6 +161,15 @@ internal static class KolvirAudioAbi
     /// <summary>One input, one output, and an impulse response that arrives with the node.</summary>
     internal const uint NodeConvolver = 12;
 
+    /// <summary>One input, one output, and a ring a caller reads between quanta.</summary>
+    internal const uint NodeAnalyser = 13;
+
+    /// <summary>The smallest transform an analyser accepts, as the crate's own bound.</summary>
+    internal const uint AnalyserMinFftSize = 32;
+
+    /// <summary>The largest, which is also the most frames its ring keeps.</summary>
+    internal const uint AnalyserMaxFftSize = 32768;
+
     /// <summary>
     /// The four standard waveforms, by the managed <see cref="OscillatorType"/>'s own values. That
     /// they agree is asserted by a test rather than assumed, because an enum's order is not an ABI.
@@ -297,6 +306,30 @@ internal static class KolvirAudioAbi
 
     [DllImport(Library, EntryPoint = "kolvir_node_set_periodic_wave", ExactSpelling = true)]
     internal static extern int SetPeriodicWave(IntPtr control, int node, float[] real, float[] imag, uint length);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_add_analyser", ExactSpelling = true)]
+    internal static extern int AddAnalyser(IntPtr control, uint size);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_analyser_size", ExactSpelling = true)]
+    internal static extern int SetAnalyserSize(IntPtr control, int node, uint size);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_analyser_smoothing", ExactSpelling = true)]
+    internal static extern int SetAnalyserSmoothing(IntPtr control, int node, double smoothing);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_analyser_decibels", ExactSpelling = true)]
+    internal static extern int SetAnalyserDecibels(IntPtr control, int node, double min, double max);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_analyser_time_domain", ExactSpelling = true)]
+    internal static extern int AnalyserTimeDomain(IntPtr graph, int node, float[] destination, uint length);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_analyser_byte_time_domain", ExactSpelling = true)]
+    internal static extern int AnalyserByteTimeDomain(IntPtr graph, int node, byte[] destination, uint length);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_analyser_frequency_data", ExactSpelling = true)]
+    internal static extern int AnalyserFrequencyData(IntPtr graph, int node, float[] destination, uint length);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_analyser_byte_frequency_data", ExactSpelling = true)]
+    internal static extern int AnalyserByteFrequencyData(IntPtr graph, int node, byte[] destination, uint length);
 
     [DllImport(Library, EntryPoint = "kolvir_node_start_source", ExactSpelling = true)]
     internal static extern int StartSource(IntPtr control, int node, double when, double offset, double duration);

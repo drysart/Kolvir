@@ -38,4 +38,22 @@ internal static class SampleParity
 
         Assert.AreEqual(expected, actual, message);
     }
+
+    /// <summary>Asserts that two decibel readings are the same one, to within its last place.</summary>
+    /// <param name="expected">The managed reading.</param>
+    /// <param name="actual">The native reading.</param>
+    /// <param name="message">What was being compared.</param>
+    /// <remarks>
+    /// A decibel is a logarithm, and a logarithm's last place belongs to the platform's libm rather than
+    /// to the node: a bin of a sine reads -1.5294925 on one side and -1.5294924 on the other, which is
+    /// the arithmetic underneath agreeing and the two <c>log10</c> implementations not quite. The
+    /// transform they sit on is compared exactly by the "every size" cases, so this allows one ulp of
+    /// the result and nothing more - the reading and not the sound.
+    /// </remarks>
+    internal static void AssertSameDecibels(float expected, float actual, string message)
+    {
+        var tolerance = 2 * MathF.Abs(MathF.BitIncrement(expected) - expected);
+
+        Assert.AreEqual(expected, actual, tolerance, message);
+    }
 }
