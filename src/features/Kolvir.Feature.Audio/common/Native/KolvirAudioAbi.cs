@@ -264,6 +264,30 @@ internal static class KolvirAudioAbi
     [DllImport(Library, EntryPoint = "kolvir_graph_ended", ExactSpelling = true)]
     internal static extern ulong Ended(IntPtr graph);
 
+    [DllImport(Library, EntryPoint = "kolvir_wavetable_table_size", ExactSpelling = true)]
+    internal static extern uint WaveTableSize();
+
+    [DllImport(Library, EntryPoint = "kolvir_wavetable_bands", ExactSpelling = true)]
+    internal static extern uint WaveTableBands();
+
+    [DllImport(Library, EntryPoint = "kolvir_wavetable_create", ExactSpelling = true)]
+    internal static extern IntPtr WaveTableCreate(uint sampleRate, uint waveform);
+
+    [DllImport(Library, EntryPoint = "kolvir_wavetable_destroy", ExactSpelling = true)]
+    internal static extern void WaveTableDestroy(IntPtr bank);
+
+    [DllImport(Library, EntryPoint = "kolvir_wavetable_highest", ExactSpelling = true)]
+    internal static extern int WaveTableHighest(IntPtr bank);
+
+    [DllImport(Library, EntryPoint = "kolvir_wavetable_table", ExactSpelling = true)]
+    internal static extern IntPtr WaveTable(IntPtr bank, uint band);
+
+    [DllImport(Library, EntryPoint = "kolvir_wavetable_band_for", ExactSpelling = true)]
+    internal static extern int WaveTableBandFor(IntPtr bank, double frequency);
+
+    [DllImport(Library, EntryPoint = "kolvir_wavetable_read", ExactSpelling = true)]
+    internal static extern float WaveTableRead(IntPtr bank, int band, double phase);
+
     [DllImport(Library, EntryPoint = "kolvir_graph_connect", ExactSpelling = true)]
     internal static extern int ConnectNodes(
         IntPtr control,

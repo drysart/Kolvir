@@ -16,6 +16,8 @@ mod graph_abi;
 pub mod graph;
 mod render;
 mod sink;
+pub mod wavetable;
+mod wavetable_abi;
 
 use std::os::raw::c_void;
 use std::ptr;

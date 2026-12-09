@@ -289,6 +289,21 @@ What that harness has taught so far, each of which would have been a wrong numbe
   event raised after the walk; a native graph has no application callback in the render region, so it
   counts (`ended`) and a caller polls, which is a deliberate divergence rather than an oversight.
 
+## The wavetable bank
+
+An oscillator reads one cycle of its waveform from a table and interpolates, so a table that differs in
+its last place is a different sample. The tables are band-limited - one per octave, each built from only
+the harmonics that fit below the band's Nyquist - and they are built by walking a rotating phasor round
+a cycle, renormalised every sixty-four samples so rounding cannot accumulate into an amplitude the
+harmonic never had.
+
+That is `src/wavetable.rs`, and it was ported *before* the oscillator rather than with it, because it
+asks the one question worth asking early: do the two runtimes' `sin`, `cos`, `sqrt`, `log2` and `pow`
+agree? They do - every sample of every table of all four waveforms at three sample rates is identical,
+along with the band a frequency selects and the interpolation between two samples at an arbitrary
+phase. So an oscillator built on these tables will read the same numbers rather than merely make the
+same sound.
+
 ## Cycles
 
 A cycle is legal only through a `DelayNode`, and the walk needed nothing new for it: the DFS already
@@ -306,8 +321,14 @@ native refusal is the backstop underneath it. That is a difference a caller can 
 case pins both halves of it: the loop renders identically, and the illegal one is refused on both sides,
 one by an exception and one by a counter.
 
-Deliberately not here, and where the next slice starts: per-port channel counts that a node does not
-fix by name (a node with two inputs of different widths), and seven of the eighteen nodes.
+Deliberately not here, and where the next slice starts: five of the seventeen nodes - the oscillator,
+which needs this bank; the convolver and the analyser, which need an FFT; the worklet, which is the
+one node that calls back into managed code on purpose; and the stream source.
+
+A gap that this list used to carry and that turned out not to exist: a node with two inputs of
+*different* widths. The only multi-input node in this graph is the merger, and its inputs are each
+fixed to one channel - so a stereo source arriving at one of them is down-mixed by the mixer that
+already exists, and nothing needs a per-input width the port model does not have.
 
 ## The command ring
 

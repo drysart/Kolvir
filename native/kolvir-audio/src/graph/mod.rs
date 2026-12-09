@@ -10,9 +10,9 @@
 //! `AudioParamTimeline`'s evaluation, `CommandRing`, the command application `ApplyCommands` does, the
 //! channel mixer, and eleven processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
 //! `StereoPannerNode`, `DelayNode`, `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`,
-//! `AudioBufferSourceNode`, `ChannelSplitterNode` and `ChannelMergerNode`.
-//! Not ported, and named where it matters: seven of the eighteen nodes, and a node whose two inputs are
-//! of different widths.
+//! `AudioBufferSourceNode`, `ChannelSplitterNode` and `ChannelMergerNode`, and the wavetable bank an
+//! oscillator will read once that node is ported.
+//! Not ported, and named where it matters: five of the seventeen nodes.
 
 pub mod automation;
 pub mod command;

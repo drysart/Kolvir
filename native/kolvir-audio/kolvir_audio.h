@@ -158,6 +158,26 @@
 #define DRAIN_LIMIT 64
 
 /**
+ * Samples in one table, one cycle of the waveform.
+ */
+#define TABLE_SIZE 2048
+
+/**
+ * The frequency the first band starts at, in hertz.
+ */
+#define BASE_FREQUENCY 20.0
+
+/**
+ * How many octave bands a bank holds.
+ */
+#define BANDS 11
+
+/**
+ * The most harmonics a table can express, which is one per two samples.
+ */
+#define MAX_PARTIALS (TABLE_SIZE / 2)
+
+/**
  * Everything an application thread is allowed to touch, and the reason the two halves are separate.
  *
  * A graph is used from two threads at once: the application claims slots, makes edges and schedules
@@ -174,6 +194,11 @@ typedef struct Engine Engine;
  * The graph: a destination, the nodes, and the order the walk visits them in.
  */
 typedef struct Graph Graph;
+
+/**
+ * One sample rate's tables for one waveform.
+ */
+typedef struct WaveTableBank WaveTableBank;
 
 typedef struct KolvirEngineOptionsV1 {
     uint32_t size;
@@ -618,5 +643,65 @@ uint32_t kolvir_graph_pending_commands(struct Control *control);
  * `graph` must be a live graph pointer.
  */
 uint64_t kolvir_graph_refused_commands(struct Graph *graph);
+
+/**
+ * The samples in one table, so a caller sizes its copy without guessing.
+ */
+uint32_t kolvir_wavetable_table_size(void);
+
+/**
+ * How many octave bands a bank holds at most.
+ */
+uint32_t kolvir_wavetable_bands(void);
+
+/**
+ * Builds a bank for one of the four standard waveforms, and hands over its ownership.
+ *
+ * Returns null for a waveform that is not one of the four, or a rate of zero.
+ */
+struct WaveTableBank *kolvir_wavetable_create(uint32_t sample_rate, uint32_t waveform);
+
+/**
+ * Drops a bank. Null is a no-op, so a failed create needs no branch.
+ *
+ * # Safety
+ * `bank` must be a pointer this module returned and not already destroyed.
+ */
+void kolvir_wavetable_destroy(struct WaveTableBank *bank);
+
+/**
+ * The highest band that has a table.
+ *
+ * # Safety
+ * `bank` must be a live bank pointer, or null.
+ */
+int32_t kolvir_wavetable_highest(const struct WaveTableBank *bank);
+
+/**
+ * One band's samples: `kolvir_wavetable_table_size() + 1` of them, the last being a copy of the first.
+ *
+ * Returns null for a band the bank does not have, which is what a rate too low for the octave means.
+ *
+ * # Safety
+ * `bank` must be a live bank pointer, and the samples it hands out live as long as the bank does.
+ */
+const float *kolvir_wavetable_table(const struct WaveTableBank *bank,
+                                    uint32_t band);
+
+/**
+ * The octave band a frequency belongs to, or -1 when it has no table.
+ *
+ * # Safety
+ * `bank` must be a live bank pointer, or null.
+ */
+int32_t kolvir_wavetable_band_for(const struct WaveTableBank *bank, double frequency);
+
+/**
+ * One sample of one band at a phase, interpolated.
+ *
+ * # Safety
+ * `bank` must be a live bank pointer, or null.
+ */
+float kolvir_wavetable_read(const struct WaveTableBank *bank, int32_t band, double phase);
 
 #endif  /* KOLVIR_AUDIO_H */
