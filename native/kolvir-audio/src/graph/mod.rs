@@ -29,6 +29,38 @@ pub enum NodeKind {
     Gain,
     /// Ignores its input and writes its offset.
     Constant,
+    /// A two-pole, two-zero filter, with the eight responses the specification defines.
+    Biquad,
+}
+
+/// The eight responses a biquad can take, in the order the managed `BiquadFilterType` declares them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FilterType {
+    Lowpass,
+    Highpass,
+    Bandpass,
+    Lowshelf,
+    Highshelf,
+    Peaking,
+    Notch,
+    Allpass,
+}
+
+impl FilterType {
+    /// The managed enum's values, which is what the ABI carries.
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Lowpass),
+            1 => Some(Self::Highpass),
+            2 => Some(Self::Bandpass),
+            3 => Some(Self::Lowshelf),
+            4 => Some(Self::Highshelf),
+            5 => Some(Self::Peaking),
+            6 => Some(Self::Notch),
+            7 => Some(Self::Allpass),
+            _ => None,
+        }
+    }
 }
 
 impl NodeKind {
@@ -36,16 +68,22 @@ impl NodeKind {
         match self {
             Self::Destination => 0,
             Self::Gain | Self::Constant => 1,
+            // frequency, detune, Q, gain
+            Self::Biquad => 4,
         }
     }
 
     /// The value a parameter holds before anything is scheduled on it.
-    fn param_default(self) -> f32 {
-        match self {
-            // Both are 1.0 in the specification: an unset gain passes its input through, and an
-            // unset constant source sounds.
-            Self::Destination => 0.0,
-            Self::Gain | Self::Constant => 1.0,
+    fn param_default(self, index: usize) -> f32 {
+        match (self, index) {
+            // An unset gain passes its input through, and an unset constant source sounds.
+            (Self::Gain, 0) | (Self::Constant, 0) => 1.0,
+            // 350 Hz at no detune, Q of 1, no shelf gain: the specification's low-pass defaults.
+            (Self::Biquad, 0) => 350.0,
+            (Self::Biquad, 1) => 0.0,
+            (Self::Biquad, 2) => 1.0,
+            (Self::Biquad, 3) => 0.0,
+            _ => 0.0,
         }
     }
 }
@@ -80,8 +118,8 @@ impl Plane {
     }
 }
 
-/// One node: its parameters, the values they took for the quantum being rendered, its planes, and
-/// the nodes feeding it.
+/// One node: its parameters, the values they took for the quantum being rendered, its planes, the
+/// nodes feeding it, and whatever state its processor carries between quanta.
 pub struct Node {
     kind: NodeKind,
     params: Vec<Timeline>,
@@ -89,6 +127,11 @@ pub struct Node {
     input: Plane,
     output: Plane,
     incoming: Vec<usize>,
+    filter_type: FilterType,
+    /// `b0, b1, b2, a1, a2`, recomputed once per quantum from the values at its start.
+    coefficients: [f64; 5],
+    /// Per channel `x1, x2, y1, y2`: a stereo filter is two filters sharing one set of coefficients.
+    history: Vec<f64>,
 }
 
 impl Node {
@@ -97,11 +140,16 @@ impl Node {
 
         Self {
             kind,
-            params: (0..count).map(|_| Timeline::new(kind.param_default())).collect(),
+            params: (0..count)
+                .map(|index| Timeline::new(kind.param_default(index)))
+                .collect(),
             values: vec![0.0; count * FRAMES_PER_QUANTUM],
             input: Plane::new(channels),
             output: Plane::new(channels),
             incoming: Vec::new(),
+            filter_type: FilterType::Lowpass,
+            coefficients: [1.0, 0.0, 0.0, 0.0, 0.0],
+            history: vec![0.0; channels * 4],
         }
     }
 
@@ -118,6 +166,16 @@ impl Node {
     /// One parameter's scheduled changes, for the control side to schedule on.
     pub fn param_mut(&mut self, index: usize) -> Option<&mut Timeline> {
         self.params.get_mut(index)
+    }
+
+    /// Which response this node has, for the control side to choose.
+    pub fn set_filter_type(&mut self, filter_type: FilterType) {
+        self.filter_type = filter_type;
+    }
+
+    /// Which response this node has.
+    pub fn filter_type(&self) -> FilterType {
+        self.filter_type
     }
 
     /// The values a parameter took for the frame at `frame` of the last quantum rendered.
@@ -228,6 +286,17 @@ impl Graph {
         self.nodes.get_mut(index)
     }
 
+    /// Chooses a biquad's response. A node of another kind ignores it.
+    pub fn set_filter_type(&mut self, index: usize, filter_type: FilterType) -> bool {
+        match self.nodes.get_mut(index) {
+            Some(node) if node.kind == NodeKind::Biquad => {
+                node.set_filter_type(filter_type);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Connects `source`'s output to `destination`'s input.
     ///
     /// Repeated connections sum, as the specification has them: two edges between the same pair are
@@ -310,13 +379,54 @@ impl Graph {
                 }
 
                 NodeKind::Destination => {
+                    // The destination is a limiter, exactly as the managed one is: the block is what a
+                    // device takes, and a device takes full scale. Without this a ported node that runs
+                    // hot would sound different on the two sides for a reason that has nothing to do
+                    // with the node.
                     for channel in 0..channels {
                         let base = channel * FRAMES_PER_QUANTUM;
 
                         for frame in 0..FRAMES_PER_QUANTUM {
                             self.block[(frame * channels) + channel] =
-                                node.input.samples[base + frame];
+                                node.input.samples[base + frame].clamp(-1.0, 1.0);
                         }
+                    }
+                }
+
+                NodeKind::Biquad => {
+                    // Once per quantum, from the values at its start - the managed node's documented
+                    // departure from the letter of the specification, and the same departure here.
+                    update_biquad(node, sample_rate);
+
+                    let [b0, b1, b2, a1, a2] = node.coefficients;
+
+                    for channel in 0..channels {
+                        let base = channel * FRAMES_PER_QUANTUM;
+                        let state = channel * 4;
+
+                        let (mut x1, mut x2, mut y1, mut y2) = (
+                            node.history[state],
+                            node.history[state + 1],
+                            node.history[state + 2],
+                            node.history[state + 3],
+                        );
+
+                        for frame in 0..FRAMES_PER_QUANTUM {
+                            let x = node.input.samples[base + frame] as f64;
+                            let y = (b0 * x) + (b1 * x1) + (b2 * x2) - (a1 * y1) - (a2 * y2);
+
+                            node.output.samples[base + frame] = y as f32;
+
+                            x2 = x1;
+                            x1 = x;
+                            y2 = y1;
+                            y1 = y;
+                        }
+
+                        node.history[state] = x1;
+                        node.history[state + 1] = x2;
+                        node.history[state + 2] = y1;
+                        node.history[state + 3] = y2;
                     }
                 }
             }
@@ -386,8 +496,139 @@ impl Graph {
     }
 }
 
-/// Adds one port's samples into a plane sum, up-mixing a mono source to every channel.
+/// Recomputes a biquad's coefficients from its parameters' values at the start of the quantum.
 ///
+/// Transcribed from `BiquadFilterNode.BiquadProcessor.Update`: the Audio EQ Cookbook's formulas, with
+/// `Q` in decibels for the low-pass and high-pass and linear for the rest, and a peaking filter
+/// normalising by `alpha / A` rather than by `alpha`. Every intermediate is `f64` and every expression
+/// keeps the C#'s operation order, because a filter's feedback amplifies a last-bit difference instead
+/// of hiding it - which is the opposite of the gain node, where the order could not have mattered.
+fn update_biquad(node: &mut Node, sample_rate: f64) {
+    let frequency = node.values[0] as f64;
+    let detune = node.values[FRAMES_PER_QUANTUM] as f64;
+    let q = node.values[2 * FRAMES_PER_QUANTUM] as f64;
+    let gain = node.values[3 * FRAMES_PER_QUANTUM] as f64;
+
+    let f0 = (frequency * 2f64.powf(detune / 1200.0)).clamp(0.0, sample_rate / 2.0);
+    let w0 = 2.0 * std::f64::consts::PI * f0 / sample_rate;
+    let cosw = w0.cos();
+    let sinw = w0.sin();
+
+    let (b0, b1, b2, a0, a1, a2) = match node.filter_type {
+        FilterType::Lowpass => {
+            let alpha = sinw / (2.0 * 10f64.powf(q / 20.0));
+            let a0 = 1.0 + alpha;
+            (
+                (1.0 - cosw) / 2.0,
+                1.0 - cosw,
+                (1.0 - cosw) / 2.0,
+                a0,
+                -2.0 * cosw / a0,
+                (1.0 - alpha) / a0,
+            )
+        }
+
+        FilterType::Highpass => {
+            let alpha = sinw / (2.0 * 10f64.powf(q / 20.0));
+            let a0 = 1.0 + alpha;
+            (
+                (1.0 + cosw) / 2.0,
+                -(1.0 + cosw),
+                (1.0 + cosw) / 2.0,
+                a0,
+                -2.0 * cosw / a0,
+                (1.0 - alpha) / a0,
+            )
+        }
+
+        FilterType::Bandpass => {
+            let alpha = sinw / (2.0 * q.max(1e-6));
+            let a0 = 1.0 + alpha;
+            (
+                alpha,
+                0.0,
+                -alpha,
+                a0,
+                -2.0 * cosw / a0,
+                (1.0 - alpha) / a0,
+            )
+        }
+
+        FilterType::Notch => {
+            let alpha = sinw / (2.0 * q.max(1e-6));
+            let a0 = 1.0 + alpha;
+            (
+                1.0,
+                -2.0 * cosw,
+                1.0,
+                a0,
+                -2.0 * cosw / a0,
+                (1.0 - alpha) / a0,
+            )
+        }
+
+        FilterType::Allpass => {
+            let alpha = sinw / (2.0 * q.max(1e-6));
+            let a0 = 1.0 + alpha;
+            (
+                1.0 - alpha,
+                -2.0 * cosw,
+                1.0 + alpha,
+                a0,
+                -2.0 * cosw / a0,
+                (1.0 - alpha) / a0,
+            )
+        }
+
+        FilterType::Peaking => {
+            let a = 10f64.powf(gain / 40.0);
+            let alpha = sinw / (2.0 * q.max(1e-6));
+            let a0 = 1.0 + (alpha / a);
+            (
+                1.0 + (alpha * a),
+                -2.0 * cosw,
+                1.0 - (alpha * a),
+                a0,
+                -2.0 * cosw / a0,
+                (1.0 - (alpha / a)) / a0,
+            )
+        }
+
+        FilterType::Lowshelf => {
+            let a = 10f64.powf(gain / 40.0);
+            let alpha = sinw / 2.0 * 2f64.sqrt();
+            let root = 2.0 * a.sqrt() * alpha;
+            let a0 = (a + 1.0) + ((a - 1.0) * cosw) + root;
+            (
+                a * ((a + 1.0) - ((a - 1.0) * cosw) + root),
+                2.0 * a * ((a - 1.0) - ((a + 1.0) * cosw)),
+                a * ((a + 1.0) - ((a - 1.0) * cosw) - root),
+                a0,
+                -2.0 * ((a - 1.0) + ((a + 1.0) * cosw)) / a0,
+                ((a + 1.0) + ((a - 1.0) * cosw) - root) / a0,
+            )
+        }
+
+        FilterType::Highshelf => {
+            let a = 10f64.powf(gain / 40.0);
+            let alpha = sinw / 2.0 * 2f64.sqrt();
+            let root = 2.0 * a.sqrt() * alpha;
+            let a0 = (a + 1.0) - ((a - 1.0) * cosw) + root;
+            (
+                a * ((a + 1.0) + ((a - 1.0) * cosw) + root),
+                -2.0 * a * ((a - 1.0) + ((a + 1.0) * cosw)),
+                a * ((a + 1.0) + ((a - 1.0) * cosw) - root),
+                a0,
+                2.0 * ((a - 1.0) - ((a + 1.0) * cosw)) / a0,
+                ((a + 1.0) - ((a - 1.0) * cosw) - root) / a0,
+            )
+        }
+    };
+
+    node.coefficients = [b0 / a0, b1 / a0, b2 / a0, a1, a2];
+}
+
+/// Adds one port's samples into a plane sum, up-mixing a mono source to every channel.
 /// The other channel-count changes need the channel mixer, which this slice does not port: a down-mix
 /// or a 2-to-1 up-mix contributes nothing rather than contributing something that would only look
 /// right for one graph.
@@ -437,6 +678,107 @@ mod tests {
 
         for sample in graph.block() {
             assert_eq!(*sample, 0.25);
+        }
+    }
+
+    #[test]
+    fn the_destination_limits_at_full_scale() {
+        let mut loud = graph_with_gain(4.0);
+        loud.render_quantum();
+
+        assert!(
+            loud.block().iter().all(|sample| *sample == 1.0),
+            "a destination is a limiter, as the managed one is"
+        );
+
+        let mut inverted = Graph::new(RATE, 1);
+        let source = inverted.add_node(NodeKind::Constant);
+        inverted.connect(source, DESTINATION).expect("connects");
+        inverted.node_mut(source).unwrap().param_mut(0).unwrap().set_intrinsic(-3.0);
+        inverted.render_quantum();
+
+        assert!(
+            inverted.block().iter().all(|sample| *sample == -1.0),
+            "and it limits in both directions"
+        );
+    }
+
+    fn graph_with_filter(filter_type: FilterType) -> Graph {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        let filter = graph.add_node(NodeKind::Biquad);
+
+        graph.connect(source, filter).expect("connects");
+        graph.connect(filter, DESTINATION).expect("connects");
+
+        graph.node_mut(source).unwrap().param_mut(0).unwrap().set_intrinsic(1.0);
+        graph.set_filter_type(filter, filter_type);
+
+        graph
+    }
+
+    #[test]
+    fn a_lowpass_reaches_its_inputs_dc_value_once_settled() {
+        // A constant source is DC; a low-pass passes DC at unity once its state has settled, and it
+        // cannot have settled inside a single 128-frame quantum at 350 Hz - so this only holds if
+        // the filter's history survives between quanta.
+        let mut graph = graph_with_filter(FilterType::Lowpass);
+
+        crate::alloc_probe::begin();
+
+        for _ in 0..4 {
+            graph.render_quantum();
+        }
+
+        let allocated = crate::alloc_probe::end();
+
+        let settled = *graph.block().last().unwrap();
+        assert!(
+            (settled - 1.0).abs() < 1e-3,
+            "a settled low-pass passes DC at unity, got {settled}"
+        );
+        assert_eq!(allocated, 0, "the filter allocated while rendering");
+    }
+
+    #[test]
+    fn a_highpass_removes_the_dc_it_is_given() {
+        let mut graph = graph_with_filter(FilterType::Highpass);
+
+        // 32 quanta is 85 ms, ~94 decay time constants at 350 Hz with Q = 1 - long enough for the
+        // step transient to be gone. A third of a second of decay would not fit in four quanta
+        // (that measurement is what corrected this test's first tolerance).
+        for _ in 0..32 {
+            graph.render_quantum();
+        }
+
+        let settled = *graph.block().last().unwrap();
+        assert!(
+            settled.abs() < 1e-6,
+            "a settled high-pass rejects DC, got {settled}"
+        );
+    }
+
+    #[test]
+    fn the_silent_start_of_every_filter_is_silence() {
+        for filter_type in [
+            FilterType::Lowpass,
+            FilterType::Highpass,
+            FilterType::Bandpass,
+            FilterType::Lowshelf,
+            FilterType::Highshelf,
+            FilterType::Peaking,
+            FilterType::Notch,
+            FilterType::Allpass,
+        ] {
+            let mut graph = graph_with_filter(filter_type);
+
+            graph.render_quantum();
+
+            // Fresh state means the first output is the first input times b0 alone, and every
+            // response has a finite coefficient set - so nothing may be NaN or infinite.
+            for sample in graph.block() {
+                assert!(sample.is_finite(), "{filter_type:?} produced {sample}");
+            }
         }
     }
 

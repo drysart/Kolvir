@@ -16,6 +16,12 @@ namespace Kolvir.Feature.Audio.Tests;
 /// convention is for tests that reason about audio rather than about porting. If a platform ever
 /// disagrees, that is the finding and not the noise.
 /// </para>
+/// <para>
+/// One thing the golden side does that a node does not: <c>AudioDestinationNode</c> clamps to full
+/// scale as it writes the block, so a case that runs hot compares two different things - which is how
+/// the first shelf case here looked like the filter was being bypassed when it was being limited. The
+/// native destination now limits the same way, and a case may deliberately clip to pin that down.
+/// </para>
 /// </remarks>
 [TestClass]
 public sealed class GraphParityTests
@@ -93,6 +99,124 @@ public sealed class GraphParityTests
         Assert.AreEqual(0.375f, native[1], 0f);
     }
 
+    [TestMethod]
+    public void EveryBiquadResponseRendersTheSameOnBothSides()
+    {
+        foreach (var type in Enum.GetValues<BiquadFilterType>())
+        {
+            var managed = RenderManagedBiquad(type, filter => filter.Frequency.Value = 1200f);
+
+            var native = RenderNativeBiquad(type, (graph, filter) =>
+                graph.SetValue(filter, KolvirAudioAbi.FilterFrequency, 1200f));
+
+            CollectionAssert.AreEqual(managed, native, $"a constant through a {type}");
+
+            // A filter that is silent on both sides would agree vacuously. Every response's b0 is
+            // non-zero, so the first frame of a step is not.
+            Assert.AreNotEqual(0.0f, managed[0], $"{type} passed the first frame of a step unchanged");
+        }
+    }
+
+    [TestMethod]
+    public void ABiquadResolvesItsFrequencyOncePerQuantumTheSameWayOnBothSides()
+    {
+        // The managed node recomputes coefficients once per quantum from the parameters' values at the
+        // quantum's start rather than per frame. A ramp is how that shows: four quanta, four different
+        // coefficient sets, and one that a per-frame implementation would not produce.
+        var managed = RenderManagedBiquad(
+            BiquadFilterType.Lowpass,
+            filter =>
+            {
+                filter.Frequency.SetValueAtTime(200f, 0.0);
+                filter.Frequency.LinearRampToValueAtTime(4000f, Frames / (double)SampleRate);
+            });
+
+        var native = RenderNativeBiquad(
+            BiquadFilterType.Lowpass,
+            (graph, filter) =>
+            {
+                graph.SetValueAtTime(filter, KolvirAudioAbi.FilterFrequency, 200f, 0.0);
+                graph.LinearRampToValueAtTime(filter, KolvirAudioAbi.FilterFrequency, 4000f, Frames / (double)SampleRate);
+            });
+
+        CollectionAssert.AreEqual(managed, native, "a low-pass with a ramping cutoff");
+
+        // Four different coefficient sets means the output is not the same quantum four times over.
+        Assert.AreNotEqual(managed[0], managed[Frames - 1], "the cutoff moved, so the response did");
+    }
+
+    [TestMethod]
+    public void ABiquadsShelfGainAndQReachTheSameCoefficientsOnBothSides()
+    {
+        // The shelves and the peaking response are the only ones that read both gain and Q, and they
+        // are where `alpha`, `a` and the root terms are combined differently from the others.
+        foreach (var type in new[] { BiquadFilterType.Lowshelf, BiquadFilterType.Highshelf, BiquadFilterType.Peaking })
+        {
+            var managed = RenderManagedBiquad(type, filter =>
+            {
+                filter.Frequency.Value = 800f;
+                filter.Q.Value = 2.5f;
+                filter.Gain.Value = 9f;
+            });
+
+            var native = RenderNativeBiquad(type, (graph, filter) =>
+            {
+                graph.SetValue(filter, KolvirAudioAbi.FilterFrequency, 800f);
+                graph.SetValue(filter, KolvirAudioAbi.FilterQ, 2.5f);
+                graph.SetValue(filter, KolvirAudioAbi.FilterGain, 9f);
+            });
+
+            CollectionAssert.AreEqual(managed, native, $"{type} at 800 Hz, Q 2.5, 9 dB");
+        }
+    }
+
+    /// <summary>Builds a constant into a biquad into the destination, and renders it.</summary>
+    private static float[] RenderManagedBiquad(BiquadFilterType type, Action<BiquadFilterNode> configure)
+    {
+        using var context = new OfflineAudioContext(1, Frames, SampleRate);
+
+        var source = new ConstantSourceNode(context);
+        var filter = new BiquadFilterNode(context);
+
+        source.Offset.Value = 1.0f;
+        filter.Type = type;
+
+        source.Connect(filter).Connect(context.Destination);
+        source.Start();
+        configure(filter);
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 1, Frames);
+    }
+
+    /// <summary>Builds the same biquad natively and renders the same number of frames.</summary>
+    private static float[] RenderNativeBiquad(BiquadFilterType type, Action<KolvirAudioGraph, int> configure)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var filter = graph.AddNode(KolvirAudioAbi.NodeBiquad);
+
+        graph.Connect(source, filter);
+        graph.Connect(filter, KolvirAudioGraph.Destination);
+        graph.SetValue(source, KolvirAudioAbi.NodeParam, 1.0f);
+
+        // The response goes through the same numbers the managed enum declares; a mismatch there is
+        // what KolvirAudioAbiTests.TheNativeFilterTypeNumbersAreTheManagedEnumsValues pins down.
+        graph.SetFilterType(filter, (uint)type);
+
+        configure(graph, filter);
+
+        var output = new float[Frames];
+        graph.Render(output);
+
+        return output;
+    }
+
     /// <summary>Builds a constant into a gain into the destination, and renders it.</summary>
     private static float[] RenderManaged(
         int channels,
@@ -109,8 +233,13 @@ public sealed class GraphParityTests
 
         using var rendered = context.RenderToBuffer();
 
-        // Interleaved the way the native block is: this comparison is about the samples, so the layout
-        // has to be the same one on both sides.
+        return Interleave(rendered, channels, frames);
+    }
+
+    /// <summary>The rendered buffer as the native block's layout: interleaved by frame.</summary>
+    private static float[] Interleave(AudioBuffer rendered, int channels, int frames)
+    {
+        // This comparison is about the samples, so the layout has to be the same one on both sides.
         var interleaved = new float[frames * channels];
 
         for (var channel = 0; channel < channels; channel++)

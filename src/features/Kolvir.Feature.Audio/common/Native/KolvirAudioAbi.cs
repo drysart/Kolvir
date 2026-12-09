@@ -132,11 +132,42 @@ internal static class KolvirAudioAbi
 
     internal const uint NodeConstant = 1;
 
+    internal const uint NodeBiquad = 2;
+
     /// <summary>The destination's index in every graph.</summary>
     internal const int GraphDestination = 0;
 
     /// <summary>Both ported nodes' only parameter: gain, and offset.</summary>
     internal const uint NodeParam = 0;
+
+    /// <summary>The biquad's parameters, in the order its node declares them.</summary>
+    internal const uint FilterFrequency = 0;
+
+    internal const uint FilterDetune = 1;
+
+    internal const uint FilterQ = 2;
+
+    internal const uint FilterGain = 3;
+
+    /// <summary>
+    /// The eight responses, by the managed <see cref="BiquadFilterType"/>'s own values. That they agree
+    /// is asserted by a test rather than assumed, because an enum's order is not an ABI.
+    /// </summary>
+    internal const uint FilterLowpass = 0;
+
+    internal const uint FilterHighpass = 1;
+
+    internal const uint FilterBandpass = 2;
+
+    internal const uint FilterLowshelf = 3;
+
+    internal const uint FilterHighshelf = 4;
+
+    internal const uint FilterPeaking = 5;
+
+    internal const uint FilterNotch = 6;
+
+    internal const uint FilterAllpass = 7;
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct GraphOptions
@@ -172,4 +203,7 @@ internal static class KolvirAudioAbi
 
     [DllImport(Library, EntryPoint = "kolvir_graph_channels", ExactSpelling = true)]
     internal static extern uint GraphChannelCount(IntPtr graph);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_filter_type", ExactSpelling = true)]
+    internal static extern int SetFilterType(IntPtr graph, int node, uint filterType);
 }

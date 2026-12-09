@@ -9,7 +9,7 @@
 use std::os::raw::c_void;
 use std::slice;
 
-use crate::graph::{Graph, NodeKind, MAX_CHANNELS_PER_PORT};
+use crate::graph::{FilterType, Graph, NodeKind, MAX_CHANNELS_PER_PORT};
 
 /// The graph's construction arguments.
 #[repr(C)]
@@ -26,6 +26,9 @@ pub const KOLVIR_NODE_GAIN: u32 = 0;
 /// `ConstantSourceNode`: one parameter, `offset`.
 pub const KOLVIR_NODE_CONSTANT: u32 = 1;
 
+/// `BiquadFilterNode`: four parameters - frequency, detune, Q, gain - and a response.
+pub const KOLVIR_NODE_BIQUAD: u32 = 2;
+
 /// The return codes every entry point uses.
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = -1;
@@ -35,6 +38,7 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
     match kind {
         KOLVIR_NODE_GAIN => Some(NodeKind::Gain),
         KOLVIR_NODE_CONSTANT => Some(NodeKind::Constant),
+        KOLVIR_NODE_BIQUAD => Some(NodeKind::Biquad),
         _ => None,
     }
 }
@@ -237,6 +241,33 @@ pub unsafe extern "C" fn kolvir_graph_channels(graph: *mut Graph) -> u32 {
     }
 
     unsafe { (*graph).channels() as u32 }
+}
+
+/// Chooses a biquad's response, by the managed `BiquadFilterType`'s value.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_filter_type(
+    graph: *mut Graph,
+    node: i32,
+    filter_type: u32,
+) -> i32 {
+    if graph.is_null() || node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let Some(filter_type) = FilterType::from_u32(filter_type) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let graph = unsafe { &mut *graph };
+
+    if graph.set_filter_type(node as usize, filter_type) {
+        OK
+    } else {
+        REFUSED
+    }
 }
 
 /// Unused, and kept out of the header: the ABI carries no `void*` yet, and this is what keeps the

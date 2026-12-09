@@ -34,6 +34,11 @@
 #define KOLVIR_NODE_CONSTANT 1
 
 /**
+ * `BiquadFilterNode`: four parameters - frequency, detune, Q, gain - and a response.
+ */
+#define KOLVIR_NODE_BIQUAD 2
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -288,5 +293,13 @@ int32_t kolvir_graph_render(struct Graph *graph, float *out, uint32_t frames);
  * `graph` must be a live graph pointer.
  */
 uint32_t kolvir_graph_channels(struct Graph *graph);
+
+/**
+ * Chooses a biquad's response, by the managed `BiquadFilterType`'s value.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_set_filter_type(struct Graph *graph, int32_t node, uint32_t filter_type);
 
 #endif  /* KOLVIR_AUDIO_H */

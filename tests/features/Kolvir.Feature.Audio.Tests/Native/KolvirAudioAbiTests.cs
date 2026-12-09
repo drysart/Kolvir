@@ -134,4 +134,22 @@ public sealed class KolvirAudioAbiTests
             KolvirAudioAbi.Destroy(engine);
         }
     }
+
+    [TestMethod]
+    public void TheNativeFilterTypeNumbersAreTheManagedEnumsValues()
+    {
+        // An enum's declaration order is not an ABI, so the crate numbers the responses explicitly.
+        // That only works while the two lists are kept in step, and this is what keeps them in step:
+        // reordering either one without the other changes where a filter's response lands, silently.
+        KolvirAudioNative.EnsureLoaded();
+
+        Assert.AreEqual(KolvirAudioAbi.FilterLowpass, (uint)BiquadFilterType.Lowpass);
+        Assert.AreEqual(KolvirAudioAbi.FilterHighpass, (uint)BiquadFilterType.Highpass);
+        Assert.AreEqual(KolvirAudioAbi.FilterBandpass, (uint)BiquadFilterType.Bandpass);
+        Assert.AreEqual(KolvirAudioAbi.FilterLowshelf, (uint)BiquadFilterType.Lowshelf);
+        Assert.AreEqual(KolvirAudioAbi.FilterHighshelf, (uint)BiquadFilterType.Highshelf);
+        Assert.AreEqual(KolvirAudioAbi.FilterPeaking, (uint)BiquadFilterType.Peaking);
+        Assert.AreEqual(KolvirAudioAbi.FilterNotch, (uint)BiquadFilterType.Notch);
+        Assert.AreEqual(KolvirAudioAbi.FilterAllpass, (uint)BiquadFilterType.Allpass);
+    }
 }

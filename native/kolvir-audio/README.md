@@ -185,15 +185,28 @@ a *source of load*, this is the managed graph itself, ported against it as the r
   `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
   from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
   C#'s rather than a tidier one;
-- two of the eighteen nodes, `ConstantSourceNode` and `GainNode` - enough to be a graph;
+- three of the eighteen nodes - `ConstantSourceNode`, `GainNode` and `BiquadFilterNode`, the last with
+  all eight responses transcribed from `BiquadProcessor.Update` including its departure from the
+  letter of the specification: coefficients once per quantum, from the values at the quantum's start;
 - a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
   graph's node list grows and an index is also what an edge is.
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Three cases - a constant through a gain, a 128-frame ramp resolved per frame, and a mono
-source in a stereo context - and all three agree exactly on Windows x64 and macOS arm64. That is the
-harness the port scope says has to exist before any node is ported, and it now does.
+tolerance**. Six cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono source
+in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps across the
+render, and a shelf reading both gain and Q - and all six agree exactly on Windows x64 and macOS
+arm64. That is the harness the port scope says has to exist before any node is ported, and it now
+does.
+
+Two things that harness taught, both of which would have been a wrong number later:
+
+- A first shelf case compared a filter that was being *limited* against one that was not, because
+  `AudioDestinationNode` clamps to full scale as it writes the block and the native destination did
+  not. The native destination limits the same way now, and a case clips deliberately to pin it down.
+- A high-pass settling test failed at 1e-6 after four quanta. The filter was right and the tolerance
+  was not: at Q = 1 a 350 Hz high-pass needs about 94 time constants, so it needs 85 ms rather than
+  10.7 ms to reject DC.
 
 Deliberately not here, and where the next slice starts: the command ring (this graph is mutated
 directly from the control side, which is safe in a test and not in an application), the rest of the

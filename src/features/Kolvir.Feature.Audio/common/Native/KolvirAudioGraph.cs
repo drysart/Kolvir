@@ -94,6 +94,15 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
         }
     }
 
+    /// <summary>Chooses a biquad's response.</summary>
+    internal void SetFilterType(int node, uint filterType)
+    {
+        if (KolvirAudioAbi.SetFilterType(_handle, node, filterType) != 0)
+        {
+            throw new InvalidOperationException("the graph refused the response");
+        }
+    }
+
     /// <summary>Renders frames into <paramref name="output"/>, interleaved.</summary>
     internal void Render(Span<float> output)
     {
