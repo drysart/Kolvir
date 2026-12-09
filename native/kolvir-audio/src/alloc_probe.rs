@@ -23,6 +23,14 @@ thread_local! {
 
     /// How many allocations this thread made while `COUNTING` was true.
     static COUNT: Cell<u64> = const { Cell::new(0) };
+
+    /// How many frees this thread made while `COUNTING` was true.
+    ///
+    /// The other half of the same promise, and a newer one: a payload that changes while the graph
+    /// runs - a curve, a convolver's response - is a box the render half puts down, and a box dropped
+    /// there is a free on a thread that is meant to do neither. The allocation counter cannot see that,
+    /// so it is counted here.
+    static FREED: Cell<u64> = const { Cell::new(0) };
 }
 
 pub struct CountingAllocator;
@@ -34,6 +42,15 @@ fn note() {
     let _ = COUNTING.try_with(|counting| {
         if counting.get() {
             let _ = COUNT.try_with(|count| count.set(count.get() + 1));
+        }
+    });
+}
+
+#[inline]
+fn note_free() {
+    let _ = COUNTING.try_with(|counting| {
+        if counting.get() {
+            let _ = FREED.try_with(|freed| freed.set(freed.get() + 1));
         }
     });
 }
@@ -55,6 +72,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        note_free();
         System.dealloc(ptr, layout)
     }
 }
@@ -65,6 +83,7 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 /// Starts counting on the calling thread, from zero. Called on the render thread, from `render`.
 pub fn begin() {
     let _ = COUNT.try_with(|count| count.set(0));
+    let _ = FREED.try_with(|freed| freed.set(0));
     let _ = COUNTING.try_with(|counting| counting.set(true));
 }
 
@@ -72,4 +91,13 @@ pub fn begin() {
 pub fn end() -> u64 {
     let _ = COUNTING.try_with(|counting| counting.set(false));
     COUNT.try_with(Cell::get).unwrap_or(0)
+}
+
+/// How many frees the last counted region made, which is what `end` was not needed to answer.
+///
+/// Test-only: the allocation count is what the render path itself reports, and a free is a question
+/// only a test asks.
+#[cfg(test)]
+pub fn frees() -> u64 {
+    FREED.try_with(Cell::get).unwrap_or(0)
 }

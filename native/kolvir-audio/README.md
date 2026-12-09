@@ -199,7 +199,7 @@ a *source of load*, this is the managed graph itself, ported against it as the r
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Forty-one cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Forty-three cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
@@ -213,9 +213,10 @@ time and offset, three loop regions, a source read at two rates, every standard 
 oscillator, six combinations of its start and stop, a frequency that ramps across the render, three
 detunes, three frequencies with no table to read, a waveform built from Fourier coefficients, a
 convolver with one partition, one with three, one with sixteen, one with a stereo response that differs
-by channel, one with a mono response against a stereo input, one normalized and one dry, four
-feedback loops through a delay, and a cycle that nothing can break - and all forty-one agree
-on Windows x64 and macOS arm64. Thirty-six of them agree *exactly*; the five oscillator cases that
+by channel, one with a mono response against a stereo input, one normalized and one dry, one whose
+response is replaced before it renders and one that gives its response up, four
+feedback loops through a delay, and a cycle that nothing can break - and all forty-three agree
+on Windows x64 and macOS arm64. Thirty-eight of them agree *exactly*; the five oscillator cases that
 produce sound are compared within the cancellation floor described below, which is the only tolerance
 this harness has ever needed and the only place the two runtimes disagree. Every one of them builds
 its graph through the command ring, so a mutation that arrived late or out of order would show up as a
@@ -416,10 +417,18 @@ And the one that is a decision rather than an arithmetic slip: a response longer
 failing on the allocation would be a worse answer than saying no, and the refusal is the managed node's
 own limit rather than one invented here.
 
-Replacing a response while the graph runs is deliberately not here yet, and it is the one gap in this
-node: the shape for it exists - the wave shaper's curve mailbox already carries a payload that changes
-mid-render and hands the old one back for reuse - and the convolver would need it generalised from
-`Box<[f32]>` to any box, because its payload is megabytes of spectra rather than a curve.
+Replacing a response while the graph runs, and giving one up, both work: the impulse travels in the
+same mailbox the wave shaper's curve does, which is now `Mailbox<T>` rather than a curve's own - a box
+with one owner at a time, slots indexed by the command's ordinal, `consumed` telling the control half
+when a slot is its own again. The two payloads differ only in what happens to a box that comes back: a
+curve's is refilled, and a response's is eight megabytes of spectra that are *dropped*, on the control
+thread, where a free is a thing that may happen.
+
+That last sentence is now an assertion rather than a comment. The allocation probe counted allocations
+and no frees, so "the render thread does not free" was a promise nobody could fail; it counts both now,
+and a test renders an impulse swap under it and requires zero of each. It is a different question from
+the one the other tests ask - a dropped box leaks nothing and produces no wrong sample - so nothing else
+in the harness would have caught it.
 
 ## Cycles
 

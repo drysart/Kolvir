@@ -1418,6 +1418,44 @@ public sealed class GraphParityTests
         CollectionAssert.AreEqual(managed, nativeRendered, "a response of sixteen partitions");
     }
 
+    [TestMethod]
+    public void AReplacedConvolverResponseIsTheSameOnBothSides()
+    {
+        // The response a convolver is constructed with is not the one it renders with: both sides get a
+        // first response and then a second before anything renders, and the second is what must come
+        // out. It is the runtime path with the timing taken out - an offline context cannot swap a
+        // buffer mid-render, so "before the first quantum" is the furthest this comparison reaches.
+        var input = ConvolverInput(1, Frames);
+        var first = new float[128];
+        var second = new float[300];
+
+        first[0] = 1f;
+        second[7] = 0.5f;
+        second[200] = 0.25f;
+
+        var managed = RenderManagedConvolver(1, input, 1, second, normalize: false, before: first);
+        var native = RenderNativeConvolver(1, input, 1, second, normalize: false, before: first);
+
+        CollectionAssert.AreEqual(managed, native, "the second response");
+    }
+
+    [TestMethod]
+    public void AConvolverThatGivesUpItsResponseIsTheSameOnBothSides()
+    {
+        // Setting the managed node's `Buffer` to null makes it dry again, and the native node's
+        // `ClearImpulse` is the same thing. Both are given a response first, so this is the removal
+        // path rather than a node that never had one.
+        var input = ConvolverInput(1, Frames);
+        var response = new float[128];
+
+        response[5] = 1f;
+
+        var managed = RenderManagedConvolver(1, input, 0, [], normalize: true, before: response);
+        var native = RenderNativeConvolver(1, input, 0, [], normalize: true, before: response);
+
+        CollectionAssert.AreEqual(managed, native, "a response given up before the render");
+    }
+
     /// <summary>A deterministic input, planar over <paramref name="channels"/>.</summary>
     private static float[] ConvolverInput(int channels, int frames)
     {
@@ -1456,12 +1494,19 @@ public sealed class GraphParityTests
     }
 
     /// <summary>Renders an input through a managed convolver.</summary>
+    /// <param name="channels">The input's width.</param>
+    /// <param name="input">The planar input.</param>
+    /// <param name="responseChannels">The response's width, or zero for a node with no response.</param>
+    /// <param name="response">The planar response.</param>
+    /// <param name="normalize">Whether the node scales its response to unit energy.</param>
+    /// <param name="before">A response given first and then replaced or removed, or null for none.</param>
     private static float[] RenderManagedConvolver(
         int channels,
         float[] input,
         int responseChannels,
         float[] response,
-        bool normalize)
+        bool normalize,
+        float[]? before = null)
     {
         using var context = new OfflineAudioContext(channels, Frames, SampleRate);
 
@@ -1487,22 +1532,22 @@ public sealed class GraphParityTests
             Normalize = normalize,
         };
 
+        if (before is not null)
+        {
+            using var first = Impulse(context, 1, before);
+
+            convolver.Buffer = first;
+        }
+
         if (responseChannels > 0)
         {
-            var responseFrames = response.Length / responseChannels;
-            using var impulse = new AudioBuffer(responseChannels, responseFrames, SampleRate);
-
-            for (var channel = 0; channel < responseChannels; channel++)
-            {
-                var plane = impulse.GetChannelData(channel);
-
-                for (var frame = 0; frame < responseFrames; frame++)
-                {
-                    plane[frame] = response[(channel * responseFrames) + frame];
-                }
-            }
+            using var impulse = Impulse(context, responseChannels, response);
 
             convolver.Buffer = impulse;
+        }
+        else if (before is not null)
+        {
+            convolver.Buffer = null;
         }
 
         source.Connect(convolver);
@@ -1514,13 +1559,33 @@ public sealed class GraphParityTests
         return Interleave(rendered, channels, Frames);
     }
 
+    /// <summary>One response as a managed buffer, which the setter copies out of immediately.</summary>
+    private static AudioBuffer Impulse(AudioContext context, int channels, float[] samples)
+    {
+        var frames = samples.Length / channels;
+        var buffer = new AudioBuffer(channels, frames, SampleRate);
+
+        for (var channel = 0; channel < channels; channel++)
+        {
+            var plane = buffer.GetChannelData(channel);
+
+            for (var frame = 0; frame < frames; frame++)
+            {
+                plane[frame] = samples[(channel * frames) + frame];
+            }
+        }
+
+        return buffer;
+    }
+
     /// <summary>Renders the same input through the same convolver, natively.</summary>
     private static float[] RenderNativeConvolver(
         int channels,
         float[] input,
         int responseChannels,
         float[] response,
-        bool normalize)
+        bool normalize,
+        float[]? before = null)
     {
         KolvirAudioNative.EnsureLoaded();
 
@@ -1530,9 +1595,11 @@ public sealed class GraphParityTests
         var frames = input.Length / channels;
         var source = graph.AddBufferSource(channels, frames, SampleRate, input);
 
+        // The construction path when there is one response and it is the first, and the mailbox path
+        // when the node's response is going to change - which keeps both covered.
         int convolver;
 
-        if (responseChannels > 0)
+        if (before is null && responseChannels > 0)
         {
             var responseFrames = response.Length / responseChannels;
 
@@ -1546,6 +1613,26 @@ public sealed class GraphParityTests
         else
         {
             convolver = graph.AddNode(KolvirAudioAbi.NodeConvolver);
+        }
+
+        if (before is not null)
+        {
+            Assert.IsTrue(
+                graph.SetImpulse(convolver, 1, before.Length, SampleRate, before, normalize),
+                "the first response");
+        }
+
+        if (before is not null && responseChannels == 0)
+        {
+            Assert.IsTrue(graph.ClearImpulse(convolver), "and then no response");
+        }
+        else if (before is not null)
+        {
+            var responseFrames = response.Length / responseChannels;
+
+            Assert.IsTrue(
+                graph.SetImpulse(convolver, responseChannels, responseFrames, SampleRate, response, normalize),
+                "the second response");
         }
 
         Assert.IsTrue(graph.Connect(source, convolver), "the input reaches the convolver");

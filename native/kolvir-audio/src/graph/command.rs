@@ -58,6 +58,12 @@ pub enum CommandKind {
 
     /// An oscillator takes a different waveform, which travels as a bank the control half built.
     SetWave,
+
+    /// A convolver takes a new impulse response, which travels in a mailbox slot.
+    SetImpulse,
+
+    /// A convolver gives up its response and passes its input through again.
+    ClearImpulse,
 }
 
 /// One thing the render thread must do at the next quantum boundary.
@@ -201,6 +207,26 @@ impl Command {
             kind: CommandKind::SetWave,
             node: node as u32,
             detail: index as u32,
+            ..Self::empty()
+        }
+    }
+
+    /// Asks for a convolver to take the response in a mailbox slot.
+    pub const fn set_impulse(node: usize, slot: u32) -> Self {
+        Self {
+            kind: CommandKind::SetImpulse,
+            node: node as u32,
+            detail: slot,
+            ..Self::empty()
+        }
+    }
+
+    /// Asks for a convolver to give up its response, returning it through the mailbox slot named.
+    pub const fn clear_impulse(node: usize, slot: u32) -> Self {
+        Self {
+            kind: CommandKind::ClearImpulse,
+            node: node as u32,
+            detail: slot,
             ..Self::empty()
         }
     }

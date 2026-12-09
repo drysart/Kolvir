@@ -550,6 +550,103 @@ impl ConvolverData {
 // names them is published through the ring, and never again. The tail is the render thread's alone.
 unsafe impl Sync for ConvolverData {}
 
+/// Transforms an impulse response into partitions, or refuses it.
+///
+/// `samples` is planar: `channels` planes of `frames` samples each. Every channel is scaled to unit
+/// energy unless `normalize` says not to, which is the managed node's own rule - a response is a shape
+/// rather than a level - and it is applied here, once, rather than per sample by the walk.
+///
+/// A response longer than ten seconds is refused rather than allocated: its partitions are megabytes,
+/// and the specification's unlimited length is a way to run out of memory. More than two channels is
+/// accepted and only the first two are used, which is what the managed node does with a third.
+///
+/// This is the one piece of a convolver that is not realtime, so it runs on whichever thread asked for
+/// the response rather than on the one that convolves with it.
+fn build_convolver(
+    frames: usize,
+    channels: usize,
+    rate: u32,
+    samples: &[f32],
+    normalize: bool,
+) -> Option<Box<ConvolverData>> {
+    if frames == 0 || channels == 0 || rate == 0 {
+        return None;
+    }
+
+    if frames as f64 / rate as f64 > MAX_IMPULSE_SECONDS {
+        return None;
+    }
+
+    let count = channels.checked_mul(frames)?;
+
+    if samples.len() < count {
+        return None;
+    }
+
+    let transform = Fft::new(CONVOLVER_SIZE)?;
+    let channels = channels.min(MAX_CONVOLVER_CHANNELS);
+    let partitions = frames.div_ceil(FRAMES_PER_QUANTUM);
+    let spectra = channels * partitions * CONVOLVER_SIZE;
+    let mut response_real = vec![0.0f32; spectra].into_boxed_slice();
+    let mut response_imaginary = vec![0.0f32; spectra].into_boxed_slice();
+
+    let mut real = vec![0.0f32; CONVOLVER_SIZE];
+    let mut imaginary = vec![0.0f32; CONVOLVER_SIZE];
+
+    for channel in 0..channels {
+        let plane = &samples[channel * frames..(channel + 1) * frames];
+        let mut energy = 0.0f64;
+
+        for sample in plane {
+            // The managed accumulator's own types: each term is a `f32` widened, and the sum is an
+            // `f64` because a long response's energy does not fit one.
+            energy += *sample as f64 * *sample as f64;
+        }
+
+        let gain = if normalize && energy > 0.0 {
+            1.0 / energy.sqrt()
+        } else {
+            1.0
+        };
+
+        for partition in 0..partitions {
+            real.fill(0.0);
+            imaginary.fill(0.0);
+
+            let offset = partition * FRAMES_PER_QUANTUM;
+
+            for index in 0..FRAMES_PER_QUANTUM {
+                if offset + index < frames {
+                    real[index] = (plane[offset + index] as f64 * gain) as f32;
+                }
+            }
+
+            if !transform.forward(&mut real, &mut imaginary) {
+                return None;
+            }
+
+            let start = ((channel * partitions) + partition) * CONVOLVER_SIZE;
+
+            response_real[start..start + CONVOLVER_SIZE].copy_from_slice(&real);
+            response_imaginary[start..start + CONVOLVER_SIZE].copy_from_slice(&imaginary);
+        }
+    }
+
+    // One tail line per channel, the whole response plus a block of room: a partition's contribution
+    // starts one partition-length further along, so the line has to be able to hold the last
+    // partition's second half before the shift discards it.
+    let line = (partitions * FRAMES_PER_QUANTUM) + FRAMES_PER_QUANTUM;
+
+    Some(Box::new(ConvolverData {
+        transform,
+        partitions,
+        channels,
+        response_real,
+        response_imaginary,
+        tail: UnsafeCell::new(vec![0.0f32; MAX_CONVOLVER_CHANNELS * line].into_boxed_slice()),
+    }))
+}
+
 /// An `OscillatorNode`'s tables and the phase it reads them at.
 ///
 /// The bank is the control half's, like a buffer: it is built before the command that names it and
@@ -580,26 +677,6 @@ impl OscState {
 
     fn is_attached(&self) -> bool {
         !self.bank.is_null()
-    }
-}
-
-/// A `ConvolverNode`'s response, once one is attached.
-///
-/// A convolver without one passes its input straight through, which is what the managed node does
-/// before its `Buffer` is given - so an unattached node is not a silent one, and `is_attached` is a
-/// question about which of two behaviours the node is in rather than about whether it can render.
-#[derive(Clone, Copy)]
-struct ConvolverState {
-    data: *mut ConvolverData,
-}
-
-impl ConvolverState {
-    const NONE: Self = Self {
-        data: std::ptr::null_mut(),
-    };
-
-    fn is_attached(&self) -> bool {
-        !self.data.is_null()
     }
 }
 
@@ -685,8 +762,14 @@ pub struct Node {
     source: SourceState,
     /// An oscillator's tables and where in them it is, once one is attached.
     oscill: OscState,
-    /// A convolver's response, once one is attached.
-    convolver: ConvolverState,
+    /// A convolver's response, or none: a convolver without one passes its input through, which is
+    /// what the managed node does before its `Buffer` is given.
+    ///
+    /// The node owns the box, because the walk is the only thing that reads it and a box it can put
+    /// down and pick up is one whose old contents travel back to the control half to be freed there -
+    /// a response is megabytes, and freeing one on the render thread is the one thing worse than
+    /// allocating one.
+    convolver: Option<Box<ConvolverData>>,
     /// A convolver's four working spectra, of `CONVOLVER_SIZE` each: the transformed block, and the
     /// product being inverted. The node's own, because they are a few kilobytes rather than megabytes
     /// - the response itself is the control half's.
@@ -754,7 +837,7 @@ impl Node {
             reduction: 0.0,
             source: SourceState::NONE,
             oscill: OscState::NONE,
-            convolver: ConvolverState::NONE,
+            convolver: None,
             convolver_scratch: vec![0.0; 4 * CONVOLVER_SIZE],
         }
     }
@@ -789,7 +872,10 @@ impl Node {
         // beginning, unstarted, which is what a freshly built node is.
         self.source = SourceState::NONE;
         self.oscill = OscState::NONE;
-        self.convolver = ConvolverState::NONE;
+        // A slot is registered once and never again - the registration above refuses any slot but the
+        // next free one - so this cannot be dropping a response the walk still holds. It is here for
+        // the promise a placeholder makes rather than for a case that happens.
+        self.convolver = None;
 
         for sample in self.convolver_scratch.iter_mut() {
             *sample = 0.0;
@@ -871,9 +957,9 @@ impl Node {
         self.oscill.bank = bank;
     }
 
-    /// Hands this node a convolver's response.
-    fn attach_convolver(&mut self, data: *mut ConvolverData) {
-        self.convolver = ConvolverState { data };
+    /// Hands this node a convolver's response - or none - and gives back the one it was using.
+    fn set_convolver(&mut self, data: Option<Box<ConvolverData>>) -> Option<Box<ConvolverData>> {
+        std::mem::replace(&mut self.convolver, data)
     }
 
     /// Takes a new curve, and gives up the one this node was shaping with.
@@ -1264,23 +1350,13 @@ impl WaveBanks {
 
 /// Where a wave shaper's curve travels from the thread that sets it to the thread that shapes with it.
 ///
-/// A curve is a list, so it cannot ride in a command the way a number can. It travels in a box instead,
-/// and the box is owned by exactly one thread at a time: the control half fills one and enqueues a
-/// command naming its slot, the render half takes that box and puts the one it was using back in the
-/// same slot. Neither thread ever writes bytes the other is reading.
-///
-/// The slots are indexed by the *ordinal* of the command, so a command and its box are the same slot
-/// and the same number: `RING_CAPACITY` of them is enough, because no more than that many commands can
-/// be waiting. A box that comes back is reused, so a curve that changes constantly allocates nothing
-/// after the first few changes.
+/// The travelling is [`Mailbox`]'s; what is here is the reuse. A box that comes back is refilled rather
+/// than dropped, so a curve that changes constantly allocates nothing after the first few changes - and
+/// a box from one slot can serve any other, which matters because consecutive sets always land in
+/// different slots.
 struct CurveMailbox {
-    /// Filled by the control half, taken by the render half.
-    incoming: Vec<Option<Box<[f32]>>>,
-    /// Published by the render half, taken back by the control half. The ordinal is the command that
-    /// finished with the box.
-    returned: Vec<Option<(u64, Box<[f32]>)>>,
-    /// Which ordinal last used each slot, so the control half knows when a slot is its own again.
-    sent: Vec<Option<u64>>,
+    /// The slots a curve travels in.
+    boxes: Mailbox<[f32]>,
     /// Boxes taken back and ready to be filled again. A box that came back from one slot can serve any
     /// other, which matters because consecutive sets always land in different slots.
     spare: Vec<Box<[f32]>>,
@@ -1289,12 +1365,93 @@ struct CurveMailbox {
 impl CurveMailbox {
     fn new() -> Self {
         Self {
-            incoming: (0..RING_CAPACITY).map(|_| None).collect(),
-            returned: (0..RING_CAPACITY).map(|_| None).collect(),
-            sent: (0..RING_CAPACITY).map(|_| None).collect(),
+            boxes: Mailbox::new(),
             // Room for every spare it holds, so handing a box back never grows the list on a thread
             // that is meant to be done allocating.
             spare: Vec::with_capacity(8),
+        }
+    }
+}
+
+/// A payload that changes while the graph runs, carried in a box that one thread owns at a time.
+///
+/// A list is not a number and cannot ride in a command the way a gain can, so the payload travels in a
+/// box instead and the box is owned by exactly one thread: the control half fills one and enqueues a
+/// command naming its slot, the render half takes that box and puts the one it was holding back in the
+/// same slot. Neither thread ever writes bytes the other is reading.
+///
+/// The slots are indexed by the *ordinal* of the command, so a command and its box are the same slot
+/// and the same number: `RING_CAPACITY` of them is enough, because no more than that many commands can
+/// be waiting. `sent` and `consumed` are what tell the control half when a slot is its own again.
+///
+/// Two payloads use this now - a wave shaper's curve and a convolver's impulse response - and they
+/// differ only in what they do with a box that comes back: a curve's is refilled, and a response's is
+/// megabytes of spectra that are dropped.
+///
+/// `?Sized` because a curve is a slice and a response is a struct: the box, not the payload, is what
+/// has one owner at a time.
+struct Mailbox<T: ?Sized> {
+    /// Filled by the control half, taken by the render half.
+    incoming: Vec<Option<Box<T>>>,
+    /// Published by the render half, taken back by the control half, with the ordinal of the command
+    /// that finished with the box.
+    returned: Vec<Option<(u64, Box<T>)>>,
+    /// Which ordinal last used each slot.
+    sent: Vec<Option<u64>>,
+}
+
+impl<T: ?Sized> Mailbox<T> {
+    fn new() -> Self {
+        Self {
+            incoming: (0..RING_CAPACITY).map(|_| None).collect(),
+            returned: (0..RING_CAPACITY).map(|_| None).collect(),
+            sent: (0..RING_CAPACITY).map(|_| None).collect(),
+        }
+    }
+
+    /// Whether the slot may be filled: nothing sent through it is still in flight.
+    fn is_free(&self, index: usize, consumed: u64) -> bool {
+        match self.sent[index] {
+            Some(previous) => consumed > previous,
+            None => true,
+        }
+    }
+
+    /// Hands a box to the render half, through the slot named by the ordinal it will travel with.
+    fn put(&mut self, index: usize, ordinal: u64, boxed: Box<T>) {
+        self.incoming[index] = Some(boxed);
+        self.sent[index] = Some(ordinal);
+    }
+
+    /// Marks a slot as in flight without a box in it, which is what a command that *removes* a payload
+    /// needs: it still has to own a slot, because the half that was holding the old box has to put it
+    /// somewhere.
+    fn reserve(&mut self, index: usize, ordinal: u64) {
+        self.sent[index] = Some(ordinal);
+    }
+
+    /// One slot's box, for the render half to take.
+    fn take(&mut self, index: usize) -> Option<Box<T>> {
+        self.incoming.get_mut(index).and_then(Option::take)
+    }
+
+    /// Puts a box the render half has finished with back, for the control half.
+    fn give_back(&mut self, index: usize, ordinal: u64, boxed: Box<T>) {
+        if let Some(entry) = self.returned.get_mut(index) {
+            *entry = Some((ordinal, boxed));
+        }
+    }
+
+    /// Visits every box the render half has finished with, so the caller can refill or drop each.
+    fn sweep(&mut self, consumed: u64, mut each: impl FnMut(Box<T>)) {
+        for slot in self.returned.iter_mut() {
+            if let Some((tag, _)) = slot {
+                if *tag < consumed {
+                    if let Some((_, boxed)) = slot.take() {
+                        each(boxed);
+                    }
+                }
+            }
         }
     }
 }
@@ -1362,8 +1519,12 @@ pub struct Control {
     /// every slot, and like the coefficients it arrives before the registration and never changes.
     buffers: UnsafeCell<Vec<Option<AudioBufferData>>>,
     /// One impulse response per slot, transformed into partitions here. Far too large to reserve for
-    /// every slot, and it arrives before the registration that names it.
+    /// every slot, and it arrives before the registration that names it - which then moves the box into
+    /// the node, so a response has exactly one owner at a time.
     convolvers: UnsafeCell<Vec<Option<Box<ConvolverData>>>>,
+    /// Responses on their way to a convolver that is already rendering, and the old ones on their way
+    /// back to be freed here.
+    impulses: UnsafeCell<Mailbox<ConvolverData>>,
     /// The wavetables an oscillator reads, built here because a render thread may not allocate and a
     /// bank is far too large to reserve for every slot.
     ///
@@ -1432,6 +1593,7 @@ impl Control {
             curves: UnsafeCell::new(CurveMailbox::new()),
             buffers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             convolvers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
+            impulses: UnsafeCell::new(Mailbox::new()),
             waves: UnsafeCell::new(WaveBanks::new()),
             osc_waves: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             pushed: AtomicU64::new(0),
@@ -1589,86 +1751,8 @@ impl Control {
         samples: &[f32],
         normalize: bool,
     ) -> bool {
-        if frames == 0 || channels == 0 || rate == 0 {
+        let Some(data) = build_convolver(frames, channels, rate, samples, normalize) else {
             return false;
-        }
-
-        if frames as f64 / rate as f64 > MAX_IMPULSE_SECONDS {
-            return false;
-        }
-
-        let Some(count) = channels.checked_mul(frames) else {
-            return false;
-        };
-
-        if samples.len() < count {
-            return false;
-        }
-
-        let Some(transform) = Fft::new(CONVOLVER_SIZE) else {
-            return false;
-        };
-
-        let channels = channels.min(MAX_CONVOLVER_CHANNELS);
-        let partitions = frames.div_ceil(FRAMES_PER_QUANTUM);
-        let spectra = channels * partitions * CONVOLVER_SIZE;
-        let mut response_real = vec![0.0f32; spectra].into_boxed_slice();
-        let mut response_imaginary = vec![0.0f32; spectra].into_boxed_slice();
-
-        let mut real = vec![0.0f32; CONVOLVER_SIZE];
-        let mut imaginary = vec![0.0f32; CONVOLVER_SIZE];
-
-        for channel in 0..channels {
-            let plane = &samples[channel * frames..(channel + 1) * frames];
-            let mut energy = 0.0f64;
-
-            for sample in plane {
-                // The managed accumulator's own types: each term is a `f32` widened, and the sum is an
-                // `f64` because a long response's energy does not fit one.
-                energy += *sample as f64 * *sample as f64;
-            }
-
-            let gain = if normalize && energy > 0.0 {
-                1.0 / energy.sqrt()
-            } else {
-                1.0
-            };
-
-            for partition in 0..partitions {
-                real.fill(0.0);
-                imaginary.fill(0.0);
-
-                let offset = partition * FRAMES_PER_QUANTUM;
-
-                for index in 0..FRAMES_PER_QUANTUM {
-                    if offset + index < frames {
-                        real[index] = (plane[offset + index] as f64 * gain) as f32;
-                    }
-                }
-
-                if !transform.forward(&mut real, &mut imaginary) {
-                    return false;
-                }
-
-                let start = ((channel * partitions) + partition) * CONVOLVER_SIZE;
-
-                response_real[start..start + CONVOLVER_SIZE].copy_from_slice(&real);
-                response_imaginary[start..start + CONVOLVER_SIZE].copy_from_slice(&imaginary);
-            }
-        }
-
-        // One tail line per channel, the whole response plus a block of room: a partition's
-        // contribution starts one partition-length further along, so the line has to be able to hold
-        // the last partition's second half before the shift discards it.
-        let line = (partitions * FRAMES_PER_QUANTUM) + FRAMES_PER_QUANTUM;
-
-        let data = ConvolverData {
-            transform,
-            partitions,
-            channels,
-            response_real,
-            response_imaginary,
-            tail: UnsafeCell::new(vec![0.0f32; MAX_CONVOLVER_CHANNELS * line].into_boxed_slice()),
         };
 
         // SAFETY: this thread is the only writer, and only for a slot no registration has named yet.
@@ -1676,7 +1760,7 @@ impl Control {
 
         match slots.get_mut(slot) {
             Some(entry) => {
-                *entry = Some(Box::new(data));
+                *entry = Some(data);
                 true
             }
 
@@ -1684,19 +1768,13 @@ impl Control {
         }
     }
 
-    /// One slot's response, for the render side to attach when the registration arrives.
-    fn convolver_of(&self, slot: usize) -> Option<*mut ConvolverData> {
-        // SAFETY: only this thread writes the vector, before the registration, so an entry read here
-        // is one this thread has already published.
-        let slots = unsafe { &*self.convolvers.get() };
+    /// One slot's built response, moved into the node that the registration names.
+    fn convolver_of(&self, slot: usize) -> Option<Box<ConvolverData>> {
+        // SAFETY: only this thread writes the vector, before the registration, and it takes the entry
+        // out here so the box has one owner from this point on.
+        let slots = unsafe { &mut *self.convolvers.get() };
 
-        slots
-            .get(slot)
-            .and_then(|data| data.as_ref())
-            // SAFETY: the response's arrays are immutable from here on and the tail is behind an
-            // `UnsafeCell`, so a mutable pointer to the whole is a pointer to memory whose only
-            // changeable part says so.
-            .map(|data| data.as_ref() as *const ConvolverData as *mut ConvolverData)
+        slots.get_mut(slot).and_then(Option::take)
     }
 
     /// Claims a slot for a convolver whose response travels with the claim.
@@ -1727,6 +1805,96 @@ impl Control {
         }
 
         Some(slot)
+    }
+
+    /// Asks a convolver to convolve with a new response, which takes effect at the next quantum
+    /// boundary.
+    ///
+    /// The partitions are transformed here, because a response is megabytes and the render thread may
+    /// not allocate one. The box travels through the mailbox, and the response the node was using
+    /// travels back the same way to be freed here - freeing one on the render thread is the one thing
+    /// worse than allocating one.
+    ///
+    /// # Returns
+    /// False when the response cannot be used, or when the slot this set would travel in is still
+    /// holding a command the render thread has not consumed - which needs a queue's worth of sets to
+    /// happen at all, and is a refusal rather than an overwrite.
+    pub fn set_impulse(
+        &self,
+        node: usize,
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        samples: &[f32],
+        normalize: bool,
+    ) -> bool {
+        let Some(data) = build_convolver(frames, channels, rate, samples, normalize) else {
+            return false;
+        };
+
+        self.send_impulse(node, Some(data))
+    }
+
+    /// Asks a convolver to pass its input through again, which is what setting the managed node's
+    /// `Buffer` to null does.
+    pub fn clear_impulse(&self, node: usize) -> bool {
+        self.send_impulse(node, None)
+    }
+
+    /// Sends one response, or the absence of one, through the mailbox.
+    fn send_impulse(&self, node: usize, data: Option<Box<ConvolverData>>) -> bool {
+        // The ordinal this push will take. Single producer, so nothing else can claim it first.
+        let ordinal = self.pushed.load(Ordering::Acquire);
+        let index = (ordinal % RING_CAPACITY as u64) as usize;
+
+        // SAFETY: the mailbox has one writer per slot at a time - this thread fills a slot only when
+        // the render thread has finished with the command that used it last.
+        let mailbox = unsafe { &mut *self.impulses.get() };
+
+        if !mailbox.is_free(index, self.consumed()) {
+            return false;
+        }
+
+        // Every response the render thread has finished with is dropped here, on a thread where a free
+        // is a thing that may happen. They are not kept for reuse: a response's parts are its own, and
+        // a second one is a second transform rather than a refill.
+        mailbox.sweep(self.consumed(), drop);
+
+        let command = match data {
+            Some(data) => {
+                mailbox.put(index, ordinal, data);
+
+                Command::set_impulse(node, index as u32)
+            }
+
+            // A removal still owns a slot: the half holding the old response has to put it somewhere.
+            None => {
+                mailbox.reserve(index, ordinal);
+
+                Command::clear_impulse(node, index as u32)
+            }
+        };
+
+        self.push(command)
+    }
+
+    /// One slot's response, for the render thread to take.
+    fn take_impulse(&self, index: usize) -> Option<Box<ConvolverData>> {
+        // SAFETY: the control thread filled this slot before enqueuing the command naming it, and the
+        // release on the queue is what published it; nothing else touches the slot until this command
+        // is consumed.
+        let mailbox = unsafe { &mut *self.impulses.get() };
+
+        mailbox.take(index)
+    }
+
+    /// Puts a response the render thread has finished with back, for the control thread to free.
+    fn return_impulse(&self, index: usize, ordinal: u64, data: Box<ConvolverData>) {
+        // SAFETY: the same slot, now written by the render thread and read by the control thread only
+        // after it sees this command's ordinal consumed.
+        let mailbox = unsafe { &mut *self.impulses.get() };
+
+        mailbox.give_back(index, ordinal, data);
     }
 
     /// Claims a slot for an oscillator playing one of the standard waveforms.
@@ -1991,26 +2159,17 @@ impl Control {
         // below establishes.
         let mailbox = unsafe { &mut *self.curves.get() };
 
-        if let Some(previous) = mailbox.sent[index] {
-            if self.consumed() <= previous {
-                return false;
-            }
+        if !mailbox.boxes.is_free(index, self.consumed()) {
+            return false;
         }
 
         // Every box the render thread has finished with, whatever slot it came back through. A box is
         // only taken once the command that returned it has been consumed, which is the same condition
         // that makes the slot above safe to reuse.
         let consumed = self.consumed();
+        let spare = &mut mailbox.spare;
 
-        for slot in mailbox.returned.iter_mut() {
-            if let Some((tag, _)) = slot {
-                if *tag < consumed {
-                    if let Some((_, buffer)) = slot.take() {
-                        mailbox.spare.push(buffer);
-                    }
-                }
-            }
-        }
+        mailbox.boxes.sweep(consumed, |buffer| spare.push(buffer));
 
         // A box of the right length, or a new one; a spare of the wrong length is kept for a curve that
         // does fit it. Only a handful are held, because a caller with a hundred different lengths is a
@@ -2030,8 +2189,7 @@ impl Control {
             mailbox.spare.pop();
         }
 
-        mailbox.incoming[index] = Some(buffer);
-        mailbox.sent[index] = Some(ordinal);
+        mailbox.boxes.put(index, ordinal, buffer);
 
         let pushed = self.push(Command::set_curve(node, index as u32));
 
@@ -2047,7 +2205,7 @@ impl Control {
         // is consumed.
         let mailbox = unsafe { &mut *self.curves.get() };
 
-        mailbox.incoming.get_mut(index).and_then(Option::take)
+        mailbox.boxes.take(index)
     }
 
     /// Puts a box the render thread has finished with back, for the control thread to reuse.
@@ -2057,9 +2215,7 @@ impl Control {
         // empty and this is not overwriting anybody's box.
         let mailbox = unsafe { &mut *self.curves.get() };
 
-        if let Some(entry) = mailbox.returned.get_mut(index) {
-            *entry = Some((ordinal, buffer));
-        }
+        mailbox.boxes.give_back(index, ordinal, buffer);
     }
 
     /// Asks for an edge between one output port and one input port. Returns false when the queue was
@@ -2469,7 +2625,7 @@ impl Graph {
         let data = self.control().convolver_of(slot);
 
         self.nodes[slot].materialize_at(NodeKind::Convolver, Config::plain(), self.sample_rate);
-        self.nodes[slot].attach_convolver(data?);
+        self.nodes[slot].set_convolver(data);
 
         self.slots += 1;
         self.control().next_slot.store(self.slots, Ordering::Release);
@@ -2494,6 +2650,25 @@ impl Graph {
     /// Asks an oscillator to play one of the standard waveforms at the next quantum boundary.
     pub fn set_oscillator_wave(&self, node: usize, waveform: Waveform) -> bool {
         self.control().set_oscillator_wave(node, waveform)
+    }
+
+    /// Asks a convolver to convolve with a new response at the next quantum boundary.
+    pub fn set_impulse(
+        &self,
+        node: usize,
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        samples: &[f32],
+        normalize: bool,
+    ) -> bool {
+        self.control()
+            .set_impulse(node, frames, channels, rate, samples, normalize)
+    }
+
+    /// Asks a convolver to pass its input through again.
+    pub fn clear_impulse(&self, node: usize) -> bool {
+        self.control().clear_impulse(node)
     }
     /// Asks an oscillator to play Fourier coefficients at the next quantum boundary.
     pub fn set_periodic_wave(&self, node: usize, real: &[f32], imag: &[f32]) -> bool {
@@ -2724,7 +2899,7 @@ impl Graph {
                 // which is what the managed node does until its `Buffer` is given - so a registration
                 // without one is a legal node and not a refusal.
                 if let Some(data) = convolver {
-                    self.nodes[node].attach_convolver(data);
+                    self.nodes[node].set_convolver(Some(data));
                 }
 
                 self.slots += 1;
@@ -2851,6 +3026,41 @@ impl Graph {
                 match (bank, self.nodes[node].kind) {
                     (Some(bank), Some(NodeKind::Oscillator)) => self.nodes[node].attach_wave(bank),
                     _ => self.refused += 1,
+                }
+            }
+
+            CommandKind::SetImpulse => {
+                if node >= self.slots {
+                    self.refused += 1;
+                    return;
+                }
+
+                let Some(data) = self.control().take_impulse(command.detail as usize) else {
+                    self.refused += 1;
+                    return;
+                };
+
+                if let Some(previous) = self.nodes[node].set_convolver(Some(data)) {
+                    self.control().return_impulse(
+                        command.detail as usize,
+                        command.ordinal,
+                        previous,
+                    );
+                }
+            }
+
+            CommandKind::ClearImpulse => {
+                if node >= self.slots {
+                    self.refused += 1;
+                    return;
+                }
+
+                if let Some(previous) = self.nodes[node].set_convolver(None) {
+                    self.control().return_impulse(
+                        command.detail as usize,
+                        command.ordinal,
+                        previous,
+                    );
                 }
             }
 
@@ -3702,18 +3912,10 @@ impl Graph {
                     // partition contributes where its length says rather than where the transform was
                     // framed. The line is then shifted one block, which is what makes the next
                     // quantum's output already hold the response's tail.
-                    let convolver = node.convolver;
+                    let data = node.convolver.as_ref();
                     let channels = node.inputs[0].channels().min(MAX_CONVOLVER_CHANNELS);
                     let in_plane = node.inputs[0].plane as usize;
                     let out_plane = node.outputs[0].plane as usize;
-
-                    // SAFETY: the response is the control half's, built before the registration that
-                    // named it and never written again; only its tail, which is the walk's own, moves.
-                    let data = if convolver.is_attached() {
-                        Some(unsafe { &*convolver.data })
-                    } else {
-                        None
-                    };
 
                     let Some(data) = data else {
                         // No response is a passthrough, not silence: it is what the managed node does
@@ -5975,6 +6177,121 @@ mod tests {
         let allocations = crate::alloc_probe::end();
 
         assert_eq!(0, allocations, "the render thread allocated");
+    }
+
+    #[test]
+    fn a_response_can_be_replaced_at_a_quantum_boundary() {
+        // The response a convolver is given at construction is not the only one it will ever have. The
+        // new one arrives as a box through the mailbox, and it starts with an empty tail rather than
+        // carrying the old response's - so the second quantum is the new shape from its first sample.
+        let input = convolver_input(FRAMES_PER_QUANTUM * 4);
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node_of_buffer(input.len(), 1, RATE, &input).expect("a source");
+        let mut first = vec![0.0f32; FRAMES_PER_QUANTUM];
+        let mut second = vec![0.0f32; FRAMES_PER_QUANTUM];
+
+        first[0] = 1.0;
+        second[7] = 1.0;
+
+        let convolver = graph
+            .add_node_of_convolver(first.len(), 1, RATE, &first, false)
+            .expect("a convolver");
+
+        graph.connect(source, convolver).expect("connects");
+        graph.connect(convolver, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        graph.render_quantum();
+        assert_close(&input[..FRAMES_PER_QUANTUM], graph.block(), "the first response");
+
+        assert!(graph.set_impulse(convolver, second.len(), 1, RATE, &second, false));
+        graph.render_quantum();
+
+        let mut expected = vec![0.0f32; FRAMES_PER_QUANTUM];
+
+        for frame in 7..FRAMES_PER_QUANTUM {
+            expected[frame] = input[FRAMES_PER_QUANTUM + frame - 7];
+        }
+
+        assert_close(&expected, graph.block(), "the second response, from a fresh tail");
+    }
+
+    #[test]
+    fn a_response_can_be_given_up_and_the_node_goes_dry() {
+        // Removing a response is a real thing to do - the managed node's `Buffer` accepts null - and it
+        // is a passthrough from the next sample, not silence and not the old response's tail.
+        let input = convolver_input(FRAMES_PER_QUANTUM * 4);
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node_of_buffer(input.len(), 1, RATE, &input).expect("a source");
+        let mut response = vec![0.0f32; FRAMES_PER_QUANTUM];
+        response[5] = 1.0;
+
+        let convolver = graph
+            .add_node_of_convolver(response.len(), 1, RATE, &response, false)
+            .expect("a convolver");
+
+        graph.connect(source, convolver).expect("connects");
+        graph.connect(convolver, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        graph.render_quantum();
+        assert!(graph.clear_impulse(convolver));
+        graph.render_quantum();
+
+        assert_eq!(
+            &input[FRAMES_PER_QUANTUM..FRAMES_PER_QUANTUM * 2],
+            graph.block(),
+            "the input itself, from the quantum the response was removed"
+        );
+    }
+
+    #[test]
+    fn a_response_a_node_gives_up_is_not_freed_on_the_render_thread() {
+        // The one thing worse than allocating a response on the render thread is freeing one there, and
+        // it is the failure this design exists to avoid: the box goes back through the mailbox and the
+        // control half drops it. The allocation probe counts frees as well as allocations for exactly
+        // this assertion.
+        let input = convolver_input(FRAMES_PER_QUANTUM * 4);
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node_of_buffer(input.len(), 1, RATE, &input).expect("a source");
+        let mut response = vec![0.0f32; FRAMES_PER_QUANTUM * 2];
+        response[0] = 1.0;
+
+        let convolver = graph
+            .add_node_of_convolver(response.len(), 1, RATE, &response, false)
+            .expect("a convolver");
+
+        graph.connect(source, convolver).expect("connects");
+        graph.connect(convolver, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        assert!(graph.set_impulse(convolver, response.len(), 1, RATE, &response, false));
+
+        crate::alloc_probe::begin();
+        graph.render_quantum();
+        let allocations = crate::alloc_probe::end();
+        let frees = crate::alloc_probe::frees();
+
+        assert_eq!(0, allocations, "the render thread allocated");
+        assert_eq!(0, frees, "and it freed the response it put down");
+    }
+
+    #[test]
+    fn an_impossible_replacement_response_is_refused() {
+        let mut graph = Graph::new(RATE, 1);
+        let mut response = vec![0.0f32; FRAMES_PER_QUANTUM];
+        response[0] = 1.0;
+
+        let convolver = graph
+            .add_node_of_convolver(response.len(), 1, RATE, &response, false)
+            .expect("a convolver");
+
+        assert!(!graph.set_impulse(convolver, 0, 1, RATE, &[], false), "no frames");
+        assert!(
+            !graph.set_impulse(convolver, 128, 1, RATE, &[1.0], false),
+            "a plane shorter than the frames it claims"
+        );
     }
 
     #[test]

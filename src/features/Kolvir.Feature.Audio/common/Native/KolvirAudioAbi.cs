@@ -279,6 +279,19 @@ internal static class KolvirAudioAbi
         float[] samples,
         uint normalize);
 
+    [DllImport(Library, EntryPoint = "kolvir_node_set_impulse", ExactSpelling = true)]
+    internal static extern int SetImpulse(
+        IntPtr control,
+        int node,
+        uint channels,
+        uint frames,
+        uint sampleRate,
+        float[] samples,
+        uint normalize);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_clear_impulse", ExactSpelling = true)]
+    internal static extern int ClearImpulse(IntPtr control, int node);
+
     [DllImport(Library, EntryPoint = "kolvir_node_set_oscillator_wave", ExactSpelling = true)]
     internal static extern int SetOscillatorWave(IntPtr control, int node, uint waveform);
 

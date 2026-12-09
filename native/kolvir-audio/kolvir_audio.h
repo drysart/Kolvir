@@ -635,6 +635,34 @@ int32_t kolvir_graph_add_convolver(struct Control *control,
                                    uint32_t normalize);
 
 /**
+ * Asks a convolver to convolve with a new impulse response, which takes effect at the next quantum
+ * boundary.
+ *
+ * The partitions are transformed here, on the calling thread; the box they travel in goes to the
+ * render thread and the response the node was using comes back to be freed here - freeing one on the
+ * render thread is the one thing worse than allocating one.
+ *
+ * # Safety
+ * `control` must be a live control pointer, and `samples` must name at least `frames * channels`
+ * readable `f32`s.
+ */
+int32_t kolvir_node_set_impulse(struct Control *control,
+                                int32_t node,
+                                uint32_t channels,
+                                uint32_t frames,
+                                uint32_t sample_rate,
+                                const float *samples,
+                                uint32_t normalize);
+
+/**
+ * Asks a convolver to give up its impulse response and pass its input through again.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_clear_impulse(struct Control *control, int32_t node);
+
+/**
  * Connects one node's output port to another's input port.
  *
  * # Safety

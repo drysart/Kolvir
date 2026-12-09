@@ -635,6 +635,79 @@ pub unsafe extern "C" fn kolvir_graph_add_convolver(
     }
 }
 
+/// Asks a convolver to convolve with a new impulse response, which takes effect at the next quantum
+/// boundary.
+///
+/// The partitions are transformed here, on the calling thread; the box they travel in goes to the
+/// render thread and the response the node was using comes back to be freed here - freeing one on the
+/// render thread is the one thing worse than allocating one.
+///
+/// # Safety
+/// `control` must be a live control pointer, and `samples` must name at least `frames * channels`
+/// readable `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_impulse(
+    control: *mut Control,
+    node: i32,
+    channels: u32,
+    frames: u32,
+    sample_rate: u32,
+    samples: *const f32,
+    normalize: u32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let (channels, frames) = (channels as usize, frames as usize);
+
+    if node < 0 || samples.is_null() || channels == 0 || frames == 0 || sample_rate == 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let Some(count) = channels.checked_mul(frames) else {
+        return INVALID_ARGUMENT;
+    };
+
+    // SAFETY: the caller promises `count` readable floats behind the pointer, and the counts are the
+    // ones it gave.
+    let samples = unsafe { slice::from_raw_parts(samples, count) };
+
+    if control.set_impulse(
+        node as usize,
+        frames,
+        channels,
+        sample_rate,
+        samples,
+        normalize != 0,
+    ) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Asks a convolver to give up its impulse response and pass its input through again.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_clear_impulse(control: *mut Control, node: i32) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.clear_impulse(node as usize) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
 /// Connects one node's output port to another's input port.
 ///
 /// # Safety
