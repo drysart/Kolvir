@@ -35,6 +35,7 @@
        that regresses silently if nothing watches it. -->
   <ItemGroup>
     <InternalsVisibleTo Include="Kolvir.Feature.Audio.Tests" />
+    <InternalsVisibleTo Include="Kolvir.Audio.Probe" />
     <InternalsVisibleTo Include="Kolvir.Feature.Audio.Tests.Windows" />
     <!-- The stream that wraps a prefix in front of a stream without copying it, which every format
          package needs: the MPEG decoder for the bytes its claim read, the FLAC decoder for a

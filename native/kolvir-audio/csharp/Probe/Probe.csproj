@@ -12,4 +12,13 @@
     <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
 
+  <!-- The graph arms need the real thing: the actual AudioContext, its realtime driver and its
+       renderer, so the measurement is of the shipping render path rather than of a stand-in shaped
+       like it. That is reached through internals (the feature grants this assembly access for
+       exactly this reason), and the native side stays hand-written in Program.cs, so the ABI still
+       has a consumer that does not share the managed binding's code. -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\src\features\Kolvir.Feature.Audio\Kolvir.Feature.Audio.csproj" />
+  </ItemGroup>
+
 </Project>
