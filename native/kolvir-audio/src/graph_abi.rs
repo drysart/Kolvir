@@ -50,6 +50,10 @@ pub const KOLVIR_NODE_IIR: u32 = 7;
 /// `WaveShaperNode`: a transfer curve the caller may replace while the graph runs.
 pub const KOLVIR_NODE_WAVE_SHAPER: u32 = 8;
 
+/// `DynamicsCompressorNode`: five k-rate parameters and an algorithm that is ours rather than the
+/// specification's.
+pub const KOLVIR_NODE_COMPRESSOR: u32 = 9;
+
 /// The return codes every entry point uses.
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = -1;
@@ -66,6 +70,7 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
         KOLVIR_NODE_DELAY => Some(NodeKind::Delay),
         KOLVIR_NODE_IIR => Some(NodeKind::Iir),
         KOLVIR_NODE_WAVE_SHAPER => Some(NodeKind::WaveShaper),
+        KOLVIR_NODE_COMPRESSOR => Some(NodeKind::Compressor),
         _ => None,
     }
 }

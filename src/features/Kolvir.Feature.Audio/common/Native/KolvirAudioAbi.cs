@@ -149,6 +149,9 @@ internal static class KolvirAudioAbi
     /// <summary>A transfer curve the caller may replace while the graph runs.</summary>
     internal const uint NodeWaveShaper = 8;
 
+    /// <summary>Five k-rate parameters and an algorithm that is ours rather than the specification's.</summary>
+    internal const uint NodeCompressor = 9;
+
     /// <summary>How a node decides its own width, matching <c>ChannelCountMode</c> in the crate.</summary>
     internal const uint ChannelModeMax = 0;
 

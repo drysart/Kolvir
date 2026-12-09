@@ -808,6 +808,127 @@ public sealed class GraphParityTests
         return result;
     }
 
+    [TestMethod]
+    public void ACompressorRendersTheSameOnBothSides()
+    {
+        // The one node whose arithmetic is ours rather than the specification's, which makes it the one
+        // where the port has to reproduce *our* algorithm and not merely a reasonable compressor. The
+        // cases walk a signal through both sides of the threshold, across the knee, and into release.
+        foreach (var (amplitude, knee, description) in new[]
+        {
+            (1.0f, 30f, "full scale across the knee"),
+            (0.5f, 30f, "above the threshold"),
+            (0.01f, 30f, "below the threshold"),
+            (0.5f, 0f, "a hard knee"),
+        })
+        {
+            var managed = RenderManagedCompressor(amplitude, knee);
+            var native = RenderNativeCompressor(amplitude, knee);
+
+            CollectionAssert.AreEqual(managed, native, description);
+        }
+    }
+
+    [TestMethod]
+    public void ACompressorWithInstantTimeConstantsRendersTheSameOnBothSides()
+    {
+        // Zero seconds is a coefficient of one rather than a division by zero, and one second is the
+        // slowest either constant goes: the two ends of both ranges.
+        foreach (var (attack, release) in new[] { (0.0f, 0.0f), (1.0f, 1.0f), (0.0f, 1.0f), (0.003f, 0.25f) })
+        {
+            var managed = RenderManagedCompressor(1.0f, attack: attack, release: release);
+            var native = RenderNativeCompressor(1.0f, attack: attack, release: release);
+
+            CollectionAssert.AreEqual(managed, native, $"{attack} attack and {release} release");
+        }
+    }
+
+    [TestMethod]
+    public void ACompressorFollowsASignalThatFallsBackBelowTheThresholdOnBothSides()
+    {
+        // The release is the half of the algorithm that a single-quantum test never reaches: the signal
+        // has to be loud enough to squash the gain and then quiet enough to let it go, while the state
+        // carries from one quantum to the next.
+        var managed = RenderManagedCompressor(1.0f, frames: 4096, quietFrom: 2048);
+        var native = RenderNativeCompressor(1.0f, frames: 4096, quietFrom: 2048);
+
+        CollectionAssert.AreEqual(managed, native, "a signal that arrives and leaves");
+
+        // The two halves have to differ or the comparison is of two constants.
+        Assert.AreNotEqual(native[100], native[4000], "the render moved");
+    }
+
+    private static float[] RenderManagedCompressor(
+        float amplitude,
+        float knee = 30f,
+        float attack = 0.003f,
+        float release = 0.25f,
+        int frames = Frames,
+        int? quietFrom = null)
+    {
+        using var context = new OfflineAudioContext(1, frames, SampleRate);
+
+        var source = new ConstantSourceNode(context);
+        var compressor = new DynamicsCompressorNode(context);
+
+        compressor.Knee.Value = knee;
+        compressor.Attack.Value = attack;
+        compressor.Release.Value = release;
+
+        source.Connect(compressor).Connect(context.Destination);
+
+        // Loud, and then quiet from `quietFrom`, which is what makes release reachable: a constant
+        // would settle and never move again.
+        source.Offset.SetValueAtTime(amplitude, 0.0);
+
+        if (quietFrom is int at)
+        {
+            source.Offset.SetValueAtTime(0.001f, at / (double)SampleRate);
+        }
+
+        source.Start();
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 1, frames);
+    }
+
+    private static float[] RenderNativeCompressor(
+        float amplitude,
+        float knee = 30f,
+        float attack = 0.003f,
+        float release = 0.25f,
+        int frames = Frames,
+        int? quietFrom = null)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var compressor = graph.AddNode(KolvirAudioAbi.NodeCompressor);
+
+        Assert.IsTrue(graph.SetValue(compressor, 1, knee));
+        Assert.IsTrue(graph.SetValue(compressor, 3, attack));
+        Assert.IsTrue(graph.SetValue(compressor, 4, release));
+
+        Assert.IsTrue(graph.Connect(source, compressor));
+        Assert.IsTrue(graph.Connect(compressor, KolvirAudioGraph.Destination));
+
+        Assert.IsTrue(graph.SetValueAtTime(source, KolvirAudioAbi.NodeParam, amplitude, 0.0));
+
+        if (quietFrom is int at)
+        {
+            Assert.IsTrue(graph.SetValueAtTime(source, KolvirAudioAbi.NodeParam, 0.001f, at / (double)SampleRate));
+        }
+
+        var result = new float[frames];
+        graph.Render(result);
+
+        return result;
+    }
+
     /// <summary>Builds a constant into a gain into the destination, and renders it.</summary>
     private static float[] RenderManaged(
         int channels,

@@ -70,6 +70,12 @@
 #define KOLVIR_NODE_WAVE_SHAPER 8
 
 /**
+ * `DynamicsCompressorNode`: five k-rate parameters and an algorithm that is ours rather than the
+ * specification's.
+ */
+#define KOLVIR_NODE_COMPRESSOR 9
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -80,9 +86,9 @@
 #define MAX_CHANNELS_PER_PORT 16
 
 /**
- * The most parameters any node has, which is a filter's frequency, detune, Q and gain.
+ * The most parameters any node has, which is a compressor's threshold, knee, ratio, attack and release.
  */
-#define MAX_PARAMS_PER_NODE 4
+#define MAX_PARAMS_PER_NODE 5
 
 /**
  * The most coefficients an `IIRFilterNode` takes in each direction.

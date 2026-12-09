@@ -7,10 +7,10 @@
 //!
 //! Ported today: `AudioNodeCore`'s planes and edges, `GraphRenderer`'s walk and parameter fill,
 //! `AudioParamTimeline`'s evaluation, `CommandRing`, the command application `ApplyCommands` does, the
-//! channel mixer, and nine processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
-//! `StereoPannerNode`, `DelayNode`, `IIRFilterNode`, `WaveShaperNode`, `ChannelSplitterNode` and
-//! `ChannelMergerNode`.
-//! Not ported, and named where it matters: cycles, and nine of the eighteen nodes.
+//! channel mixer, and ten processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
+//! `StereoPannerNode`, `DelayNode`, `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`,
+//! `ChannelSplitterNode` and `ChannelMergerNode`.
+//! Not ported, and named where it matters: cycles, and eight of the eighteen nodes.
 
 pub mod automation;
 pub mod command;
@@ -31,8 +31,8 @@ pub const FRAMES_PER_QUANTUM: usize = 128;
 /// The widest one port of one node can be, as `AudioGraphConstants.MaxChannelsPerPort`.
 pub const MAX_CHANNELS_PER_PORT: usize = 16;
 
-/// The most parameters any node has, which is a filter's frequency, detune, Q and gain.
-pub const MAX_PARAMS_PER_NODE: usize = 4;
+/// The most parameters any node has, which is a compressor's threshold, knee, ratio, attack and release.
+pub const MAX_PARAMS_PER_NODE: usize = 5;
 
 /// The most coefficients an `IIRFilterNode` takes in each direction.
 ///
@@ -107,6 +107,8 @@ pub enum NodeKind {
     Iir,
     /// A transfer curve applied per sample, which the caller may replace while the graph runs.
     WaveShaper,
+    /// A feed-forward compressor, with the specification's parameters and an algorithm that is ours.
+    Compressor,
 }
 
 /// What a node was built with, beyond its kind.
@@ -160,7 +162,8 @@ impl NodeKind {
             | Self::Panner
             | Self::Delay
             | Self::Iir
-            | Self::WaveShaper => 1,
+            | Self::WaveShaper
+            | Self::Compressor => 1,
             Self::Constant => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
         }
@@ -177,7 +180,8 @@ impl NodeKind {
             | Self::Panner
             | Self::Delay
             | Self::Iir
-            | Self::WaveShaper => 1,
+            | Self::WaveShaper
+            | Self::Compressor => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
         }
     }
@@ -198,6 +202,13 @@ impl NodeKind {
             (Self::Biquad, 3) => Range::new(-40.0, 40.0),
             (Self::Panner, 0) => Range::new(-1.0, 1.0),
             (Self::Delay, 0) => Range::new(0.0, config.max_delay.max(0.0)),
+            // The compressor's five, which are the specification's own bounds: a threshold from
+            // silence up to full scale, a knee of at most 40 dB, a ratio of at least one, and two time
+            // constants from instantaneous to a second.
+            (Self::Compressor, 0) => Range::new(-100.0, 0.0),
+            (Self::Compressor, 1) => Range::new(0.0, 40.0),
+            (Self::Compressor, 2) => Range::new(1.0, 20.0),
+            (Self::Compressor, 3) | (Self::Compressor, 4) => Range::new(0.0, 1.0),
             _ => Range::UNBOUNDED,
         }
     }
@@ -260,6 +271,7 @@ impl NodeKind {
             7 => Some(Self::Delay),
             8 => Some(Self::Iir),
             9 => Some(Self::WaveShaper),
+            10 => Some(Self::Compressor),
             _ => None,
         }
     }
@@ -271,6 +283,8 @@ impl NodeKind {
             Self::Splitter | Self::Merger | Self::Iir | Self::WaveShaper => 0,
             // frequency, detune, Q, gain
             Self::Biquad => 4,
+            // threshold, knee, ratio, attack, release
+            Self::Compressor => 5,
         }
     }
 
@@ -283,6 +297,13 @@ impl NodeKind {
             (Self::Panner, 0) => 0.0,
             // No delay at all, which passes its input straight through.
             (Self::Delay, 0) => 0.0,
+            // The specification's compressor defaults: -24 dB, a 30 dB knee, 12 to 1, and 3 ms of
+            // attack letting go over 250 ms.
+            (Self::Compressor, 0) => -24.0,
+            (Self::Compressor, 1) => 30.0,
+            (Self::Compressor, 2) => 12.0,
+            (Self::Compressor, 3) => 0.003,
+            (Self::Compressor, 4) => 0.25,
             // 350 Hz at no detune, Q of 1, no shelf gain: the specification's low-pass defaults.
             (Self::Biquad, 0) => 350.0,
             (Self::Biquad, 1) => 0.0,
@@ -441,6 +462,11 @@ pub struct Node {
     iir_faulted: bool,
     /// A wave shaper's transfer curve, which the node owns and a new curve's arrival replaces.
     curve: Option<Box<[f32]>>,
+    /// A compressor's gain in decibels - zero or negative while it is compressing - which is the one
+    /// number that carries from one frame to the next.
+    compressor_gain: f64,
+    /// The reduction it is applying, as the reading a meter would show.
+    reduction: f32,
 }
 
 /// How a node decides how wide its input is, as `ChannelCountMode`.
@@ -497,6 +523,11 @@ impl Node {
             iir_y: vec![0.0; MAX_CHANNELS_PER_PORT * MAX_IIR_TAPS],
             iir_faulted: false,
             curve: None,
+            // One decibel, which is where the managed compressor starts - not unity. It is a quirk of
+            // that implementation rather than a design, and it is visible on the very first frame as a
+            // slight boost before the first update brings the gain towards its target.
+            compressor_gain: 1.0,
+            reduction: 0.0,
         }
     }
 
@@ -524,6 +555,8 @@ impl Node {
         self.delay = DelayState::NONE;
         self.iir = IirState::NONE;
         self.iir_faulted = false;
+        self.compressor_gain = 1.0;
+        self.reduction = 0.0;
 
         for sample in self.iir_x.iter_mut() {
             *sample = 0.0;
@@ -680,6 +713,14 @@ impl Node {
         self.outputs.get(port).map(Port::channels).unwrap_or(0)
     }
 
+    /// The gain reduction a compressor is applying, in decibels - zero or negative.
+    ///
+    /// This is a reading rather than a parameter: it is what a meter shows, and it is only meaningful
+    /// for a node that compresses.
+    pub fn reduction(&self) -> f32 {
+        self.reduction
+    }
+
     /// One channel of one input port, channel-major.
     pub fn input(&self, port: usize, channel: usize) -> &[f32] {
         self.plane(self.inputs[port].plane as usize + channel)
@@ -800,8 +841,19 @@ impl Node {
     }
 }
 
-/// Shifts one channel's history down by a slot and puts the newest sample at the front.
+/// One time constant as a per-frame one-pole coefficient, and never a jump.
 ///
+/// Zero seconds is instantaneous rather than a division by zero, which is the managed compressor's own
+/// reading of "attack and release may be zero".
+fn one_pole(seconds: f64, sample_rate: f64) -> f64 {
+    if !(seconds > 0.0) {
+        return 1.0;
+    }
+
+    1.0 - (-1.0 / (seconds * sample_rate)).exp()
+}
+
+/// Shifts one channel's history down by a slot and puts the newest sample at the front.///
 /// A move rather than a ring, which is the managed filter's own layout: the taps are read by how far
 /// back they reach, so the newest sample is the one every tap is measured from.
 fn push_history(history: &mut [f64], offset: usize, value: f64, span: usize) {
@@ -2326,6 +2378,89 @@ impl Graph {
                         }
                     }
                 }
+
+                NodeKind::Compressor => {
+                    // The one node whose arithmetic is ours rather than the specification's: a peak
+                    // detector across the channels, a gain computer with a soft knee, and the two time
+                    // constants applied to the gain rather than to the level.
+                    //
+                    // Its parameters are k-rate, so the curve and the coefficients are read once, from
+                    // the values at the start of the quantum.
+                    let channels = node.outputs[0].channels();
+                    let in_plane = node.inputs[0].plane as usize;
+                    let out_plane = node.outputs[0].plane as usize;
+
+                    let limit = node.values[0] as f64;
+                    let knee_width = node.values[FRAMES_PER_QUANTUM] as f64;
+                    let ratio = node.values[2 * FRAMES_PER_QUANTUM];
+                    let attack = node.values[3 * FRAMES_PER_QUANTUM] as f64;
+                    let release = node.values[4 * FRAMES_PER_QUANTUM] as f64;
+
+                    // The slope is `f32` and only then widened, which is what the managed expression
+                    // says: `Math.Max(1, ratio)` binds to the `float` overload, so the reciprocal and
+                    // the subtraction that follow are both single precision. Doing them in `f64` moves
+                    // the last place of every gain the compressor computes.
+                    let slope = (1.0f32 - (1.0f32 / ratio.max(1.0))) as f64;
+                    let attack_coefficient = one_pole(attack, sample_rate);
+                    let release_coefficient = one_pole(release, sample_rate);
+                    let half_knee = knee_width / 2.0;
+
+                    let mut gain = node.compressor_gain;
+
+                    for frame in 0..FRAMES_PER_QUANTUM {
+                        // One detector across every channel, so the stereo image does not shift under
+                        // compression: the loudest channel decides the gain for all of them.
+                        let mut peak = 0.0f64;
+
+                        for channel in 0..channels {
+                            let magnitude = (node.arena[(in_plane + channel) * FRAMES_PER_QUANTUM
+                                + frame] as f64)
+                                .abs();
+
+                            if magnitude > peak {
+                                peak = magnitude;
+                            }
+                        }
+
+                        let level = if peak > 0.0 { 20.0 * peak.log10() } else { -1000.0 };
+                        let over = level - limit;
+
+                        let target = if over <= -half_knee || knee_width <= 0.0 && over <= 0.0 {
+                            0.0
+                        } else if knee_width > 0.0 && over < half_knee {
+                            // The knee: from nothing at its lower edge to full compression at its
+                            // upper one, quadratically, so a signal drifting over the threshold does
+                            // not switch between compressed and not.
+                            let inset = over + half_knee;
+
+                            -slope * inset * inset / (2.0 * knee_width)
+                        } else {
+                            -slope * over
+                        };
+
+                        // Attack while the gain falls, release while it rises: it is the gain that is
+                        // smoothed, not the level.
+                        let coefficient = if target < gain {
+                            attack_coefficient
+                        } else {
+                            release_coefficient
+                        };
+
+                        gain += (target - gain) * coefficient;
+
+                        let factor = 10f64.powf(gain / 20.0);
+
+                        for channel in 0..channels {
+                            let from = (in_plane + channel) * FRAMES_PER_QUANTUM;
+                            let to = (out_plane + channel) * FRAMES_PER_QUANTUM;
+
+                            node.arena[to + frame] = (node.arena[from + frame] as f64 * factor) as f32;
+                        }
+                    }
+
+                    node.compressor_gain = gain;
+                    node.reduction = gain.min(0.0) as f32;
+                }
             }
         }
 
@@ -3416,10 +3551,185 @@ mod tests {
 
     #[test]
     fn a_curve_with_fewer_than_two_entries_is_refused() {
-        let mut graph = graph_with_curve(None, 0.5);
+        let graph = graph_with_curve(None, 0.5);
 
         assert!(!graph.set_curve(2, &[]), "no entries at all");
         assert!(!graph.set_curve(2, &[0.5]), "one entry is not a curve");
+    }
+
+    fn graph_with_compressor(amplitude: f32, configure: impl FnOnce(&Graph, usize)) -> Graph {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        let compressor = graph.add_node(NodeKind::Compressor);
+
+        graph.enqueue_set_value(source, 0, amplitude);
+        graph.connect(source, compressor).expect("connects");
+        graph.connect(compressor, DESTINATION).expect("connects");
+
+        configure(&graph, compressor);
+
+        graph
+    }
+
+    fn compressor_param(index: usize) -> usize {
+        index
+    }
+
+    #[test]
+    fn a_signal_below_the_threshold_passes_through_a_compressor_untouched() {
+        // 0.01 is -40 dB, and the default threshold is -24 dB with a 30 dB knee whose lower edge is
+        // -39 dB: below it, so nothing is reduced and the reading stays at zero. Half of full scale is
+        // -6 dB, which is *above* the threshold - the opposite of what "half" sounds like.
+        //
+        // The output is not quite the input, though: the managed compressor starts its gain at one
+        // decibel rather than at unity, so the first frames carry a slight boost that decays towards
+        // nothing. That quirk is part of the node and is reproduced here rather than tidied away.
+        let mut graph = graph_with_compressor(0.01, |_, _| {});
+
+        graph.render_quantum();
+
+        let first = graph.block()[0];
+        let last = graph.block()[FRAMES_PER_QUANTUM - 1];
+
+        assert!(first > 0.01, "the one decibel it starts with is a boost: {first}");
+        assert!(first < 0.01 * 1.13, "but only about a decibel's worth: {first}");
+        assert!(last < first, "and already on its way back to unity: {last} from {first}");
+        assert_eq!(0.0, graph.node(2).unwrap().reduction(), "and nothing to show");
+    }
+
+    #[test]
+    fn a_signal_above_the_threshold_is_reduced_by_the_ratio() {
+        // 0.5 over a -24 dB threshold with a 30 dB knee is inside the knee, so the reduction is a
+        // fraction of what a hard ratio would give - and either way it must be negative, and audible
+        // by the end of the quantum once the attack has had 128 frames to move.
+        let mut graph = graph_with_compressor(1.0, |_, _| {});
+
+        graph.render_quantum();
+
+        assert!(
+            graph.block()[FRAMES_PER_QUANTUM - 1] < 1.0,
+            "the peak came down: {}",
+            graph.block()[FRAMES_PER_QUANTUM - 1]
+        );
+        assert!((graph.node(2).unwrap().reduction() as f64) < -1.0, "and the meter says so");
+    }
+
+    #[test]
+    fn a_knee_of_zero_is_a_hard_corner() {
+        // With no knee, anything over the threshold is compressed by the full ratio, with nothing
+        // between the compressed and the untouched - while under the threshold the two settings are
+        // the same filter, which is what makes the corner a corner and not a curve.
+        let mut hard = graph_with_compressor(0.01, |graph, node| {
+            assert!(graph.enqueue_set_value(node, 1, 0.0));
+            assert!(graph.enqueue_set_value(node, 2, 20.0));
+        });
+
+        let mut soft = graph_with_compressor(0.01, |graph, node| {
+            assert!(graph.enqueue_set_value(node, 2, 20.0));
+        });
+
+        hard.render_quantum();
+        soft.render_quantum();
+
+        assert_eq!(hard.block()[0], soft.block()[0], "below the threshold either way");
+
+        let mut above = graph_with_compressor(1.0, |graph, node| {
+            assert!(graph.enqueue_set_value(node, 1, 0.0));
+            assert!(graph.enqueue_set_value(node, 2, 20.0));
+        });
+
+        above.render_quantum();
+        assert!(
+            above.block()[FRAMES_PER_QUANTUM - 1] < 0.5,
+            "above it and well down by the end of the quantum: {}",
+            above.block()[FRAMES_PER_QUANTUM - 1]
+        );
+        assert!(above.block()[0] > 0.9, "and still nearly open on the first frame");
+    }
+
+    #[test]
+    fn an_instant_attack_reaches_its_target_within_one_frame() {
+        // Zero seconds of attack is a coefficient of one, which is not a division by zero and not a
+        // jump to a wrong place: the gain is the target from the first frame.
+        let mut graph = graph_with_compressor(1.0, |graph, node| {
+            assert!(graph.enqueue_set_value(node, 1, 0.0));
+            assert!(graph.enqueue_set_value(node, 3, 0.0));
+        });
+
+        graph.render_quantum();
+
+        let first = graph.block()[0];
+        let second = graph.block()[1];
+
+        assert_eq!(first, second, "settled on the first frame");
+    }
+
+    #[test]
+    fn a_slow_attack_has_not_arrived_by_the_end_of_the_first_quantum() {
+        // Three seconds of attack at 128 frames is a coefficient of about 7e-6, so the gain has barely
+        // moved: the whole point of a time constant is that the first quantum is not the answer.
+        let mut graph = graph_with_compressor(1.0, |graph, node| {
+            assert!(graph.enqueue_set_value(node, 1, 0.0));
+            assert!(graph.enqueue_set_value(node, 3, 1.0));
+        });
+
+        graph.render_quantum();
+
+        assert!(graph.block()[0] > 0.99, "still nearly open: {}", graph.block()[0]);
+    }
+
+    #[test]
+    fn a_compressor_that_loses_its_input_lets_go_again() {
+        // The release is what makes a compressor usable: the gain has to come back up when the signal
+        // drops, and it comes back over the release time rather than at once.
+        let mut graph = graph_with_compressor(1.0, |graph, node| {
+            assert!(graph.enqueue_set_value(node, 1, 0.0));
+            assert!(graph.enqueue_set_value(node, 3, 0.0));
+            assert!(graph.enqueue_set_value(node, 4, 0.05));
+        });
+
+        graph.render_quantum();
+        let squashed = graph.node(2).unwrap().reduction();
+        assert!(squashed < -1.0, "compressing: {squashed}");
+
+        graph.enqueue_set_value(1, 0, 0.001);
+
+        for _ in 0..8 {
+            graph.render_quantum();
+        }
+
+        let recovered = graph.node(2).unwrap().reduction();
+        assert!(recovered > squashed, "letting go: {recovered} from {squashed}");
+    }
+
+    #[test]
+    fn a_compressor_uses_one_detector_for_every_channel() {
+        // A loud left channel compresses the right one too, which is what keeps a stereo image from
+        // collapsing towards whichever side was loudest.
+        let mut graph = Graph::new(RATE, 2);
+        let left = graph.add_node(NodeKind::Constant);
+        let right = graph.add_node(NodeKind::Constant);
+        let source = graph.add_node_of_width(NodeKind::Merger, 2);
+        let compressor = graph.add_node(NodeKind::Compressor);
+
+        graph.enqueue_set_value(left, 0, 1.0);
+        graph.enqueue_set_value(right, 0, 0.05);
+        graph.enqueue_connect_ports(left, 0, source, 0);
+        graph.enqueue_connect_ports(right, 0, source, 1);
+        graph.connect(source, compressor).expect("connects");
+        graph.connect(compressor, DESTINATION).expect("connects");
+
+        graph.render_quantum();
+
+        assert!(
+            graph.block()[FRAMES_PER_QUANTUM - 1] < 1.0,
+            "the loud channel came down"
+        );
+        assert!(
+            graph.block()[(FRAMES_PER_QUANTUM - 1) * 2 + 1] < 0.05,
+            "and so did the quiet one: {}",
+            graph.block()[(FRAMES_PER_QUANTUM - 1) * 2 + 1]
+        );
     }
 
     #[test]
