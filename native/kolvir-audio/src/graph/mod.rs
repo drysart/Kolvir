@@ -7,9 +7,9 @@
 //!
 //! Ported today: `AudioNodeCore`'s planes and edges, `GraphRenderer`'s walk and parameter fill,
 //! `AudioParamTimeline`'s evaluation, `CommandRing`, the command application `ApplyCommands` does, the
-//! channel mixer, and seven processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
-//! `StereoPannerNode`, `DelayNode`, `ChannelSplitterNode` and `ChannelMergerNode`.
-//! Not ported, and named where it matters: cycles, and eleven of the eighteen nodes.
+//! channel mixer, and eight processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
+//! `StereoPannerNode`, `DelayNode`, `IIRFilterNode`, `ChannelSplitterNode` and `ChannelMergerNode`.
+//! Not ported, and named where it matters: cycles, and ten of the eighteen nodes.
 
 pub mod automation;
 pub mod command;
@@ -32,6 +32,12 @@ pub const MAX_CHANNELS_PER_PORT: usize = 16;
 
 /// The most parameters any node has, which is a filter's frequency, detune, Q and gain.
 pub const MAX_PARAMS_PER_NODE: usize = 4;
+
+/// The most coefficients an `IIRFilterNode` takes in each direction.
+///
+/// Twenty is the specification's limit and the managed node's, and it is also the stride of the
+/// per-channel history: a tap can read at most this far back.
+pub const MAX_IIR_TAPS: usize = 20;
 
 /// The range a parameter accepts, as the managed `AudioParam` does.
 ///
@@ -96,6 +102,8 @@ pub enum NodeKind {
     Panner,
     /// A delay line with a fixed maximum length and a delay time that may move while it runs.
     Delay,
+    /// An arbitrary feed-forward, feed-back filter whose coefficients are fixed at construction.
+    Iir,
 }
 
 /// What a node was built with, beyond its kind.
@@ -147,7 +155,8 @@ impl NodeKind {
             | Self::Biquad
             | Self::Splitter
             | Self::Panner
-            | Self::Delay => 1,
+            | Self::Delay
+            | Self::Iir => 1,
             Self::Constant => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
         }
@@ -162,7 +171,8 @@ impl NodeKind {
             | Self::Biquad
             | Self::Merger
             | Self::Panner
-            | Self::Delay => 1,
+            | Self::Delay
+            | Self::Iir => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
         }
     }
@@ -243,6 +253,7 @@ impl NodeKind {
             5 => Some(Self::Merger),
             6 => Some(Self::Panner),
             7 => Some(Self::Delay),
+            8 => Some(Self::Iir),
             _ => None,
         }
     }
@@ -251,7 +262,7 @@ impl NodeKind {
         match self {
             Self::Destination => 0,
             Self::Gain | Self::Constant | Self::Panner | Self::Delay => 1,
-            Self::Splitter | Self::Merger => 0,
+            Self::Splitter | Self::Merger | Self::Iir => 0,
             // frequency, detune, Q, gain
             Self::Biquad => 4,
         }
@@ -303,6 +314,52 @@ pub struct Edge {
     pub source: usize,
     pub source_port: u8,
     pub target_port: u8,
+}
+
+/// An `IIRFilterNode`'s coefficients, normalized by `a0` before they get here.
+///
+/// Fixed arrays rather than slices: twenty is the most a filter can take, so one of these is the
+/// biggest one there is and a graph can hold a slot for every node without asking the allocator for
+/// anything at a quantum boundary.
+#[derive(Clone, Copy)]
+struct IirCoefficients {
+    numerator: [f64; MAX_IIR_TAPS],
+    denominator: [f64; MAX_IIR_TAPS],
+    feeds: usize,
+    feedback: usize,
+}
+
+impl IirCoefficients {
+    const NONE: Self = Self {
+        numerator: [0.0; MAX_IIR_TAPS],
+        denominator: [0.0; MAX_IIR_TAPS],
+        feeds: 0,
+        feedback: 0,
+    };
+}
+
+/// Where an `IIRFilterNode`'s coefficients are, and how many of each there are.
+///
+/// The coefficients are the control half's, like a delay's line and for the same reason: they arrive
+/// before the node does, and a render thread may not allocate. They never change after the
+/// registration, so this holds a shared pointer rather than a cell.
+#[derive(Clone, Copy)]
+struct IirState {
+    coefficients: *const IirCoefficients,
+    feeds: usize,
+    feedback: usize,
+}
+
+impl IirState {
+    const NONE: Self = Self {
+        coefficients: std::ptr::null(),
+        feeds: 0,
+        feedback: 0,
+    };
+
+    fn is_attached(&self) -> bool {
+        !self.coefficients.is_null()
+    }
 }
 
 /// A delay line's samples, and where in them the node is writing.
@@ -367,6 +424,15 @@ pub struct Node {
     history: Vec<f64>,
     /// The delay line, once one is attached.
     delay: DelayState,
+    /// Its coefficients, once an `IIRFilterNode` registered here.
+    iir: IirState,
+    /// One channel's feed-forward history, `MAX_IIR_TAPS` per channel with the newest first - the
+    /// managed filter's own layout, because the taps are read by their distance back.
+    iir_x: Vec<f64>,
+    /// One channel's feed-back history, the same way round.
+    iir_y: Vec<f64>,
+    /// Whether this node has already said that its output ran away.
+    iir_faulted: bool,
 }
 
 /// How a node decides how wide its input is, as `ChannelCountMode`.
@@ -418,6 +484,10 @@ impl Node {
             coefficients: [1.0, 0.0, 0.0, 0.0, 0.0],
             history: vec![0.0; MAX_CHANNELS_PER_PORT * 4],
             delay: DelayState::NONE,
+            iir: IirState::NONE,
+            iir_x: vec![0.0; MAX_CHANNELS_PER_PORT * MAX_IIR_TAPS],
+            iir_y: vec![0.0; MAX_CHANNELS_PER_PORT * MAX_IIR_TAPS],
+            iir_faulted: false,
         }
     }
 
@@ -443,6 +513,16 @@ impl Node {
         // A slot that held a delay keeps no line and no head: the line belongs to the registration
         // that asked for it, and `attach_delay` is what hands the new one over.
         self.delay = DelayState::NONE;
+        self.iir = IirState::NONE;
+        self.iir_faulted = false;
+
+        for sample in self.iir_x.iter_mut() {
+            *sample = 0.0;
+        }
+
+        for sample in self.iir_y.iter_mut() {
+            *sample = 0.0;
+        }
 
         for (index, range) in self.param_ranges.iter_mut().enumerate() {
             *range = kind.param_range(index, sample_rate, config);
@@ -476,6 +556,15 @@ impl Node {
             // lookahead. A delay is clamped to this before it is ever read.
             max_frames: capacity.saturating_sub(FRAMES_PER_QUANTUM + 2),
             write: 0,
+        };
+    }
+
+    /// Hands this node the coefficients the control half copied for it.
+    fn attach_iir(&mut self, coefficients: *const IirCoefficients, feeds: usize, feedback: usize) {
+        self.iir = IirState {
+            coefficients,
+            feeds,
+            feedback,
         };
     }
 
@@ -695,6 +784,20 @@ impl Node {
     }
 }
 
+/// Shifts one channel's history down by a slot and puts the newest sample at the front.
+///
+/// A move rather than a ring, which is the managed filter's own layout: the taps are read by how far
+/// back they reach, so the newest sample is the one every tap is measured from.
+fn push_history(history: &mut [f64], offset: usize, value: f64, span: usize) {
+    let last = span.min(MAX_IIR_TAPS) - 1;
+
+    for i in (1..=last).rev() {
+        history[offset + i] = history[offset + i - 1];
+    }
+
+    history[offset] = value;
+}
+
 /// The graph: a destination, the nodes, and the order the walk visits them in.
 pub struct Graph {
     /// The application thread's half, in its own allocation.
@@ -718,6 +821,8 @@ pub struct Graph {
     block: Vec<f32>,
     order_dirty: bool,
     frames_rendered: u64,
+    /// How many `IIRFilterNode`s have said that their output ran away.
+    iir_faults: u64,
 }
 
 /// Everything an application thread is allowed to touch, and the reason the two halves are separate.
@@ -739,6 +844,9 @@ pub struct Control {
     /// enqueued; the samples themselves are written by the render thread only. Both are what make the
     /// cell necessary and sufficient rather than a hole in the safety story.
     delay_lines: UnsafeCell<Vec<Option<DelayLine>>>,
+    /// One coefficient set per slot, for the same reason and with the same lifetime as the lines: it
+    /// arrives before the registration and never changes after it.
+    iir: UnsafeCell<Vec<Option<IirCoefficients>>>,
 }
 
 /// One node's delay line: an allocation nobody but the render thread touches.
@@ -791,7 +899,61 @@ impl Control {
             node_capacity,
             sample_rate,
             delay_lines: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
+            iir: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
         }
+    }
+
+    /// Copies one slot's coefficients, normalized by `a0`.
+    ///
+    /// Normalizing here rather than in the walk is the managed constructor's own division, done once
+    /// where it is allowed to be slow.
+    fn install_iir(&self, slot: usize, feedforward: &[f64], feedback: &[f64]) -> bool {
+        if feedforward.is_empty()
+            || feedback.is_empty()
+            || feedforward.len() > MAX_IIR_TAPS
+            || feedback.len() > MAX_IIR_TAPS
+            || feedback[0] == 0.0
+        {
+            return false;
+        }
+
+        let a0 = feedback[0];
+        let mut coefficients = IirCoefficients {
+            feeds: feedforward.len(),
+            feedback: feedback.len(),
+            ..IirCoefficients::NONE
+        };
+
+        for (index, value) in feedforward.iter().enumerate() {
+            coefficients.numerator[index] = value / a0;
+        }
+
+        for (index, value) in feedback.iter().enumerate() {
+            coefficients.denominator[index] = value / a0;
+        }
+
+        // SAFETY: this thread is the only writer, and the slot it writes is one no registration has
+        // yet been enqueued for.
+        let sets = unsafe { &mut *self.iir.get() };
+
+        match sets.get_mut(slot) {
+            Some(entry) => {
+                *entry = Some(coefficients);
+                true
+            }
+
+            None => false,
+        }
+    }
+
+    /// One slot's coefficients: where they are, and how many there are of each.
+    fn iir_of(&self, slot: usize) -> Option<(*const IirCoefficients, usize, usize)> {
+        // SAFETY: only this thread writes the vector, before the registration, so an entry read here
+        // is one this thread has already published.
+        let sets = unsafe { &*self.iir.get() };
+        let coefficients = sets.get(slot).and_then(|set| set.as_ref())?;
+
+        Some((coefficients as *const IirCoefficients, coefficients.feeds, coefficients.feedback))
     }
 
     /// Gives one slot a delay line, size for `capacity` samples per channel.
@@ -828,12 +990,7 @@ impl Control {
     /// # Returns
     /// The slot, or None when the graph has no room left or the queue is full.
     pub fn reserve(&self, kind: NodeKind, config: Config) -> Option<usize> {
-        let slot = self.next_slot.fetch_add(1, Ordering::AcqRel);
-
-        if slot >= self.node_capacity {
-            self.next_slot.fetch_sub(1, Ordering::AcqRel);
-            return None;
-        }
+        let slot = self.claim()?;
 
         // Before the command that will use it: the release on the queue is what publishes the line,
         // and a registration the render thread sees is one whose line it can already see.
@@ -845,6 +1002,44 @@ impl Control {
             // A claimed slot nothing will fill would leave a hole in the numbering that every later
             // registration would have to step over, so give it back - and its line with it.
             self.install_delay(slot, 1);
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        Some(slot)
+    }
+
+    /// Claims a slot for an `IIRFilterNode` whose coefficients travel with the claim.
+    ///
+    /// Its coefficients are a list rather than a number, so they cannot ride in the command the way a
+    /// delay's length does: they are copied here, and the registration only names the node.
+    ///
+    /// # Returns
+    /// The slot, or None when the coefficients are impossible, the graph is full or the queue is.
+    pub fn reserve_iir(&self, feedforward: &[f64], feedback: &[f64]) -> Option<usize> {
+        let slot = self.claim()?;
+
+        if !self.install_iir(slot, feedforward, feedback) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        if !self
+            .commands
+            .push(Command::register(slot, NodeKind::Iir, Config::plain()))
+        {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        Some(slot)
+    }
+
+    /// The next slot, or None when the graph has no room left for one.
+    fn claim(&self) -> Option<usize> {
+        let slot = self.next_slot.fetch_add(1, Ordering::AcqRel);
+
+        if slot >= self.node_capacity {
             self.next_slot.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
@@ -966,6 +1161,7 @@ impl Graph {
             block: vec![0.0; channels * FRAMES_PER_QUANTUM],
             order_dirty: true,
             frames_rendered: 0,
+            iir_faults: 0,
         };
 
         graph.add_node(NodeKind::Destination);
@@ -1032,6 +1228,14 @@ impl Graph {
         self.refused
     }
 
+    /// How many `IIRFilterNode`s have reported a non-finite sample and been silenced.
+    ///
+    /// The managed node reports through the renderer's diagnostic; a native graph has no diagnostic
+    /// channel, so it counts instead and a caller that wants to say something can ask.
+    pub fn iir_faults(&self) -> u64 {
+        self.iir_faults
+    }
+
     /// Claims a slot and returns its index, which is what edges and parameters are named by.
     ///
     /// This is the single-threaded form: it materializes the node here. [`Self::reserve_node`] is the
@@ -1082,6 +1286,34 @@ impl Graph {
         slot
     }
 
+    /// Claims a slot for an `IIRFilterNode`, materializing it here.
+    ///
+    /// # Returns
+    /// The slot, or None when the coefficients are impossible or the graph has no room.
+    pub fn add_node_of_iir(&mut self, feedforward: &[f64], feedback: &[f64]) -> Option<usize> {
+        let slot = self.slots;
+
+        assert!(slot < self.nodes.len(), "the graph is out of node slots");
+
+        if !self.control().install_iir(slot, feedforward, feedback) {
+            return None;
+        }
+
+        let coefficients = self.control().iir_of(slot);
+
+        self.nodes[slot].materialize_at(NodeKind::Iir, Config::plain(), self.sample_rate);
+
+        if let Some((pointer, feeds, feedback_taps)) = coefficients {
+            self.nodes[slot].attach_iir(pointer, feeds, feedback_taps);
+        }
+
+        self.slots += 1;
+        self.control().next_slot.store(self.slots, Ordering::Release);
+        self.order_dirty = true;
+
+        Some(slot)
+    }
+
     /// One node, for the control side to schedule on.
     pub fn node(&self, index: usize) -> Option<&Node> {
         self.nodes.get(index).filter(|_| index < self.slots)
@@ -1111,6 +1343,11 @@ impl Graph {
     /// render thread attaches it and never allocates anything.
     pub fn reserve_node_of_config(&self, kind: NodeKind, config: Config) -> Option<usize> {
         self.control().reserve(kind, config)
+    }
+
+    /// Claims a slot for an `IIRFilterNode` whose coefficients travel with the claim.
+    pub fn reserve_node_of_iir(&self, feedforward: &[f64], feedback: &[f64]) -> Option<usize> {
+        self.control().reserve_iir(feedforward, feedback)
     }
 
     /// Asks for an edge between two nodes' first ports, from an application thread. See
@@ -1242,6 +1479,12 @@ impl Graph {
                     None
                 };
 
+                let coefficients = if kind == NodeKind::Iir {
+                    self.control().iir_of(node)
+                } else {
+                    None
+                };
+
                 let sample_rate = self.sample_rate;
                 self.nodes[node].materialize_at(kind, config, sample_rate);
 
@@ -1252,6 +1495,16 @@ impl Graph {
                     // rather than whatever the slot held before. It is counted, because a registration
                     // without the memory it asked for is a caller's bug and not a state to recover in.
                     None if kind == NodeKind::Delay => self.refused += 1,
+
+                    None => {}
+                }
+
+                match coefficients {
+                    Some((pointer, feeds, feedback)) => {
+                        self.nodes[node].attach_iir(pointer, feeds, feedback)
+                    }
+
+                    None if kind == NodeKind::Iir => self.refused += 1,
 
                     None => {}
                 }
@@ -1738,6 +1991,85 @@ impl Graph {
                     }
 
                     node.delay.write = (delay.write + FRAMES_PER_QUANTUM) % capacity;
+                }
+
+                NodeKind::Iir => {
+                    // The difference equation, one history per channel with the newest sample first,
+                    // which is the managed layout: a tap is read by how far back it reaches.
+                    let iir = node.iir;
+
+                    if !iir.is_attached() {
+                        continue;
+                    }
+
+                    // SAFETY: the coefficients were copied by the control half before this
+                    // registration was enqueued, are never written again, and are owned by that half
+                    // for as long as the graph lives.
+                    let coefficients = unsafe { &*iir.coefficients };
+                    let channels = node.outputs[0].channels();
+                    let in_plane = node.inputs[0].plane as usize;
+                    let out_plane = node.outputs[0].plane as usize;
+                    let span = iir.feeds.max(iir.feedback);
+                    let mut runaway = false;
+
+                    for channel in 0..channels {
+                        let from = (in_plane + channel) * FRAMES_PER_QUANTUM;
+                        let to = (out_plane + channel) * FRAMES_PER_QUANTUM;
+                        let history = channel * MAX_IIR_TAPS;
+
+                        for frame in 0..FRAMES_PER_QUANTUM {
+                            let x = node.arena[from + frame] as f64;
+                            let mut y = 0.0;
+
+                            for i in 0..iir.feeds {
+                                y += coefficients.numerator[i]
+                                    * if i == 0 {
+                                        x
+                                    } else {
+                                        node.iir_x[history + i - 1]
+                                    };
+                            }
+
+                            for i in 1..iir.feedback {
+                                y -= coefficients.denominator[i] * node.iir_y[history + i - 1];
+                            }
+
+                            if !y.is_finite() {
+                                // A runaway filter multiplies itself into a NaN and takes everything
+                                // downstream with it, so it stops being a filter: the rest of the
+                                // block is silence, both histories are cleared, and the node says so
+                                // once.
+                                for rest in frame..FRAMES_PER_QUANTUM {
+                                    node.arena[to + rest] = 0.0;
+                                }
+
+                                for sample in node.iir_x.iter_mut() {
+                                    *sample = 0.0;
+                                }
+
+                                for sample in node.iir_y.iter_mut() {
+                                    *sample = 0.0;
+                                }
+
+                                runaway = true;
+                                break;
+                            }
+
+                            node.arena[to + frame] = y as f32;
+
+                            push_history(&mut node.iir_x, history, x, span);
+                            push_history(&mut node.iir_y, history, y, span);
+                        }
+
+                        if runaway {
+                            break;
+                        }
+                    }
+
+                    if runaway && !node.iir_faulted {
+                        node.iir_faulted = true;
+                        self.iir_faults += 1;
+                    }
                 }
             }
         }
@@ -2565,6 +2897,151 @@ mod tests {
         graph.enqueue_set_value(delay, 0, delay_time);
 
         graph
+    }
+
+    fn graph_with_iir(feedforward: &[f64], feedback: &[f64]) -> Graph {
+        graph_with_iir_at(feedforward, feedback, 1.0)
+    }
+
+    fn graph_with_iir_at(feedforward: &[f64], feedback: &[f64], amplitude: f32) -> Graph {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        let filter = graph.add_node_of_iir(feedforward, feedback).expect("a filter");
+
+        graph.enqueue_set_value(source, 0, amplitude);
+        graph.connect(source, filter).expect("connects");
+        graph.connect(filter, DESTINATION).expect("connects");
+
+        graph
+    }
+
+    #[test]
+    fn an_iir_filter_with_one_tap_each_way_is_a_passthrough() {
+        let mut graph = graph_with_iir(&[1.0], &[1.0]);
+
+        graph.render_quantum();
+
+        assert_eq!(1.0, graph.block()[0], "b0 of 1 and a0 of 1 is no filter at all");
+        assert_eq!(0, graph.iir_faults());
+    }
+
+    #[test]
+    fn an_iir_filter_divides_its_coefficients_by_a0() {
+        // y = x / 2: the first feedback coefficient is the length everything else is measured in, and
+        // a port that skipped the division would be twice as loud.
+        let mut graph = graph_with_iir(&[1.0], &[2.0]);
+
+        graph.render_quantum();
+
+        assert_eq!(0.5, graph.block()[0], "a half, not the whole");
+    }
+
+    #[test]
+    fn an_iir_filter_reads_the_taps_behind_it() {
+        // Two taps of a half each: the newest sample and the one before it. The first frame has only
+        // half a filter's history, which is exactly what the managed layout gives it.
+        let mut graph = graph_with_iir(&[0.5, 0.5], &[1.0]);
+
+        graph.render_quantum();
+
+        assert_eq!(0.5, graph.block()[0], "half the newest sample and half of nothing");
+        assert_eq!(1.0, graph.block()[1], "and a whole one after it");
+        assert_eq!(1.0, graph.block()[FRAMES_PER_QUANTUM - 1], "for the rest of the quantum");
+    }
+
+    #[test]
+    fn an_iir_filter_feeds_its_output_back() {
+        // y = x + 0.5 y[n-1], the step response of a one-pole: a quarter, then 0.375, then 0.4375, and
+        // then towards a half. A quarter rather than a whole because the destination limits at full
+        // scale, and a step that climbed past one would be clamped into looking like a constant.
+        let mut graph = graph_with_iir_at(&[1.0], &[1.0, -0.5], 0.25);
+
+        graph.render_quantum();
+
+        assert_eq!(0.25, graph.block()[0], "the first sample is the input");
+        assert_eq!(0.375, graph.block()[1], "plus half of the one before");
+        assert_eq!(0.4375, graph.block()[2], "and half of that");
+    }
+
+    #[test]
+    fn a_runaway_iir_filter_is_silenced_and_reported_once() {
+        // y = x + 2 y[n-1] doubles every sample until a double cannot hold it. A filter that let that
+        // through would fill everything downstream with an infinity and never say so.
+        let mut graph = graph_with_iir(&[1.0], &[1.0, -2.0]);
+
+        let mut quanta = 0;
+
+        while graph.iir_faults() == 0 {
+            graph.render_quantum();
+            quanta += 1;
+
+            assert!(quanta < 64, "the filter never ran away");
+        }
+
+        assert_eq!(1, graph.iir_faults(), "reported once, not once per frame");
+        assert_eq!(0.0, graph.block()[FRAMES_PER_QUANTUM - 1], "the rest of the block is silence");
+
+        // It keeps running from a cleared history rather than staying dead, which is what the managed
+        // node does - and it does not report again.
+        graph.render_quantum();
+        assert_eq!(1, graph.iir_faults(), "still once");
+    }
+
+    #[test]
+    fn impossible_iir_coefficients_are_refused() {
+        let mut graph = Graph::new(RATE, 1);
+        let before = graph.node_count();
+
+        assert!(graph.add_node_of_iir(&[], &[1.0]).is_none(), "no feed-forward at all");
+        assert!(graph.add_node_of_iir(&[1.0], &[]).is_none(), "no feedback at all");
+        assert!(graph.add_node_of_iir(&[1.0], &[0.0]).is_none(), "a0 divides everything");
+        assert!(
+            graph.add_node_of_iir(&[0.0; MAX_IIR_TAPS + 1], &[1.0]).is_none(),
+            "twenty-one taps is one too many"
+        );
+        assert_eq!(before, graph.node_count(), "and none of them claimed a slot");
+    }
+
+    #[test]
+    fn a_stereo_iir_filter_keeps_its_two_histories_apart() {
+        let mut graph = Graph::new(RATE, 2);
+        let left = graph.add_node(NodeKind::Constant);
+        let right = graph.add_node(NodeKind::Constant);
+        let source = graph.add_node_of_width(NodeKind::Merger, 2);
+        let filter = graph.add_node_of_iir(&[1.0], &[1.0, -0.5]).expect("a filter");
+
+        graph.enqueue_set_value(left, 0, 0.5);
+        graph.enqueue_set_value(right, 0, -0.25);
+        graph.enqueue_connect_ports(left, 0, source, 0);
+        graph.enqueue_connect_ports(right, 0, source, 1);
+        graph.connect(source, filter).expect("connects");
+        graph.connect(filter, DESTINATION).expect("connects");
+
+        graph.render_quantum();
+
+        // Each channel converges towards twice its own input, so a shared history would show up as
+        // one channel being fed by the other.
+        assert_eq!(0.5, graph.block()[0], "the left starts at its input");
+        assert_eq!(-0.25, graph.block()[1], "and the right at its own");
+        assert_eq!(0.75, graph.block()[2], "then the left is 0.5 + 0.25");
+        assert_eq!(-0.375, graph.block()[3], "and the right is -0.25 - 0.125");
+    }
+
+    #[test]
+    fn an_iir_filter_whose_coefficients_are_copied_renders_without_allocating() {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        let filter = graph.reserve_node_of_iir(&[1.0], &[1.0, -0.5]).expect("a slot");
+
+        graph.enqueue_connect(source, filter);
+        graph.enqueue_connect(filter, DESTINATION);
+
+        crate::alloc_probe::begin();
+        graph.render_quantum();
+        let allocations = crate::alloc_probe::end();
+
+        assert_eq!(0, allocations, "the render thread allocated");
+        assert_eq!(1.0, graph.block()[0], "and the filter ran");
     }
 
     #[test]

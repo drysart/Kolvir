@@ -143,6 +143,9 @@ internal static class KolvirAudioAbi
     /// <summary>A delay line whose length is a construction argument rather than a constant.</summary>
     internal const uint NodeDelay = 6;
 
+    /// <summary>A filter whose coefficients arrive with the node rather than in a command.</summary>
+    internal const uint NodeIir = 7;
+
     /// <summary>How a node decides its own width, matching <c>ChannelCountMode</c> in the crate.</summary>
     internal const uint ChannelModeMax = 0;
 
@@ -217,6 +220,14 @@ internal static class KolvirAudioAbi
 
     [DllImport(Library, EntryPoint = "kolvir_graph_add_node", ExactSpelling = true)]
     internal static extern int AddNode(IntPtr control, uint kind, uint width, float maxDelay);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_add_iir", ExactSpelling = true)]
+    internal static extern int AddIir(
+        IntPtr control,
+        double[] feedforward,
+        uint feedforwardCount,
+        double[] feedback,
+        uint feedbackCount);
 
     [DllImport(Library, EntryPoint = "kolvir_graph_connect", ExactSpelling = true)]
     internal static extern int ConnectNodes(

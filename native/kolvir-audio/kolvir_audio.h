@@ -60,6 +60,11 @@
 #define KOLVIR_NODE_DELAY 6
 
 /**
+ * `IIRFilterNode`: no parameters, and coefficients that arrive with the node rather than in a command.
+ */
+#define KOLVIR_NODE_IIR 7
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -73,6 +78,14 @@
  * The most parameters any node has, which is a filter's frequency, detune, Q and gain.
  */
 #define MAX_PARAMS_PER_NODE 4
+
+/**
+ * The most coefficients an `IIRFilterNode` takes in each direction.
+ *
+ * Twenty is the specification's limit and the managed node's, and it is also the stride of the
+ * per-channel history: a tap can read at most this far back.
+ */
+#define MAX_IIR_TAPS 20
 
 /**
  * The most ports a node has: a splitter's sixteen outputs or a merger's sixteen inputs.
@@ -351,6 +364,24 @@ int32_t kolvir_graph_add_node(struct Control *control,
                               uint32_t kind,
                               uint32_t width,
                               float max_delay);
+
+/**
+ * Adds an `IIRFilterNode` whose coefficients arrive with it, and returns its slot.
+ *
+ * The coefficients are copied here, on the calling thread, and normalized by `a0` - the managed
+ * constructor's own division, done once rather than per sample. Between one and twenty of each are
+ * accepted, and `a0` may not be zero.
+ *
+ * # Safety
+ * `control` must be a pointer [`kolvir_graph_control`] returned, and each pointer must name at least
+ * as many readable `f64`s as its count says - or be null, which is only allowed when the count is zero
+ * and is then refused.
+ */
+int32_t kolvir_graph_add_iir(struct Control *control,
+                             const double *feedforward,
+                             uint32_t feedforward_count,
+                             const double *feedback,
+                             uint32_t feedback_count);
 
 /**
  * Connects one node's output port to another's input port.

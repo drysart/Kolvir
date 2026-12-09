@@ -189,21 +189,22 @@ a *source of load*, this is the managed graph itself, ported against it as the r
   `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
   from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
   C#'s rather than a tidier one;
-- seven of the eighteen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
+- eight of the eighteen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
   responses, with its once-per-quantum coefficient recomputation), `StereoPannerNode`, `DelayNode`,
-  and the routing pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what the port model
-  exists for;
+  `IIRFilterNode`, and the routing pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what
+  the port model exists for;
 - a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
   graph's node list grows and an index is also what an edge is.
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Thirteen cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Sixteen cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
 from none to the line's maximum and a fractional one, a delay time that ramps across the render, a
-delay asked for longer than its line, and a stereo delay - and all thirteen agree exactly on Windows
+delay asked for longer than its line, a stereo delay, a five-tap filter with feedback, a filter whose
+`a0` is not one, and a filter that is a passthrough - and all sixteen agree exactly on Windows
 x64 and macOS arm64. Every one of them builds
 its graph through the command ring, so a mutation that arrived late or out of order would show up as a
 wrong sample rather than as a missing node.
@@ -240,9 +241,16 @@ What that harness has taught so far, each of which would have been a wrong numbe
   allocated one channel's worth: a stereo delay then wrote past the end of its own buffer. It passed
   every audio test and corrupted the heap. That is the class of bug the managed allocation had already
   answered - `MaxChannelsPerPort * capacity` - and the answer did not survive the port.
+- An `IIRFilterNode`'s coefficients are a list rather than a number, so they cannot ride in a command
+  the way a delay's length does. They are copied by the control half and named by the registration, and
+  the division by `a0` happens there rather than per sample. Its one interesting behaviour is not the
+  difference equation but the guard around it: a filter whose output stops being finite silences itself,
+  clears its history and says so once, because an infinity in a graph is a graph that has stopped making
+  sound with no other symptom. A native graph has no diagnostic channel, so it counts (`iir_faults`) and
+  a caller can ask.
 
 Deliberately not here, and where the next slice starts: cycles, per-port channel counts that a node
-does not fix by name (a node with two inputs of different widths), and eleven of the eighteen nodes.
+does not fix by name (a node with two inputs of different widths), and ten of the eighteen nodes.
 
 ## The command ring
 

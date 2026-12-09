@@ -83,6 +83,23 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
             : throw new InvalidOperationException("the graph has no room for another node");
     }
 
+    /// <summary>Adds an IIR filter whose coefficients travel with it.</summary>
+    /// <param name="feedforward">The numerator coefficients, from <c>b0</c>.</param>
+    /// <param name="feedback">The denominator coefficients, from <c>a0</c>, which is never zero.</param>
+    internal int AddIir(double[] feedforward, double[] feedback)
+    {
+        var slot = KolvirAudioAbi.AddIir(
+            _control,
+            feedforward,
+            (uint)feedforward.Length,
+            feedback,
+            (uint)feedback.Length);
+
+        return slot >= 0
+            ? slot
+            : throw new InvalidOperationException("the graph has no room for another node");
+    }
+
     /// <summary>Connects one node's output port to another's input port.</summary>
     internal bool Connect(int source, int sourcePort, int destination, int destinationPort) =>
         Enqueue(

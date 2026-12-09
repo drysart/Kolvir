@@ -586,6 +586,90 @@ public sealed class GraphParityTests
         return result;
     }
 
+    [TestMethod]
+    public void AnIirFilterRendersTheSameOnBothSides()
+    {
+        // A filter a biquad cannot express: five taps each way with no cookbook response behind them,
+        // reading both the input's history and its own output's.
+        var feedforward = new[] { 0.2, 0.5, 0.3, -0.1, 0.05 };
+        var feedback = new[] { 1.0, -0.4, 0.2, -0.1, 0.05 };
+
+        var managed = RenderManagedIir(feedforward, feedback);
+        var native = RenderNativeIir(feedforward, feedback);
+
+        CollectionAssert.AreEqual(managed, native, "a five-tap filter");
+    }
+
+    [TestMethod]
+    public void AnIirFiltersCoefficientsAreDividedByA0TheSameWayOnBothSides()
+    {
+        // Every coefficient is divided by the first feedback one, so a filter whose a0 is two is half
+        // as loud as the same filter whose a0 is one. A port that divided only the numerator would be
+        // twice as loud, which is the kind of difference that looks like a mixing problem later.
+        var feedforward = new[] { 1.0 };
+
+        var managed = RenderManagedIir(feedforward, new[] { 2.0 });
+        var divided = RenderNativeIir(feedforward, new[] { 2.0 });
+        var plain = RenderNativeIir(feedforward, new[] { 1.0 });
+
+        CollectionAssert.AreEqual(managed, divided, "a filter with an a0 of two");
+
+        Assert.AreNotEqual(0.0f, plain[400], "the render is not silent");
+        Assert.AreEqual(plain[400] / 2.0f, divided[400], 1e-6f, "an a0 of two is exactly half");
+    }
+
+    [TestMethod]
+    public void AnIirFiltersTrivialCaseRendersTheSameOnBothSides()
+    {
+        var managed = RenderManagedIir(new[] { 1.0 }, new[] { 1.0 });
+        var native = RenderNativeIir(new[] { 1.0 }, new[] { 1.0 });
+
+        CollectionAssert.AreEqual(managed, native, "one tap each way");
+    }
+
+    /// <summary>A ramping source into a filter, and the render.</summary>
+    private static float[] RenderManagedIir(double[] feedforward, double[] feedback)
+    {
+        using var context = new OfflineAudioContext(1, Frames, SampleRate);
+
+        var source = new ConstantSourceNode(context);
+        var filter = new IIRFilterNode(context, feedforward, feedback);
+
+        source.Connect(filter).Connect(context.Destination);
+
+        // A ramp again: a constant through any filter settles to a constant, which compares equal for
+        // every wrong coefficient set once the transient is over.
+        source.Offset.SetValueAtTime(0f, 0.0);
+        source.Offset.LinearRampToValueAtTime(0.5f, Frames / (double)SampleRate);
+        source.Start();
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 1, Frames);
+    }
+
+    private static float[] RenderNativeIir(double[] feedforward, double[] feedback)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var filter = graph.AddIir(feedforward, feedback);
+
+        Assert.IsTrue(graph.Connect(source, filter));
+        Assert.IsTrue(graph.Connect(filter, KolvirAudioGraph.Destination));
+
+        Assert.IsTrue(graph.SetValueAtTime(source, KolvirAudioAbi.NodeParam, 0f, 0.0));
+        Assert.IsTrue(graph.LinearRampToValueAtTime(source, KolvirAudioAbi.NodeParam, 0.5f, Frames / (double)SampleRate));
+
+        var result = new float[Frames];
+        graph.Render(result);
+
+        return result;
+    }
+
     /// <summary>Builds a constant into a gain into the destination, and renders it.</summary>
     private static float[] RenderManaged(
         int channels,

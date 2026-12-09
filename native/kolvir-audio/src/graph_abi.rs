@@ -9,7 +9,7 @@
 use std::os::raw::c_void;
 use std::slice;
 
-use crate::graph::{Config, Control, FilterType, Graph, NodeKind, MAX_CHANNELS_PER_PORT};
+use crate::graph::{Config, Control, FilterType, Graph, NodeKind, MAX_CHANNELS_PER_PORT, MAX_IIR_TAPS};
 
 /// The graph's construction arguments.
 #[repr(C)]
@@ -44,6 +44,9 @@ pub const KOLVIR_NODE_PANNER: u32 = 5;
 /// argument rather than a constant.
 pub const KOLVIR_NODE_DELAY: u32 = 6;
 
+/// `IIRFilterNode`: no parameters, and coefficients that arrive with the node rather than in a command.
+pub const KOLVIR_NODE_IIR: u32 = 7;
+
 /// The return codes every entry point uses.
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = -1;
@@ -58,6 +61,7 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
         KOLVIR_NODE_MERGER => Some(NodeKind::Merger),
         KOLVIR_NODE_PANNER => Some(NodeKind::Panner),
         KOLVIR_NODE_DELAY => Some(NodeKind::Delay),
+        KOLVIR_NODE_IIR => Some(NodeKind::Iir),
         _ => None,
     }
 }
@@ -193,6 +197,52 @@ pub unsafe extern "C" fn kolvir_graph_add_node(
     };
 
     match control.reserve(kind, config) {
+        Some(slot) => slot as i32,
+        None => REFUSED,
+    }
+}
+
+/// Adds an `IIRFilterNode` whose coefficients arrive with it, and returns its slot.
+///
+/// The coefficients are copied here, on the calling thread, and normalized by `a0` - the managed
+/// constructor's own division, done once rather than per sample. Between one and twenty of each are
+/// accepted, and `a0` may not be zero.
+///
+/// # Safety
+/// `control` must be a pointer [`kolvir_graph_control`] returned, and each pointer must name at least
+/// as many readable `f64`s as its count says - or be null, which is only allowed when the count is zero
+/// and is then refused.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_add_iir(
+    control: *mut Control,
+    feedforward: *const f64,
+    feedforward_count: u32,
+    feedback: *const f64,
+    feedback_count: u32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let feeds = feedforward_count as usize;
+    let backs = feedback_count as usize;
+
+    if feeds == 0
+        || backs == 0
+        || feeds > MAX_IIR_TAPS
+        || backs > MAX_IIR_TAPS
+        || feedforward.is_null()
+        || feedback.is_null()
+    {
+        return INVALID_ARGUMENT;
+    }
+
+    // SAFETY: the caller promises each pointer names at least its count of readable doubles, and the
+    // counts are inside the maximum above.
+    let feedforward = unsafe { std::slice::from_raw_parts(feedforward, feeds) };
+    let feedback = unsafe { std::slice::from_raw_parts(feedback, backs) };
+
+    match control.reserve_iir(feedforward, feedback) {
         Some(slot) => slot as i32,
         None => REFUSED,
     }
