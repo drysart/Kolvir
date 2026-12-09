@@ -670,6 +670,144 @@ public sealed class GraphParityTests
         return result;
     }
 
+    [TestMethod]
+    public void AWaveShapersCurveRendersTheSameOnBothSides()
+    {
+        // Curves that between them exercise the ends, the interpolation and the clamp: a straight line,
+        // an inversion, a hard clip, a curve with an odd middle entry, and one whose entries are not
+        // evenly spaced in the output.
+        var curves = new[]
+        {
+            new[] { -1f, 1f },
+            new[] { 1f, -1f },
+            new[] { -1f, -1f, 1f, 1f },
+            new[] { -1f, -0.25f, 0.5f, 1f },
+            new[] { -0.8f, 0.1f, 0.9f },
+        };
+
+        foreach (var curve in curves)
+        {
+            var managed = RenderManagedCurve(curve);
+            var native = RenderNativeCurve(curve);
+
+            CollectionAssert.AreEqual(managed, native, $"a curve of {curve.Length} entries");
+        }
+    }
+
+    [TestMethod]
+    public void AWaveShaperWithoutACurveRendersTheSameOnBothSides()
+    {
+        var managed = RenderManagedCurve(null);
+        var native = RenderNativeCurve(null);
+
+        CollectionAssert.AreEqual(managed, native, "no curve");
+    }
+
+    [TestMethod]
+    public void ACurveSetTwiceBeforeRenderingIsTheSecondOneOnBothSides()
+    {
+        // Two sets before a boundary collapse to the last, because the curve is state rather than a
+        // scheduled event: the managed setter replaces the array and the native one replaces the box.
+        var managed = RenderManagedLastCurve();
+        var native = RenderNativeLastCurve();
+
+        CollectionAssert.AreEqual(managed, native, "two curves, one boundary");
+        Assert.AreEqual(-0.5f, native[0], 1e-6f, "the second curve, not the first");
+    }
+
+    /// <summary>A ramp through a shaper with <paramref name="curve"/>, widened past full scale.</summary>
+    private static float[] RenderManagedCurve(float[]? curve)
+    {
+        using var context = new OfflineAudioContext(1, Frames, SampleRate);
+
+        var source = new ConstantSourceNode(context);
+        var shaper = new WaveShaperNode(context);
+
+        if (curve is not null)
+        {
+            shaper.Curve = curve;
+        }
+
+        source.Connect(shaper).Connect(context.Destination);
+
+        // Beyond full scale either way, so the clamp at the ends of the curve is part of the comparison.
+        source.Offset.SetValueAtTime(-2f, 0.0);
+        source.Offset.LinearRampToValueAtTime(2f, Frames / (double)SampleRate);
+        source.Start();
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 1, Frames);
+    }
+
+    private static float[] RenderNativeCurve(float[]? curve)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var shaper = graph.AddNode(KolvirAudioAbi.NodeWaveShaper);
+
+        if (curve is not null)
+        {
+            Assert.IsTrue(graph.SetCurve(shaper, curve));
+        }
+
+        Assert.IsTrue(graph.Connect(source, shaper));
+        Assert.IsTrue(graph.Connect(shaper, KolvirAudioGraph.Destination));
+
+        Assert.IsTrue(graph.SetValueAtTime(source, KolvirAudioAbi.NodeParam, -2f, 0.0));
+        Assert.IsTrue(graph.LinearRampToValueAtTime(source, KolvirAudioAbi.NodeParam, 2f, Frames / (double)SampleRate));
+
+        var result = new float[Frames];
+        graph.Render(result);
+
+        return result;
+    }
+
+    private static float[] RenderManagedLastCurve()
+    {
+        using var context = new OfflineAudioContext(1, Frames, SampleRate);
+
+        var source = new ConstantSourceNode(context);
+        var shaper = new WaveShaperNode(context);
+
+        shaper.Curve = new[] { -1f, 1f };
+        shaper.Curve = new[] { 1f, -1f };
+
+        source.Connect(shaper).Connect(context.Destination);
+        source.Offset.Value = 0.5f;
+        source.Start();
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 1, Frames);
+    }
+
+    private static float[] RenderNativeLastCurve()
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var shaper = graph.AddNode(KolvirAudioAbi.NodeWaveShaper);
+
+        Assert.IsTrue(graph.SetValue(source, KolvirAudioAbi.NodeParam, 0.5f));
+        Assert.IsTrue(graph.SetCurve(shaper, new[] { -1f, 1f }));
+        Assert.IsTrue(graph.SetCurve(shaper, new[] { 1f, -1f }));
+        Assert.IsTrue(graph.Connect(source, shaper));
+        Assert.IsTrue(graph.Connect(shaper, KolvirAudioGraph.Destination));
+
+        var result = new float[Frames];
+        graph.Render(result);
+
+        return result;
+    }
+
     /// <summary>Builds a constant into a gain into the destination, and renders it.</summary>
     private static float[] RenderManaged(
         int channels,

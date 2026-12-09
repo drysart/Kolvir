@@ -7,9 +7,10 @@
 //!
 //! Ported today: `AudioNodeCore`'s planes and edges, `GraphRenderer`'s walk and parameter fill,
 //! `AudioParamTimeline`'s evaluation, `CommandRing`, the command application `ApplyCommands` does, the
-//! channel mixer, and eight processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
-//! `StereoPannerNode`, `DelayNode`, `IIRFilterNode`, `ChannelSplitterNode` and `ChannelMergerNode`.
-//! Not ported, and named where it matters: cycles, and ten of the eighteen nodes.
+//! channel mixer, and nine processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
+//! `StereoPannerNode`, `DelayNode`, `IIRFilterNode`, `WaveShaperNode`, `ChannelSplitterNode` and
+//! `ChannelMergerNode`.
+//! Not ported, and named where it matters: cycles, and nine of the eighteen nodes.
 
 pub mod automation;
 pub mod command;
@@ -22,7 +23,7 @@ pub use mixer::Interpretation;
 use ring::{Ring, DRAIN_LIMIT, RING_CAPACITY};
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Frames in one render quantum: the specification's 128, the same on every machine for ever.
 pub const FRAMES_PER_QUANTUM: usize = 128;
@@ -104,6 +105,8 @@ pub enum NodeKind {
     Delay,
     /// An arbitrary feed-forward, feed-back filter whose coefficients are fixed at construction.
     Iir,
+    /// A transfer curve applied per sample, which the caller may replace while the graph runs.
+    WaveShaper,
 }
 
 /// What a node was built with, beyond its kind.
@@ -156,7 +159,8 @@ impl NodeKind {
             | Self::Splitter
             | Self::Panner
             | Self::Delay
-            | Self::Iir => 1,
+            | Self::Iir
+            | Self::WaveShaper => 1,
             Self::Constant => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
         }
@@ -172,7 +176,8 @@ impl NodeKind {
             | Self::Merger
             | Self::Panner
             | Self::Delay
-            | Self::Iir => 1,
+            | Self::Iir
+            | Self::WaveShaper => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
         }
     }
@@ -254,6 +259,7 @@ impl NodeKind {
             6 => Some(Self::Panner),
             7 => Some(Self::Delay),
             8 => Some(Self::Iir),
+            9 => Some(Self::WaveShaper),
             _ => None,
         }
     }
@@ -262,7 +268,7 @@ impl NodeKind {
         match self {
             Self::Destination => 0,
             Self::Gain | Self::Constant | Self::Panner | Self::Delay => 1,
-            Self::Splitter | Self::Merger | Self::Iir => 0,
+            Self::Splitter | Self::Merger | Self::Iir | Self::WaveShaper => 0,
             // frequency, detune, Q, gain
             Self::Biquad => 4,
         }
@@ -433,6 +439,8 @@ pub struct Node {
     iir_y: Vec<f64>,
     /// Whether this node has already said that its output ran away.
     iir_faulted: bool,
+    /// A wave shaper's transfer curve, which the node owns and a new curve's arrival replaces.
+    curve: Option<Box<[f32]>>,
 }
 
 /// How a node decides how wide its input is, as `ChannelCountMode`.
@@ -488,6 +496,7 @@ impl Node {
             iir_x: vec![0.0; MAX_CHANNELS_PER_PORT * MAX_IIR_TAPS],
             iir_y: vec![0.0; MAX_CHANNELS_PER_PORT * MAX_IIR_TAPS],
             iir_faulted: false,
+            curve: None,
         }
     }
 
@@ -566,6 +575,13 @@ impl Node {
             feeds,
             feedback,
         };
+    }
+
+    /// Takes a new curve, and gives up the one this node was shaping with.
+    ///
+    /// The old box becomes the caller's; a node that never had one gives nothing back.
+    fn take_curve(&mut self, curve: Box<[f32]>) -> Option<Box<[f32]>> {
+        self.curve.replace(curve)
     }
 
     /// One parameter's value, clamped the way the managed `AudioParam` clamps it.
@@ -798,6 +814,43 @@ fn push_history(history: &mut [f64], offset: usize, value: f64, span: usize) {
     history[offset] = value;
 }
 
+/// Where a wave shaper's curve travels from the thread that sets it to the thread that shapes with it.
+///
+/// A curve is a list, so it cannot ride in a command the way a number can. It travels in a box instead,
+/// and the box is owned by exactly one thread at a time: the control half fills one and enqueues a
+/// command naming its slot, the render half takes that box and puts the one it was using back in the
+/// same slot. Neither thread ever writes bytes the other is reading.
+///
+/// The slots are indexed by the *ordinal* of the command, so a command and its box are the same slot
+/// and the same number: `RING_CAPACITY` of them is enough, because no more than that many commands can
+/// be waiting. A box that comes back is reused, so a curve that changes constantly allocates nothing
+/// after the first few changes.
+struct CurveMailbox {
+    /// Filled by the control half, taken by the render half.
+    incoming: Vec<Option<Box<[f32]>>>,
+    /// Published by the render half, taken back by the control half. The ordinal is the command that
+    /// finished with the box.
+    returned: Vec<Option<(u64, Box<[f32]>)>>,
+    /// Which ordinal last used each slot, so the control half knows when a slot is its own again.
+    sent: Vec<Option<u64>>,
+    /// Boxes taken back and ready to be filled again. A box that came back from one slot can serve any
+    /// other, which matters because consecutive sets always land in different slots.
+    spare: Vec<Box<[f32]>>,
+}
+
+impl CurveMailbox {
+    fn new() -> Self {
+        Self {
+            incoming: (0..RING_CAPACITY).map(|_| None).collect(),
+            returned: (0..RING_CAPACITY).map(|_| None).collect(),
+            sent: (0..RING_CAPACITY).map(|_| None).collect(),
+            // Room for every spare it holds, so handing a box back never grows the list on a thread
+            // that is meant to be done allocating.
+            spare: Vec::with_capacity(8),
+        }
+    }
+}
+
 /// The graph: a destination, the nodes, and the order the walk visits them in.
 pub struct Graph {
     /// The application thread's half, in its own allocation.
@@ -847,6 +900,12 @@ pub struct Control {
     /// One coefficient set per slot, for the same reason and with the same lifetime as the lines: it
     /// arrives before the registration and never changes after it.
     iir: UnsafeCell<Vec<Option<IirCoefficients>>>,
+    /// Curves in flight, and the boxes they travel in.
+    curves: UnsafeCell<CurveMailbox>,
+    /// How many commands have been pushed, and how many consumed. The pair is what tells the control
+    /// half when a box it handed over has come back.
+    pushed: AtomicU64,
+    consumed: AtomicU64,
 }
 
 /// One node's delay line: an allocation nobody but the render thread touches.
@@ -900,6 +959,9 @@ impl Control {
             sample_rate,
             delay_lines: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             iir: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
+            curves: UnsafeCell::new(CurveMailbox::new()),
+            pushed: AtomicU64::new(0),
+            consumed: AtomicU64::new(0),
         }
     }
 
@@ -998,7 +1060,7 @@ impl Control {
             self.install_delay(slot, NodeKind::delay_capacity(config.max_delay, self.sample_rate));
         }
 
-        if !self.commands.push(Command::register(slot, kind, config)) {
+        if !self.push(Command::register(slot, kind, config)) {
             // A claimed slot nothing will fill would leave a hole in the numbering that every later
             // registration would have to step over, so give it back - and its line with it.
             self.install_delay(slot, 1);
@@ -1024,10 +1086,7 @@ impl Control {
             return None;
         }
 
-        if !self
-            .commands
-            .push(Command::register(slot, NodeKind::Iir, Config::plain()))
-        {
+        if !self.push(Command::register(slot, NodeKind::Iir, Config::plain())) {
             self.next_slot.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
@@ -1047,11 +1106,130 @@ impl Control {
         Some(slot)
     }
 
+    /// Queues one command, stamped with its ordinal. Returns false when the queue was full.
+    ///
+    /// The ordinal is what pairs a command with the box a curve travels in, and what lets a box be
+    /// known-finished-with. A push that the queue refuses does not consume one, so the ordinals stay
+    /// dense - which needs the single producer the ring itself assumes.
+    fn push(&self, command: Command) -> bool {
+        let ordinal = self.pushed.fetch_add(1, Ordering::AcqRel);
+
+        if self.commands.push(Command { ordinal, ..command }) {
+            return true;
+        }
+
+        self.pushed.fetch_sub(1, Ordering::AcqRel);
+
+        false
+    }
+
+    /// How many commands the render thread has consumed, which is how far behind it is.
+    fn consumed(&self) -> u64 {
+        self.consumed.load(Ordering::Acquire)
+    }
+
+    /// Counts one command consumed by the render thread.
+    ///
+    /// Released *after* the command has been applied, so a control thread that sees the count pass an
+    /// ordinal can rely on everything that command published.
+    fn mark_consumed(&self) {
+        self.consumed.fetch_add(1, Ordering::Release);
+    }
+
+    /// Asks a wave shaper to use `curve`, which has at least two entries.
+    ///
+    /// Returns false when the queue is full, when the curve is too short, or when the slot this set
+    /// would travel in is still holding a command the render thread has not consumed - which needs a
+    /// queue's worth of curve sets to happen at all, and is a refusal rather than an overwrite.
+    pub fn set_curve(&self, node: usize, curve: &[f32]) -> bool {
+        if curve.len() < 2 {
+            return false;
+        }
+
+        // The ordinal this push will take. Single producer, so nothing else can claim it first.
+        let ordinal = self.pushed.load(Ordering::Acquire);
+        let index = (ordinal % RING_CAPACITY as u64) as usize;
+
+        // SAFETY: the mailbox has one writer per slot at a time - this thread fills a slot only when
+        // the render thread has finished with the command that used it last, which is what the check
+        // below establishes.
+        let mailbox = unsafe { &mut *self.curves.get() };
+
+        if let Some(previous) = mailbox.sent[index] {
+            if self.consumed() <= previous {
+                return false;
+            }
+        }
+
+        // Every box the render thread has finished with, whatever slot it came back through. A box is
+        // only taken once the command that returned it has been consumed, which is the same condition
+        // that makes the slot above safe to reuse.
+        let consumed = self.consumed();
+
+        for slot in mailbox.returned.iter_mut() {
+            if let Some((tag, _)) = slot {
+                if *tag < consumed {
+                    if let Some((_, buffer)) = slot.take() {
+                        mailbox.spare.push(buffer);
+                    }
+                }
+            }
+        }
+
+        // A box of the right length, or a new one; a spare of the wrong length is kept for a curve that
+        // does fit it. Only a handful are held, because a caller with a hundred different lengths is a
+        // caller who should be paying for the worst of them.
+        let mut buffer = match mailbox
+            .spare
+            .iter()
+            .position(|buffer| buffer.len() == curve.len())
+        {
+            Some(found) => mailbox.spare.swap_remove(found),
+            None => vec![0.0; curve.len()].into_boxed_slice(),
+        };
+
+        buffer.copy_from_slice(curve);
+
+        while mailbox.spare.len() > 8 {
+            mailbox.spare.pop();
+        }
+
+        mailbox.incoming[index] = Some(buffer);
+        mailbox.sent[index] = Some(ordinal);
+
+        let pushed = self.push(Command::set_curve(node, index as u32));
+
+        debug_assert!(pushed || self.pushed.load(Ordering::Acquire) == ordinal);
+
+        pushed
+    }
+
+    /// One slot's curve, for the render thread to take.
+    fn take_curve(&self, index: usize) -> Option<Box<[f32]>> {
+        // SAFETY: the control thread filled this slot before enqueuing the command naming it, and the
+        // release on the queue is what published it; nothing else touches the slot until this command
+        // is consumed.
+        let mailbox = unsafe { &mut *self.curves.get() };
+
+        mailbox.incoming.get_mut(index).and_then(Option::take)
+    }
+
+    /// Puts a box the render thread has finished with back, for the control thread to reuse.
+    fn return_curve(&self, index: usize, ordinal: u64, buffer: Box<[f32]>) {
+        // SAFETY: the same slot, now written by the render thread and read by the control thread only
+        // after it sees this command's ordinal consumed. The slot was taken by this command, so it is
+        // empty and this is not overwriting anybody's box.
+        let mailbox = unsafe { &mut *self.curves.get() };
+
+        if let Some(entry) = mailbox.returned.get_mut(index) {
+            *entry = Some((ordinal, buffer));
+        }
+    }
+
     /// Asks for an edge between one output port and one input port. Returns false when the queue was
     /// full.
     pub fn connect(&self, source: usize, source_port: usize, destination: usize, destination_port: usize) -> bool {
-        self.commands
-            .push(Command::connect(source, source_port, destination, destination_port))
+        self.push(Command::connect(source, source_port, destination, destination_port))
     }
 
     /// Asks for one edge to be removed. Returns false when the queue was full.
@@ -1062,35 +1240,32 @@ impl Control {
         destination: usize,
         destination_port: usize,
     ) -> bool {
-        self.commands
-            .push(Command::disconnect(source, source_port, destination, destination_port))
+        self.push(Command::disconnect(source, source_port, destination, destination_port))
     }
 
     /// Changes how a node decides its own width. Returns false when the queue was full.
     pub fn set_channel_count(&self, node: usize, mode: ChannelCountMode, count: usize) -> bool {
-        self.commands
-            .push(Command::set_channel_count(node, mode as u32, count as u32))
+        self.push(Command::set_channel_count(node, mode as u32, count as u32))
     }
 
     /// Changes how a node mixes what arrives when the widths differ.
     pub fn set_interpretation(&self, node: usize, interpretation: Interpretation) -> bool {
-        self.commands
-            .push(Command::set_interpretation(node, interpretation))
+        self.push(Command::set_interpretation(node, interpretation))
     }
 
     /// Asks for a parameter to step to a value as soon as it arrives.
     pub fn set_value(&self, node: usize, param: usize, value: f32) -> bool {
-        self.commands.push(Command::set_intrinsic(node, param, value))
+        self.push(Command::set_intrinsic(node, param, value))
     }
 
     /// Asks for a parameter to step to a value at a time.
     pub fn set_value_at(&self, node: usize, param: usize, value: f32, time: f64) -> bool {
-        self.commands.push(Command::set_value(node, param, value, time))
+        self.push(Command::set_value(node, param, value, time))
     }
 
     /// Asks for a parameter to ramp to a value, arriving at a time.
     pub fn linear_ramp(&self, node: usize, param: usize, value: f32, time: f64) -> bool {
-        self.commands.push(Command::linear_ramp(node, param, value, time))
+        self.push(Command::linear_ramp(node, param, value, time))
     }
 
     /// Asks for a parameter to approach a value from a time.
@@ -1102,12 +1277,12 @@ impl Control {
         time: f64,
         time_constant: f64,
     ) -> bool {
-        self.commands.push(Command::set_target(node, param, value, time, time_constant))
+        self.push(Command::set_target(node, param, value, time, time_constant))
     }
 
     /// Asks for a filter's response to change.
     pub fn set_filter_type(&self, node: usize, filter_type: FilterType) -> bool {
-        self.commands.push(Command::set_filter_type(node, filter_type))
+        self.push(Command::set_filter_type(node, filter_type))
     }
 
     /// How many commands are waiting for the render thread.
@@ -1350,6 +1525,11 @@ impl Graph {
         self.control().reserve_iir(feedforward, feedback)
     }
 
+    /// Asks a wave shaper to use `curve`, from an application thread.
+    pub fn set_curve(&self, node: usize, curve: &[f32]) -> bool {
+        self.control().set_curve(node, curve)
+    }
+
     /// Asks for an edge between two nodes' first ports, from an application thread. See
     /// [`Control::connect`].
     pub fn enqueue_connect(&self, source: usize, destination: usize) -> bool {
@@ -1442,6 +1622,10 @@ impl Graph {
 
             applied += 1;
             self.apply(command, now);
+
+            // After, so that a control thread which sees this ordinal consumed can rely on everything
+            // the command published - a curve's box among them.
+            self.control().mark_consumed();
         }
 
         applied
@@ -1593,6 +1777,26 @@ impl Graph {
                 match self.node_mut(node) {
                     Some(entry) => entry.interpretation = interpretation,
                     None => self.refused += 1,
+                }
+            }
+
+            CommandKind::SetCurve => {
+                if node >= self.slots {
+                    self.refused += 1;
+                    return;
+                }
+
+                let Some(curve) = self.control().take_curve(command.detail as usize) else {
+                    self.refused += 1;
+                    return;
+                };
+
+                // The box the node was holding goes back for the control thread to reuse, so a curve
+                // that changes constantly costs one allocation rather than one per change. A node that
+                // had no curve has nothing to give back, and the next set allocates.
+                if let Some(previous) = self.nodes[node].take_curve(curve) {
+                    self.control()
+                        .return_curve(command.detail as usize, command.ordinal, previous);
                 }
             }
 
@@ -2069,6 +2273,57 @@ impl Graph {
                     if runaway && !node.iir_faulted {
                         node.iir_faulted = true;
                         self.iir_faults += 1;
+                    }
+                }
+
+                NodeKind::WaveShaper => {
+                    // The curve runs from -1 at its first entry to +1 at its last, linearly between
+                    // them, and an input outside that range uses the nearest end rather than wrapping:
+                    // that is what makes a curve predictable rather than periodic.
+                    let channels = node.outputs[0].channels();
+                    let in_plane = node.inputs[0].plane as usize;
+                    let out_plane = node.outputs[0].plane as usize;
+
+                    for channel in 0..channels {
+                        let from = (in_plane + channel) * FRAMES_PER_QUANTUM;
+                        let to = (out_plane + channel) * FRAMES_PER_QUANTUM;
+
+                        // No curve is a node that has not been given one yet, and it passes its input
+                        // through rather than silencing it - the managed node copies in this case.
+                        let Some(curve) = node.curve.as_deref() else {
+                            node.arena
+                                .copy_within(from..from + FRAMES_PER_QUANTUM, to);
+                            continue;
+                        };
+
+                        let last = curve.len() - 1;
+
+                        for frame in 0..FRAMES_PER_QUANTUM {
+                            // The sum before the position is `f32` and the scale after it is `f64`,
+                            // which is exactly what the managed expression's types say. Doing the sum
+                            // in `f64` moves the last place of some samples.
+                            let position = ((node.arena[from + frame].clamp(-1.0, 1.0) + 1.0) as f64)
+                                * 0.5
+                                * last as f64;
+                            let index = position as usize;
+
+                            // At or past the last entry there is nothing to interpolate towards.
+                            if index >= last {
+                                node.arena[to + frame] = curve[last];
+                                continue;
+                            }
+
+                            let fraction = position - index as f64;
+                            let first = curve[index];
+
+                            // The difference between two entries is a subtraction of two `f32`s and
+                            // stays one until it meets the fraction: the managed expression says so,
+                            // and widening it here is a different last place as well.
+                            let difference = curve[index + 1] - first;
+
+                            node.arena[to + frame] =
+                                (first as f64 + ((difference as f64) * fraction)) as f32;
+                        }
                     }
                 }
             }
@@ -3042,6 +3297,129 @@ mod tests {
 
         assert_eq!(0, allocations, "the render thread allocated");
         assert_eq!(1.0, graph.block()[0], "and the filter ran");
+    }
+
+    fn graph_with_curve(curve: Option<&[f32]>, amplitude: f32) -> Graph {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        let shaper = graph.add_node(NodeKind::WaveShaper);
+
+        graph.enqueue_set_value(source, 0, amplitude);
+        graph.connect(source, shaper).expect("connects");
+        graph.connect(shaper, DESTINATION).expect("connects");
+
+        if let Some(curve) = curve {
+            assert!(graph.set_curve(shaper, curve));
+        }
+
+        graph
+    }
+
+    #[test]
+    fn a_wave_shaper_without_a_curve_passes_its_input_through() {
+        let mut graph = graph_with_curve(None, 0.5);
+
+        graph.render_quantum();
+
+        assert_eq!(0.5, graph.block()[0], "no curve is no shaping");
+    }
+
+    #[test]
+    fn a_curve_from_minus_one_to_one_is_the_identity() {
+        // Two entries is a straight line from -1 to +1, so every input maps to itself.
+        let mut graph = graph_with_curve(Some(&[-1.0, 1.0]), 0.5);
+
+        graph.render_quantum();
+
+        assert_eq!(0.5, graph.block()[0], "the linear curve");
+        assert_eq!(0.5, graph.block()[FRAMES_PER_QUANTUM - 1], "for the whole quantum");
+    }
+
+    #[test]
+    fn a_curve_is_read_from_minus_one_at_its_first_entry_to_one_at_its_last() {
+        // Inverting the curve inverts the signal, which only holds if the first entry is the value for
+        // -1 and the last the value for +1.
+        let mut graph = graph_with_curve(Some(&[1.0, -1.0]), 0.5);
+
+        graph.render_quantum();
+
+        assert_eq!(-0.5, graph.block()[0], "mirrored");
+    }
+
+    #[test]
+    fn a_curve_of_four_entries_clips_what_lies_between_them() {
+        // -1, -1, 1, 1 is a hard clip at a quarter of full scale either way: everything inside the
+        // first and last quarter is -1, everything outside is +1, and the middle is the ramp.
+        let mut graph = graph_with_curve(Some(&[-1.0, -1.0, 1.0, 1.0]), 0.0);
+
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "the middle of the ramp");
+
+        let mut quiet = graph_with_curve(Some(&[-1.0, -1.0, 1.0, 1.0]), -0.9);
+        quiet.render_quantum();
+        assert_eq!(-1.0, quiet.block()[0], "driven into the bottom of the curve");
+    }
+
+    #[test]
+    fn an_input_beyond_full_scale_uses_the_nearest_end_of_the_curve() {
+        // The input is clamped before it is read, so a curve is a mapping and not a periodic function:
+        // a signal that overshoots reads the last entry rather than wrapping to the first.
+        let mut graph = graph_with_curve(Some(&[0.0, 1.0]), 4.0);
+
+        graph.render_quantum();
+
+        assert_eq!(1.0, graph.block()[0], "the last entry, and nothing wrapped");
+    }
+
+    #[test]
+    fn a_new_curve_takes_effect_at_the_next_quantum_boundary() {
+        let mut graph = graph_with_curve(Some(&[-1.0, 1.0]), 0.5);
+        let shaper = 2;
+
+        graph.render_quantum();
+        assert_eq!(0.5, graph.block()[0], "the first curve");
+
+        assert!(graph.set_curve(shaper, &[1.0, -1.0]));
+        graph.render_quantum();
+
+        assert_eq!(-0.5, graph.block()[0], "and then the second");
+    }
+
+    #[test]
+    fn a_curve_that_changes_every_quantum_does_not_make_the_render_thread_allocate() {
+        // Two boxes are in flight at any moment - the node is shaping with one while the control thread
+        // fills the other - so the first change allocates the second. After that a curve set every
+        // quantum costs nothing at all: the boxes trade places.
+        let mut graph = graph_with_curve(Some(&[-1.0, 1.0]), 0.5);
+
+        graph.render_quantum();
+
+        assert!(graph.set_curve(2, &[-0.5, 0.5]));
+        graph.render_quantum();
+
+        assert!(graph.set_curve(2, &[-0.25, 0.25]));
+        graph.render_quantum();
+
+        crate::alloc_probe::begin();
+
+        for index in 0..4 {
+            let level = 0.1 * (index as f32);
+            assert!(graph.set_curve(2, &[-level, level]));
+            graph.render_quantum();
+        }
+
+        let allocations = crate::alloc_probe::end();
+
+        assert_eq!(0, allocations, "the render thread allocated");
+    }
+
+    #[test]
+    fn a_curve_with_fewer_than_two_entries_is_refused() {
+        let mut graph = graph_with_curve(None, 0.5);
+
+        assert!(!graph.set_curve(2, &[]), "no entries at all");
+        assert!(!graph.set_curve(2, &[0.5]), "one entry is not a curve");
     }
 
     #[test]

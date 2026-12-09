@@ -146,6 +146,9 @@ internal static class KolvirAudioAbi
     /// <summary>A filter whose coefficients arrive with the node rather than in a command.</summary>
     internal const uint NodeIir = 7;
 
+    /// <summary>A transfer curve the caller may replace while the graph runs.</summary>
+    internal const uint NodeWaveShaper = 8;
+
     /// <summary>How a node decides its own width, matching <c>ChannelCountMode</c> in the crate.</summary>
     internal const uint ChannelModeMax = 0;
 
@@ -228,6 +231,9 @@ internal static class KolvirAudioAbi
         uint feedforwardCount,
         double[] feedback,
         uint feedbackCount);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_curve", ExactSpelling = true)]
+    internal static extern int SetCurve(IntPtr control, int node, float[] curve, uint length);
 
     [DllImport(Library, EntryPoint = "kolvir_graph_connect", ExactSpelling = true)]
     internal static extern int ConnectNodes(

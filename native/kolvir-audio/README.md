@@ -189,23 +189,24 @@ a *source of load*, this is the managed graph itself, ported against it as the r
   `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
   from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
   C#'s rather than a tidier one;
-- eight of the eighteen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
+- nine of the eighteen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
   responses, with its once-per-quantum coefficient recomputation), `StereoPannerNode`, `DelayNode`,
-  `IIRFilterNode`, and the routing pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what
-  the port model exists for;
+  `IIRFilterNode`, `WaveShaperNode`, and the routing pair `ChannelSplitterNode` and
+  `ChannelMergerNode`, which are what the port model exists for;
 - a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
   graph's node list grows and an index is also what an edge is.
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Sixteen cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Nineteen cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
 from none to the line's maximum and a fractional one, a delay time that ramps across the render, a
 delay asked for longer than its line, a stereo delay, a five-tap filter with feedback, a filter whose
-`a0` is not one, and a filter that is a passthrough - and all sixteen agree exactly on Windows
-x64 and macOS arm64. Every one of them builds
+`a0` is not one, a filter that is a passthrough, five transfer curves including one with an odd middle
+entry, a shaper with no curve at all, and a shaper given two curves before a boundary - and all
+nineteen agree exactly on Windows x64 and macOS arm64. Every one of them builds
 its graph through the command ring, so a mutation that arrived late or out of order would show up as a
 wrong sample rather than as a missing node.
 
@@ -248,9 +249,20 @@ What that harness has taught so far, each of which would have been a wrong numbe
   clears its history and says so once, because an infinity in a graph is a graph that has stopped making
   sound with no other symptom. A native graph has no diagnostic channel, so it counts (`iir_faults`) and
   a caller can ask.
+- A wave shaper's curve is the first payload a caller may *replace* while the graph runs, which a
+  construction-time argument cannot express. It travels in a box that is owned by exactly one thread at
+  a time: the control half fills one and enqueues a command naming its slot, the render half takes that
+  box and puts the one it was holding back. The slots are indexed by the command's ordinal, so a
+  command and its box are the same slot and the same number, and `consumed` is what tells the control
+  half when a box has come back. Two boxes are in flight at any moment and they trade places, so a
+  curve set every quantum allocates nothing after the second. A test asserts that under the probe.
+- One transcription detail cost a one-ULP parity failure: the managed shaper adds the one before the
+  position in `f32` and takes the difference between two curve entries in `f32` as well, widening only
+  where the expression's types say so. Writing either of those in `f64` moved the last place of some
+  samples - which is the sort of thing only a zero-tolerance harness can find.
 
 Deliberately not here, and where the next slice starts: cycles, per-port channel counts that a node
-does not fix by name (a node with two inputs of different widths), and ten of the eighteen nodes.
+does not fix by name (a node with two inputs of different widths), and nine of the eighteen nodes.
 
 ## The command ring
 

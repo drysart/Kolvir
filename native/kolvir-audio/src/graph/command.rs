@@ -40,6 +40,9 @@ pub enum CommandKind {
 
     /// A node changes how it mixes what arrives when the widths differ.
     SetInterpretation,
+
+    /// A wave shaper takes a new curve, which travels in a box rather than in the command.
+    SetCurve,
 }
 
 /// One thing the render thread must do at the next quantum boundary.
@@ -80,6 +83,13 @@ pub struct Command {
 
     /// How fast a target approaches, in seconds.
     pub time_constant: f64,
+
+    /// Where this command sits in the queue, stamped by the control half when it is pushed.
+    ///
+    /// A curve travels in a box rather than in a command, and this is what pairs the two: the box's
+    /// slot is this ordinal modulo the queue's capacity, and a box can be reused once a later command
+    /// carrying this ordinal has been consumed.
+    pub ordinal: u64,
 }
 
 impl Command {
@@ -97,6 +107,17 @@ impl Command {
             value: 0.0,
             time: 0.0,
             time_constant: 0.0,
+            ordinal: 0,
+        }
+    }
+
+    /// Asks for a wave shaper to take the curve in a mailbox slot.
+    pub const fn set_curve(node: usize, slot: u32) -> Self {
+        Self {
+            kind: CommandKind::SetCurve,
+            node: node as u32,
+            detail: slot,
+            ..Self::empty()
         }
     }
 

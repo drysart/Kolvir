@@ -65,6 +65,11 @@
 #define KOLVIR_NODE_IIR 7
 
 /**
+ * `WaveShaperNode`: a transfer curve the caller may replace while the graph runs.
+ */
+#define KOLVIR_NODE_WAVE_SHAPER 8
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -382,6 +387,22 @@ int32_t kolvir_graph_add_iir(struct Control *control,
                              uint32_t feedforward_count,
                              const double *feedback,
                              uint32_t feedback_count);
+
+/**
+ * Gives a wave shaper a new curve, which takes effect at the next quantum boundary.
+ *
+ * A curve has at least two entries - the value for -1 and the value for +1 - and the input is clamped
+ * into that range before it is read, so a curve is a mapping rather than a periodic function. The
+ * curve is copied; the caller may free its own array before this returns.
+ *
+ * # Safety
+ * `control` must be a pointer [`kolvir_graph_control`] returned, and `curve` must name at least
+ * `length` readable `f32`s, or be null when the length is zero.
+ */
+int32_t kolvir_node_set_curve(struct Control *control,
+                              int32_t node,
+                              const float *curve,
+                              uint32_t length);
 
 /**
  * Connects one node's output port to another's input port.

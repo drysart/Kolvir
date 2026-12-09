@@ -100,6 +100,15 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
             : throw new InvalidOperationException("the graph has no room for another node");
     }
 
+    /// <summary>Gives a wave shaper a new curve, which takes effect at the next quantum boundary.</summary>
+    /// <remarks>
+    /// The curve's first entry is the value for an input of -1 and its last for +1, and the input is
+    /// clamped into that range. The curve is copied, and the box it travels in is reused, so a curve
+    /// that changes every quantum settles into allocating nothing.
+    /// </remarks>
+    internal bool SetCurve(int node, float[] curve) =>
+        Enqueue(KolvirAudioAbi.SetCurve(_control, node, curve, (uint)curve.Length), "curve");
+
     /// <summary>Connects one node's output port to another's input port.</summary>
     internal bool Connect(int source, int sourcePort, int destination, int destinationPort) =>
         Enqueue(

@@ -47,6 +47,9 @@ pub const KOLVIR_NODE_DELAY: u32 = 6;
 /// `IIRFilterNode`: no parameters, and coefficients that arrive with the node rather than in a command.
 pub const KOLVIR_NODE_IIR: u32 = 7;
 
+/// `WaveShaperNode`: a transfer curve the caller may replace while the graph runs.
+pub const KOLVIR_NODE_WAVE_SHAPER: u32 = 8;
+
 /// The return codes every entry point uses.
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = -1;
@@ -62,6 +65,7 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
         KOLVIR_NODE_PANNER => Some(NodeKind::Panner),
         KOLVIR_NODE_DELAY => Some(NodeKind::Delay),
         KOLVIR_NODE_IIR => Some(NodeKind::Iir),
+        KOLVIR_NODE_WAVE_SHAPER => Some(NodeKind::WaveShaper),
         _ => None,
     }
 }
@@ -245,6 +249,43 @@ pub unsafe extern "C" fn kolvir_graph_add_iir(
     match control.reserve_iir(feedforward, feedback) {
         Some(slot) => slot as i32,
         None => REFUSED,
+    }
+}
+
+/// Gives a wave shaper a new curve, which takes effect at the next quantum boundary.
+///
+/// A curve has at least two entries - the value for -1 and the value for +1 - and the input is clamped
+/// into that range before it is read, so a curve is a mapping rather than a periodic function. The
+/// curve is copied; the caller may free its own array before this returns.
+///
+/// # Safety
+/// `control` must be a pointer [`kolvir_graph_control`] returned, and `curve` must name at least
+/// `length` readable `f32`s, or be null when the length is zero.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_curve(
+    control: *mut Control,
+    node: i32,
+    curve: *const f32,
+    length: u32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let length = length as usize;
+
+    if node < 0 || curve.is_null() || length < 2 {
+        return INVALID_ARGUMENT;
+    }
+
+    // SAFETY: the caller promises `length` readable floats behind the pointer, and the length is
+    // positive - the upper bound is the caller's memory, which is what the promise covers.
+    let curve = unsafe { std::slice::from_raw_parts(curve, length) };
+
+    if control.set_curve(node as usize, curve) {
+        OK
+    } else {
+        REFUSED
     }
 }
 
