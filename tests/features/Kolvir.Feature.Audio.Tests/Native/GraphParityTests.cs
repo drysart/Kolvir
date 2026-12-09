@@ -929,6 +929,171 @@ public sealed class GraphParityTests
         return result;
     }
 
+    [TestMethod]
+    public void ABufferSourcePlaysItsBufferTheSameWayOnBothSides()
+    {
+        // A ramp-shaped buffer rather than a constant, so a read at the wrong position is a wrong
+        // sample rather than the same one: the counts below are the buffer's own sample values.
+        foreach (var (channels, rate, description) in new[]
+        {
+            (1, SampleRate, "mono at the context rate"),
+            (2, SampleRate, "stereo at the context rate"),
+            (1, SampleRate / 2, "mono at half the context rate"),
+            (1, SampleRate * 2, "mono at twice the context rate"),
+        })
+        {
+            var managed = RenderManagedSource(channels, rate);
+            var native = RenderNativeSource(channels, rate);
+
+            CollectionAssert.AreEqual(managed, native, description);
+        }
+    }
+
+    [TestMethod]
+    public void ABufferSourceAndItsOffsetAreTheSameOnBothSides()
+    {
+        foreach (var (delay, offset) in new[] { (0.0, 0.0), (64.0 / SampleRate, 0.0), (0.0, 64.0 / SampleRate), (33.0 / SampleRate, 17.0 / SampleRate) })
+        {
+            var managed = RenderManagedSource(1, SampleRate, when: delay, offset: offset);
+            var native = RenderNativeSource(1, SampleRate, when: delay, offset: offset);
+
+            CollectionAssert.AreEqual(managed, native, $"started at {delay} from {offset}");
+        }
+    }
+
+    [TestMethod]
+    public void ALoopingBufferSourceAndItsRegionAreTheSameOnBothSides()
+    {
+        foreach (var (start, end) in new[] { (0.0, 0.0), (0.0, 96.0 / SampleRate), (40.0 / SampleRate, 96.0 / SampleRate) })
+        {
+            var managed = RenderManagedSource(1, SampleRate, loop: true, loopStart: start, loopEnd: end);
+            var native = RenderNativeSource(1, SampleRate, loop: true, loopStart: start, loopEnd: end);
+
+            CollectionAssert.AreEqual(managed, native, $"looping {start} to {end}");
+        }
+    }
+
+    [TestMethod]
+    public void ABufferSourceAtADifferentRateIsTheSameOnBothSides()
+    {
+        // The rate is applied by the node, not by the buffer or the device: a half-speed read has to
+        // interpolate between the buffer's own samples.
+        var managed = RenderManagedSource(1, SampleRate, playbackRate: 0.5f);
+        var native = RenderNativeSource(1, SampleRate, playbackRate: 0.5f);
+
+        CollectionAssert.AreEqual(managed, native, "half speed");
+
+        var detunedManaged = RenderManagedSource(1, SampleRate, detune: 1200f);
+        var detunedNative = RenderNativeSource(1, SampleRate, detune: 1200f);
+
+        CollectionAssert.AreEqual(detunedManaged, detunedNative, "an octave up in cents");
+    }
+
+    /// <summary>128 frames of a ramp, at <paramref name="rate"/>, planar over <paramref name="channels"/>.</summary>
+    private static float[] SourceSamples(int channels, out int frames)
+    {
+        frames = 128;
+
+        var samples = new float[channels * frames];
+
+        for (var channel = 0; channel < channels; channel++)
+        {
+            for (var frame = 0; frame < frames; frame++)
+            {
+                // The second channel counts down, so a source that read one plane for both is visible.
+                var sign = channel % 2 == 0 ? 1f : -1f;
+
+                samples[(channel * frames) + frame] = sign * (frame / (float)frames);
+            }
+        }
+
+        return samples;
+    }
+
+    private static float[] RenderManagedSource(
+        int channels,
+        int rate,
+        double when = 0.0,
+        double offset = 0.0,
+        bool loop = false,
+        double loopStart = 0.0,
+        double loopEnd = 0.0,
+        float playbackRate = 1f,
+        float detune = 0f)
+    {
+        using var context = new OfflineAudioContext(channels, Frames, SampleRate);
+
+        var samples = SourceSamples(channels, out var frames);
+        using var buffer = new AudioBuffer(channels, frames, rate);
+
+        for (var channel = 0; channel < channels; channel++)
+        {
+            var plane = buffer.GetChannelData(channel);
+
+            for (var frame = 0; frame < frames; frame++)
+            {
+                plane[frame] = samples[(channel * frames) + frame];
+            }
+        }
+
+        var source = new AudioBufferSourceNode(context, buffer)
+        {
+            Loop = loop,
+        };
+
+        if (loop)
+        {
+            source.LoopStart = loopStart;
+            source.LoopEnd = loopEnd;
+        }
+
+        source.PlaybackRate.Value = playbackRate;
+        source.Detune.Value = detune;
+        source.Connect(context.Destination);
+        source.Start(when, offset);
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, channels, Frames);
+    }
+
+    private static float[] RenderNativeSource(
+        int channels,
+        int rate,
+        double when = 0.0,
+        double offset = 0.0,
+        bool loop = false,
+        double loopStart = 0.0,
+        double loopEnd = 0.0,
+        float playbackRate = 1f,
+        float detune = 0f)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        var samples = SourceSamples(channels, out var frames);
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, channels);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var source = graph.AddBufferSource(channels, frames, rate, samples);
+
+        if (loop)
+        {
+            Assert.IsTrue(graph.SetLoop(source));
+            Assert.IsTrue(graph.SetLoopPoints(source, loopStart, loopEnd));
+        }
+
+        Assert.IsTrue(graph.SetValue(source, 0, playbackRate));
+        Assert.IsTrue(graph.SetValue(source, 1, detune));
+        Assert.IsTrue(graph.Connect(source, KolvirAudioGraph.Destination));
+        Assert.IsTrue(graph.StartSource(source, when, offset));
+
+        var result = new float[Frames * channels];
+        graph.Render(result);
+
+        return result;
+    }
+
     /// <summary>Builds a constant into a gain into the destination, and renders it.</summary>
     private static float[] RenderManaged(
         int channels,

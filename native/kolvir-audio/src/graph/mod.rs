@@ -7,10 +7,10 @@
 //!
 //! Ported today: `AudioNodeCore`'s planes and edges, `GraphRenderer`'s walk and parameter fill,
 //! `AudioParamTimeline`'s evaluation, `CommandRing`, the command application `ApplyCommands` does, the
-//! channel mixer, and ten processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
+//! channel mixer, and eleven processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
 //! `StereoPannerNode`, `DelayNode`, `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`,
-//! `ChannelSplitterNode` and `ChannelMergerNode`.
-//! Not ported, and named where it matters: cycles, and eight of the eighteen nodes.
+//! `AudioBufferSourceNode`, `ChannelSplitterNode` and `ChannelMergerNode`.
+//! Not ported, and named where it matters: cycles, and seven of the eighteen nodes.
 
 pub mod automation;
 pub mod command;
@@ -39,7 +39,6 @@ pub const MAX_PARAMS_PER_NODE: usize = 5;
 /// Twenty is the specification's limit and the managed node's, and it is also the stride of the
 /// per-channel history: a tap can read at most this far back.
 pub const MAX_IIR_TAPS: usize = 20;
-
 /// The range a parameter accepts, as the managed `AudioParam` does.
 ///
 /// A parameter's range is not decoration: `AssignValue` clamps to it, so a frequency asked for above
@@ -109,6 +108,8 @@ pub enum NodeKind {
     WaveShaper,
     /// A feed-forward compressor, with the specification's parameters and an algorithm that is ours.
     Compressor,
+    /// Plays an `AudioBuffer` once or round and round, at a rate that may change while it plays.
+    BufferSource,
 }
 
 /// What a node was built with, beyond its kind.
@@ -164,7 +165,7 @@ impl NodeKind {
             | Self::Iir
             | Self::WaveShaper
             | Self::Compressor => 1,
-            Self::Constant => 0,
+            Self::Constant | Self::BufferSource => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
         }
     }
@@ -181,7 +182,8 @@ impl NodeKind {
             | Self::Delay
             | Self::Iir
             | Self::WaveShaper
-            | Self::Compressor => 1,
+            | Self::Compressor
+            | Self::BufferSource => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
         }
     }
@@ -209,6 +211,8 @@ impl NodeKind {
             (Self::Compressor, 1) => Range::new(0.0, 40.0),
             (Self::Compressor, 2) => Range::new(1.0, 20.0),
             (Self::Compressor, 3) | (Self::Compressor, 4) => Range::new(0.0, 1.0),
+            // A playback rate and a detune are both unbounded in the managed node.
+            (Self::BufferSource, 0) | (Self::BufferSource, 1) => Range::UNBOUNDED,
             _ => Range::UNBOUNDED,
         }
     }
@@ -272,6 +276,7 @@ impl NodeKind {
             8 => Some(Self::Iir),
             9 => Some(Self::WaveShaper),
             10 => Some(Self::Compressor),
+            11 => Some(Self::BufferSource),
             _ => None,
         }
     }
@@ -285,6 +290,8 @@ impl NodeKind {
             Self::Biquad => 4,
             // threshold, knee, ratio, attack, release
             Self::Compressor => 5,
+            // playback rate, detune
+            Self::BufferSource => 2,
         }
     }
 
@@ -304,6 +311,9 @@ impl NodeKind {
             (Self::Compressor, 2) => 12.0,
             (Self::Compressor, 3) => 0.003,
             (Self::Compressor, 4) => 0.25,
+            // Play at the buffer's own speed, untuned.
+            (Self::BufferSource, 0) => 1.0,
+            (Self::BufferSource, 1) => 0.0,
             // 350 Hz at no detune, Q of 1, no shelf gain: the specification's low-pass defaults.
             (Self::Biquad, 0) => 350.0,
             (Self::Biquad, 1) => 0.0,
@@ -389,6 +399,72 @@ impl IirState {
     }
 }
 
+/// An `AudioBufferSourceNode`'s samples, and everything about them that the walk needs.
+///
+/// Planar, like the managed buffer: one plane of `frames` samples per channel. The control half
+/// allocates it when the node is asked for and never touches it again, which is what lets the node
+/// hold a shared pointer to it.
+struct AudioBufferData {
+    samples: Box<[f32]>,
+    frames: usize,
+    channels: usize,
+    rate: u32,
+}
+
+impl AudioBufferData {
+    /// One channel's samples.
+    fn plane(&self, channel: usize) -> &[f32] {
+        let start = channel * self.frames;
+
+        &self.samples[start..start + self.frames]
+    }
+}
+
+/// An `AudioBufferSourceNode`'s playback state, which is the whole of what carries between quanta.
+#[derive(Clone, Copy)]
+struct SourceState {
+    /// The samples, owned by the control half.
+    buffer: *const AudioBufferData,
+    frames: usize,
+    channels: usize,
+    /// The buffer's own rate, which is what makes a clip play at its own speed on any context.
+    rate: f64,
+    started: bool,
+    finished: bool,
+    /// Where in the buffer the next frame reads from, in buffer frames.
+    position: f64,
+    start_time: f64,
+    stop_time: f64,
+    offset: f64,
+    duration: f64,
+    loop_on: bool,
+    loop_start: f64,
+    loop_end: f64,
+}
+
+impl SourceState {
+    const NONE: Self = Self {
+        buffer: std::ptr::null(),
+        frames: 0,
+        channels: 0,
+        rate: 0.0,
+        started: false,
+        finished: false,
+        position: 0.0,
+        start_time: f64::INFINITY,
+        stop_time: f64::INFINITY,
+        offset: 0.0,
+        duration: 0.0,
+        loop_on: false,
+        loop_start: 0.0,
+        loop_end: 0.0,
+    };
+
+    fn is_attached(&self) -> bool {
+        !self.buffer.is_null()
+    }
+}
+
 /// A delay line's samples, and where in them the node is writing.
 ///
 /// The samples are not owned here. A delay can be three hundred seconds long, which is far too much
@@ -467,6 +543,8 @@ pub struct Node {
     compressor_gain: f64,
     /// The reduction it is applying, as the reading a meter would show.
     reduction: f32,
+    /// A buffer source's samples and where in them it is, once one is attached.
+    source: SourceState,
 }
 
 /// How a node decides how wide its input is, as `ChannelCountMode`.
@@ -528,6 +606,7 @@ impl Node {
             // slight boost before the first update brings the gain towards its target.
             compressor_gain: 1.0,
             reduction: 0.0,
+            source: SourceState::NONE,
         }
     }
 
@@ -557,6 +636,9 @@ impl Node {
         self.iir_faulted = false;
         self.compressor_gain = 1.0;
         self.reduction = 0.0;
+        // A slot that held a source keeps none of its playback: a new registration begins from the
+        // beginning, unstarted, which is what a freshly built node is.
+        self.source = SourceState::NONE;
 
         for sample in self.iir_x.iter_mut() {
             *sample = 0.0;
@@ -607,6 +689,21 @@ impl Node {
             coefficients,
             feeds,
             feedback,
+        };
+    }
+
+    /// Hands this node the buffer the control half allocated for it.
+    fn attach_source(&mut self, buffer: *const AudioBufferData) {
+        // SAFETY: the control half allocated this buffer before the registration that names it was
+        // enqueued, and never writes it again - so reading its shape here is reading settled memory.
+        let (frames, channels, rate) = unsafe { ((*buffer).frames, (*buffer).channels, (*buffer).rate) };
+
+        self.source = SourceState {
+            buffer,
+            frames,
+            channels,
+            rate: rate as f64,
+            ..SourceState::NONE
         };
     }
 
@@ -682,6 +779,13 @@ impl Node {
             // A panner always produces a stereo pair, whatever arrives at it.
             NodeKind::Panner => {
                 self.fixed_outputs[0] = 2;
+            }
+
+            // A source has no input to take its width from, so the buffer says how wide it is. Without
+            // this the port is mono and a stereo clip plays into one plane and then out of both
+            // speakers.
+            NodeKind::BufferSource => {
+                self.fixed_outputs[0] = width as u8;
             }
 
             _ => {}
@@ -853,6 +957,66 @@ fn one_pole(seconds: f64, sample_rate: f64) -> f64 {
     1.0 - (-1.0 / (seconds * sample_rate)).exp()
 }
 
+/// Wraps a read position into a buffer source's loop region.
+///
+/// The region is the two points the caller set, each clamped to the buffer and to each other. A
+/// region of no width is a position rather than a division by zero.
+fn wrap_loop(source: &SourceState, position: f64) -> f64 {
+    let buffer_end = source.frames as f64;
+
+    let end = if source.loop_end > 0.0 {
+        source.loop_end.min(buffer_end / source.rate) * source.rate
+    } else {
+        buffer_end
+    };
+
+    let start = if source.loop_start > 0.0 {
+        (source.loop_start * source.rate).min(end)
+    } else {
+        0.0
+    };
+
+    if end <= start {
+        return start;
+    }
+
+    if position < start {
+        return start;
+    }
+
+    let span = end - start;
+
+    if position < end {
+        return position;
+    }
+
+    start + ((position - start) % span)
+}
+
+/// One sample at a fractional position, interpolated between its neighbours.
+///
+/// The last sample interpolates towards itself rather than reading past the buffer, which is the
+/// managed node's own reading and the reason a buffer's final frame does not click.
+fn read_sample(buffer: &AudioBufferData, channel: usize, position: f64) -> f32 {
+    let plane = buffer.plane(channel);
+    let index = position as usize;
+
+    if index >= buffer.frames {
+        return 0.0;
+    }
+
+    let fraction = position - index as f64;
+    let next = if index + 1 < buffer.frames { index + 1 } else { index };
+    let first = plane[index];
+    let second = plane[next];
+
+    // The difference between two samples is a subtraction of two `f32`s and stays one until it meets
+    // the fraction, which is what the managed expression's types say.
+    let difference = second - first;
+
+    (first as f64 + ((difference as f64) * fraction)) as f32
+}
+
 /// Shifts one channel's history down by a slot and puts the newest sample at the front.///
 /// A move rather than a ring, which is the managed filter's own layout: the taps are read by how far
 /// back they reach, so the newest sample is the one every tap is measured from.
@@ -928,6 +1092,11 @@ pub struct Graph {
     frames_rendered: u64,
     /// How many `IIRFilterNode`s have said that their output ran away.
     iir_faults: u64,
+    /// How many buffer sources have played to the end on their own.
+    ///
+    /// The managed node raises an `Ended` event after the walk; a native graph has no application
+    /// callback in the render region, so it counts and a caller polling at a boundary can see it.
+    ended: u64,
 }
 
 /// Everything an application thread is allowed to touch, and the reason the two halves are separate.
@@ -954,6 +1123,9 @@ pub struct Control {
     iir: UnsafeCell<Vec<Option<IirCoefficients>>>,
     /// Curves in flight, and the boxes they travel in.
     curves: UnsafeCell<CurveMailbox>,
+    /// One buffer per slot, for a source node. Like a delay's line it is far too large to reserve for
+    /// every slot, and like the coefficients it arrives before the registration and never changes.
+    buffers: UnsafeCell<Vec<Option<AudioBufferData>>>,
     /// How many commands have been pushed, and how many consumed. The pair is what tells the control
     /// half when a box it handed over has come back.
     pushed: AtomicU64,
@@ -1012,6 +1184,7 @@ impl Control {
             delay_lines: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             iir: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             curves: UnsafeCell::new(CurveMailbox::new()),
+            buffers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             pushed: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
         }
@@ -1060,9 +1233,91 @@ impl Control {
         }
     }
 
-    /// One slot's coefficients: where they are, and how many there are of each.
-    fn iir_of(&self, slot: usize) -> Option<(*const IirCoefficients, usize, usize)> {
+    /// Gives one slot a buffer to play.
+    ///
+    /// `samples` is planar: `channels` planes of `frames` samples. Returns false when the slot is not
+    /// a slot, or when the buffer is one nothing can be read from.
+    fn install_buffer(&self, slot: usize, frames: usize, channels: usize, rate: u32, samples: &[f32]) -> bool {
+        if frames == 0 || channels == 0 || rate == 0 || samples.len() < frames * channels {
+            return false;
+        }
+
+        // SAFETY: this thread is the only writer, and only for a slot no registration has named yet.
+        let buffers = unsafe { &mut *self.buffers.get() };
+
+        match buffers.get_mut(slot) {
+            Some(entry) => {
+                *entry = Some(AudioBufferData {
+                    samples: samples[..frames * channels].to_vec().into_boxed_slice(),
+                    frames,
+                    channels,
+                    rate,
+                });
+
+                true
+            }
+
+            None => false,
+        }
+    }
+
+    /// One slot's buffer, for the render side to attach when the registration arrives.
+    fn buffer_of(&self, slot: usize) -> Option<*const AudioBufferData> {
         // SAFETY: only this thread writes the vector, before the registration, so an entry read here
+        // is one this thread has already published.
+        let buffers = unsafe { &*self.buffers.get() };
+
+        buffers
+            .get(slot)
+            .and_then(|buffer| buffer.as_ref())
+            .map(|buffer| buffer as *const AudioBufferData)
+    }
+
+    /// Claims a slot for a buffer source playing `samples`, which is planar and kept by the graph.
+    ///
+    /// # Returns
+    /// The slot, or None when the buffer is unplayable, the graph is full or the queue is.
+    pub fn reserve_source(&self, frames: usize, channels: usize, rate: u32, samples: &[f32]) -> Option<usize> {
+        let slot = self.claim()?;
+
+        if !self.install_buffer(slot, frames, channels, rate, samples) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        // The buffer decides the node's width, which is why it travels as the registration's config.
+        let config = Config::width(channels);
+
+        if !self.push(Command::register(slot, NodeKind::BufferSource, config)) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        Some(slot)
+    }
+
+    /// Asks for a buffer source to begin at `when`, from `offset` seconds in, for `duration` seconds.
+    pub fn start_source(&self, node: usize, when: f64, offset: f64, duration: f64) -> bool {
+        self.push(Command::start_source(node, when, offset, duration))
+    }
+
+    /// Asks for a buffer source to stop at `when`.
+    pub fn stop_source(&self, node: usize, when: f64) -> bool {
+        self.push(Command::stop_source(node, when))
+    }
+
+    /// Asks for a buffer source to repeat, or to stop repeating.
+    pub fn set_loop(&self, node: usize, enabled: bool) -> bool {
+        self.push(Command::set_loop(node, enabled))
+    }
+
+    /// Asks for a buffer source's loop region to change.
+    pub fn set_loop_points(&self, node: usize, start: f64, end: f64) -> bool {
+        self.push(Command::set_loop_points(node, start, end))
+    }
+
+    /// One slot's coefficients: where they are, and how many there are of each.
+    fn iir_of(&self, slot: usize) -> Option<(*const IirCoefficients, usize, usize)> {        // SAFETY: only this thread writes the vector, before the registration, so an entry read here
         // is one this thread has already published.
         let sets = unsafe { &*self.iir.get() };
         let coefficients = sets.get(slot).and_then(|set| set.as_ref())?;
@@ -1389,6 +1644,7 @@ impl Graph {
             order_dirty: true,
             frames_rendered: 0,
             iir_faults: 0,
+            ended: 0,
         };
 
         graph.add_node(NodeKind::Destination);
@@ -1461,6 +1717,11 @@ impl Graph {
     /// channel, so it counts instead and a caller that wants to say something can ask.
     pub fn iir_faults(&self) -> u64 {
         self.iir_faults
+    }
+
+    /// How many buffer sources have reached the end of their buffer on their own.
+    pub fn ended(&self) -> u64 {
+        self.ended
     }
 
     /// Claims a slot and returns its index, which is what edges and parameters are named by.
@@ -1575,6 +1836,68 @@ impl Graph {
     /// Claims a slot for an `IIRFilterNode` whose coefficients travel with the claim.
     pub fn reserve_node_of_iir(&self, feedforward: &[f64], feedback: &[f64]) -> Option<usize> {
         self.control().reserve_iir(feedforward, feedback)
+    }
+
+    /// Claims a slot for a buffer source playing `samples`, which is planar.
+    pub fn reserve_node_of_buffer(
+        &self,
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        samples: &[f32],
+    ) -> Option<usize> {
+        self.control().reserve_source(frames, channels, rate, samples)
+    }
+
+    /// Claims a slot for a buffer source, materializing it here.
+    pub fn add_node_of_buffer(
+        &mut self,
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        samples: &[f32],
+    ) -> Option<usize> {
+        let slot = self.slots;
+
+        assert!(slot < self.nodes.len(), "the graph is out of node slots");
+
+        if !self.control().install_buffer(slot, frames, channels, rate, samples) {
+            return None;
+        }
+
+        let buffer = self.control().buffer_of(slot);
+
+        self.nodes[slot].materialize_at(NodeKind::BufferSource, Config::width(channels), self.sample_rate);
+
+        let buffer = buffer?;
+
+        self.nodes[slot].attach_source(buffer);
+
+        self.slots += 1;
+        self.control().next_slot.store(self.slots, Ordering::Release);
+        self.order_dirty = true;
+
+        Some(slot)
+    }
+
+    /// Asks for a buffer source to begin at `when`.
+    pub fn start_source(&self, node: usize, when: f64, offset: f64, duration: f64) -> bool {
+        self.control().start_source(node, when, offset, duration)
+    }
+
+    /// Asks for a buffer source to stop at `when`.
+    pub fn stop_source(&self, node: usize, when: f64) -> bool {
+        self.control().stop_source(node, when)
+    }
+
+    /// Asks for a buffer source to repeat, or to stop repeating.
+    pub fn set_loop(&self, node: usize, enabled: bool) -> bool {
+        self.control().set_loop(node, enabled)
+    }
+
+    /// Asks for a buffer source's loop region to change.
+    pub fn set_loop_points(&self, node: usize, start: f64, end: f64) -> bool {
+        self.control().set_loop_points(node, start, end)
     }
 
     /// Asks a wave shaper to use `curve`, from an application thread.
@@ -1721,6 +2044,12 @@ impl Graph {
                     None
                 };
 
+                let buffer = if kind == NodeKind::BufferSource {
+                    self.control().buffer_of(node)
+                } else {
+                    None
+                };
+
                 let sample_rate = self.sample_rate;
                 self.nodes[node].materialize_at(kind, config, sample_rate);
 
@@ -1742,6 +2071,12 @@ impl Graph {
 
                     None if kind == NodeKind::Iir => self.refused += 1,
 
+                    None => {}
+                }
+
+                match buffer {
+                    Some(buffer) => self.nodes[node].attach_source(buffer),
+                    None if kind == NodeKind::BufferSource => self.refused += 1,
                     None => {}
                 }
 
@@ -1851,6 +2186,49 @@ impl Graph {
                         .return_curve(command.detail as usize, command.ordinal, previous);
                 }
             }
+
+            CommandKind::StartSource => {
+                match self.node_mut(node) {
+                    // A second start is ignored, which is what the managed node does: a source is
+                    // started once and a caller who asks again has not changed anything.
+                    Some(entry) if !entry.source.started => {
+                        entry.source.started = true;
+                        entry.source.start_time = command.time;
+                        // An offset past the end is the end, and a negative one is the beginning.
+                        let playable = entry.source.frames as f64 / entry.source.rate;
+
+                        entry.source.offset = command.offset.clamp(0.0, playable.max(0.0));
+                        entry.source.duration = command.duration.max(0.0);
+                        entry.source.position = entry.source.offset * entry.source.rate;
+                    }
+
+                    Some(_) => {}
+
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::StopSource => {
+                match self.node_mut(node) {
+                    // A stop is a time, not an end: nothing is raised when it arrives.
+                    Some(entry) => entry.source.stop_time = command.time,
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::SetLoop => match self.node_mut(node) {
+                Some(entry) => entry.source.loop_on = command.detail != 0,
+                None => self.refused += 1,
+            },
+
+            CommandKind::SetLoopPoints => match self.node_mut(node) {
+                Some(entry) => {
+                    entry.source.loop_start = command.loop_start;
+                    entry.source.loop_end = command.loop_end;
+                }
+
+                None => self.refused += 1,
+            },
 
             CommandKind::SetIntrinsic => {
                 match self.param_mut_and_clamp(node, command.detail as usize, command.value) {
@@ -2460,6 +2838,95 @@ impl Graph {
 
                     node.compressor_gain = gain;
                     node.reduction = gain.min(0.0) as f32;
+                }
+
+                NodeKind::BufferSource => {
+                    // A source is the node that has no input and a clock: it reads its buffer at a
+                    // position that advances by the rate, wraps inside the loop region when it loops,
+                    // and stops when the buffer runs out or the requested duration expires.
+                    let source = node.source;
+
+                    if !source.is_attached() || source.finished || !source.started {
+                        continue;
+                    }
+
+                    let channels = node.outputs[0].channels();
+                    let out_plane = node.outputs[0].plane as usize;
+                    let context_rate = sample_rate;
+                    let quantum_start = start;
+                    let quantum_end = quantum_start + (FRAMES_PER_QUANTUM as f64 / context_rate);
+
+                    if quantum_end <= source.start_time {
+                        continue;
+                    }
+
+                    // One rate for the whole quantum, which is what k-rate means - and from the
+                    // *intrinsic*, not from the scheduled value: the managed node reads
+                    // `ConstantValue`, so automation on either parameter is ignored there too.
+                    let rate = (node.params[0].intrinsic().max(0.0) as f64)
+                        * 2f64.powf(node.params[1].intrinsic() as f64 / 1200.0)
+                        * (source.rate / context_rate);
+
+                    let mut first = 0;
+
+                    if quantum_start < source.start_time {
+                        first = ((source.start_time - quantum_start) * context_rate).ceil() as i64;
+                        first = first.clamp(0, FRAMES_PER_QUANTUM as i64);
+                    }
+
+                    let mut position = source.position;
+                    let mut ended_naturally = false;
+                    let mut stopped = false;
+
+                    for frame in (first as usize)..FRAMES_PER_QUANTUM {
+                        let time = quantum_start + (frame as f64 / context_rate);
+
+                        if time >= source.stop_time {
+                            stopped = true;
+                            break;
+                        }
+
+                        if source.duration > 0.0 && time - source.start_time >= source.duration {
+                            ended_naturally = true;
+                            break;
+                        }
+
+                        let read = if source.loop_on {
+                            wrap_loop(&source, position)
+                        } else {
+                            if position >= source.frames as f64 {
+                                ended_naturally = true;
+                                break;
+                            }
+
+                            position
+                        };
+
+                        // SAFETY: the buffer is the control half's, allocated before this registration
+                        // and never written again, and it holds `channels * frames` samples.
+                        let buffer = unsafe { &*source.buffer };
+
+                        for channel in 0..channels {
+                            let source_channel = channel.min(source.channels - 1);
+
+                            node.arena[(out_plane + channel) * FRAMES_PER_QUANTUM + frame] =
+                                read_sample(buffer, source_channel, read);
+                        }
+
+                        position += rate;
+                    }
+
+                    node.source.position = position;
+
+                    if ended_naturally || stopped {
+                        node.source.finished = true;
+
+                        if ended_naturally {
+                            // Marked rather than raised: a handler is application code and the walk
+                            // is the one place it must not run. The graph counts them instead.
+                            self.ended += 1;
+                        }
+                    }
                 }
             }
         }
@@ -3730,6 +4197,212 @@ mod tests {
             "and so did the quiet one: {}",
             graph.block()[(FRAMES_PER_QUANTUM - 1) * 2 + 1]
         );
+    }
+
+    /// A mono buffer of `frames` samples counting up from zero, at the context rate.
+    fn counting_buffer(frames: usize) -> Vec<f32> {
+        (0..frames).map(|frame| frame as f32 / frames as f32).collect()
+    }
+
+    fn graph_with_source(frames: usize, channels: usize) -> (Graph, usize) {
+        let samples = counting_buffer(frames * channels);
+        let mut graph = Graph::new(RATE, channels);
+        let source = graph
+            .add_node_of_buffer(frames, channels, RATE, &samples)
+            .expect("a source");
+
+        graph.connect(source, DESTINATION).expect("connects");
+
+        (graph, source)
+    }
+
+    #[test]
+    fn a_buffer_source_is_silent_until_it_is_started() {
+        let (mut graph, _) = graph_with_source(256, 1);
+
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "nothing has started it");
+    }
+
+    #[test]
+    fn a_buffer_source_reads_its_buffer_from_the_beginning() {
+        let (mut graph, source) = graph_with_source(256, 1);
+
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "the buffer's first sample");
+        assert_eq!(1.0 / 256.0, graph.block()[1], "and the one after it");
+        assert_eq!(127.0 / 256.0, graph.block()[FRAMES_PER_QUANTUM - 1], "the last of the quantum");
+    }
+
+    #[test]
+    fn a_buffer_source_starts_at_the_frame_its_time_names() {
+        // Half a quantum in, which is where "scheduled" stops being the same thing as "now".
+        let (mut graph, source) = graph_with_source(256, 1);
+        let when = 64.0 / RATE as f64;
+
+        assert!(graph.start_source(source, when, 0.0, 0.0));
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[63], "still silent before its time");
+        assert_eq!(0.0, graph.block()[64], "and the buffer's first sample at it");
+        assert_eq!(1.0 / 256.0, graph.block()[65], "moving on");
+    }
+
+    #[test]
+    fn a_buffer_source_reads_from_its_offset() {
+        let (mut graph, source) = graph_with_source(256, 1);
+
+        assert!(graph.start_source(source, 0.0, 64.0 / RATE as f64, 0.0));
+        graph.render_quantum();
+
+        assert_eq!(64.0 / 256.0, graph.block()[0], "a quarter of the way in");
+    }
+
+    #[test]
+    fn a_buffer_source_stops_when_its_buffer_runs_out_and_says_so() {
+        // Sixty-four frames of buffer, so it is over inside the first quantum and the rest of that
+        // quantum is silence - and the end is counted, because nothing else would notice.
+        let (mut graph, source) = graph_with_source(64, 1);
+
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        assert_eq!(63.0 / 64.0, graph.block()[63], "the buffer's last sample");
+        assert_eq!(0.0, graph.block()[64], "and then nothing");
+        assert_eq!(1, graph.ended(), "counted once");
+
+        graph.render_quantum();
+        assert_eq!(0.0, graph.block()[0], "a finished source stays finished");
+        assert_eq!(1, graph.ended(), "and is not counted again");
+    }
+
+    #[test]
+    fn a_buffer_source_stopped_by_the_caller_is_not_an_end() {
+        let (mut graph, source) = graph_with_source(256, 1);
+
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        assert!(graph.stop_source(source, 64.0 / RATE as f64));
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[64], "stopped at its time");
+        assert_eq!(0, graph.ended(), "a stop is not an end");
+    }
+
+    #[test]
+    fn a_buffer_source_honours_a_duration() {
+        let (mut graph, source) = graph_with_source(1024, 1);
+        let duration = 32.0 / RATE as f64;
+
+        assert!(graph.start_source(source, 0.0, 0.0, duration));
+        graph.render_quantum();
+
+        assert_eq!(31.0 / 1024.0, graph.block()[31], "the last frame of the duration");
+        assert_eq!(0.0, graph.block()[32], "and then silence");
+        assert_eq!(1, graph.ended(), "a duration running out is an end");
+    }
+
+    #[test]
+    fn a_looping_buffer_source_wraps_round_its_region() {
+        // Sixteen frames of buffer, looping with no loss: a hundred frames of output are the buffer's
+        // sixteen samples read round and round.
+        let (mut graph, source) = graph_with_source(16, 1);
+
+        assert!(graph.set_loop(source, true));
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "the beginning");
+        assert_eq!(15.0 / 16.0, graph.block()[15], "the end of the region");
+
+        // The next sample wraps to the beginning, exactly: 16 * (1/16) == 1.0 in f64, so the modulo
+        // lands on zero and not on a rounding artefact.
+        assert_eq!(0.0, graph.block()[16], "and round to the beginning");
+        assert_eq!(0, graph.ended(), "a loop does not end");
+    }
+
+    #[test]
+    fn a_looping_buffer_source_honours_its_two_points() {
+        let (mut graph, source) = graph_with_source(64, 1);
+
+        assert!(graph.set_loop(source, true));
+        assert!(graph.set_loop_points(source, 16.0 / RATE as f64, 32.0 / RATE as f64));
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        // A position before the region is clamped into it rather than played up to it, so every frame
+        // of the first pass reads the region's start - which is the managed node's own reading of a
+        // loop that begins after where the source begins, and it is worth pinning rather than tidying.
+        assert_eq!(16.0 / 64.0, graph.block()[0], "clamped to the region's start");
+        assert_eq!(16.0 / 64.0, graph.block()[15], "and still there a whole region later");
+        assert_eq!(31.0 / 64.0, graph.block()[31], "then the region plays out");
+        assert_eq!(16.0 / 64.0, graph.block()[32], "and wraps back to its beginning");
+    }
+
+    #[test]
+    fn a_buffer_source_reading_at_a_fractional_rate_interpolates() {
+        // Half speed reads the buffer a sample at a time but writes each output frame half a buffer
+        // frame further on, so the second output frame is halfway between the first two samples.
+        let (mut graph, source) = graph_with_source(256, 1);
+
+        assert!(graph.enqueue_set_value(source, 0, 0.5));
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "the first sample");
+        assert_eq!(0.5 / 256.0, graph.block()[1], "half a sample on");
+        assert_eq!(1.0 / 256.0, graph.block()[2], "and a whole one by the third");
+    }
+
+    #[test]
+    fn a_stereo_buffer_source_writes_both_of_its_channels() {
+        // Planar: the first plane counts up and the second counts down, so a source that read one
+        // plane for both channels would be loudly symmetrical.
+        let samples: Vec<f32> = (0..8).map(|frame| frame as f32 / 8.0).chain((0..8).map(|frame| -frame as f32 / 8.0)).collect();
+
+        let mut graph = Graph::new(RATE, 2);
+        let source = graph.add_node_of_buffer(8, 2, RATE, &samples).expect("a source");
+
+        graph.connect(source, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "the left plane");
+        assert_eq!(0.0, graph.block()[1], "and the right, which is its own zero");
+        assert_eq!(1.0 / 8.0, graph.block()[2], "then the left again");
+        assert_eq!(-1.0 / 8.0, graph.block()[3], "and the right, going the other way");
+    }
+
+    #[test]
+    fn a_source_whose_buffer_is_empty_is_refused() {
+        let mut graph = Graph::new(RATE, 1);
+
+        assert!(graph.add_node_of_buffer(0, 1, RATE, &[]).is_none(), "no frames");
+        assert!(graph.add_node_of_buffer(4, 1, RATE, &[0.0; 2]).is_none(), "too few samples");
+        assert!(graph.add_node_of_buffer(4, 0, RATE, &[0.0; 4]).is_none(), "no channels");
+        assert_eq!(1, graph.node_count(), "and none of them claimed a slot");
+    }
+
+    #[test]
+    fn a_buffer_source_registered_from_the_control_side_renders_without_allocating() {
+        let samples = counting_buffer(256);
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph
+            .reserve_node_of_buffer(256, 1, RATE, &samples)
+            .expect("a slot");
+
+        graph.enqueue_connect(source, DESTINATION);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+
+        crate::alloc_probe::begin();
+        graph.render_quantum();
+        let allocations = crate::alloc_probe::end();
+
+        assert_eq!(0, allocations, "the render thread allocated");
     }
 
     #[test]

@@ -43,6 +43,18 @@ pub enum CommandKind {
 
     /// A wave shaper takes a new curve, which travels in a box rather than in the command.
     SetCurve,
+
+    /// A buffer source begins playing at a time, from an offset, for a duration.
+    StartSource,
+
+    /// A buffer source stops at a time, without that being an end.
+    StopSource,
+
+    /// A buffer source starts or stops repeating.
+    SetLoop,
+
+    /// A buffer source's loop region changes.
+    SetLoopPoints,
 }
 
 /// One thing the render thread must do at the next quantum boundary.
@@ -84,6 +96,18 @@ pub struct Command {
     /// How fast a target approaches, in seconds.
     pub time_constant: f64,
 
+    /// Where into a buffer a source starts reading, in seconds.
+    pub offset: f64,
+
+    /// How long a source plays, in seconds; zero is to the end of the buffer.
+    pub duration: f64,
+
+    /// Where a buffer source's loop begins, in seconds into the buffer.
+    pub loop_start: f64,
+
+    /// Where it ends; zero is the end of the buffer.
+    pub loop_end: f64,
+
     /// Where this command sits in the queue, stamped by the control half when it is pushed.
     ///
     /// A curve travels in a box rather than in a command, and this is what pairs the two: the box's
@@ -107,7 +131,54 @@ impl Command {
             value: 0.0,
             time: 0.0,
             time_constant: 0.0,
+            offset: 0.0,
+            duration: 0.0,
+            loop_start: 0.0,
+            loop_end: 0.0,
             ordinal: 0,
+        }
+    }
+
+    /// Asks for a buffer source to begin at `when`, from `offset` seconds in, for `duration` seconds.
+    pub const fn start_source(node: usize, when: f64, offset: f64, duration: f64) -> Self {
+        Self {
+            kind: CommandKind::StartSource,
+            node: node as u32,
+            time: when,
+            offset,
+            duration,
+            ..Self::empty()
+        }
+    }
+
+    /// Asks for a buffer source to stop at `when`, which is not an end.
+    pub const fn stop_source(node: usize, when: f64) -> Self {
+        Self {
+            kind: CommandKind::StopSource,
+            node: node as u32,
+            time: when,
+            ..Self::empty()
+        }
+    }
+
+    /// Asks for a buffer source to repeat, or to stop repeating.
+    pub const fn set_loop(node: usize, enabled: bool) -> Self {
+        Self {
+            kind: CommandKind::SetLoop,
+            node: node as u32,
+            detail: enabled as u32,
+            ..Self::empty()
+        }
+    }
+
+    /// Asks for a buffer source's loop region to change, both points in seconds.
+    pub const fn set_loop_points(node: usize, start: f64, end: f64) -> Self {
+        Self {
+            kind: CommandKind::SetLoopPoints,
+            node: node as u32,
+            loop_start: start,
+            loop_end: end,
+            ..Self::empty()
         }
     }
 

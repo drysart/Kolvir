@@ -54,6 +54,14 @@ pub const KOLVIR_NODE_WAVE_SHAPER: u32 = 8;
 /// specification's.
 pub const KOLVIR_NODE_COMPRESSOR: u32 = 9;
 
+/// `AudioBufferSourceNode`: no input, a buffer that arrives with the node, and a clock.
+///
+/// No entry point takes it: a source is added by `kolvir_graph_add_buffer_source`, which has the buffer
+/// that `kolvir_graph_add_node` has no way to carry. It is here so the constants are one list rather
+/// than one list with a hole in it.
+#[allow(dead_code)]
+pub const KOLVIR_NODE_BUFFER_SOURCE: u32 = 10;
+
 /// The return codes every entry point uses.
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = -1;
@@ -71,6 +79,8 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
         KOLVIR_NODE_IIR => Some(NodeKind::Iir),
         KOLVIR_NODE_WAVE_SHAPER => Some(NodeKind::WaveShaper),
         KOLVIR_NODE_COMPRESSOR => Some(NodeKind::Compressor),
+        // A source needs its buffer, which `kolvir_graph_add_buffer_source` is the only entry point
+        // that has, so naming it here would be a node with nothing to play.
         _ => None,
     }
 }
@@ -291,6 +301,170 @@ pub unsafe extern "C" fn kolvir_node_set_curve(
         OK
     } else {
         REFUSED
+    }
+}
+
+/// Adds a buffer source playing `samples`, and returns its slot.
+///
+/// The samples are planar - `channels` planes of `frames` samples each, one plane after another - and
+/// the buffer's own sample rate travels with them, because a clip from a 44.1 kHz file is resampled to
+/// the context here rather than by the caller. The graph copies them and owns the copy for its whole
+/// life, so the caller may free its own array as soon as this returns.
+///
+/// The buffer decides the node's output width: a two-channel buffer is a stereo source, which is what
+/// stops a stereo clip from playing into one plane and then out of both speakers.
+///
+/// # Safety
+/// `control` must be a pointer [`kolvir_graph_control`] returned, and `samples` must name at least
+/// `frames * channels` readable `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_add_buffer_source(
+    control: *mut Control,
+    channels: u32,
+    frames: u32,
+    sample_rate: u32,
+    samples: *const f32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let (channels, frames) = (channels as usize, frames as usize);
+
+    if samples.is_null()
+        || channels == 0
+        || frames == 0
+        || channels > MAX_CHANNELS_PER_PORT
+        || sample_rate == 0
+    {
+        return INVALID_ARGUMENT;
+    }
+
+    let Some(count) = channels.checked_mul(frames) else {
+        return INVALID_ARGUMENT;
+    };
+
+    // SAFETY: the caller promises `count` readable floats behind the pointer, and the counts are the
+    // ones it gave.
+    let samples = unsafe { std::slice::from_raw_parts(samples, count) };
+
+    match control.reserve_source(frames, channels, sample_rate, samples) {
+        Some(slot) => slot as i32,
+        None => REFUSED,
+    }
+}
+
+/// Starts a buffer source at `when`, from `offset` seconds into its buffer, for `duration` seconds.
+///
+/// A duration of zero plays to the end, and a start that arrives after one has already happened is
+/// ignored: a source is started once.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_start_source(
+    control: *mut Control,
+    node: i32,
+    when: f64,
+    offset: f64,
+    duration: f64,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.start_source(node as usize, when, offset, duration) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Stops a buffer source at `when`. A stop is not an end and raises nothing.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stop_source(control: *mut Control, node: i32, when: f64) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.stop_source(node as usize, when) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Makes a buffer source repeat, or stop repeating.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_loop(control: *mut Control, node: i32, enabled: u32) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.set_loop(node as usize, enabled != 0) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Sets a buffer source's loop region, both points in seconds into the buffer.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_loop_points(
+    control: *mut Control,
+    node: i32,
+    start: f64,
+    end: f64,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.set_loop_points(node as usize, start, end) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// How many buffer sources have played to the end of their buffer by themselves.
+///
+/// The managed node raises an `Ended` event after the walk. A native graph has no application callback
+/// inside the render region, so it counts instead and this is how a caller finds out.
+///
+/// # Safety
+/// `graph` must be a live graph pointer, or null.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_ended(graph: *mut Graph) -> u64 {
+    if graph.is_null() {
+        0
+    } else {
+        unsafe { (*graph).ended() }
     }
 }
 

@@ -189,16 +189,16 @@ a *source of load*, this is the managed graph itself, ported against it as the r
   `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
   from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
   C#'s rather than a tidier one;
-- ten of the eighteen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
+- eleven of the eighteen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
   responses, with its once-per-quantum coefficient recomputation), `StereoPannerNode`, `DelayNode`,
-  `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`, and the routing pair
-  `ChannelSplitterNode` and `ChannelMergerNode`, which are what the port model exists for;
+  `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`, `AudioBufferSourceNode`, and the routing
+  pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what the port model exists for;
 - a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
   graph's node list grows and an index is also what an edge is.
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Twenty-two cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Twenty-six cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
@@ -206,9 +206,10 @@ from none to the line's maximum and a fractional one, a delay time that ramps ac
 delay asked for longer than its line, a stereo delay, a five-tap filter with feedback, a filter whose
 `a0` is not one, a filter that is a passthrough, five transfer curves including one with an odd middle
 entry, a shaper with no curve at all, a shaper given two curves before a boundary, four compressor
-curves across both sides of the threshold, four pairs of time constants, and a compressor following a
-signal that arrives and leaves - and all twenty-two agree exactly on Windows x64 and macOS arm64.
-Every one of them builds
+curves across both sides of the threshold, four pairs of time constants, a compressor following a
+signal that arrives and leaves, a buffer source in four widths and rates, four combinations of start
+time and offset, three loop regions, and a source read at two rates - and all twenty-six agree exactly
+on Windows x64 and macOS arm64. Every one of them builds
 its graph through the command ring, so a mutation that arrived late or out of order would show up as a
 wrong sample rather than as a missing node.
 
@@ -274,9 +275,21 @@ What that harness has taught so far, each of which would have been a wrong numbe
   machine, checked by printing both. .NET's transcendental functions are therefore *not* the source of
   a last-place disagreement here, and an ULP mismatch should be looked for in the arithmetic around
   them first - which is where this one was.
+- A buffer source is the first node with no input and a clock: `Start` and `Stop` carry *times*, so
+  the node waits, begins mid-quantum on the frame its start time names, and stops on the frame its stop
+  time names. Its buffer arrives with it, planar and at its own rate, which the node resamples to the
+  context - the width of the node comes from the buffer, because a source has no input to take a width
+  from, and a source that got that wrong would play a stereo clip out of one plane and into both
+  speakers.
+- Two details worth knowing about that node's shape. A loop whose region begins *after* where the
+  source begins clamps the read position into the region rather than playing up to it, so the first
+  frames all read the region's start - that is the managed `Wrap`, and it is a quirk rather than a
+  design, pinned by a test rather than tidied away. And the managed node reports "ended" through an
+  event raised after the walk; a native graph has no application callback in the render region, so it
+  counts (`ended`) and a caller polls, which is a deliberate divergence rather than an oversight.
 
 Deliberately not here, and where the next slice starts: cycles, per-port channel counts that a node
-does not fix by name (a node with two inputs of different widths), and eight of the eighteen nodes.
+does not fix by name (a node with two inputs of different widths), and seven of the eighteen nodes.
 
 ## The command ring
 

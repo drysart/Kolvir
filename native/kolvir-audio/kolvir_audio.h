@@ -76,6 +76,15 @@
 #define KOLVIR_NODE_COMPRESSOR 9
 
 /**
+ * `AudioBufferSourceNode`: no input, a buffer that arrives with the node, and a clock.
+ *
+ * No entry point takes it: a source is added by `kolvir_graph_add_buffer_source`, which has the buffer
+ * that `kolvir_graph_add_node` has no way to carry. It is here so the constants are one list rather
+ * than one list with a hole in it.
+ */
+#define KOLVIR_NODE_BUFFER_SOURCE 10
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -409,6 +418,80 @@ int32_t kolvir_node_set_curve(struct Control *control,
                               int32_t node,
                               const float *curve,
                               uint32_t length);
+
+/**
+ * Adds a buffer source playing `samples`, and returns its slot.
+ *
+ * The samples are planar - `channels` planes of `frames` samples each, one plane after another - and
+ * the buffer's own sample rate travels with them, because a clip from a 44.1 kHz file is resampled to
+ * the context here rather than by the caller. The graph copies them and owns the copy for its whole
+ * life, so the caller may free its own array as soon as this returns.
+ *
+ * The buffer decides the node's output width: a two-channel buffer is a stereo source, which is what
+ * stops a stereo clip from playing into one plane and then out of both speakers.
+ *
+ * # Safety
+ * `control` must be a pointer [`kolvir_graph_control`] returned, and `samples` must name at least
+ * `frames * channels` readable `f32`s.
+ */
+int32_t kolvir_graph_add_buffer_source(struct Control *control,
+                                       uint32_t channels,
+                                       uint32_t frames,
+                                       uint32_t sample_rate,
+                                       const float *samples);
+
+/**
+ * Starts a buffer source at `when`, from `offset` seconds into its buffer, for `duration` seconds.
+ *
+ * A duration of zero plays to the end, and a start that arrives after one has already happened is
+ * ignored: a source is started once.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_start_source(struct Control *control,
+                                 int32_t node,
+                                 double when,
+                                 double offset,
+                                 double duration);
+
+/**
+ * Stops a buffer source at `when`. A stop is not an end and raises nothing.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_stop_source(struct Control *control, int32_t node, double when);
+
+/**
+ * Makes a buffer source repeat, or stop repeating.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_loop(struct Control *control, int32_t node, uint32_t enabled);
+
+/**
+ * Sets a buffer source's loop region, both points in seconds into the buffer.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_loop_points(struct Control *control,
+                                    int32_t node,
+                                    double start,
+                                    double end);
+
+/**
+ * How many buffer sources have played to the end of their buffer by themselves.
+ *
+ * The managed node raises an `Ended` event after the walk. A native graph has no application callback
+ * inside the render region, so it counts instead and this is how a caller finds out.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer, or null.
+ */
+uint64_t kolvir_graph_ended(struct Graph *graph);
 
 /**
  * Connects one node's output port to another's input port.

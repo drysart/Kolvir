@@ -109,6 +109,44 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     internal bool SetCurve(int node, float[] curve) =>
         Enqueue(KolvirAudioAbi.SetCurve(_control, node, curve, (uint)curve.Length), "curve");
 
+    /// <summary>Adds a buffer source playing planar samples, and returns its slot.</summary>
+    /// <param name="channels">How many planes <paramref name="samples"/> holds.</param>
+    /// <param name="frames">How many samples are in each plane.</param>
+    /// <param name="sampleRate">The rate the samples were recorded at.</param>
+    /// <param name="samples">Planar: one plane of <paramref name="frames"/> after another.</param>
+    internal int AddBufferSource(int channels, int frames, int sampleRate, float[] samples)
+    {
+        var slot = KolvirAudioAbi.AddBufferSource(
+            _control,
+            (uint)channels,
+            (uint)frames,
+            (uint)sampleRate,
+            samples);
+
+        return slot >= 0
+            ? slot
+            : throw new InvalidOperationException("the graph has no room for another node");
+    }
+
+    /// <summary>Starts a buffer source at <paramref name="when"/>, from an offset, for a duration.</summary>
+    internal bool StartSource(int node, double when, double offset = 0, double duration = 0) =>
+        Enqueue(KolvirAudioAbi.StartSource(_control, node, when, offset, duration), "start");
+
+    /// <summary>Stops a buffer source at <paramref name="when"/>. A stop is not an end.</summary>
+    internal bool StopSource(int node, double when) =>
+        Enqueue(KolvirAudioAbi.StopSource(_control, node, when), "stop");
+
+    /// <summary>Makes a buffer source repeat, or stop repeating.</summary>
+    internal bool SetLoop(int node, bool enabled = true) =>
+        Enqueue(KolvirAudioAbi.SetLoop(_control, node, enabled ? 1u : 0u), "loop");
+
+    /// <summary>Sets a buffer source's loop region, both points in seconds.</summary>
+    internal bool SetLoopPoints(int node, double start, double end) =>
+        Enqueue(KolvirAudioAbi.SetLoopPoints(_control, node, start, end), "loop points");
+
+    /// <summary>How many buffer sources have played to the end of their buffer by themselves.</summary>
+    internal ulong Ended => KolvirAudioAbi.Ended(_handle);
+
     /// <summary>Connects one node's output port to another's input port.</summary>
     internal bool Connect(int source, int sourcePort, int destination, int destinationPort) =>
         Enqueue(

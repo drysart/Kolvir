@@ -152,6 +152,9 @@ internal static class KolvirAudioAbi
     /// <summary>Five k-rate parameters and an algorithm that is ours rather than the specification's.</summary>
     internal const uint NodeCompressor = 9;
 
+    /// <summary>No input, a buffer that arrives with the node, and a clock.</summary>
+    internal const uint NodeBufferSource = 10;
+
     /// <summary>How a node decides its own width, matching <c>ChannelCountMode</c> in the crate.</summary>
     internal const uint ChannelModeMax = 0;
 
@@ -237,6 +240,29 @@ internal static class KolvirAudioAbi
 
     [DllImport(Library, EntryPoint = "kolvir_node_set_curve", ExactSpelling = true)]
     internal static extern int SetCurve(IntPtr control, int node, float[] curve, uint length);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_add_buffer_source", ExactSpelling = true)]
+    internal static extern int AddBufferSource(
+        IntPtr control,
+        uint channels,
+        uint frames,
+        uint sampleRate,
+        float[] samples);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_start_source", ExactSpelling = true)]
+    internal static extern int StartSource(IntPtr control, int node, double when, double offset, double duration);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stop_source", ExactSpelling = true)]
+    internal static extern int StopSource(IntPtr control, int node, double when);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_loop", ExactSpelling = true)]
+    internal static extern int SetLoop(IntPtr control, int node, uint enabled);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_loop_points", ExactSpelling = true)]
+    internal static extern int SetLoopPoints(IntPtr control, int node, double start, double end);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_ended", ExactSpelling = true)]
+    internal static extern ulong Ended(IntPtr graph);
 
     [DllImport(Library, EntryPoint = "kolvir_graph_connect", ExactSpelling = true)]
     internal static extern int ConnectNodes(
