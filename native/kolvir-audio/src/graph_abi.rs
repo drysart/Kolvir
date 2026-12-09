@@ -9,6 +9,7 @@
 use std::os::raw::c_void;
 use std::slice;
 
+use crate::graph::stream::StreamData;
 use crate::graph::{
     Config, Control, FilterType, Graph, KolvirGraphWorkletCallV1, KolvirWorkletParamV1, NodeKind,
     MAX_CHANNELS_PER_PORT, MAX_IIR_TAPS,
@@ -94,6 +95,14 @@ pub const KOLVIR_NODE_ANALYSER: u32 = 13;
 /// point that can build one, and it carries all of it.
 #[allow(dead_code)]
 pub const KOLVIR_NODE_WORKLET: u32 = 14;
+
+/// A stream source: a ring its caller fills from a decoder.
+///
+/// No entry point takes the bare kind, for the same reason a buffer source's is not: a stream without a
+/// ring has nowhere to read from, and the ring's shape is the decoder's. `kolvir_graph_add_stream_source`
+/// is the entry point that has both.
+#[allow(dead_code)]
+pub const KOLVIR_NODE_STREAM_SOURCE: u32 = 15;
 
 /// The return codes every entry point uses.
 const OK: i32 = 0;
@@ -1022,6 +1031,317 @@ pub unsafe extern "C" fn kolvir_graph_add_worklet(
     ) {
         Some(slot) => slot as i32,
         None => REFUSED,
+    }
+}
+
+/// Connects one node's output port to another's input port.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_add_stream_source(
+    control: *mut Control,
+    channels: u32,
+    source_rate: u32,
+    loop_frames: i64,
+    looping: u32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    match control.reserve_stream_source(channels as usize, source_rate, loop_frames, looping != 0) {
+        Some(slot) => slot as i32,
+        None => REFUSED,
+    }
+}
+
+/// Appends interleaved frames to a stream source's ring, and answers with how many it took.
+///
+/// Fewer than offered means the ring is full, which is a caller that read ahead further than half a
+/// second. This is the only entry point in the ABI that a thread other than the control half's is
+/// meant to call: a decoder's own thread, at whatever moment its read returns.
+///
+/// # Safety
+/// `graph` must be a live graph pointer, and `samples` must name at least `frames * channels` readable
+/// `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_write(
+    graph: *mut Graph,
+    node: i32,
+    samples: *const f32,
+    frames: u32,
+) -> i32 {
+    if graph.is_null() || node < 0 || samples.is_null() || frames == 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let graph = unsafe { &*graph };
+    let Some(data) = graph.stream(node as usize) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let count = frames as usize * data.ring().channels();
+
+    // SAFETY: the caller promises `count` readable floats behind the pointer.
+    let samples = unsafe { slice::from_raw_parts(samples, count) };
+
+    graph.write_stream(node as usize, samples) as i32
+}
+
+/// How many frames a stream source's ring would take, which is the bound on reading ahead.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_free_frames(graph: *mut Graph, node: i32) -> i64 {
+    if graph.is_null() || node < 0 {
+        return 0;
+    }
+
+    match unsafe { &*graph }.stream(node as usize) {
+        Some(data) => data.ring().free_frames(),
+        None => 0,
+    }
+}
+
+/// How many frames a stream source's ring holds waiting to be read.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_available_frames(graph: *mut Graph, node: i32) -> i64 {
+    if graph.is_null() || node < 0 {
+        return 0;
+    }
+
+    match unsafe { &*graph }.stream(node as usize) {
+        Some(data) => data.ring().available_frames(),
+        None => 0,
+    }
+}
+
+/// How many frames a stream source's ring holds, which is the most it can ever read ahead by.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_capacity_frames(graph: *mut Graph, node: i32) -> i64 {
+    if graph.is_null() || node < 0 {
+        return 0;
+    }
+
+    match unsafe { &*graph }.stream(node as usize) {
+        Some(data) => data.ring().capacity_frames() as i64,
+        None => 0,
+    }
+}
+
+/// Starts a stream source at `when`, in context seconds.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_start(graph: *mut Graph, node: i32, when: f64) -> i32 {
+    transition(graph, node, |graph, node| graph.start_stream(node, when))
+}
+
+/// Stops a stream source at `when`, which is not an end and raises nothing.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_stop(graph: *mut Graph, node: i32, when: f64) -> i32 {
+    transition(graph, node, |graph, node| graph.stop_stream(node, when))
+}
+
+/// Continues a stream source that was stopped, from where it stopped.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_resume(graph: *mut Graph, node: i32) -> i32 {
+    transition(graph, node, |graph, node| graph.resume_stream(node))
+}
+
+/// Pauses a stream source, or resumes it without a stop.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_set_paused(
+    graph: *mut Graph,
+    node: i32,
+    paused: u32,
+) -> i32 {
+    transition(graph, node, |graph, node| {
+        graph.pause_stream(node, paused != 0)
+    })
+}
+
+/// Chooses whether a stream source wraps at the end of its input instead of ending.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_set_loop(
+    graph: *mut Graph,
+    node: i32,
+    looping: u32,
+) -> i32 {
+    transition(graph, node, |graph, node| {
+        graph.set_stream_loop(node, looping != 0)
+    })
+}
+
+/// Asks a stream source to move to `frame` of its own timeline, which the caller then performs.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_seek(graph: *mut Graph, node: i32, frame: i64) -> i32 {
+    transition(graph, node, |graph, node| graph.seek_stream(node, frame))
+}
+
+/// Finishes the seek the caller performed, renumbering the ring to the frame it asked for.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_finish_seek(
+    graph: *mut Graph,
+    node: i32,
+    frame: i64,
+) -> i32 {
+    transition(graph, node, |graph, node| {
+        graph.finish_stream_seek(node, frame)
+    })
+}
+
+/// Marks a stream source's input as spent, which is how a pass that ran dry ends.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_mark_input_ended(graph: *mut Graph, node: i32) -> i32 {
+    transition(graph, node, |graph, node| {
+        graph.mark_stream_input_ended(node)
+    })
+}
+
+/// Records that a stream source's decoder failed, which ends the sound with a reason.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_fault(graph: *mut Graph, node: i32) -> i32 {
+    transition(graph, node, |graph, node| graph.fail_stream(node))
+}
+
+/// Records that the caller has wrapped a looping stream back to its start.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_wrapped(graph: *mut Graph, node: i32) -> i32 {
+    transition(graph, node, |graph, node| graph.wrapped_stream(node))
+}
+
+/// Whether a looping stream source's whole pass has been fed, so the caller should wrap it.
+///
+/// The caller checks that there is room for another block first: a wrap refilled behind the tail is a
+/// continuous junction, and one that ran out of room first is the gap it exists to remove.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_wants_wrap(graph: *mut Graph, node: i32) -> i32 {
+    if graph.is_null() || node < 0 {
+        return 0;
+    }
+
+    if unsafe { &*graph }.wants_stream_wrap(node as usize) {
+        1
+    } else {
+        0
+    }
+}
+
+/// The frames a stream source has played, in its own timeline, and what its meters read.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_frames_played(graph: *mut Graph, node: i32) -> i64 {
+    read_stream(graph, node, |data| data.played())
+}
+
+/// How many quanta a stream source played silence for want of frames.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_underruns(graph: *mut Graph, node: i32) -> i64 {
+    read_stream(graph, node, |data| data.underruns())
+}
+
+/// How many times a stream source has been wrapped by its caller.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_wraps(graph: *mut Graph, node: i32) -> i64 {
+    read_stream(graph, node, |data| data.wraps())
+}
+
+/// Whether the last quantum a stream source rendered played silence for want of frames.
+///
+/// # Safety
+/// `graph` must be a live graph pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_stream_buffering(graph: *mut Graph, node: i32) -> i32 {
+    if graph.is_null() || node < 0 {
+        return 0;
+    }
+
+    match unsafe { &*graph }.stream(node as usize) {
+        Some(data) if data.buffering() => 1,
+        _ => 0,
+    }
+}
+
+/// Applies one transport change to one stream source, and answers with the crate's return code.
+fn transition<F>(graph: *mut Graph, node: i32, apply: F) -> i32
+where
+    F: FnOnce(&Graph, usize) -> bool,
+{
+    if graph.is_null() || node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    // SAFETY: the caller promises a live graph pointer; every one of these changes is an atomic one
+    // thread writes, so a shared reference is all it needs.
+    let graph = unsafe { &*graph };
+
+    if apply(graph, node as usize) {
+        OK
+    } else {
+        INVALID_ARGUMENT
+    }
+}
+
+/// Reads one number off a stream source, or zero for a slot that is not one.
+fn read_stream<F>(graph: *mut Graph, node: i32, read: F) -> i64
+where
+    F: FnOnce(&StreamData) -> i64,
+{
+    if graph.is_null() || node < 0 {
+        return 0;
+    }
+
+    match unsafe { &*graph }.stream(node as usize) {
+        Some(data) => read(data),
+        None => 0,
     }
 }
 

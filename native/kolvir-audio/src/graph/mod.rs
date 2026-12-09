@@ -18,11 +18,13 @@ pub mod automation;
 pub mod command;
 pub mod mixer;
 pub mod ring;
+pub mod stream;
 
 use automation::Timeline;
 use command::{Command, CommandKind};
 pub use mixer::Interpretation;
 use ring::{Ring, DRAIN_LIMIT, RING_CAPACITY};
+use stream::StreamData;
 
 use crate::fft::Fft;
 use crate::wavetable::{WaveTableBank, Waveform, MAX_PARTIALS};
@@ -133,6 +135,8 @@ pub enum NodeKind {
     Analyser,
     /// The application's own processing, called back into once per quantum with its own ports.
     Worklet,
+    /// Reads a ring its caller fills from a decoder, one frame at a time and in its own timeline.
+    StreamSource,
 }
 
 /// What a node was built with, beyond its kind.
@@ -212,7 +216,7 @@ impl NodeKind {
             | Self::Compressor
             | Self::Convolver
             | Self::Analyser => 1,
-            Self::Constant | Self::BufferSource | Self::Oscillator => 0,
+            Self::Constant | Self::BufferSource | Self::Oscillator | Self::StreamSource => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
             Self::Worklet => config.inputs.min(MAX_PORTS),
         }
@@ -236,7 +240,8 @@ impl NodeKind {
             | Self::BufferSource
             | Self::Oscillator
             | Self::Convolver
-            | Self::Analyser => 1,
+            | Self::Analyser
+            | Self::StreamSource => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
             Self::Worklet => config.outputs.min(MAX_PORTS),
         }
@@ -345,6 +350,7 @@ impl NodeKind {
             13 => Some(Self::Convolver),
             14 => Some(Self::Analyser),
             15 => Some(Self::Worklet),
+            16 => Some(Self::StreamSource),
             _ => None,
         }
     }
@@ -358,6 +364,9 @@ impl NodeKind {
             Self::Convolver => 0,
             // Neither does an analyser: what a meter is told is read by the meter, not by the walk.
             Self::Analyser => 0,
+            // A stream's rate is its decoder's, not a parameter: nothing resamples it but the rate the
+            // caller declared, so there is nothing for automation to move.
+            Self::StreamSource => 0,
             // A worklet declares its own, which is the one count a kind cannot know.
             Self::Worklet => config.params.min(MAX_PARAMS_PER_NODE),
             // frequency, detune, Q, gain
@@ -1215,6 +1224,37 @@ impl WorkletState {
     };
 }
 
+/// A stream source's ring and the position the walk has reached in it.
+///
+/// Almost all of a stream's state is the caller's as well as the walk's, so almost all of it is in
+/// [`StreamData`]. What is here is the one thing only the walk touches: where it has read to.
+#[derive(Clone, Copy)]
+struct StreamState {
+    /// The ring and the flags, which are the control half's: the caller is still filling it.
+    data: *const StreamData,
+    /// Where the walk is in the source's own timeline, which is a `f64` because a rate change makes it
+    /// fractional.
+    position: f64,
+}
+
+impl StreamState {
+    const NONE: Self = Self {
+        data: std::ptr::null(),
+        position: 0.0,
+    };
+
+    /// The ring and its flags, once one is attached.
+    fn data(&self) -> Option<&StreamData> {
+        if self.data.is_null() {
+            return None;
+        }
+
+        // SAFETY: the control half allocated it before the registration and never frees it while the
+        // graph lives.
+        Some(unsafe { &*self.data })
+    }
+}
+
 /// One node: its parameters, the values they took for the quantum being rendered, its port planes,
 /// the edges feeding it, and whatever state its processor carries between quanta.
 pub struct Node {
@@ -1274,6 +1314,8 @@ pub struct Node {
     convolver: Option<Box<ConvolverData>>,
     /// A worklet's callback, the state its caller gave it, and the parameters it declared.
     worklet: WorkletState,
+    /// A stream source's ring and what the walk has done with it.
+    stream: StreamState,
     /// How many parameters this node resolved when it was materialized, which a worklet decides for
     /// itself and every other kind decides by its kind.
     param_count: usize,
@@ -1354,6 +1396,7 @@ impl Node {
             oscill: OscState::NONE,
             convolver: None,
             worklet: WorkletState::NONE,
+            stream: StreamState::NONE,
             param_count: 0,
             k_rate: [false; MAX_PARAMS_PER_NODE],
             convolver_scratch: vec![0.0; 4 * CONVOLVER_SIZE],
@@ -1399,6 +1442,7 @@ impl Node {
         // A worklet's callback is the registration's, and `attach_worklet` hands it over. Until then
         // there is nothing to call, which the walk renders as silence.
         self.worklet = WorkletState::NONE;
+        self.stream = StreamState::NONE;
         self.param_count = kind.param_count(config);
         self.k_rate = [false; MAX_PARAMS_PER_NODE];
 
@@ -1458,6 +1502,17 @@ impl Node {
             self.params[index].clear();
             self.params[index].set_intrinsic(range.clamp(param.default_value));
         }
+    }
+
+    /// Hands this node the ring the control half built for it.
+    ///
+    /// The registration's, so a slot that already had one must have been materialized again - which
+    /// starts the new stream from its own beginning rather than continuing the old position.
+    fn attach_stream(&mut self, data: *const StreamData) {
+        self.stream = StreamState {
+            data,
+            position: 0.0,
+        };
     }
 
     /// Hands this node the delay line the control half allocated for it.
@@ -1602,6 +1657,13 @@ impl Node {
             // this the port is mono and a stereo clip plays into one plane and then out of both
             // speakers.
             NodeKind::BufferSource => {
+                self.fixed_outputs[0] = width as u8;
+            }
+
+            // A stream's decoder says how wide it is, for the same reason: a stereo stream is a
+            // stereo output port, so its two planes reach the destination as two channels rather than
+            // one plane spread across both speakers.
+            NodeKind::StreamSource => {
                 self.fixed_outputs[0] = width as u8;
             }
 
@@ -2101,6 +2163,9 @@ pub struct Control {
     /// One callback per slot, for a worklet. Small enough to reserve for every slot, unlike a line or a
     /// response, but it still arrives before the registration that names it.
     worklets: UnsafeCell<Vec<Option<WorkletSlot>>>,
+    /// One ring per slot, for a stream source. Its depth is half a second of the source's rate, which
+    /// is far too much to reserve for every slot - and it arrives before the registration that names it.
+    streams: UnsafeCell<Vec<Option<Box<StreamData>>>>,
     /// How many commands have been pushed, and how many consumed. The pair is what tells the control
     /// half when a box it handed over has come back.
     pushed: AtomicU64,
@@ -2189,6 +2254,7 @@ impl Control {
             waves: UnsafeCell::new(WaveBanks::new()),
             osc_waves: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             worklets: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
+            streams: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             pushed: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
         }
@@ -2522,6 +2588,98 @@ impl Control {
             .get(slot)
             .and_then(|data| data.as_ref())
             .map(|data| data as *const WorkletSlot)
+    }
+
+    /// Claims a slot for a stream source: a ring the caller will fill from a decoder.
+    ///
+    /// The ring is built here, on this thread, at half a second of the source's own rate - which is
+    /// megabytes at 96 kHz and is why it is never reserved for every slot.
+    ///
+    /// # Returns
+    /// The slot, or None when the shape is not a stream (no channels, no rate, a negative pass length),
+    /// the graph is full or the queue is.
+    pub fn reserve_stream_source(
+        &self,
+        channels: usize,
+        source_rate: u32,
+        loop_frames: i64,
+        looping: bool,
+    ) -> Option<usize> {
+        if channels == 0
+            || channels > MAX_CHANNELS_PER_PORT
+            || source_rate == 0
+            || loop_frames < 0
+        {
+            return None;
+        }
+
+        let slot = self.claim()?;
+
+        if !self.install_stream(slot, channels, source_rate, loop_frames, looping) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        if !self.push(Command::register(
+            slot,
+            NodeKind::StreamSource,
+            Config::width(channels),
+        )) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        Some(slot)
+    }
+
+    /// Gives one slot a ring, built here.
+    fn install_stream(
+        &self,
+        slot: usize,
+        channels: usize,
+        source_rate: u32,
+        loop_frames: i64,
+        looping: bool,
+    ) -> bool {
+        let Some(data) = StreamData::new(channels, source_rate, loop_frames, looping) else {
+            return false;
+        };
+
+        // SAFETY: this thread is the only writer, and only for a slot no registration has named yet.
+        let slots = unsafe { &mut *self.streams.get() };
+
+        match slots.get_mut(slot) {
+            Some(entry) => {
+                *entry = Some(data);
+                true
+            }
+
+            None => false,
+        }
+    }
+
+    /// One slot's ring, for the render side to attach when the registration arrives.
+    fn stream_of(&self, slot: usize) -> Option<*const StreamData> {
+        // SAFETY: only this thread writes the vector, before the registration, so an entry read here
+        // is one this thread has already published.
+        let slots = unsafe { &*self.streams.get() };
+
+        slots
+            .get(slot)
+            .and_then(|data| data.as_deref())
+            .map(|data| data as *const StreamData)
+    }
+
+    /// One slot's ring, for the caller that fills it.
+    ///
+    /// A write is not a command: the caller fills between quanta at whatever moment its decoder
+    /// returns, and the ring is the thing that makes the two threads safe to be in the same place.
+    fn stream_for_write(&self, node: usize) -> Option<&StreamData> {
+        // SAFETY: the box is the graph's for as long as the graph lives, and every part of it a caller
+        // touches is behind an atomic that says it changes.
+        let slots = unsafe { &*self.streams.get() };
+
+        slots.get(node).and_then(|data| data.as_deref())
     }
 
     /// Claims a slot for a worklet: a callback, the state it is given, and the parameters it declared.
@@ -3512,6 +3670,233 @@ impl Graph {
         Some(slot)
     }
 
+    /// Claims a slot for a stream source, from an application thread. See
+    /// [`Control::reserve_stream_source`].
+    pub fn reserve_node_of_stream(
+        &self,
+        channels: usize,
+        source_rate: u32,
+        loop_frames: i64,
+        looping: bool,
+    ) -> Option<usize> {
+        self.control()
+            .reserve_stream_source(channels, source_rate, loop_frames, looping)
+    }
+
+    /// Claims a slot for a stream source, materializing it here.
+    pub fn add_node_of_stream(
+        &mut self,
+        channels: usize,
+        source_rate: u32,
+        loop_frames: i64,
+        looping: bool,
+    ) -> Option<usize> {
+        let slot = self.slots;
+
+        assert!(slot < self.nodes.len(), "the graph is out of node slots");
+
+        if !self
+            .control()
+            .install_stream(slot, channels, source_rate, loop_frames, looping)
+        {
+            return None;
+        }
+
+        let data = self.control().stream_of(slot);
+
+        self.nodes[slot].materialize_at(
+            NodeKind::StreamSource,
+            Config::width(channels),
+            self.sample_rate,
+        );
+
+        let data = data?;
+
+        self.nodes[slot].attach_stream(data);
+
+        self.slots += 1;
+        self.control()
+            .next_slot
+            .store(self.slots, Ordering::Release);
+        self.order_dirty = true;
+
+        Some(slot)
+    }
+
+    /// One stream source's ring and flags, for the caller that fills it or reads it.
+    ///
+    /// A caller's decoder thread reaches this while the walk is reading the same ring, which is the one
+    /// place in this crate a third thread touches the graph's memory. What it may touch is the ring's
+    /// samples and the flags, and each of those is an atomic with one writer - so the read of the table
+    /// here is sound for the same reason the analyser's is: the vector's shape never changes after
+    /// construction, and a slot is installed once, before the registration that makes it reachable.
+    pub fn stream(&self, index: usize) -> Option<&StreamData> {
+        self.control().stream_for_write(index)
+    }
+
+    /// Starts a stream source at `when`, which is the first call that does anything.
+    ///
+    /// Only the first call counts: a source that is already started keeps the time it was given, which
+    /// is what makes a second `Start` from a voice that was resumed a no-op rather than a rewind.
+    pub fn start_stream(&self, node: usize, when: f64) -> bool {
+        let Some(data) = self.stream(node) else {
+            return false;
+        };
+
+        if !data.started() {
+            data.set_started();
+            data.set_start_time(when);
+        }
+
+        true
+    }
+
+    /// Stops a stream source at `when`, which is not an end and raises nothing.
+    pub fn stop_stream(&self, node: usize, when: f64) -> bool {
+        match self.stream(node) {
+            Some(data) => {
+                data.set_stop_time(when);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Continues a source that was stopped, from where it stopped.
+    ///
+    /// A stop is not an end, so this clears it and carries on with the same ring: there is no seek and
+    /// no lost audio. It is only valid while there is input left - a source that ran out has ended, and
+    /// resuming one would play silence that never finishes.
+    pub fn resume_stream(&self, node: usize) -> bool {
+        let Some(data) = self.stream(node) else {
+            return false;
+        };
+
+        data.set_parked(false);
+
+        if data.finished() && data.input_ended() {
+            return true;
+        }
+
+        data.set_finished(false);
+        data.set_stop_time(f64::INFINITY);
+
+        true
+    }
+
+    /// Pauses the sound without stopping the caller or losing the position.
+    pub fn pause_stream(&self, node: usize, paused: bool) -> bool {
+        match self.stream(node) {
+            Some(data) => {
+                data.set_parked(paused);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Chooses whether a stream wraps at the end of its input instead of ending.
+    ///
+    /// Turning it on also clears the ended flag, because a pass that ran to its end left the source
+    /// believing the input was spent - and a source that believed that after a rewind would play
+    /// nothing. A stream that cannot seek cannot wrap, which is the caller's to refuse: seeking is the
+    /// caller's, so this crate has no way to know.
+    pub fn set_stream_loop(&self, node: usize, looping: bool) -> bool {
+        match self.stream(node) {
+            Some(data) => {
+                data.set_looping(looping);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Asks a stream source to move to `frame` of its own timeline.
+    ///
+    /// The caller performs the seek and reports it with [`Graph::finish_stream_seek`]; until then the
+    /// walk plays silence, which is the refill a seek is.
+    pub fn seek_stream(&self, node: usize, frame: i64) -> bool {
+        match self.stream(node) {
+            Some(data) => {
+                data.request_seek(frame);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Records the seek the caller has performed and renumbers the ring to the frame it asked for.
+    pub fn finish_stream_seek(&self, node: usize, frame: i64) -> bool {
+        match self.stream(node) {
+            Some(data) => {
+                data.finish_seek(frame);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Appends interleaved frames to a stream source's ring, as many as fit.
+    ///
+    /// The pass in progress is counted here rather than by the caller, because a frame in the ring is a
+    /// frame in the pass: that count is what makes a wrap due.
+    pub fn write_stream(&self, node: usize, interleaved: &[f32]) -> usize {
+        match self.stream(node) {
+            Some(data) => {
+                let written = data.ring().write(interleaved);
+
+                data.note_fed(written);
+
+                written
+            }
+            None => 0,
+        }
+    }
+
+    /// Marks the end of a stream's input as reached, which is how a spent pass stops waiting.
+    pub fn mark_stream_input_ended(&self, node: usize) -> bool {
+        match self.stream(node) {
+            Some(data) => {
+                data.mark_input_ended();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Records that a stream's decoder failed, which is an end with a reason.
+    pub fn fail_stream(&self, node: usize) -> bool {
+        match self.stream(node) {
+            Some(data) => {
+                data.set_faulted();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Records that the caller has wrapped: a pass of its own, counted.
+    pub fn wrapped_stream(&self, node: usize) -> bool {
+        match self.stream(node) {
+            Some(data) => {
+                data.wrapped();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the caller should wrap: a looping source whose whole pass has been fed.
+    ///
+    /// It checks that there is room for another block first, which is what keeps the wrap a refill
+    /// behind the tail rather than a gap in it.
+    pub fn wants_stream_wrap(&self, node: usize) -> bool {
+        match self.stream(node) {
+            Some(data) => data.wants_wrap(),
+            None => false,
+        }
+    }
+
     /// The analyser behind one slot, for a read.
     pub fn analyser(&self, index: usize) -> Option<&AnalyserData> {
         if index >= self.slots {
@@ -3791,6 +4176,12 @@ impl Graph {
                     None
                 };
 
+                let stream = if kind == NodeKind::StreamSource {
+                    self.control().stream_of(node)
+                } else {
+                    None
+                };
+
                 let sample_rate = self.sample_rate;
                 self.nodes[node].materialize_at(kind, config, sample_rate);
 
@@ -3851,6 +4242,14 @@ impl Graph {
                     // A worklet with nothing to call is a node that renders silence for ever, which is
                     // a caller's bug rather than a quiet node.
                     None if kind == NodeKind::Worklet => self.refused += 1,
+                    None => {}
+                }
+
+                match stream {
+                    Some(data) => self.nodes[node].attach_stream(data),
+
+                    // A stream with no ring is a source that can never play, for the same reason.
+                    None if kind == NodeKind::StreamSource => self.refused += 1,
                     None => {}
                 }
 
@@ -4783,6 +5182,148 @@ impl Graph {
                         if ended_naturally {
                             // Marked rather than raised: a handler is application code and the walk
                             // is the one place it must not run. The graph counts them instead.
+                            self.ended += 1;
+                        }
+                    }
+                }
+
+                NodeKind::StreamSource => {
+                    // A stream is a ring its caller fills from a decoder, read one output frame at a
+                    // time with the buffer source's own interpolation - the two sources differ in where
+                    // their samples come from, not in what they do with them.
+                    //
+                    // The render thread never decodes, waits or allocates: when there are fewer frames
+                    // than the quantum needs it plays what there is, leaves the rest silent and counts
+                    // the shortfall, because a 40-frame gap is 0.9 ms where a render thread that waited
+                    // for a decode is a dropout in everything else on the device too.
+                    let stream = node.stream;
+                    let Some(data) = stream.data() else {
+                        continue;
+                    };
+
+                    if data.finished() || !data.started() {
+                        continue;
+                    }
+
+                    let channels = node.outputs[0].channels();
+                    let out_plane = node.outputs[0].plane as usize;
+                    let context_rate = sample_rate;
+                    let quantum_start = start;
+                    let start_time = data.start_time();
+
+                    if quantum_start + (FRAMES_PER_QUANTUM as f64 / context_rate) <= start_time {
+                        continue;
+                    }
+
+                    // A paused voice is silence that advances nothing: the caller fills the ring and
+                    // waits for room, which is how a resume picks up exactly where it stopped.
+                    if data.parked() {
+                        continue;
+                    }
+
+                    if data.faulted() {
+                        data.set_finished(true);
+                        self.ended += 1;
+                        continue;
+                    }
+
+                    // Adopt a seek the caller has finished, once, before reading anything.
+                    if let Some(target) = data.take_seek() {
+                        node.stream.position = target as f64;
+                        data.set_played(target);
+                    }
+
+                    // Still refilling after a seek: the gap a seek is, played as silence.
+                    if data.seek_requested() {
+                        continue;
+                    }
+
+                    let mut first = 0;
+
+                    if quantum_start < start_time {
+                        first = ((start_time - quantum_start) * context_rate).ceil() as i64;
+                        first = first.clamp(0, FRAMES_PER_QUANTUM as i64);
+                    }
+
+                    let ring = data.ring();
+                    let write = ring.written_frames();
+                    let read = ring.read_frames();
+                    let input_ended = data.input_ended();
+                    let stop_time = data.stop_time();
+                    let source_channels = ring.channels();
+                    let rate_per_frame = (data.source_rate() as f64) / context_rate;
+
+                    let mut position = node.stream.position;
+                    let mut starved = false;
+                    let mut ended_naturally = false;
+                    let mut stopped = false;
+
+                    for frame in (first as usize)..FRAMES_PER_QUANTUM {
+                        let time = quantum_start + (frame as f64 / context_rate);
+
+                        if time >= stop_time {
+                            stopped = true;
+                            break;
+                        }
+
+                        let index = position as i64;
+
+                        if index < read {
+                            // The ring was renumbered under this quantum, which only a seek can do.
+                            starved = true;
+                            break;
+                        }
+
+                        if index >= write {
+                            if input_ended {
+                                ended_naturally = true;
+                            } else {
+                                starved = true;
+                            }
+
+                            break;
+                        }
+
+                        let fraction = position - (index as f64);
+
+                        for channel in 0..channels {
+                            let source_channel = channel.min(source_channels - 1);
+
+                            // SAFETY: `index` is below the write count, which is what publishes those
+                            // samples, and `index + 1` is checked before it is read.
+                            let sample = unsafe { ring.sample(index, source_channel) };
+                            let next = if index + 1 < write {
+                                unsafe { ring.sample(index + 1, source_channel) }
+                            } else {
+                                sample
+                            };
+
+                            // The difference is a subtraction of two `f32`s and stays one until it
+                            // meets the fraction, which is what the managed expression's types say.
+                            let difference = next - sample;
+
+                            node.arena[(out_plane + channel) * FRAMES_PER_QUANTUM + frame] =
+                                (sample as f64 + ((difference as f64) * fraction)) as f32;
+                        }
+
+                        position += rate_per_frame;
+                    }
+
+                    node.stream.position = position;
+                    ring.advance_to(position as i64);
+                    data.set_played(position as i64);
+                    data.set_buffering(starved);
+
+                    if starved {
+                        data.note_underrun();
+                    }
+
+                    if ended_naturally || stopped {
+                        data.set_finished(true);
+
+                        if ended_naturally {
+                            // Marked rather than raised: a handler is application code and the walk is
+                            // the one place it must not run. The graph counts them instead.
                             self.ended += 1;
                         }
                     }
@@ -7976,6 +8517,312 @@ mod tests {
         let freed = crate::alloc_probe::frees();
 
         assert_eq!(0, allocated, "a worklet call allocated");
+        assert_eq!(0, freed, "and freed");
+    }
+
+    /// A mono stream source in a mono graph, started, with `frames` of a ramp written into its ring.
+    fn stream_with(frames: usize, channels: usize, source_rate: u32, rate: u32) -> (Graph, usize) {
+        let mut graph = Graph::new(rate, channels);
+        let stream = graph
+            .add_node_of_stream(channels, source_rate, 0, false)
+            .expect("a stream");
+
+        graph.connect(stream, DESTINATION).expect("connects");
+        assert!(graph.start_stream(stream, 0.0));
+
+        if frames > 0 {
+            let samples = ramp(frames * channels);
+
+            assert_eq!(frames * channels, graph.write_stream(stream, &samples));
+        }
+
+        (graph, stream)
+    }
+
+    #[test]
+    fn a_stream_plays_the_frames_its_caller_wrote() {
+        let input = ramp(FRAMES_PER_QUANTUM);
+        let (mut graph, _) = stream_with(FRAMES_PER_QUANTUM, 1, RATE, RATE);
+
+        graph.render_quantum();
+
+        assert_eq!(input, graph.block(), "the frames, in order");
+    }
+
+    #[test]
+    fn a_stream_that_runs_dry_plays_what_it_has_and_counts_it() {
+        // The stated trade: when the decoder is behind, the walk plays what it has, leaves the rest
+        // silent and counts it - and it does not wait, which is the whole reason the ring exists.
+        let input = ramp(200);
+        let (mut graph, stream) = stream_with(200, 1, RATE, RATE);
+
+        graph.render_quantum();
+        assert_eq!(
+            &input[..FRAMES_PER_QUANTUM],
+            graph.block(),
+            "the first quantum, full"
+        );
+
+        graph.render_quantum();
+
+        let block = graph.block();
+        let data = graph.stream(stream).expect("a stream");
+
+        assert_eq!(
+            input[FRAMES_PER_QUANTUM..],
+            block[..72],
+            "the seventy-two frames that were left"
+        );
+        assert!(
+            block[72..].iter().all(|sample| *sample == 0.0),
+            "and silence after"
+        );
+        assert_eq!(1, data.underruns(), "one quantum ran dry");
+        assert!(data.buffering(), "and the source says so");
+    }
+
+    #[test]
+    fn a_stream_at_another_rate_is_interpolated_like_a_buffer() {
+        // The plan's rule: a 48 kHz stream in a 44.1 kHz context must land on the same samples a 48 kHz
+        // buffer does. The two nodes differ in where their samples come from, not in what they do with
+        // them - so this compares them rather than a hand-written expectation.
+        let source_rate = 48_000;
+        let frames = 4096;
+        let input = ramp(frames);
+
+        let mut streamed = Graph::new(RATE, 1);
+        let stream = streamed
+            .add_node_of_stream(1, source_rate, 0, false)
+            .expect("a stream");
+
+        streamed.connect(stream, DESTINATION).expect("connects");
+        assert!(streamed.start_stream(stream, 0.0));
+        assert_eq!(frames, streamed.write_stream(stream, &input));
+
+        let mut buffered = Graph::new(RATE, 1);
+        let buffer = buffered
+            .add_node_of_buffer(frames, 1, source_rate, &input)
+            .expect("a buffer");
+
+        buffered.connect(buffer, DESTINATION).expect("connects");
+        assert!(buffered.start_source(buffer, 0.0, 0.0, 0.0));
+
+        for quantum in 0..4 {
+            streamed.render_quantum();
+            buffered.render_quantum();
+
+            assert_eq!(
+                buffered.block(),
+                streamed.block(),
+                "quantum {quantum} of a resampled stream"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_ends_at_its_last_frame_and_is_counted_once() {
+        // The end is the caller's to declare, because the end of a stream is a read that returned
+        // nothing: until then a source with an empty ring is starved rather than finished.
+        let (mut graph, stream) = stream_with(FRAMES_PER_QUANTUM, 1, RATE, RATE);
+
+        assert!(graph.mark_stream_input_ended(stream));
+
+        graph.render_quantum();
+        graph.render_quantum();
+        graph.render_quantum();
+
+        assert_eq!(1, graph.ended(), "an end, reported once");
+
+        let data = graph.stream(stream).expect("a stream");
+        let block = graph.block();
+
+        assert!(data.finished(), "and the source knows it");
+        assert!(
+            block.iter().all(|sample| *sample == 0.0),
+            "a finished source is silence"
+        );
+    }
+
+    #[test]
+    fn a_seek_plays_silence_until_the_caller_has_refilled() {
+        // A seek is a command the caller performs: the walk plays silence while it is in flight, and
+        // adopts the frame the caller finished on.
+        let mut graph = Graph::new(RATE, 1);
+        let stream = graph
+            .add_node_of_stream(1, RATE, 0, false)
+            .expect("a stream");
+
+        graph.connect(stream, DESTINATION).expect("connects");
+        assert!(graph.start_stream(stream, 0.0));
+        assert_eq!(
+            FRAMES_PER_QUANTUM,
+            graph.write_stream(stream, &ramp(FRAMES_PER_QUANTUM))
+        );
+
+        graph.render_quantum();
+        assert_eq!(ramp(FRAMES_PER_QUANTUM), graph.block(), "the first quantum");
+
+        assert!(graph.seek_stream(stream, 100));
+
+        graph.render_quantum();
+        assert!(
+            graph.block().iter().all(|sample| *sample == 0.0),
+            "the refill is silence"
+        );
+
+        // The caller seeks its decoder and renumbers the ring, then writes what it read.
+        assert!(graph.finish_stream_seek(stream, 100));
+
+        let after = ramp(FRAMES_PER_QUANTUM);
+
+        assert_eq!(FRAMES_PER_QUANTUM, graph.write_stream(stream, &after));
+
+        graph.render_quantum();
+
+        assert_eq!(after, graph.block(), "and then the frame it asked for");
+        assert_eq!(
+            100 + FRAMES_PER_QUANTUM as i64,
+            graph.stream(stream).expect("a stream").played(),
+            "a quantum on from where the seek landed"
+        );
+    }
+
+    #[test]
+    fn a_paused_stream_advances_nothing() {
+        let input = ramp(FRAMES_PER_QUANTUM * 2);
+        let mut graph = Graph::new(RATE, 1);
+        let stream = graph
+            .add_node_of_stream(1, RATE, 0, false)
+            .expect("a stream");
+
+        graph.connect(stream, DESTINATION).expect("connects");
+        assert!(graph.start_stream(stream, 0.0));
+        assert_eq!(input.len(), graph.write_stream(stream, &input));
+
+        graph.render_quantum();
+        assert!(graph.pause_stream(stream, true));
+
+        let played = graph.stream(stream).expect("a stream").played();
+
+        graph.render_quantum();
+        assert!(
+            graph.block().iter().all(|sample| *sample == 0.0),
+            "a paused source is silence"
+        );
+        assert_eq!(
+            played,
+            graph.stream(stream).expect("a stream").played(),
+            "and it did not advance"
+        );
+
+        assert!(graph.resume_stream(stream));
+        graph.render_quantum();
+
+        assert_eq!(
+            &input[FRAMES_PER_QUANTUM..],
+            graph.block(),
+            "it carries on where it stopped"
+        );
+    }
+
+    #[test]
+    fn a_looping_stream_asks_to_wrap_when_its_pass_is_fed() {
+        // The wrap is the caller's to perform, because the seek is: the crate says when and counts it.
+        let mut graph = Graph::new(RATE, 1);
+        let stream = graph
+            .add_node_of_stream(1, RATE, FRAMES_PER_QUANTUM as i64, true)
+            .expect("a stream");
+
+        graph.connect(stream, DESTINATION).expect("connects");
+        assert!(graph.start_stream(stream, 0.0));
+        assert_eq!(
+            FRAMES_PER_QUANTUM,
+            graph.write_stream(stream, &ramp(FRAMES_PER_QUANTUM))
+        );
+
+        assert!(
+            graph.wants_stream_wrap(stream),
+            "the whole pass has been fed"
+        );
+
+        assert!(graph.wrapped_stream(stream));
+
+        let data = graph.stream(stream).expect("a stream");
+
+        assert_eq!(1, data.wraps(), "counted");
+        assert_eq!(0, data.decoded_this_pass(), "and the pass starts again");
+        assert!(!graph.wants_stream_wrap(stream));
+    }
+
+    #[test]
+    fn a_stereo_stream_keeps_its_channels_apart() {
+        // A rate that resamples, and two planes that differ: a reader that took interleaved frames for
+        // contiguous per-channel samples would mix left into right here.
+        let source_rate = 48_000;
+        let frames = 256;
+        let mut interleaved = vec![0.0f32; frames * 2];
+
+        for frame in 0..frames {
+            interleaved[frame * 2] = 1.0;
+            interleaved[(frame * 2) + 1] = -1.0;
+        }
+
+        let mut graph = Graph::new(RATE, 2);
+        let stream = graph
+            .add_node_of_stream(2, source_rate, 0, false)
+            .expect("a stream");
+
+        graph.connect(stream, DESTINATION).expect("connects");
+        assert!(graph.start_stream(stream, 0.0));
+        assert_eq!(
+            frames,
+            graph.write_stream(stream, &interleaved),
+            "frames, not samples"
+        );
+
+        graph.render_quantum();
+
+        let block = graph.block();
+
+        for frame in 0..FRAMES_PER_QUANTUM {
+            assert_eq!(1.0, block[frame * 2], "left, frame {frame}");
+            assert_eq!(-1.0, block[(frame * 2) + 1], "right, frame {frame}");
+        }
+    }
+
+    #[test]
+    fn a_stream_registered_without_a_ring_is_refused() {
+        let mut graph = Graph::new(RATE, 1);
+        let stream = graph.reserve_node(NodeKind::StreamSource).expect("a slot");
+
+        assert!(graph.enqueue_connect(stream, DESTINATION));
+        graph.render_quantum();
+
+        assert_eq!(1, graph.refused_commands(), "no ring to read from");
+    }
+
+    #[test]
+    fn the_walk_reads_a_stream_without_allocating() {
+        let mut graph = Graph::new(RATE, 1);
+        let stream = graph
+            .add_node_of_stream(1, RATE, 0, false)
+            .expect("a stream");
+
+        graph.connect(stream, DESTINATION).expect("connects");
+        assert!(graph.start_stream(stream, 0.0));
+        assert_eq!(
+            FRAMES_PER_QUANTUM * 4,
+            graph.write_stream(stream, &ramp(FRAMES_PER_QUANTUM * 4))
+        );
+
+        graph.render_quantum();
+
+        crate::alloc_probe::begin();
+        graph.render_quantum();
+        let allocated = crate::alloc_probe::end();
+        let freed = crate::alloc_probe::frees();
+
+        assert_eq!(0, allocated, "the walk allocated reading a stream");
         assert_eq!(0, freed, "and freed");
     }
 

@@ -2225,6 +2225,308 @@ public sealed class GraphParityTests
             throw new InvalidOperationException("deliberate");
     }
 
+    /// <summary>One side of a stream comparison: what it played, and what it counted while playing.</summary>
+    private readonly record struct StreamRun(float[] Rendered, long Played, long Underruns, bool Buffering);
+
+    /// <summary>
+    /// How many frames one pumped block renders, which is two quanta - the unit the realtime driver
+    /// renders in, and so the unit a stream has to be fed in.
+    /// </summary>
+    private const int BlockFrames = AudioGraphConstants.FramesPerQuantum * AudioGraphConstants.QuantaPerBlock;
+
+    /// <summary>A ramp that stays exactly representable in float, so a resampled stream is exact.</summary>
+    private static float[] Ramp(int frames)
+    {
+        var samples = new float[frames];
+
+        for (int frame = 0; frame < frames; frame++)
+        {
+            samples[frame] = frame / 16384f;
+        }
+
+        return samples;
+    }
+
+    /// <summary>The same ramp against its own reversal, interleaved, so a swapped channel cannot pass.</summary>
+    private static float[] StereoRamp(int frames)
+    {
+        var samples = new float[frames * 2];
+
+        for (int frame = 0; frame < frames; frame++)
+        {
+            samples[frame * 2] = frame / 16384f;
+            samples[(frame * 2) + 1] = (frames - 1 - frame) / 16384f;
+        }
+
+        return samples;
+    }
+
+    [TestMethod]
+    public void AStreamPlaysItsFramesTheSameOnBothSides()
+    {
+        // A stream's frames come from the caller rather than from a buffer, so this is the case that says
+        // the ring, the read and the interpolation are the same shape as a buffer source's. The caller
+        // writes one block per rendered one, which is what a feeder does, so the second block is played
+        // from frames written after the first was - the handshake the node exists for.
+        var samples = Ramp(8_192);
+
+        var managed = RunManagedStream(samples, 1, SampleRate, blocks: 4);
+        var native = RunNativeStream(samples, 1, SampleRate, blocks: 4);
+
+        CollectionAssert.AreEqual(managed.Rendered, native.Rendered, "a mono stream at the context's rate");
+        Assert.AreEqual(managed.Played, native.Played, "both name the same position");
+        Assert.AreEqual(0, native.Underruns, "a stream that keeps up never runs dry");
+    }
+
+    [TestMethod]
+    public void AStreamAtAnotherRateIsTheSameOnBothSides()
+    {
+        // The plan's rule for a stream is the rule for a buffer: where its samples come from differs, what
+        // it does with them does not. A 44.1 kHz stream in a 48 kHz context has to land on the samples a
+        // 44.1 kHz buffer does, and the managed node's own test compares it to one; this compares the two
+        // walks, which is the only comparison the port can fail.
+        var samples = Ramp(8_192);
+
+        var managed = RunManagedStream(samples, 1, 44_100, blocks: 4);
+        var native = RunNativeStream(samples, 1, 44_100, blocks: 4);
+
+        CollectionAssert.AreEqual(managed.Rendered, native.Rendered, "a 44.1 kHz stream in a 48 kHz context");
+        Assert.AreEqual(managed.Played, native.Played, "the source rate changes where the position is, not how fast");
+    }
+
+    [TestMethod]
+    public void AStereoStreamKeepsItsChannelsApartTheSameOnBothSides()
+    {
+        // Two channels at one rate, with the right channel the left's reversal: a walk that mixed the
+        // planes, or read the ring's interleaving as if it were planar, cannot pass this.
+        var samples = StereoRamp(4_096);
+
+        var managed = RunManagedStream(samples, 2, SampleRate, blocks: 4);
+        var native = RunNativeStream(samples, 2, SampleRate, blocks: 4);
+
+        CollectionAssert.AreEqual(managed.Rendered, native.Rendered, "a stereo stream");
+        Assert.AreNotEqual(
+            native.Rendered[2],
+            native.Rendered[3],
+            "the two channels are different signals, so a swap cannot pass");
+    }
+
+    [TestMethod]
+    public void AStreamThatRunsDryIsTheSameOnBothSides()
+    {
+        // The stated trade, and the one a port can get wrong without a sample differing: when the decoder
+        // is behind, the walk plays what it has, leaves the rest of the quantum silent, and counts it -
+        // and it does not wait, which is the whole reason the ring exists. A stream with less input than
+        // the render is the cheapest way to be behind.
+        var samples = Ramp(200);
+
+        var managed = RunManagedStream(samples, 1, SampleRate, blocks: 4);
+        var native = RunNativeStream(samples, 1, SampleRate, blocks: 4);
+
+        CollectionAssert.AreEqual(managed.Rendered, native.Rendered, "what it had, then silence");
+        Assert.AreEqual(managed.Underruns, native.Underruns, "both count the same dry quanta");
+        Assert.IsTrue(native.Underruns > 0, "and there were some");
+        Assert.AreEqual(managed.Buffering, native.Buffering, "and both agree the last block ran dry");
+    }
+
+    [TestMethod]
+    public void ASeekPlaysSilenceThenTheFrameItAskedForTheSameOnBothSides()
+    {
+        // The command the plan describes, run through the ABI: the walk plays silence while the caller
+        // seeks and refills, and the frame after the gap is the one the seek asked for. The native side
+        // has to be told twice - the request, and then that the caller performed it - because the walk
+        // cannot make a decoder move; getting the order of those two wrong renumbers the ring behind the
+        // frames that are already in it.
+        const int target = 1_000;
+
+        var samples = Ramp(8_192);
+        var firstBlock = new float[BlockFrames];
+        var fromTarget = new float[BlockFrames];
+
+        Array.Copy(samples, firstBlock, BlockFrames);
+        Array.Copy(samples, target, fromTarget, 0, BlockFrames);
+
+        var (context, sink) = TestGraph.Realtime(SampleRate);
+
+        float[] managedPlayed;
+
+        using (context)
+        {
+            var decoder = new SyntheticDecoder(samples, rate: SampleRate);
+            var node = new StreamSourceNode(context, decoder, thread: false);
+
+            node.Connect(context.Destination);
+            node.Start();
+            node.Fill();
+            context.ResumeAsync().GetAwaiter().GetResult();
+
+            TestGraph.Pump(context, 1);
+
+            node.Seek(TimeSpan.FromSeconds((double)target / SampleRate));
+
+            // The feeder's half of the seek, then a block that has nothing to play.
+            node.Fill();
+            TestGraph.Pump(context, 1);
+
+            // And the refill.
+            node.Fill();
+            TestGraph.Pump(context, 1);
+
+            managedPlayed = sink.Floats();
+            node.Dispose();
+        }
+
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var stream = graph.AddStreamSource(1, SampleRate);
+
+        Assert.IsTrue(graph.Connect(stream, KolvirAudioGraph.Destination), "the stream reaches the destination");
+        Assert.IsTrue(graph.StartStream(stream), "the stream started");
+        Assert.AreEqual(BlockFrames, graph.WriteStream(stream, firstBlock, BlockFrames), "the first block was taken");
+
+        var nativePlayed = new float[BlockFrames * 3];
+
+        graph.Render(nativePlayed.AsSpan(0, BlockFrames));
+
+        Assert.IsTrue(graph.SeekStream(stream, target), "the seek was asked for");
+        Assert.IsTrue(graph.FinishStreamSeek(stream, target), "and reported performed");
+
+        graph.Render(nativePlayed.AsSpan(BlockFrames, BlockFrames));
+
+        Assert.AreEqual(
+            BlockFrames,
+            graph.WriteStream(stream, fromTarget, BlockFrames),
+            "the refill was taken");
+
+        graph.Render(nativePlayed.AsSpan(BlockFrames * 2, BlockFrames));
+
+        CollectionAssert.AreEqual(managedPlayed, nativePlayed, "the block, the gap, and the frame after it");
+
+        Assert.AreEqual(3 * BlockFrames, nativePlayed.Length, "all three blocks were rendered");
+
+        for (int frame = BlockFrames; frame < BlockFrames * 2; frame++)
+        {
+            Assert.AreEqual(0f, nativePlayed[frame], "the gap is silence");
+        }
+
+        Assert.AreEqual(
+            (long)target + BlockFrames,
+            graph.StreamFramesPlayed(stream),
+            "the position is the frame the seek asked for, plus the block that followed it");
+    }
+
+    /// <summary>Renders a stream through the managed node, one block per fill, as a feeder would.</summary>
+    private static StreamRun RunManagedStream(float[] samples, int channels, int sourceRate, int blocks)
+    {
+        var (context, sink) = TestGraph.Realtime(SampleRate, channels);
+
+        using (context)
+        {
+            var decoder = new SyntheticDecoder(samples, channels: channels, rate: sourceRate);
+            var node = new StreamSourceNode(context, decoder, thread: false);
+
+            node.Connect(context.Destination);
+            node.Start();
+            node.Fill();
+            context.ResumeAsync().GetAwaiter().GetResult();
+
+            for (int block = 0; block < blocks; block++)
+            {
+                TestGraph.Pump(context, 1);
+                node.Fill();
+            }
+
+            var run = new StreamRun(sink.Floats(), node.FramesPlayed, node.Underruns, node.IsBuffering);
+
+            node.Dispose();
+
+            return run;
+        }
+    }
+
+    /// <summary>Renders the same stream natively, feeding it the same one block per rendered one.</summary>
+    private static StreamRun RunNativeStream(float[] samples, int channels, int sourceRate, int blocks)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, channels);
+
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var stream = graph.AddStreamSource(channels, sourceRate);
+
+        Assert.IsTrue(graph.Connect(stream, KolvirAudioGraph.Destination), "the stream reaches the destination");
+        Assert.IsTrue(graph.StartStream(stream), "the stream started");
+
+        int written = 0;
+        var rendered = new float[BlockFrames * channels * blocks];
+
+        for (int block = 0; block <= blocks; block++)
+        {
+            written = FeedStream(graph, stream, samples, channels, written);
+
+            if (block < blocks)
+            {
+                graph.Render(rendered.AsSpan(block * BlockFrames * channels, BlockFrames * channels));
+            }
+        }
+
+        return new StreamRun(
+            rendered,
+            graph.StreamFramesPlayed(stream),
+            graph.StreamUnderruns(stream),
+            graph.StreamBuffering(stream));
+    }
+
+    /// <summary>
+    /// Writes the next block of <paramref name="samples"/> if the whole of it fits, which is the rule the
+    /// managed feeder follows: a partial block waits rather than splitting one.
+    /// </summary>
+    /// <remarks>
+    /// It also declares the end of the input once there is nothing left to offer, which is what the managed
+    /// feeder does when a read comes back empty. That declaration is not a detail: without it the silence
+    /// after the tail is starving - one underrun a quantum - and with it the pass has simply finished, which
+    /// is the distinction the node's counters exist to draw.
+    /// </remarks>
+    /// <returns>The frame the next block starts at.</returns>
+    private static int FeedStream(
+        KolvirAudioGraph graph,
+        int stream,
+        float[] samples,
+        int channels,
+        int written)
+    {
+        int frames = (samples.Length / channels) - written;
+
+        if (frames <= 0)
+        {
+            Assert.IsTrue(graph.MarkStreamInputEnded(stream), "the end of the input was declared");
+
+            return written;
+        }
+
+        if (graph.StreamFreeFrames(stream) < StreamBlockFrames)
+        {
+            return written;
+        }
+
+        int take = Math.Min(frames, StreamBlockFrames);
+        var block = new float[take * channels];
+
+        Array.Copy(samples, written * channels, block, 0, take * channels);
+
+        Assert.AreEqual(take, graph.WriteStream(stream, block, take), "a whole block fits, so it was taken");
+
+        return written + take;
+    }
+
+    /// <summary>The block a feeder reads at a time, which is the managed node's own constant.</summary>
+    private const int StreamBlockFrames = 1_024;
+
     [TestMethod]
     public void ACycleThroughADelayRendersTheSameOnBothSides()
     {

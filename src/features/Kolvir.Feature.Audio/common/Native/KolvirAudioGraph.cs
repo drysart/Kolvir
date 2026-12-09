@@ -304,6 +304,126 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
         : throw new InvalidOperationException(
             "the analyser refused the read: no such node, or a destination smaller than its transform");
 
+    /// <summary>Adds a stream source that plays whatever <see cref="WriteStream"/> puts in its ring.</summary>
+    /// <param name="channels">How many channels the caller will write, interleaved.</param>
+    /// <param name="sourceRate">The rate those frames are at, which the walk resamples if it differs.</param>
+    /// <param name="loopFrames">How long one pass of the input is, for a looping stream.</param>
+    /// <param name="looping">Whether the caller wraps the ring instead of ending the sound.</param>
+    /// <remarks>
+    /// The decoder is not here: it stays on the managed side and fills the ring, because decoding is not
+    /// a render-thread job and this crate has no business knowing what a codec is. Everything the two
+    /// threads share is in the ring - the walk reads what has been written and the caller writes into
+    /// what is free, and neither waits for the other.
+    /// </remarks>
+    internal int AddStreamSource(int channels, int sourceRate, long loopFrames = 0, bool looping = false)
+    {
+        if (channels < 1 || sourceRate < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(channels), "a stream needs at least one channel and a rate");
+        }
+
+        var slot = KolvirAudioAbi.AddStreamSource(
+            _control,
+            (uint)channels,
+            (uint)sourceRate,
+            loopFrames,
+            looping ? 1u : 0u);
+
+        return slot >= 0
+            ? slot
+            : throw new InvalidOperationException("the graph has no room for another stream source");
+    }
+
+    /// <summary>Puts <paramref name="frames"/> frames of interleaved audio into a stream's ring.</summary>
+    /// <returns>How many frames the ring took, which is short only when it is nearly full.</returns>
+    internal long WriteStream(int node, float[] samples, int frames)
+    {
+        int taken = KolvirAudioAbi.StreamWrite(_handle, node, samples, (uint)frames);
+
+        return taken >= 0
+            ? taken
+            : throw new InvalidOperationException("the graph refused the write: no such stream");
+    }
+
+    /// <summary>How many frames may be written before the ring is full.</summary>
+    internal long StreamFreeFrames(int node) => KolvirAudioAbi.StreamFreeFrames(_handle, node);
+
+    /// <summary>How many frames the walk has not read yet.</summary>
+    internal long StreamAvailableFrames(int node) => KolvirAudioAbi.StreamAvailableFrames(_handle, node);
+
+    /// <summary>How many frames the ring holds, which is what a caller sizes its blocks to.</summary>
+    internal long StreamCapacityFrames(int node) => KolvirAudioAbi.StreamCapacityFrames(_handle, node);
+
+    /// <summary>Starts a stream at <paramref name="when"/>, in context seconds.</summary>
+    internal bool StartStream(int node, double when = 0) =>
+        Apply(KolvirAudioAbi.StreamStart(_handle, node, when), "start");
+
+    /// <summary>Stops a stream at <paramref name="when"/>, which is not an end and raises nothing.</summary>
+    internal bool StopStream(int node, double when) =>
+        Apply(KolvirAudioAbi.StreamStop(_handle, node, when), "stop");
+
+    /// <summary>Continues a stopped stream from where it stopped.</summary>
+    internal bool ResumeStream(int node) => Apply(KolvirAudioAbi.StreamResume(_handle, node), "resume");
+
+    /// <summary>Pauses a stream without ending it, or resumes one that is paused.</summary>
+    internal bool SetStreamPaused(int node, bool paused) =>
+        Apply(KolvirAudioAbi.StreamSetPaused(_handle, node, paused ? 1u : 0u), "pause");
+
+    /// <summary>Chooses whether a stream wraps at the end of its input instead of ending.</summary>
+    internal bool SetStreamLoop(int node, bool looping) =>
+        Apply(KolvirAudioAbi.StreamSetLoop(_handle, node, looping ? 1u : 0u), "loop");
+
+    /// <summary>Asks a stream to move to <paramref name="frame"/> of its own timeline.</summary>
+    /// <remarks>
+    /// The request, not the move: the caller performs the seek on its decoder, writes the frames from the
+    /// target, and reports it with <see cref="FinishStreamSeek"/>. Until it does, the walk plays silence.
+    /// </remarks>
+    internal bool SeekStream(int node, long frame) =>
+        Apply(KolvirAudioAbi.StreamSeek(_handle, node, frame), "seek");
+
+    /// <summary>Reports the seek the caller performed, renumbering the ring to the frame it asked for.</summary>
+    internal bool FinishStreamSeek(int node, long frame) =>
+        Apply(KolvirAudioAbi.StreamFinishSeek(_handle, node, frame), "seek");
+
+    /// <summary>Marks a stream's input as spent, which is how a pass that ran dry ends.</summary>
+    internal bool MarkStreamInputEnded(int node) =>
+        Apply(KolvirAudioAbi.StreamMarkInputEnded(_handle, node), "end");
+
+    /// <summary>Records that a stream's decoder failed, which ends the sound with a reason.</summary>
+    internal bool FaultStream(int node) => Apply(KolvirAudioAbi.StreamFault(_handle, node), "fault");
+
+    /// <summary>Records that the caller has wrapped a looping stream back to its start.</summary>
+    internal bool WrappedStream(int node) => Apply(KolvirAudioAbi.StreamWrapped(_handle, node), "wrap");
+
+    /// <summary>Whether a looping stream's whole pass has been fed, so the caller should wrap it.</summary>
+    /// <remarks>
+    /// The caller checks for room first: a wrap refilled behind the tail is a continuous junction, and one
+    /// that ran out of room is the gap the wrap exists to remove.
+    /// </remarks>
+    internal bool WantsStreamWrap(int node) => KolvirAudioAbi.StreamWantsWrap(_handle, node) != 0;
+
+    /// <summary>How many frames a stream has played, which is its position in its own timeline.</summary>
+    internal long StreamFramesPlayed(int node) => KolvirAudioAbi.StreamFramesPlayed(_handle, node);
+
+    /// <summary>How many quanta a stream played silence for want of frames.</summary>
+    internal long StreamUnderruns(int node) => KolvirAudioAbi.StreamUnderruns(_handle, node);
+
+    /// <summary>How many times a stream has been wrapped by its caller.</summary>
+    internal long StreamWraps(int node) => KolvirAudioAbi.StreamWraps(_handle, node);
+
+    /// <summary>Whether the last quantum a stream rendered played silence for want of frames.</summary>
+    internal bool StreamBuffering(int node) => KolvirAudioAbi.StreamBuffering(_handle, node) != 0;
+
+    /// <summary>
+    /// Reads a transport return code, which differs from a queued one: these are applied at once, between
+    /// quanta, because the caller and the walk are already taking turns.
+    /// </summary>
+    private static bool Apply(int code, string what) => code switch
+    {
+        0 => true,
+        _ => throw new InvalidOperationException($"the graph refused the {what}: no such node, or not a stream"),
+    };
+
     /// <summary>Starts a buffer source at <paramref name="when"/>, from an offset, for a duration.</summary>
     internal bool StartSource(int node, double when, double offset = 0, double duration = 0) =>
         Enqueue(KolvirAudioAbi.StartSource(_control, node, when, offset, duration), "start");

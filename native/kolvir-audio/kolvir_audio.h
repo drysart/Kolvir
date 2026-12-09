@@ -120,6 +120,15 @@
 #define KOLVIR_NODE_WORKLET 14
 
 /**
+ * A stream source: a ring its caller fills from a decoder.
+ *
+ * No entry point takes the bare kind, for the same reason a buffer source's is not: a stream without a
+ * ring has nowhere to read from, and the ring's shape is the decoder's. `kolvir_graph_add_stream_source`
+ * is the entry point that has both.
+ */
+#define KOLVIR_NODE_STREAM_SOURCE 15
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -234,6 +243,14 @@
  * The most commands one quantum applies, so a control thread in a loop cannot starve the walk.
  */
 #define DRAIN_LIMIT 64
+
+/**
+ * How many frames a feeder hands over at a time, as the managed node's `BlockFrames`.
+ *
+ * It is the grain of everything on the far side of the ring: how much the caller reads at once, how
+ * much room a feeder waits for, and why a starved quantum is milliseconds rather than a second.
+ */
+#define STREAM_BLOCK_FRAMES 1024
 
 /**
  * Samples in one table, one cycle of the waveform.
@@ -890,6 +907,182 @@ int32_t kolvir_graph_add_worklet(struct Control *control,
                                  uint32_t output_ports,
                                  uint32_t param_count,
                                  const struct KolvirWorkletParamV1 *params);
+
+/**
+ * Connects one node's output port to another's input port.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_graph_add_stream_source(struct Control *control,
+                                       uint32_t channels,
+                                       uint32_t source_rate,
+                                       int64_t loop_frames,
+                                       uint32_t looping);
+
+/**
+ * Appends interleaved frames to a stream source's ring, and answers with how many it took.
+ *
+ * Fewer than offered means the ring is full, which is a caller that read ahead further than half a
+ * second. This is the only entry point in the ABI that a thread other than the control half's is
+ * meant to call: a decoder's own thread, at whatever moment its read returns.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer, and `samples` must name at least `frames * channels` readable
+ * `f32`s.
+ */
+int32_t kolvir_node_stream_write(struct Graph *graph,
+                                 int32_t node,
+                                 const float *samples,
+                                 uint32_t frames);
+
+/**
+ * How many frames a stream source's ring would take, which is the bound on reading ahead.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int64_t kolvir_node_stream_free_frames(struct Graph *graph, int32_t node);
+
+/**
+ * How many frames a stream source's ring holds waiting to be read.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int64_t kolvir_node_stream_available_frames(struct Graph *graph, int32_t node);
+
+/**
+ * How many frames a stream source's ring holds, which is the most it can ever read ahead by.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int64_t kolvir_node_stream_capacity_frames(struct Graph *graph, int32_t node);
+
+/**
+ * Starts a stream source at `when`, in context seconds.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_start(struct Graph *graph, int32_t node, double when);
+
+/**
+ * Stops a stream source at `when`, which is not an end and raises nothing.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_stop(struct Graph *graph, int32_t node, double when);
+
+/**
+ * Continues a stream source that was stopped, from where it stopped.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_resume(struct Graph *graph, int32_t node);
+
+/**
+ * Pauses a stream source, or resumes it without a stop.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_set_paused(struct Graph *graph, int32_t node, uint32_t paused);
+
+/**
+ * Chooses whether a stream source wraps at the end of its input instead of ending.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_set_loop(struct Graph *graph, int32_t node, uint32_t looping);
+
+/**
+ * Asks a stream source to move to `frame` of its own timeline, which the caller then performs.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_seek(struct Graph *graph, int32_t node, int64_t frame);
+
+/**
+ * Finishes the seek the caller performed, renumbering the ring to the frame it asked for.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_finish_seek(struct Graph *graph, int32_t node, int64_t frame);
+
+/**
+ * Marks a stream source's input as spent, which is how a pass that ran dry ends.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_mark_input_ended(struct Graph *graph, int32_t node);
+
+/**
+ * Records that a stream source's decoder failed, which ends the sound with a reason.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_fault(struct Graph *graph, int32_t node);
+
+/**
+ * Records that the caller has wrapped a looping stream back to its start.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_wrapped(struct Graph *graph, int32_t node);
+
+/**
+ * Whether a looping stream source's whole pass has been fed, so the caller should wrap it.
+ *
+ * The caller checks that there is room for another block first: a wrap refilled behind the tail is a
+ * continuous junction, and one that ran out of room first is the gap it exists to remove.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_wants_wrap(struct Graph *graph,
+                                      int32_t node);
+
+/**
+ * The frames a stream source has played, in its own timeline, and what its meters read.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int64_t kolvir_node_stream_frames_played(struct Graph *graph, int32_t node);
+
+/**
+ * How many quanta a stream source played silence for want of frames.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int64_t kolvir_node_stream_underruns(struct Graph *graph, int32_t node);
+
+/**
+ * How many times a stream source has been wrapped by its caller.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int64_t kolvir_node_stream_wraps(struct Graph *graph, int32_t node);
+
+/**
+ * Whether the last quantum a stream source rendered played silence for want of frames.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_stream_buffering(struct Graph *graph, int32_t node);
 
 /**
  * Connects one node's output port to another's input port.

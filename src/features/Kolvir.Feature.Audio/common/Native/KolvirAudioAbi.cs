@@ -167,6 +167,9 @@ internal static class KolvirAudioAbi
     /// <summary>The application's own processing, called back with its own ports and parameters.</summary>
     internal const uint NodeWorklet = 14;
 
+    /// <summary>No input, and a ring the caller refills from a decoder on another thread.</summary>
+    internal const uint NodeStreamSource = 15;
+
     /// <summary>A parameter recomputed for every frame, which is the sample-accurate one.</summary>
     internal const uint AutomationRateA = 0;
 
@@ -387,6 +390,71 @@ internal static class KolvirAudioAbi
         uint outputPorts,
         uint paramCount,
         WorkletParam[] parameters);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_add_stream_source", ExactSpelling = true)]
+    internal static extern int AddStreamSource(
+        IntPtr control,
+        uint channels,
+        uint sourceRate,
+        long loopFrames,
+        uint looping);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_write", ExactSpelling = true)]
+    internal static extern int StreamWrite(IntPtr graph, int node, float[] samples, uint frames);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_free_frames", ExactSpelling = true)]
+    internal static extern long StreamFreeFrames(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_available_frames", ExactSpelling = true)]
+    internal static extern long StreamAvailableFrames(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_capacity_frames", ExactSpelling = true)]
+    internal static extern long StreamCapacityFrames(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_start", ExactSpelling = true)]
+    internal static extern int StreamStart(IntPtr graph, int node, double when);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_stop", ExactSpelling = true)]
+    internal static extern int StreamStop(IntPtr graph, int node, double when);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_resume", ExactSpelling = true)]
+    internal static extern int StreamResume(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_set_paused", ExactSpelling = true)]
+    internal static extern int StreamSetPaused(IntPtr graph, int node, uint paused);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_set_loop", ExactSpelling = true)]
+    internal static extern int StreamSetLoop(IntPtr graph, int node, uint looping);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_seek", ExactSpelling = true)]
+    internal static extern int StreamSeek(IntPtr graph, int node, long frame);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_finish_seek", ExactSpelling = true)]
+    internal static extern int StreamFinishSeek(IntPtr graph, int node, long frame);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_mark_input_ended", ExactSpelling = true)]
+    internal static extern int StreamMarkInputEnded(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_fault", ExactSpelling = true)]
+    internal static extern int StreamFault(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_wrapped", ExactSpelling = true)]
+    internal static extern int StreamWrapped(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_wants_wrap", ExactSpelling = true)]
+    internal static extern int StreamWantsWrap(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_frames_played", ExactSpelling = true)]
+    internal static extern long StreamFramesPlayed(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_underruns", ExactSpelling = true)]
+    internal static extern long StreamUnderruns(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_wraps", ExactSpelling = true)]
+    internal static extern long StreamWraps(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_stream_buffering", ExactSpelling = true)]
+    internal static extern int StreamBuffering(IntPtr graph, int node);
 
     [DllImport(Library, EntryPoint = "kolvir_node_start_source", ExactSpelling = true)]
     internal static extern int StartSource(IntPtr control, int node, double when, double offset, double duration);

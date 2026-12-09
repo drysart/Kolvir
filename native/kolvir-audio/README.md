@@ -189,18 +189,18 @@ a *source of load*, this is the managed graph itself, ported against it as the r
   `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
   from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
   C#'s rather than a tidier one;
-- fifteen of the seventeen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
+- sixteen of the seventeen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
   responses, with its once-per-quantum coefficient recomputation), `StereoPannerNode`, `DelayNode`,
   `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`, `AudioBufferSourceNode`,
   `OscillatorNode`, `ConvolverNode`, `AnalyserNode`, `AudioWorkletNode` - which is the one node whose
-  work is not ours - and the routing pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what
-  the port model exists for;
+  work is not ours - `StreamSourceNode`, whose frames come from a decoder on another thread, and the
+  routing pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what the port model exists for;
 - a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
   graph's node list grows and an index is also what an edge is.
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Fifty-three cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Fifty-eight cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
@@ -220,9 +220,11 @@ oldest first, the same window as bytes, a spectrum at three transform sizes from
 eight thousand, a spectrum read twice under a smoothing constant rather than a default, a byte spectrum
 between two decibel bounds, a worklet copying a sine through its own planes, one summing two input
 ports, a parameter ramped frame by frame and the same parameter clamped to its declared range, a
-processor that throws, four
-feedback loops through a delay, and a cycle that nothing can break - and all fifty-three agree
-on Windows x64 and macOS arm64. Forty-six of them agree *exactly*; the five oscillator cases that
+processor that throws, a mono stream at the context's rate, a 44.1 kHz stream in a 48 kHz context, a
+stereo stream whose right channel is its left's reversal, a stream that runs dry, a seek that plays
+silence and then the frame it asked for, four
+feedback loops through a delay, and a cycle that nothing can break - and all fifty-eight agree
+on Windows x64 and macOS arm64. Fifty-one of them agree *exactly*; the five oscillator cases that
 produce sound are compared within the cancellation floor described below, which is the only tolerance
 this harness has ever needed and the only place the two runtimes disagree, and the two analyser
 spectrum cases are compared to within a decibel's last place for a reason the analyser's own section
@@ -540,6 +542,61 @@ Two divergences, both found by the parity cases rather than by reasoning:
   carries numbers, so a worklet's out-of-band work has no path across yet. Everything continuously
   valued belongs on a parameter anyway, and that path works.
 
+## The stream source
+
+The one node whose samples do not exist when the graph is built. Everything else here either computes
+its sound or is handed a buffer at construction; a stream is fed while it plays, from a decoder that is
+somewhere else, and the two threads that meet over it are why the node is more synchronisation than
+arithmetic.
+
+The seam is deliberate and it is the shape the port's scope asked for: **the decoder stays in C#**. What
+a codec is, is not the render thread's business, and decoding is not a job that could run there without
+allocating. So `src/graph/stream.rs` owns the ring and the walk owns the read, while `StreamSourceNode`
+keeps calling its `IAudioStreamDecoder` on the feeder thread and hands the frames across through the
+ABI. `kolvir_graph_add_stream_source` builds a node with no input, one output as wide as the caller
+asked, and a ring; the caller writes frames and reads counters, and the node's own code is a masked read
+plus the resampler a buffer source already uses.
+
+The ring is the managed one, because it has to be - it is what makes a 44.1 kHz decode sound like a
+44.1 kHz buffer:
+
+- **Frames are numbered absolutely**, not by index: a frame's number is how many have ever been written
+  before it, and the index inside the storage is that number masked to the capacity. A wrap therefore
+  costs nothing to compute, a seek is a renumbering rather than a copy, and the walk can name its
+  position with a plain frame number.
+- **Capacity is `max(2048, source_rate / 2)` frames** - half a second of input, at least two blocks -
+  which is the managed sizing to the frame, rounded up to a power of two so the mask works.
+- **One producer, one consumer, no waiting.** The write count is published after the samples it covers,
+  so a reader sees a whole frame or none of it. A caller never blocks and the walk never waits: a
+  stream that runs dry plays the frames it has, leaves the rest of the quantum silent, and counts it.
+
+Everything the render thread cannot do for itself is a handshake, and each of the four is a pair:
+
+- **The transport** - `start`, `stop`, `resume`, `set_paused`, `set_loop` - is atomics the walk reads.
+  Stopping is not ending and raises nothing, which is the managed node's rule too.
+- **A seek is two halves.** The walk cannot move a decoder, so `kolvir_node_stream_seek` only asks, and
+  the walk plays silence until the caller reports what it did with `kolvir_node_stream_finish_seek`,
+  renumbering the ring to the frame that was asked for. Getting those two the wrong way round renumbers
+  the ring behind frames that are already in it, which the seek parity case pins.
+- **A wrap is the caller's too.** `kolvir_node_stream_wants_wrap` says the whole pass has been fed and
+  `kolvir_node_stream_wrapped` says it has been wrapped, because only the caller knows whether it had
+  room to refill behind the tail - and a wrap with no room is the gap the wrap exists to remove.
+- **The end of the input is declared**, not inferred: `kolvir_node_stream_mark_input_ended`. An empty
+  ring is a starve, because a decoder that is one moment behind and a decoder that has finished look
+  identical from the render thread.
+
+That last pair is the finding this slice earned. The parity case for a stream that runs dry compared the
+same two renders, agreed on every sample, and disagreed on a counter - one underrun against seven. The
+walk was right and the test's feeder was incomplete: without the caller declaring the end, the silence
+after the tail is starving one quantum at a time, and with it the pass has simply finished. The
+distinction is not cosmetic; it is the difference between a buffer that will fill and a stream that has
+ended, and it is the caller's obligation on both sides.
+
+One smaller finding, from wiring it up: `kolvir_node_stream_write` answers with **how many frames it
+took**, not with a status, which is a shape an ABI should use sparingly - the first native caller read a
+successful 1024 as a failure. It stays, because a partial write is a real outcome when the ring is
+nearly full, and the managed wrapper now says so.
+
 ## Cycles
 
 A cycle is legal only through a `DelayNode`, and the walk needed nothing new for it: the DFS already
@@ -557,9 +614,9 @@ native refusal is the backstop underneath it. That is a difference a caller can 
 case pins both halves of it: the loop renders identically, and the illegal one is refused on both sides,
 one by an exception and one by a counter.
 
-Deliberately not here, and where the next slice starts: three of the seventeen nodes - the analyser,
-which needs the transform it now has but a different answer to concurrency; the worklet, which is the
-one node that calls back into managed code on purpose; and the stream source.
+One node is not here, and it is not a gap: `AudioDestinationNode`. The walk has a destination already -
+slot zero, the block's own interleaved output, limited to full scale as it writes, which is what the
+golden side does at the same place - so there is nothing for a node to hold.
 
 A gap that this list used to carry and that turned out not to exist: a node with two inputs of
 *different* widths. The only multi-input node in this graph is the merger, and its inputs are each
