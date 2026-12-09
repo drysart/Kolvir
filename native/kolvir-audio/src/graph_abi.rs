@@ -10,6 +10,7 @@ use std::os::raw::c_void;
 use std::slice;
 
 use crate::graph::{Config, Control, FilterType, Graph, NodeKind, MAX_CHANNELS_PER_PORT, MAX_IIR_TAPS};
+use crate::wavetable::Waveform;
 
 /// The graph's construction arguments.
 #[repr(C)]
@@ -61,6 +62,14 @@ pub const KOLVIR_NODE_COMPRESSOR: u32 = 9;
 /// than one list with a hole in it.
 #[allow(dead_code)]
 pub const KOLVIR_NODE_BUFFER_SOURCE: u32 = 10;
+
+/// `OscillatorNode`: no input, a band-limited table the caller chooses, and the same clock a source
+/// has.
+///
+/// As with a buffer source, no entry point takes the bare kind: a wave is a table the graph builds,
+/// which `kolvir_graph_add_oscillator` is the entry point that has.
+#[allow(dead_code)]
+pub const KOLVIR_NODE_OSCILLATOR: u32 = 11;
 
 /// The return codes every entry point uses.
 const OK: i32 = 0;
@@ -465,6 +474,106 @@ pub unsafe extern "C" fn kolvir_graph_ended(graph: *mut Graph) -> u64 {
         0
     } else {
         unsafe { (*graph).ended() }
+    }
+}
+
+/// Adds an oscillator playing one of the standard waveforms, and returns its slot.
+///
+/// The waveform is the managed `OscillatorType`'s own value for it, and `Custom` is not one of them:
+/// a custom waveform is Fourier coefficients, which travel through
+/// [`kolvir_node_set_periodic_wave`].
+///
+/// The bank is built here, on the calling thread, and kept by the graph for its whole life: the
+/// render thread may not allocate, and a bank is ninety kilobytes rather than a number. The four
+/// standard waveforms are built once each and shared, so a second oscillator of one costs nothing.
+///
+/// # Safety
+/// `control` must be a pointer [`kolvir_graph_control`] returned, and the graph it belongs to must be
+/// live.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_add_oscillator(control: *mut Control, waveform: u32) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let Some(waveform) = Waveform::from_u32(waveform) else {
+        return INVALID_ARGUMENT;
+    };
+
+    match control.reserve_oscillator(waveform) {
+        Some(slot) => slot as i32,
+        None => REFUSED,
+    }
+}
+
+/// Asks an oscillator to play one of the standard waveforms, at the next quantum boundary.
+///
+/// The phase it has reached is kept, so a change of type is a change of shape rather than a restart.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_oscillator_wave(
+    control: *mut Control,
+    node: i32,
+    waveform: u32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let Some(waveform) = Waveform::from_u32(waveform) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if control.set_oscillator_wave(node as usize, waveform) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Asks an oscillator to play a waveform given as Fourier coefficients, at the next quantum boundary.
+///
+/// The coefficients are the specification's: one cosine and one sine amplitude per harmonic, index
+/// zero the DC term, which is ignored. Between two and `MAX_PARTIALS + 1` of each are accepted - the
+/// first harmonic at least, because a wave with none has no shape at all. They are copied, and the
+/// tables are built here rather than on the render thread.
+///
+/// # Safety
+/// `control` must be a live control pointer, and each pointer must name at least `length` readable
+/// `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_periodic_wave(
+    control: *mut Control,
+    node: i32,
+    real: *const f32,
+    imag: *const f32,
+    length: u32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let length = length as usize;
+
+    if node < 0 || real.is_null() || imag.is_null() || length < 2 {
+        return INVALID_ARGUMENT;
+    }
+
+    // SAFETY: the caller promises `length` readable floats behind each pointer, and the length is
+    // positive - the upper bound is the caller's memory, which is what the promise covers.
+    let real = unsafe { slice::from_raw_parts(real, length) };
+    let imag = unsafe { slice::from_raw_parts(imag, length) };
+
+    if control.set_periodic_wave(node as usize, real, imag) {
+        OK
+    } else {
+        REFUSED
     }
 }
 

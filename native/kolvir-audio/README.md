@@ -189,16 +189,17 @@ a *source of load*, this is the managed graph itself, ported against it as the r
   `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
   from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
   C#'s rather than a tidier one;
-- eleven of the eighteen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
+- twelve of the seventeen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
   responses, with its once-per-quantum coefficient recomputation), `StereoPannerNode`, `DelayNode`,
-  `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`, `AudioBufferSourceNode`, and the routing
-  pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what the port model exists for;
+  `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`, `AudioBufferSourceNode`,
+  `OscillatorNode`, and the routing pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what
+  the port model exists for;
 - a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
   graph's node list grows and an index is also what an edge is.
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Thirty-one cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Thirty-four cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
@@ -208,9 +209,13 @@ delay asked for longer than its line, a stereo delay, a five-tap filter with fee
 entry, a shaper with no curve at all, a shaper given two curves before a boundary, four compressor
 curves across both sides of the threshold, four pairs of time constants, a compressor following a
 signal that arrives and leaves, a buffer source in four widths and rates, four combinations of start
-time and offset, three loop regions, a source read at two rates, four feedback loops through a delay,
-and a cycle that nothing can break - and all thirty-one agree exactly
-on Windows x64 and macOS arm64. Every one of them builds
+time and offset, three loop regions, a source read at two rates, every standard waveform from an
+oscillator, six combinations of its start and stop, a frequency that ramps across the render, three
+detunes, three frequencies with no table to read, a waveform built from Fourier coefficients, four
+feedback loops through a delay, and a cycle that nothing can break - and all thirty-four agree
+on Windows x64 and macOS arm64. Thirty of them agree *exactly*; the five oscillator cases that
+produce sound are compared within the cancellation floor described below, which is the only tolerance
+this harness has ever needed and the only place the two runtimes disagree. Every one of them builds
 its graph through the command ring, so a mutation that arrived late or out of order would show up as a
 wrong sample rather than as a missing node.
 
@@ -314,6 +319,38 @@ say "the port is wrong" without saying it about two libms disagreeing about almo
 So an oscillator built on these tables will read the same numbers rather than merely make the same
 sound.
 
+## The oscillator
+
+With the tables measured, the node itself is small: a phase accumulator that asks the table for the
+band its frequency falls in, reads it at the phase it has reached, and advances by
+`frequency / rate`. Two a-rate parameters, `frequency` at 440 by default and `detune` in cents; the
+same clock a buffer source has, so it begins and stops on the exact frame its times name.
+
+Everything interesting about it is in the two things it does *not* do:
+
+- **A frequency with no table is silence, and the phase holds.** Zero, a negative frequency, or
+  anything at or above Nyquist has no band, and the node reads nothing - but it also does not spend the
+  phase it would have advanced through, so a tone that stops sounding and comes back is where it left
+  off rather than a quantum further round its cycle. That is one `continue` and it is the difference
+  between a muted oscillator and a detuned one.
+- **A change of waveform keeps the phase.** A type change hands the node a different bank rather than
+  editing the one it is reading: the tables are immutable, so the control half can build the new one
+  and the render half can swap a pointer without either of them writing memory the other is reading.
+  The old bank is not freed while the graph lives - for the same reason a delay's line is not - which
+  costs ninety kilobytes a waveform and removes the question of when it is safe to drop one.
+
+The banks are per graph rather than per node, and the four standard waveforms are built once each and
+shared, exactly as the managed `WaveTableBank.ForBuiltIn` shares them: a second square oscillator costs
+nothing. A custom waveform is Fourier coefficients, which travel through the control half the way an
+IIR filter's coefficients do, because a list cannot ride in a command and building eleven tables on the
+render thread is not a thing a render thread may do.
+
+One divergence, and it is the same one the buffer source has: the managed node raises `Ended` when its
+stop time arrives; the native node counts it. But the *reason* differs, and it is worth saying: a
+buffer source ends twice over - by running out and by being stopped - while an oscillator has no end of
+its own to run into, so its stop is the only end there is. A test pins that the count is one, and that
+it is not incremented again on every later quantum.
+
 ## Cycles
 
 A cycle is legal only through a `DelayNode`, and the walk needed nothing new for it: the DFS already
@@ -331,9 +368,9 @@ native refusal is the backstop underneath it. That is a difference a caller can 
 case pins both halves of it: the loop renders identically, and the illegal one is refused on both sides,
 one by an exception and one by a counter.
 
-Deliberately not here, and where the next slice starts: five of the seventeen nodes - the oscillator,
-which needs this bank; the convolver and the analyser, which need an FFT; the worklet, which is the
-one node that calls back into managed code on purpose; and the stream source.
+Deliberately not here, and where the next slice starts: four of the seventeen nodes - the convolver
+and the analyser, which need an FFT; the worklet, which is the one node that calls back into managed
+code on purpose; and the stream source.
 
 A gap that this list used to carry and that turned out not to exist: a node with two inputs of
 *different* widths. The only multi-input node in this graph is the merger, and its inputs are each

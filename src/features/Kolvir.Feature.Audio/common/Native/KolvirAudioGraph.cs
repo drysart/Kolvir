@@ -128,6 +128,33 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
             : throw new InvalidOperationException("the graph has no room for another node");
     }
 
+    /// <summary>Adds an oscillator playing one of the standard waveforms, and returns its slot.</summary>
+    /// <param name="waveform">One of <c>KolvirAudioAbi.Wave*</c>.</param>
+    /// <remarks>
+    /// The tables are built on this thread and kept by the graph: a bank is ninety kilobytes of
+    /// samples that the render thread reads and may not allocate, and the four standard waveforms are
+    /// shared, so a second oscillator of one costs nothing.
+    /// </remarks>
+    internal int AddOscillator(uint waveform)
+    {
+        var slot = KolvirAudioAbi.AddOscillator(_control, waveform);
+
+        return slot >= 0
+            ? slot
+            : throw new InvalidOperationException("the graph has no room for another node");
+    }
+
+    /// <summary>Asks an oscillator to play another waveform, keeping the phase it has reached.</summary>
+    internal bool SetOscillatorWave(int node, uint waveform) =>
+        Enqueue(KolvirAudioAbi.SetOscillatorWave(_control, node, waveform), "waveform");
+
+    /// <summary>Asks an oscillator to play a waveform given as Fourier coefficients.</summary>
+    /// <param name="node">The oscillator's slot.</param>
+    /// <param name="real">The cosine coefficients; index 0 is the ignored DC term.</param>
+    /// <param name="imag">The sine coefficients, the same length.</param>
+    internal bool SetPeriodicWave(int node, float[] real, float[] imag) =>
+        Enqueue(KolvirAudioAbi.SetPeriodicWave(_control, node, real, imag, (uint)real.Length), "wave");
+
     /// <summary>Starts a buffer source at <paramref name="when"/>, from an offset, for a duration.</summary>
     internal bool StartSource(int node, double when, double offset = 0, double duration = 0) =>
         Enqueue(KolvirAudioAbi.StartSource(_control, node, when, offset, duration), "start");

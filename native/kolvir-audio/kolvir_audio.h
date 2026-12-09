@@ -85,6 +85,15 @@
 #define KOLVIR_NODE_BUFFER_SOURCE 10
 
 /**
+ * `OscillatorNode`: no input, a band-limited table the caller chooses, and the same clock a source
+ * has.
+ *
+ * As with a buffer source, no entry point takes the bare kind: a wave is a table the graph builds,
+ * which `kolvir_graph_add_oscillator` is the entry point that has.
+ */
+#define KOLVIR_NODE_OSCILLATOR 11
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -517,6 +526,52 @@ int32_t kolvir_node_set_loop_points(struct Control *control,
  * `graph` must be a live graph pointer, or null.
  */
 uint64_t kolvir_graph_ended(struct Graph *graph);
+
+/**
+ * Adds an oscillator playing one of the standard waveforms, and returns its slot.
+ *
+ * The waveform is the managed `OscillatorType`'s own value for it, and `Custom` is not one of them:
+ * a custom waveform is Fourier coefficients, which travel through
+ * [`kolvir_node_set_periodic_wave`].
+ *
+ * The bank is built here, on the calling thread, and kept by the graph for its whole life: the
+ * render thread may not allocate, and a bank is ninety kilobytes rather than a number. The four
+ * standard waveforms are built once each and shared, so a second oscillator of one costs nothing.
+ *
+ * # Safety
+ * `control` must be a pointer [`kolvir_graph_control`] returned, and the graph it belongs to must be
+ * live.
+ */
+int32_t kolvir_graph_add_oscillator(struct Control *control,
+                                    uint32_t waveform);
+
+/**
+ * Asks an oscillator to play one of the standard waveforms, at the next quantum boundary.
+ *
+ * The phase it has reached is kept, so a change of type is a change of shape rather than a restart.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_oscillator_wave(struct Control *control, int32_t node, uint32_t waveform);
+
+/**
+ * Asks an oscillator to play a waveform given as Fourier coefficients, at the next quantum boundary.
+ *
+ * The coefficients are the specification's: one cosine and one sine amplitude per harmonic, index
+ * zero the DC term, which is ignored. Between two and `MAX_PARTIALS + 1` of each are accepted - the
+ * first harmonic at least, because a wave with none has no shape at all. They are copied, and the
+ * tables are built here rather than on the render thread.
+ *
+ * # Safety
+ * `control` must be a live control pointer, and each pointer must name at least `length` readable
+ * `f32`s.
+ */
+int32_t kolvir_node_set_periodic_wave(struct Control *control,
+                                      int32_t node,
+                                      const float *real,
+                                      const float *imag,
+                                      uint32_t length);
 
 /**
  * Connects one node's output port to another's input port.

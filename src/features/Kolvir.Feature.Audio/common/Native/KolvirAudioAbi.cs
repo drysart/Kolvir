@@ -155,6 +155,21 @@ internal static class KolvirAudioAbi
     /// <summary>No input, a buffer that arrives with the node, and a clock.</summary>
     internal const uint NodeBufferSource = 10;
 
+    /// <summary>No input, band-limited tables the caller chooses, and the same clock.</summary>
+    internal const uint NodeOscillator = 11;
+
+    /// <summary>
+    /// The four standard waveforms, by the managed <see cref="OscillatorType"/>'s own values. That
+    /// they agree is asserted by a test rather than assumed, because an enum's order is not an ABI.
+    /// </summary>
+    internal const uint WaveSine = 0;
+
+    internal const uint WaveSquare = 1;
+
+    internal const uint WaveSawtooth = 2;
+
+    internal const uint WaveTriangle = 3;
+
     /// <summary>How a node decides its own width, matching <c>ChannelCountMode</c> in the crate.</summary>
     internal const uint ChannelModeMax = 0;
 
@@ -248,6 +263,15 @@ internal static class KolvirAudioAbi
         uint frames,
         uint sampleRate,
         float[] samples);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_add_oscillator", ExactSpelling = true)]
+    internal static extern int AddOscillator(IntPtr control, uint waveform);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_oscillator_wave", ExactSpelling = true)]
+    internal static extern int SetOscillatorWave(IntPtr control, int node, uint waveform);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_periodic_wave", ExactSpelling = true)]
+    internal static extern int SetPeriodicWave(IntPtr control, int node, float[] real, float[] imag, uint length);
 
     [DllImport(Library, EntryPoint = "kolvir_node_start_source", ExactSpelling = true)]
     internal static extern int StartSource(IntPtr control, int node, double when, double offset, double duration);

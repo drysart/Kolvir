@@ -55,6 +55,9 @@ pub enum CommandKind {
 
     /// A buffer source's loop region changes.
     SetLoopPoints,
+
+    /// An oscillator takes a different waveform, which travels as a bank the control half built.
+    SetWave,
 }
 
 /// One thing the render thread must do at the next quantum boundary.
@@ -188,6 +191,16 @@ impl Command {
             kind: CommandKind::SetCurve,
             node: node as u32,
             detail: slot,
+            ..Self::empty()
+        }
+    }
+
+    /// Asks for an oscillator to read the bank the control half built at `index`.
+    pub const fn set_wave(node: usize, index: usize) -> Self {
+        Self {
+            kind: CommandKind::SetWave,
+            node: node as u32,
+            detail: index as u32,
             ..Self::empty()
         }
     }

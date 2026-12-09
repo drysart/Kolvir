@@ -24,6 +24,8 @@ use command::{Command, CommandKind};
 pub use mixer::Interpretation;
 use ring::{Ring, DRAIN_LIMIT, RING_CAPACITY};
 
+use crate::wavetable::{WaveTableBank, Waveform, MAX_PARTIALS};
+
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -112,6 +114,8 @@ pub enum NodeKind {
     Compressor,
     /// Plays an `AudioBuffer` once or round and round, at a rate that may change while it plays.
     BufferSource,
+    /// Reads a band-limited table at a frequency, which is a tone rather than a recording.
+    Oscillator,
 }
 
 /// What a node was built with, beyond its kind.
@@ -167,7 +171,7 @@ impl NodeKind {
             | Self::Iir
             | Self::WaveShaper
             | Self::Compressor => 1,
-            Self::Constant | Self::BufferSource => 0,
+            Self::Constant | Self::BufferSource | Self::Oscillator => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
         }
     }
@@ -185,7 +189,8 @@ impl NodeKind {
             | Self::Iir
             | Self::WaveShaper
             | Self::Compressor
-            | Self::BufferSource => 1,
+            | Self::BufferSource
+            | Self::Oscillator => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
         }
     }
@@ -215,6 +220,12 @@ impl NodeKind {
             (Self::Compressor, 3) | (Self::Compressor, 4) => Range::new(0.0, 1.0),
             // A playback rate and a detune are both unbounded in the managed node.
             (Self::BufferSource, 0) | (Self::BufferSource, 1) => Range::UNBOUNDED,
+            // An oscillator's frequency is bounded by the rate it was built for, and its detune by
+            // the widest cent count, which are the managed constructor's own arguments.
+            (Self::Oscillator, 0) => {
+                Range::new(-(sample_rate as f32) / 2.0, sample_rate as f32 / 2.0)
+            }
+            (Self::Oscillator, 1) => Range::new(-153_600.0, 153_600.0),
             _ => Range::UNBOUNDED,
         }
     }
@@ -279,6 +290,7 @@ impl NodeKind {
             9 => Some(Self::WaveShaper),
             10 => Some(Self::Compressor),
             11 => Some(Self::BufferSource),
+            12 => Some(Self::Oscillator),
             _ => None,
         }
     }
@@ -294,6 +306,8 @@ impl NodeKind {
             Self::Compressor => 5,
             // playback rate, detune
             Self::BufferSource => 2,
+            // frequency, detune
+            Self::Oscillator => 2,
         }
     }
 
@@ -316,6 +330,9 @@ impl NodeKind {
             // Play at the buffer's own speed, untuned.
             (Self::BufferSource, 0) => 1.0,
             (Self::BufferSource, 1) => 0.0,
+            // The concert pitch, untuned - the specification's own default.
+            (Self::Oscillator, 0) => 440.0,
+            (Self::Oscillator, 1) => 0.0,
             // 350 Hz at no detune, Q of 1, no shelf gain: the specification's low-pass defaults.
             (Self::Biquad, 0) => 350.0,
             (Self::Biquad, 1) => 0.0,
@@ -467,6 +484,39 @@ impl SourceState {
     }
 }
 
+/// An `OscillatorNode`'s tables and the phase it reads them at.
+///
+/// The bank is the control half's, like a buffer: it is built before the command that names it and
+/// never written again, so a pointer to one is a pointer to settled memory. A node that changes its
+/// waveform is handed a different bank; the one it was reading stays alive, because the walk may be
+/// inside it when the change arrives.
+#[derive(Clone, Copy)]
+struct OscState {
+    /// The tables to read, owned by the control half.
+    bank: *const WaveTableBank,
+    /// Where in one cycle the next frame reads, in turns rather than radians.
+    phase: f64,
+    started: bool,
+    finished: bool,
+    start_time: f64,
+    stop_time: f64,
+}
+
+impl OscState {
+    const NONE: Self = Self {
+        bank: std::ptr::null(),
+        phase: 0.0,
+        started: false,
+        finished: false,
+        start_time: f64::INFINITY,
+        stop_time: f64::INFINITY,
+    };
+
+    fn is_attached(&self) -> bool {
+        !self.bank.is_null()
+    }
+}
+
 /// A delay line's samples, and where in them the node is writing.
 ///
 /// The samples are not owned here. A delay can be three hundred seconds long, which is far too much
@@ -547,6 +597,8 @@ pub struct Node {
     reduction: f32,
     /// A buffer source's samples and where in them it is, once one is attached.
     source: SourceState,
+    /// An oscillator's tables and where in them it is, once one is attached.
+    oscill: OscState,
 }
 
 /// How a node decides how wide its input is, as `ChannelCountMode`.
@@ -609,6 +661,7 @@ impl Node {
             compressor_gain: 1.0,
             reduction: 0.0,
             source: SourceState::NONE,
+            oscill: OscState::NONE,
         }
     }
 
@@ -641,6 +694,7 @@ impl Node {
         // A slot that held a source keeps none of its playback: a new registration begins from the
         // beginning, unstarted, which is what a freshly built node is.
         self.source = SourceState::NONE;
+        self.oscill = OscState::NONE;
 
         for sample in self.iir_x.iter_mut() {
             *sample = 0.0;
@@ -707,6 +761,15 @@ impl Node {
             rate: rate as f64,
             ..SourceState::NONE
         };
+    }
+
+    /// Hands this node the tables the control half built for it.
+    ///
+    /// A waveform change arrives the same way a first wave does: a different bank, with the phase it
+    /// has reached left alone, which is what makes a type change audible as a change of shape rather
+    /// than as a click back to the start of the cycle.
+    fn attach_wave(&mut self, bank: *const WaveTableBank) {
+        self.oscill.bank = bank;
     }
 
     /// Takes a new curve, and gives up the one this node was shaping with.
@@ -788,6 +851,12 @@ impl Node {
             // speakers.
             NodeKind::BufferSource => {
                 self.fixed_outputs[0] = width as u8;
+            }
+
+            // A tone is mono however many speakers are on the far end of it: the up-mix is the
+            // connection's job, not the oscillator's.
+            NodeKind::Oscillator => {
+                self.fixed_outputs[0] = 1;
             }
 
             _ => {}
@@ -1032,6 +1101,63 @@ fn push_history(history: &mut [f64], offset: usize, value: f64, span: usize) {
     history[offset] = value;
 }
 
+/// Where a graph keeps the wavetables its oscillators read.
+///
+/// A bank is a list of samples rather than a number, so it cannot ride in a command the way a delay's
+/// length can: the control half builds it and the command names it by index. Every bank a graph has
+/// ever built stays built, because the walk may be inside one when a waveform changes and freeing it
+/// on this thread would be freeing memory another thread is reading. A bank is about ninety kilobytes
+/// and the four standard waveforms are shared, so a graph that never sets a custom wave holds four.
+///
+/// The indices are stable because a bank lives in a box: adding a fifth moves the handles around, not
+/// the tables they point at, which is what lets an oscillator hold a pointer to one.
+#[derive(Default)]
+struct WaveBanks {
+    /// Every bank, by index.
+    banks: Vec<Box<WaveTableBank>>,
+    /// The shared bank for each of the four standard waveforms, in `Waveform`'s own order.
+    builtin: [Option<usize>; 4],
+}
+
+impl WaveBanks {
+    fn new() -> Self {
+        Self {
+            // Room for the four standard waveforms, so a graph that is handed one of each never grows
+            // this list while it runs.
+            banks: Vec::with_capacity(4),
+            builtin: [None; 4],
+        }
+    }
+
+    /// The shared bank for one standard waveform, built once.
+    fn builtin(&mut self, sample_rate: u32, waveform: Waveform) -> usize {
+        let index = waveform as usize;
+
+        if let Some(existing) = self.builtin[index] {
+            return existing;
+        }
+
+        let bank = WaveTableBank::for_builtin(sample_rate, waveform);
+        let bank = self.push(bank);
+
+        self.builtin[index] = Some(bank);
+
+        bank
+    }
+
+    /// Keeps one bank and answers with its index.
+    fn push(&mut self, bank: WaveTableBank) -> usize {
+        self.banks.push(Box::new(bank));
+
+        self.banks.len() - 1
+    }
+
+    /// One bank's tables, for the render side to attach.
+    fn pointer(&self, index: usize) -> Option<*const WaveTableBank> {
+        self.banks.get(index).map(|bank| bank.as_ref() as *const WaveTableBank)
+    }
+}
+
 /// Where a wave shaper's curve travels from the thread that sets it to the thread that shapes with it.
 ///
 /// A curve is a list, so it cannot ride in a command the way a number can. It travels in a box instead,
@@ -1131,6 +1257,14 @@ pub struct Control {
     /// One buffer per slot, for a source node. Like a delay's line it is far too large to reserve for
     /// every slot, and like the coefficients it arrives before the registration and never changes.
     buffers: UnsafeCell<Vec<Option<AudioBufferData>>>,
+    /// The wavetables an oscillator reads, built here because a render thread may not allocate and a
+    /// bank is far too large to reserve for every slot.
+    ///
+    /// Written by this thread only. What the walk reads is a bank's *samples*, which never change once
+    /// it is built - the table is immutable, so a pointer into one is a pointer to settled memory.
+    waves: UnsafeCell<WaveBanks>,
+    /// Which bank each slot's oscillator reads, by index into `waves`.
+    osc_waves: UnsafeCell<Vec<Option<usize>>>,
     /// How many commands have been pushed, and how many consumed. The pair is what tells the control
     /// half when a box it handed over has come back.
     pushed: AtomicU64,
@@ -1190,6 +1324,8 @@ impl Control {
             iir: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             curves: UnsafeCell::new(CurveMailbox::new()),
             buffers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
+            waves: UnsafeCell::new(WaveBanks::new()),
+            osc_waves: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             pushed: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
         }
@@ -1276,6 +1412,129 @@ impl Control {
             .get(slot)
             .and_then(|buffer| buffer.as_ref())
             .map(|buffer| buffer as *const AudioBufferData)
+    }
+
+    /// Points one slot at the bank at `index`.
+    fn install_wave(&self, slot: usize, index: usize) -> bool {
+        // SAFETY: this thread is the only writer of the cell, and it writes only the slot's index.
+        let slots = unsafe { &mut *self.osc_waves.get() };
+
+        match slots.get_mut(slot) {
+            Some(entry) => {
+                *entry = Some(index);
+                true
+            }
+
+            None => false,
+        }
+    }
+
+    /// One slot's tables, for the render side to attach when the registration arrives.
+    fn wave_of(&self, slot: usize) -> Option<*const WaveTableBank> {
+        // SAFETY: only this thread writes the cell, before the registration or in the command that
+        // carries a change, so an index read here is one this thread has already published. The bank
+        // itself is immutable once built, which is what makes the pointer safe to keep.
+        let slots = unsafe { &*self.osc_waves.get() };
+        let index = slots.get(slot).copied().flatten()?;
+
+        self.wave_at(index)
+    }
+
+    /// The bank at `index`, which is what a `SetWave` command names.
+    fn wave_at(&self, index: usize) -> Option<*const WaveTableBank> {
+        // SAFETY: this thread is the only writer, and a bank's tables never change after it is built.
+        let banks = unsafe { &*self.waves.get() };
+
+        banks.pointer(index)
+    }
+
+    /// Keeps one bank, built here, and answers with its index.
+    fn push_wave(&self, build: impl FnOnce(u32) -> WaveTableBank) -> usize {
+        // SAFETY: this thread is the only writer of the cell.
+        let banks = unsafe { &mut *self.waves.get() };
+
+        banks.push(build(self.sample_rate))
+    }
+
+    /// Keeps the shared bank for one standard waveform, and answers with its index.
+    fn built_in_wave(&self, waveform: Waveform) -> usize {
+        // SAFETY: this thread is the only writer of the cell.
+        let banks = unsafe { &mut *self.waves.get() };
+
+        banks.builtin(self.sample_rate, waveform)
+    }
+
+    /// Claims a slot for an oscillator playing one of the standard waveforms.
+    ///
+    /// The bank is built here, on this thread: a standard waveform's tables are the same for every
+    /// oscillator that asks for them, so the second one costs nothing.
+    ///
+    /// # Returns
+    /// The slot, or None when the graph is full or the queue is.
+    pub fn reserve_oscillator(&self, waveform: Waveform) -> Option<usize> {
+        let slot = self.claim()?;
+
+        let bank = self.built_in_wave(waveform);
+
+        if !self.install_wave(slot, bank)
+            || !self.push(Command::register(slot, NodeKind::Oscillator, Config::plain()))
+        {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        Some(slot)
+    }
+
+    /// Claims a slot for an oscillator playing a waveform given as Fourier coefficients.
+    ///
+    /// # Returns
+    /// The slot, or None when the coefficients cannot make a table, the graph is full or the queue is.
+    pub fn reserve_oscillator_of_wave(&self, real: &[f32], imag: &[f32]) -> Option<usize> {
+        let bank = self.install_periodic_wave(real, imag)?;
+        let slot = self.claim()?;
+
+        if !self.install_wave(slot, bank)
+            || !self.push(Command::register(slot, NodeKind::Oscillator, Config::plain()))
+        {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        Some(slot)
+    }
+
+    /// Builds and keeps a bank from Fourier coefficients, and answers with its index.
+    ///
+    /// The coefficients are the specification's: a cosine and a sine amplitude per harmonic, index zero
+    /// the DC term, which is ignored. A table needs at least the first harmonic and no more than it can
+    /// express, so a list outside that is refused rather than truncated.
+    fn install_periodic_wave(&self, real: &[f32], imag: &[f32]) -> Option<usize> {
+        if real.len() != imag.len() || real.len() < 2 || real.len() > MAX_PARTIALS + 1 {
+            return None;
+        }
+
+        let index = self.push_wave(|rate| WaveTableBank::create(rate, real, imag, true));
+
+        Some(index)
+    }
+
+    /// Asks an oscillator to play one of the standard waveforms, at the next quantum boundary.
+    pub fn set_oscillator_wave(&self, node: usize, waveform: Waveform) -> bool {
+        let bank = self.built_in_wave(waveform);
+
+        self.install_wave(node, bank) && self.push(Command::set_wave(node, bank))
+    }
+
+    /// Asks an oscillator to play a waveform given as Fourier coefficients.
+    ///
+    /// # Returns
+    /// False when the coefficients cannot make a table, or when the queue is full.
+    pub fn set_periodic_wave(&self, node: usize, real: &[f32], imag: &[f32]) -> bool {
+        match self.install_periodic_wave(real, imag) {
+            Some(bank) => self.install_wave(node, bank) && self.push(Command::set_wave(node, bank)),
+            None => false,
+        }
     }
 
     /// Claims a slot for a buffer source playing `samples`, which is planar and kept by the graph.
@@ -1887,7 +2146,52 @@ impl Graph {
         Some(slot)
     }
 
-    /// Asks for a buffer source to begin at `when`.
+    /// Claims a slot for an oscillator playing one of the standard waveforms, from an application
+    /// thread.
+    pub fn reserve_node_of_oscillator(&self, waveform: Waveform) -> Option<usize> {
+        self.control().reserve_oscillator(waveform)
+    }
+
+    /// Claims a slot for an oscillator playing Fourier coefficients, from an application thread.
+    pub fn reserve_node_of_wave(&self, real: &[f32], imag: &[f32]) -> Option<usize> {
+        self.control().reserve_oscillator_of_wave(real, imag)
+    }
+
+    /// Claims a slot for an oscillator playing one of the standard waveforms, materializing it here.
+    pub fn add_node_of_oscillator(&mut self, waveform: Waveform) -> Option<usize> {
+        let slot = self.slots;
+
+        assert!(slot < self.nodes.len(), "the graph is out of node slots");
+
+        let bank = self.control().built_in_wave(waveform);
+
+        if !self.control().install_wave(slot, bank) {
+            return None;
+        }
+
+        let wave = self.control().wave_of(slot);
+
+        self.nodes[slot].materialize_at(NodeKind::Oscillator, Config::plain(), self.sample_rate);
+        self.nodes[slot].attach_wave(wave?);
+
+        self.slots += 1;
+        self.control().next_slot.store(self.slots, Ordering::Release);
+        self.order_dirty = true;
+
+        Some(slot)
+    }
+
+    /// Asks an oscillator to play one of the standard waveforms at the next quantum boundary.
+    pub fn set_oscillator_wave(&self, node: usize, waveform: Waveform) -> bool {
+        self.control().set_oscillator_wave(node, waveform)
+    }
+
+    /// Asks an oscillator to play Fourier coefficients at the next quantum boundary.
+    pub fn set_periodic_wave(&self, node: usize, real: &[f32], imag: &[f32]) -> bool {
+        self.control().set_periodic_wave(node, real, imag)
+    }
+
+    /// Asks a buffer source to begin at `when`.
     pub fn start_source(&self, node: usize, when: f64, offset: f64, duration: f64) -> bool {
         self.control().start_source(node, when, offset, duration)
     }
@@ -2057,6 +2361,12 @@ impl Graph {
                     None
                 };
 
+                let wave = if kind == NodeKind::Oscillator {
+                    self.control().wave_of(node)
+                } else {
+                    None
+                };
+
                 let sample_rate = self.sample_rate;
                 self.nodes[node].materialize_at(kind, config, sample_rate);
 
@@ -2084,6 +2394,14 @@ impl Graph {
                 match buffer {
                     Some(buffer) => self.nodes[node].attach_source(buffer),
                     None if kind == NodeKind::BufferSource => self.refused += 1,
+                    None => {}
+                }
+
+                match wave {
+                    Some(bank) => self.nodes[node].attach_wave(bank),
+                    // An oscillator with no table would be a node that renders silence for ever,
+                    // which is a caller's bug rather than a quiet tone.
+                    None if kind == NodeKind::Oscillator => self.refused += 1,
                     None => {}
                 }
 
@@ -2200,8 +2518,32 @@ impl Graph {
                 }
             }
 
+            CommandKind::SetWave => {
+                if node >= self.slots {
+                    self.refused += 1;
+                    return;
+                }
+
+                let bank = self.control().wave_at(command.detail as usize);
+
+                match (bank, self.nodes[node].kind) {
+                    (Some(bank), Some(NodeKind::Oscillator)) => self.nodes[node].attach_wave(bank),
+                    _ => self.refused += 1,
+                }
+            }
+
             CommandKind::StartSource => {
                 match self.node_mut(node) {
+                    // An oscillator's start is a time and a phase of zero, and a second one is a
+                    // no-op for the same reason it is on a buffer source.
+                    Some(entry) if entry.kind == Some(NodeKind::Oscillator) => {
+                        if !entry.oscill.started {
+                            entry.oscill.started = true;
+                            entry.oscill.start_time = command.time;
+                            entry.oscill.phase = 0.0;
+                        }
+                    }
+
                     // A second start is ignored, which is what the managed node does: a source is
                     // started once and a caller who asks again has not changed anything.
                     Some(entry) if !entry.source.started => {
@@ -2223,6 +2565,12 @@ impl Graph {
 
             CommandKind::StopSource => {
                 match self.node_mut(node) {
+                    // An oscillator's stop is the earlier of the two times it was given, which is
+                    // what makes a stop scheduled twice the first of them rather than the last.
+                    Some(entry) if entry.kind == Some(NodeKind::Oscillator) => {
+                        entry.oscill.stop_time = entry.oscill.stop_time.min(command.time);
+                    }
+
                     // A stop is a time, not an end: nothing is raised when it arrives.
                     Some(entry) => entry.source.stop_time = command.time,
                     None => self.refused += 1,
@@ -2939,6 +3287,89 @@ impl Graph {
                             // is the one place it must not run. The graph counts them instead.
                             self.ended += 1;
                         }
+                    }
+                }
+
+                NodeKind::Oscillator => {
+                    // A tone is a phase accumulator: it reads its table at the phase it has reached,
+                    // advances by the frequency the specification's own arithmetic says, and holds its
+                    // phase but its mouth when the frequency is zero or negative - because a frequency
+                    // with no table is silence, and a tone that stopped sounding has not restarted its
+                    // cycle.
+                    let oscill = node.oscill;
+
+                    if !oscill.is_attached() || oscill.finished || !oscill.started {
+                        continue;
+                    }
+
+                    let out_plane = node.outputs[0].plane as usize;
+                    let quantum_start = start;
+                    let quantum_end = quantum_start + (FRAMES_PER_QUANTUM as f64 / sample_rate);
+
+                    if quantum_end <= oscill.start_time {
+                        continue;
+                    }
+
+                    // SAFETY: the bank is the control half's, built before the command that named it
+                    // was enqueued and never written again - a table is immutable once built, which is
+                    // what lets a waveform change hand over a different bank instead of editing one.
+                    let bank = unsafe { &*oscill.bank };
+
+                    let mut phase = oscill.phase;
+                    let mut stopped = false;
+
+                    for frame in 0..FRAMES_PER_QUANTUM {
+                        let time = quantum_start + (frame as f64 / sample_rate);
+
+                        if time >= oscill.stop_time {
+                            stopped = true;
+                            break;
+                        }
+
+                        if time < oscill.start_time {
+                            continue;
+                        }
+
+                        // Both parameters are a-rate, and they are read from the values the walk
+                        // resolved for this frame - which is a constant when nothing is scheduled on
+                        // them and a glissando when something is.
+                        let frequency = node.values[frame] as f64;
+                        let cents = node.values[FRAMES_PER_QUANTUM + frame] as f64;
+                        let value = if cents == 0.0 {
+                            frequency
+                        } else {
+                            frequency * 2f64.powf(cents / 1200.0)
+                        };
+
+                        if !(value > 0.0) {
+                            // Silence, and the phase holds: skipping the advance is what keeps a
+                            // muted tone in tune when it comes back.
+                            continue;
+                        }
+
+                        let sample = match bank.band_for(value) {
+                            Some(band) => bank.read(band, phase),
+                            // A frequency whose own fundamental would alias is not one a table can
+                            // rescue, so it reads as silence - and still advances.
+                            None => 0.0,
+                        };
+
+                        node.arena[(out_plane * FRAMES_PER_QUANTUM) + frame] = sample;
+
+                        phase += value / sample_rate;
+
+                        if phase >= 1.0 {
+                            phase -= phase.floor();
+                        }
+                    }
+
+                    node.oscill.phase = phase;
+
+                    if stopped {
+                        // Unlike a buffer source, an oscillator says it has ended when it is told to
+                        // stop: it has no end of its own to run into.
+                        node.oscill.finished = true;
+                        self.ended += 1;
                     }
                 }
             }
@@ -4462,6 +4893,288 @@ mod tests {
         let allocations = crate::alloc_probe::end();
 
         assert_eq!(0, allocations, "the render thread allocated");
+    }
+
+    /// A bank built the way the graph builds one, so a test can say what a sample has to be without
+    /// asking the graph what it read.
+    fn tables(waveform: Waveform) -> WaveTableBank {
+        WaveTableBank::for_builtin(RATE, waveform)
+    }
+
+    /// What a table holds for a frequency at a phase, which is the whole of what one frame of an
+    /// oscillator is.
+    fn sample_at(bank: &WaveTableBank, frequency: f64, phase: f64) -> f32 {
+        match bank.band_for(frequency) {
+            Some(band) => bank.read(band, phase),
+            None => 0.0,
+        }
+    }
+
+    fn graph_with_oscillator(waveform: Waveform) -> (Graph, usize) {
+        let mut graph = Graph::new(RATE, 1);
+        let oscillator = graph.add_node_of_oscillator(waveform).expect("an oscillator");
+
+        graph.connect(oscillator, DESTINATION).expect("connects");
+
+        (graph, oscillator)
+    }
+
+    #[test]
+    fn an_oscillator_is_silent_until_it_is_started() {
+        let (mut graph, _) = graph_with_oscillator(Waveform::Sine);
+
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "nothing has started it");
+        assert_eq!(0, graph.ended(), "and silence is not an end");
+    }
+
+    #[test]
+    fn an_oscillator_reads_the_samples_its_frequency_names() {
+        // The whole node in one assertion per frame: the table its frequency selects, read at the phase
+        // the frequency has accumulated - which is what a tone is, and what a wrong accumulator, a
+        // wrong band or a wrong sign turns into a different sample of.
+        let (mut graph, oscillator) = graph_with_oscillator(Waveform::Sine);
+
+        assert!(graph.start_source(oscillator, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        let bank = tables(Waveform::Sine);
+        let step = 440.0 / RATE as f64;
+
+        for frame in 0..FRAMES_PER_QUANTUM {
+            assert_eq!(
+                sample_at(&bank, 440.0, step * frame as f64),
+                graph.block()[frame],
+                "frame {frame} of a 440 Hz sine"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oscillator_starts_at_the_frame_its_time_names() {
+        let (mut graph, oscillator) = graph_with_oscillator(Waveform::Sine);
+        let when = 64.0 / RATE as f64;
+
+        assert!(graph.start_source(oscillator, when, 0.0, 0.0));
+        graph.render_quantum();
+
+        let bank = tables(Waveform::Sine);
+        let step = 440.0 / RATE as f64;
+
+        assert_eq!(0.0, graph.block()[63], "still silent before its time");
+        assert_eq!(sample_at(&bank, 440.0, step), graph.block()[65], "and one cycle's worth after it");
+        assert_ne!(0.0, graph.block()[65], "which is not silence by accident");
+    }
+
+    #[test]
+    fn an_oscillator_at_no_frequency_holds_its_phase() {
+        // A frequency of zero is silence, and the phase it would have advanced through is not spent:
+        // a tone that stops sounding and comes back is in the same place in its cycle, not a quantum
+        // further on.
+        let (mut graph, oscillator) = graph_with_oscillator(Waveform::Sine);
+
+        assert!(graph.enqueue_set_value(oscillator, 0, 0.0));
+        assert!(graph.start_source(oscillator, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "silent at rest");
+
+        assert!(graph.enqueue_set_value(oscillator, 0, 480.0));
+        graph.render_quantum();
+
+        let bank = tables(Waveform::Sine);
+
+        assert_eq!(sample_at(&bank, 480.0, 0.0), graph.block()[0], "the phase it never left");
+        assert_ne!(0.0, graph.block()[1], "and then it moves");
+    }
+
+    #[test]
+    fn a_frequency_with_no_table_is_silence_and_still_advances() {
+        // At Nyquist there is no table at all: a tone whose own fundamental would alias is not one a
+        // table can rescue, so the node reads nothing rather than reading the wrong octave.
+        let (mut graph, oscillator) = graph_with_oscillator(Waveform::Sine);
+
+        assert!(graph.enqueue_set_value(oscillator, 0, RATE as f32 / 2.0));
+        assert!(graph.start_source(oscillator, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        for frame in 0..FRAMES_PER_QUANTUM {
+            assert_eq!(0.0, graph.block()[frame], "frame {frame} at Nyquist");
+        }
+
+        assert_eq!(0, graph.ended(), "silence is not an end");
+    }
+
+    #[test]
+    fn a_negative_frequency_is_silence_rather_than_a_backwards_tone() {
+        let (mut graph, oscillator) = graph_with_oscillator(Waveform::Sine);
+
+        assert!(graph.enqueue_set_value(oscillator, 0, -440.0));
+        assert!(graph.start_source(oscillator, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "below zero there is nothing to read");
+    }
+
+    #[test]
+    fn a_detune_of_1200_cents_doubles_the_frequency() {
+        let (mut graph, oscillator) = graph_with_oscillator(Waveform::Sine);
+
+        assert!(graph.enqueue_set_value(oscillator, 1, 1200.0));
+        assert!(graph.start_source(oscillator, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        let bank = tables(Waveform::Sine);
+        let step = 880.0 / RATE as f64;
+
+        for frame in 0..FRAMES_PER_QUANTUM {
+            assert_eq!(
+                sample_at(&bank, 880.0, step * frame as f64),
+                graph.block()[frame],
+                "440 Hz an octave up, frame {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_is_an_end_for_an_oscillator() {
+        // Unlike a buffer source, an oscillator has no end of its own to run into, so the stop is the
+        // only end there is - and it is the one that is counted.
+        let (mut graph, oscillator) = graph_with_oscillator(Waveform::Sine);
+
+        assert!(graph.start_source(oscillator, 0.0, 0.0, 0.0));
+        assert!(graph.stop_source(oscillator, 64.0 / RATE as f64));
+        graph.render_quantum();
+
+        assert_eq!(1, graph.ended(), "counted once");
+
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "a finished oscillator stays finished");
+        assert_eq!(1, graph.ended(), "and is not counted again");
+    }
+
+    #[test]
+    fn the_earlier_of_two_stops_is_the_one_that_takes_effect() {
+        let (mut graph, oscillator) = graph_with_oscillator(Waveform::Sine);
+
+        assert!(graph.start_source(oscillator, 0.0, 0.0, 0.0));
+        assert!(graph.stop_source(oscillator, 96.0 / RATE as f64));
+        assert!(graph.stop_source(oscillator, 32.0 / RATE as f64));
+        graph.render_quantum();
+
+        let bank = tables(Waveform::Sine);
+        let step = 440.0 / RATE as f64;
+
+        assert_eq!(sample_at(&bank, 440.0, step * 31.0), graph.block()[31], "sounding until then");
+        assert_eq!(0.0, graph.block()[32], "and then not");
+        assert_eq!(1, graph.ended(), "the earlier stop is the end");
+    }
+
+    #[test]
+    fn a_waveform_change_keeps_the_phase_it_had_reached() {
+        // A type change is a change of shape, not a restart: the square reads from where the sine
+        // left off, so the tone does not click back to the beginning of its cycle.
+        let (mut graph, oscillator) = graph_with_oscillator(Waveform::Sine);
+
+        assert!(graph.start_source(oscillator, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        let square = tables(Waveform::Square);
+        let step = 440.0 / RATE as f64;
+        let reached = (FRAMES_PER_QUANTUM as f64 * step).fract();
+
+        assert!(graph.set_oscillator_wave(oscillator, Waveform::Square));
+        graph.render_quantum();
+
+        for frame in 0..FRAMES_PER_QUANTUM {
+            assert_eq!(
+                sample_at(&square, 440.0, reached + (step * frame as f64)),
+                graph.block()[frame],
+                "frame {frame} of the square, from the phase the sine reached"
+            );
+        }
+    }
+
+    #[test]
+    fn a_periodic_wave_of_one_partial_is_a_sine() {
+        // The built-in sine is not a special case: it is the same table built from the same
+        // coefficients, which is what makes a custom waveform worth having.
+        let mut graph = Graph::new(RATE, 1);
+        let oscillator = graph
+            .reserve_node_of_wave(&[0.0, 0.0], &[0.0, 1.0])
+            .expect("a slot");
+
+        assert!(graph.enqueue_connect(oscillator, DESTINATION));
+        assert!(graph.start_source(oscillator, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        let bank = tables(Waveform::Sine);
+        let step = 440.0 / RATE as f64;
+
+        for frame in 0..FRAMES_PER_QUANTUM {
+            assert_eq!(
+                sample_at(&bank, 440.0, step * frame as f64),
+                graph.block()[frame],
+                "frame {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_periodic_wave_needs_one_coefficient_per_harmonic() {
+        let graph = Graph::new(RATE, 1);
+
+        assert!(!graph.set_periodic_wave(0, &[0.0, 0.0], &[0.0, 1.0, 2.0]), "two and three");
+        assert!(!graph.set_periodic_wave(0, &[0.0], &[1.0]), "no harmonic at all");
+    }
+
+    #[test]
+    fn an_oscillator_registered_without_a_wave_is_refused() {
+        // A slot with tables missing would be a node that renders silence for ever, which is a
+        // caller's bug rather than a quiet tone.
+        let mut graph = Graph::new(RATE, 1);
+        let oscillator = graph.reserve_node(NodeKind::Oscillator).expect("a slot");
+
+        assert!(graph.enqueue_connect(oscillator, DESTINATION));
+        graph.render_quantum();
+
+        assert_eq!(1, graph.refused_commands());
+        assert_eq!(0.0, graph.block()[0]);
+    }
+
+    #[test]
+    fn an_oscillator_registered_from_the_control_side_renders_without_allocating() {
+        let mut graph = Graph::new(RATE, 1);
+        let oscillator = graph
+            .reserve_node_of_oscillator(Waveform::Sawtooth)
+            .expect("a slot");
+
+        graph.enqueue_connect(oscillator, DESTINATION);
+        assert!(graph.start_source(oscillator, 0.0, 0.0, 0.0));
+
+        crate::alloc_probe::begin();
+        graph.render_quantum();
+        let allocations = crate::alloc_probe::end();
+
+        assert_eq!(0, allocations, "the render thread allocated");
+    }
+
+    #[test]
+    fn two_oscillators_of_one_waveform_share_its_tables() {
+        // A bank depends only on the rate and the waveform, so the second oscillator costs nothing -
+        // which matters because a bank is ninety kilobytes.
+        let mut graph = Graph::new(RATE, 1);
+        let first = graph.add_node_of_oscillator(Waveform::Square).expect("an oscillator");
+        let second = graph.add_node_of_oscillator(Waveform::Square).expect("another");
+
+        assert_eq!(
+            graph.control().wave_of(first).map(|bank| bank as usize),
+            graph.control().wave_of(second).map(|bank| bank as usize),
+            "one bank, two nodes"
+        );
     }
 
     #[test]

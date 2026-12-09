@@ -1095,6 +1095,223 @@ public sealed class GraphParityTests
     }
 
     [TestMethod]
+    public void AnOscillatorOfEveryWaveformIsTheSameOnBothSides()
+    {
+        // Every table a bank holds, read the way the node reads it: a wrong band, a wrong phase step or
+        // a wrong sign shows up as a different sample rather than as a different tone.
+        foreach (var (type, native) in new[]
+        {
+            (OscillatorType.Sine, KolvirAudioAbi.WaveSine),
+            (OscillatorType.Square, KolvirAudioAbi.WaveSquare),
+            (OscillatorType.Sawtooth, KolvirAudioAbi.WaveSawtooth),
+            (OscillatorType.Triangle, KolvirAudioAbi.WaveTriangle),
+        })
+        {
+            var managed = RenderManagedOscillator(type);
+            var nativeRendered = RenderNativeOscillator(native);
+
+            AssertSameSamples(managed, nativeRendered, $"{type} at 440 Hz");
+        }
+    }
+
+    [TestMethod]
+    public void AnOscillatorAndItsClockAreTheSameOnBothSides()
+    {
+        foreach (var (when, stop) in new[]
+        {
+            (0.0, 0.0),
+            (64.0 / SampleRate, 0.0),
+            (0.0, 96.0 / SampleRate),
+            (33.0 / SampleRate, 97.0 / SampleRate),
+            (0.0, 33.0 / SampleRate),
+            (5000.0 / SampleRate, 0.0),
+        })
+        {
+            var managed = RenderManagedOscillator(OscillatorType.Sawtooth, when: when, stop: stop);
+            var nativeRendered = RenderNativeOscillator(
+                KolvirAudioAbi.WaveSawtooth,
+                when: when,
+                stop: stop);
+
+            AssertSameSamples(managed, nativeRendered, $"started at {when}, stopped at {stop}");
+        }
+    }
+
+    [TestMethod]
+    public void AnOscillatorFollowsARampedFrequencyTheSameOnBothSides()
+    {
+        // The frequency is a-rate, so a ramp on it is a glissando resolved per frame rather than a
+        // series of steps - which is the difference between an oscillator and a tone generator.
+        var managed = RenderManagedOscillator(OscillatorType.Sine, ramp: 880f);
+        var nativeRendered = RenderNativeOscillator(KolvirAudioAbi.WaveSine, ramp: 880f);
+
+        AssertSameSamples(managed, nativeRendered, "a ramp from 440 to 880");
+    }
+
+    [TestMethod]
+    public void AnOscillatorAndItsDetuneAreTheSameOnBothSides()
+    {
+        foreach (var cents in new[] { 700f, -1200f, 0f })
+        {
+            var managed = RenderManagedOscillator(OscillatorType.Triangle, detune: cents);
+            var nativeRendered = RenderNativeOscillator(KolvirAudioAbi.WaveTriangle, detune: cents);
+
+            AssertSameSamples(managed, nativeRendered, $"{cents} cents");
+        }
+    }
+
+    [TestMethod]
+    public void AnOscillatorWithNoTableToReadIsSilentOnBothSides()
+    {
+        // Nyquist has no band, and a negative frequency has no direction: both read as silence, and both
+        // must stay silent rather than reading the nearest table.
+        foreach (var frequency in new[] { SampleRate / 2f, -440f, 0f })
+        {
+            var managed = RenderManagedOscillator(OscillatorType.Sine, frequency: frequency);
+            var nativeRendered = RenderNativeOscillator(KolvirAudioAbi.WaveSine, frequency: frequency);
+
+            CollectionAssert.AreEqual(managed, nativeRendered, $"{frequency} Hz");
+        }
+    }
+
+    [TestMethod]
+    public void APeriodicWaveIsTheSameOnBothSides()
+    {
+        // Not a standard waveform: a cosine-only wave with three harmonics, which is what an application
+        // builds when it wants a shape the four types do not have.
+        var real = new[] { 0f, 0.5f, 0f, 0.25f };
+        var imag = new[] { 0f, 0f, 0.3f, 0f };
+
+        var managed = RenderManagedPeriodic(real, imag);
+        var nativeRendered = RenderNativePeriodic(real, imag);
+
+        AssertSameSamples(managed, nativeRendered, "a custom wave");
+    }
+
+    /// <summary>One oscillator, rendered by the managed side.</summary>
+    private static float[] RenderManagedOscillator(
+        OscillatorType type,
+        float frequency = 440f,
+        float detune = 0f,
+        double when = 0.0,
+        double stop = 0.0,
+        float ramp = 0f)
+    {
+        using var context = new OfflineAudioContext(1, Frames, SampleRate);
+
+        var oscillator = new OscillatorNode(context)
+        {
+            Type = type,
+        };
+
+        oscillator.Frequency.Value = frequency;
+        oscillator.Detune.Value = detune;
+
+        if (ramp != 0f)
+        {
+            oscillator.Frequency.LinearRampToValueAtTime(ramp, Frames / (double)SampleRate);
+        }
+
+        oscillator.Connect(context.Destination);
+        oscillator.Start(when);
+
+        if (stop != 0.0)
+        {
+            oscillator.Stop(stop);
+        }
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 1, Frames);
+    }
+
+    /// <summary>One oscillator of a custom wave, rendered by the managed side.</summary>
+    private static float[] RenderManagedPeriodic(float[] real, float[] imag)
+    {
+        using var context = new OfflineAudioContext(1, Frames, SampleRate);
+
+        var wave = new PeriodicWave(context, real, imag);
+        var oscillator = new OscillatorNode(context);
+
+        oscillator.SetPeriodicWave(wave);
+        oscillator.Connect(context.Destination);
+        oscillator.Start();
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 1, Frames);
+    }
+
+    /// <summary>The same oscillator, built natively.</summary>
+    private static float[] RenderNativeOscillator(
+        uint waveform,
+        float frequency = 440f,
+        float detune = 0f,
+        double when = 0.0,
+        double stop = 0.0,
+        float ramp = 0f)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var oscillator = graph.AddOscillator(waveform);
+
+        Assert.IsTrue(graph.SetValue(oscillator, 0, frequency));
+        Assert.IsTrue(graph.SetValue(oscillator, 1, detune));
+
+        if (ramp != 0f)
+        {
+            Assert.IsTrue(graph.LinearRampToValueAtTime(oscillator, 0, ramp, Frames / (double)SampleRate));
+        }
+
+        Assert.IsTrue(graph.Connect(oscillator, KolvirAudioGraph.Destination));
+        Assert.IsTrue(graph.StartSource(oscillator, when));
+
+        if (stop != 0.0)
+        {
+            Assert.IsTrue(graph.StopSource(oscillator, stop));
+        }
+
+        var result = new float[Frames];
+        graph.Render(result);
+
+        return result;
+    }
+
+    /// <summary>The same custom waveform, built natively.</summary>
+    private static float[] RenderNativePeriodic(float[] real, float[] imag)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var oscillator = graph.AddOscillator(KolvirAudioAbi.WaveSine);
+
+        Assert.IsTrue(graph.SetPeriodicWave(oscillator, real, imag));
+        Assert.IsTrue(graph.Connect(oscillator, KolvirAudioGraph.Destination));
+        Assert.IsTrue(graph.StartSource(oscillator, 0.0));
+
+        var result = new float[Frames];
+        graph.Render(result);
+
+        return result;
+    }
+
+    /// <summary>Compares two renders sample by sample, allowing the one tolerance a table needs.</summary>
+    private static void AssertSameSamples(float[] expected, float[] actual, string message)
+    {
+        Assert.AreEqual(expected.Length, actual.Length, $"{message}: the same number of samples");
+
+        for (var index = 0; index < expected.Length; index++)
+        {
+            SampleParity.AssertSameSample(expected[index], actual[index], $"{message}, sample {index}");
+        }
+    }
+
+    [TestMethod]
     public void ACycleThroughADelayRendersTheSameOnBothSides()
     {
         // The one thing a topological sort cannot do, and the reason a delay exists: the loop is legal

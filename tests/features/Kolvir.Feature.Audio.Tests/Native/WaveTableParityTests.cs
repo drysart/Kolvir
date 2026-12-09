@@ -15,8 +15,8 @@ namespace Kolvir.Feature.Audio.Tests;
 /// The tables are built by walking a rotating phasor round a cycle, so the interesting question is not
 /// whether the arithmetic is transcribed but whether the two runtimes' <c>sin</c>, <c>cos</c>, <c>sqrt</c>
 /// and <c>log2</c> agree - the same question the compressor asked about <c>exp</c> and <c>pow</c>. The
-/// answer is "everywhere but at a cancellation": see <see cref="AssertSameSample"/>, which is where the
-/// one platform difference this harness has ever found is described.
+/// answer is "everywhere but at a cancellation": see <see cref="SampleParity.AssertSameSample"/>, which
+/// is where the one platform difference this harness has ever found is described.
 /// </para>
 /// </remarks>
 [TestClass]
@@ -60,7 +60,7 @@ public sealed class WaveTableParityTests
                             var expected = managed.Read(band, index / (double)size);
                             var actual = NativeRead(bank, band, index / (double)size);
 
-                            AssertSameSample(
+                            SampleParity.AssertSameSample(
                                 expected,
                                 actual,
                                 $"{type} at {rate}, band {band}, sample {index}");
@@ -116,7 +116,7 @@ public sealed class WaveTableParityTests
                     // An irrational-ish spread of phases, wrapping outside [0, 1) as well.
                     var phase = (step * 0.6180339887498949) - 0.25;
 
-                    AssertSameSample(
+                    SampleParity.AssertSameSample(
                         managed.Read(band, phase),
                         NativeRead(bank, band, phase),
                         $"band {band} at phase {phase}");
@@ -147,37 +147,6 @@ public sealed class WaveTableParityTests
         Assert.AreNotEqual(IntPtr.Zero, bank, "the bank was built");
 
         return bank;
-    }
-
-    /// <summary>The largest disagreement a table sample is allowed, and only where it is a cancellation.</summary>
-    /// <remarks>
-    /// <para>
-    /// A table is a sum of hundreds of harmonics, each walked by a phasor whose step is the sine and
-    /// cosine of an argument in the thousands of radians. Where that sum cancels to nearly nothing - the
-    /// middle of a square wave, the end of a sawtooth - the residual is the accumulated last-place error
-    /// of every term, and the two runtimes do not agree there: on arm64 macOS, .NET's <c>Math.Sin</c> and
-    /// <c>Math.Cos</c> differ from the platform libm's in the last place for large arguments, which puts
-    /// a square wave's zero crossing at 4.11e-14 instead of 4.07e-14.
-    /// </para>
-    /// <para>
-    /// That is 270 dB below full scale and it is the only place the two disagree; on Windows they agree
-    /// exactly, and every sample away from a cancellation agrees exactly on both. So a sample within
-    /// this floor of zero is compared within the floor and every other sample is compared as an
-    /// equality - which keeps the harness able to say "the port is wrong" while not saying it about two
-    /// libms disagreeing about nothing.
-    /// </para>
-    /// </remarks>
-    private static void AssertSameSample(float expected, float actual, string message)
-    {
-        const float Floor = 1e-9f;
-
-        if (Math.Abs(expected) <= Floor && Math.Abs(actual) <= Floor)
-        {
-            Assert.AreEqual(0f, Math.Abs(expected - actual), 2 * Floor, message);
-            return;
-        }
-
-        Assert.AreEqual(expected, actual, message);
     }
 
     /// <summary>The last band whose bottom is below Nyquist, stated independently of either side.</summary>
