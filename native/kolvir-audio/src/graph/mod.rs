@@ -28,6 +28,7 @@ use crate::fft::Fft;
 use crate::wavetable::{WaveTableBank, Waveform, MAX_PARTIALS};
 
 use std::cell::UnsafeCell;
+use std::os::raw::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Frames in one render quantum: the specification's 128, the same on every machine for ever.
@@ -36,8 +37,13 @@ pub const FRAMES_PER_QUANTUM: usize = 128;
 /// The widest one port of one node can be, as `AudioGraphConstants.MaxChannelsPerPort`.
 pub const MAX_CHANNELS_PER_PORT: usize = 16;
 
-/// The most parameters any node has, which is a compressor's threshold, knee, ratio, attack and release.
-pub const MAX_PARAMS_PER_NODE: usize = 5;
+/// The most parameters any node has.
+///
+/// Five is a compressor's threshold, knee, ratio, attack and release. A worklet is the reason this is
+/// not five: it declares its own descriptors, so the bound is the port's rather than a node's, and
+/// sixteen is what a processor with a band's worth of controls reaches. A worklet that declares more
+/// is refused at the boundary rather than truncated.
+pub const MAX_PARAMS_PER_NODE: usize = 16;
 
 /// The most coefficients an `IIRFilterNode` takes in each direction.
 ///
@@ -75,7 +81,11 @@ impl Range {
 pub const MAX_PORTS: usize = 16;
 
 /// Plane slots per node: sixteen channels of input plus sixteen of output, however they are spread.
-pub const MAX_PORT_PLANES: usize = 2 * MAX_CHANNELS_PER_PORT;
+///
+/// Doubled, because a worklet may be two inputs and two outputs - a crossfade or a sidechain - and
+/// each of its ports is laid out as wide as one can be. A node that is not a worklet still uses at
+/// most half of this.
+pub const MAX_PORT_PLANES: usize = 4 * MAX_CHANNELS_PER_PORT;
 
 /// How many nodes a graph holds unless its options say otherwise.
 ///
@@ -121,6 +131,8 @@ pub enum NodeKind {
     Convolver,
     /// Passes its input through and keeps a recent copy that a meter can be read from.
     Analyser,
+    /// The application's own processing, called back into once per quantum with its own ports.
+    Worklet,
 }
 
 /// What a node was built with, beyond its kind.
@@ -128,21 +140,31 @@ pub enum NodeKind {
 /// Two nodes take an argument at construction that nothing else can infer from the graph: a splitter
 /// and a merger are built with a port count, and a delay is built with a length that is also the upper
 /// bound of its one parameter. Both are needed before the node exists, so both travel with the
-/// registration.
+/// registration. A worklet takes three, for the same reason: the shape of a node whose shape its
+/// author chose cannot be inferred from a graph that has not rendered it yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Config {
     /// How many ports a splitter or a merger is built with. Ignored by every other kind.
     pub width: usize,
     /// How long a delay line is, in seconds. Ignored by every other kind.
     pub max_delay: f32,
+    /// How many input ports a worklet has. Ignored by every other kind.
+    pub inputs: usize,
+    /// How many output ports it has.
+    pub outputs: usize,
+    /// How many parameters it declared, which is also its `param_count`.
+    pub params: usize,
 }
 
 impl Config {
-    /// A config for a node built one port wide, which is every node but a delay.
+    /// A config for a node built one port wide, which is every node but a delay and a worklet.
     pub const fn plain() -> Self {
         Self {
             width: 1,
             max_delay: 0.0,
+            inputs: 1,
+            outputs: 1,
+            params: 0,
         }
     }
 
@@ -150,22 +172,34 @@ impl Config {
     pub const fn width(width: usize) -> Self {
         Self {
             width,
-            max_delay: 0.0,
+            ..Self::plain()
         }
     }
 
     /// A config for a delay line up to `max_delay` seconds long.
     pub const fn delay(max_delay: f32) -> Self {
         Self {
-            width: 1,
             max_delay,
+            ..Self::plain()
+        }
+    }
+
+    /// A config for a worklet with its own port counts and as many parameters as it declared.
+    pub const fn worklet(inputs: usize, outputs: usize, params: usize) -> Self {
+        Self {
+            inputs,
+            outputs,
+            params,
+            ..Self::plain()
         }
     }
 }
 
 impl NodeKind {
-    /// How many input ports a node of this kind has when it is built `width` wide.
-    pub fn input_ports(self, width: usize) -> usize {
+    /// How many input ports a node of this kind has for its `config`.
+    pub fn input_ports(self, config: Config) -> usize {
+        let width = config.width;
+
         match self {
             Self::Destination
             | Self::Gain
@@ -180,11 +214,14 @@ impl NodeKind {
             | Self::Analyser => 1,
             Self::Constant | Self::BufferSource | Self::Oscillator => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
+            Self::Worklet => config.inputs.min(MAX_PORTS),
         }
     }
 
-    /// How many output ports a node of this kind has when it is built `width` wide.
-    pub fn output_ports(self, width: usize) -> usize {
+    /// How many output ports a node of this kind has for its `config`.
+    pub fn output_ports(self, config: Config) -> usize {
+        let width = config.width;
+
         match self {
             Self::Destination => 0,
             Self::Constant
@@ -201,6 +238,7 @@ impl NodeKind {
             | Self::Convolver
             | Self::Analyser => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
+            Self::Worklet => config.outputs.min(MAX_PORTS),
         }
     }
 
@@ -235,6 +273,10 @@ impl NodeKind {
                 Range::new(-(sample_rate as f32) / 2.0, sample_rate as f32 / 2.0)
             }
             (Self::Oscillator, 1) => Range::new(-153_600.0, 153_600.0),
+            // A worklet's parameter bounds are the ones its descriptor declared, which the control
+            // half copies in when the registration arrives - so `attach_worklet` overwrites whatever
+            // was here.
+            (Self::Worklet, _) => Range::UNBOUNDED,
             _ => Range::UNBOUNDED,
         }
     }
@@ -302,11 +344,12 @@ impl NodeKind {
             12 => Some(Self::Oscillator),
             13 => Some(Self::Convolver),
             14 => Some(Self::Analyser),
+            15 => Some(Self::Worklet),
             _ => None,
         }
     }
 
-    fn param_count(self) -> usize {
+    fn param_count(self, config: Config) -> usize {
         match self {
             Self::Destination => 0,
             Self::Gain | Self::Constant | Self::Panner | Self::Delay => 1,
@@ -315,6 +358,8 @@ impl NodeKind {
             Self::Convolver => 0,
             // Neither does an analyser: what a meter is told is read by the meter, not by the walk.
             Self::Analyser => 0,
+            // A worklet declares its own, which is the one count a kind cannot know.
+            Self::Worklet => config.params.min(MAX_PARAMS_PER_NODE),
             // frequency, detune, Q, gain
             Self::Biquad => 4,
             // threshold, knee, ratio, attack, release
@@ -353,6 +398,8 @@ impl NodeKind {
             (Self::Biquad, 1) => 0.0,
             (Self::Biquad, 2) => 1.0,
             (Self::Biquad, 3) => 0.0,
+            // A worklet's own, which travel with its descriptors.
+            (Self::Worklet, _) => 0.0,
             _ => 0.0,
         }
     }
@@ -1078,6 +1125,96 @@ impl DelayState {
     }
 }
 
+/// What a worklet's caller declared about one of its parameters.
+///
+/// The managed `AudioParamDescriptor` is exactly these four numbers, and they are the ABI's because a
+/// parameter's bounds are what `AssignValue` clamps to - a worklet's parameter is bounded by what its
+/// author said rather than by anything the graph knows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KolvirWorkletParamV1 {
+    /// What the parameter holds before anything is scheduled on it.
+    pub default_value: f32,
+    /// The lowest value it accepts.
+    pub min_value: f32,
+    /// The highest value it accepts.
+    pub max_value: f32,
+    /// Zero for sample-accurate automation, one for one value per quantum, matching
+    /// `AudioParamAutomationRate`.
+    pub automation_rate: u32,
+}
+
+impl KolvirWorkletParamV1 {
+    /// A parameter that is zero, unbounded and sample-accurate, for a slot nothing has filled in.
+    ///
+    /// Private because it is a Rust convenience rather than part of the boundary: the header generator
+    /// would try to spell `f32::MIN` in C, and a C caller fills the fields itself.
+    const NONE: Self = Self {
+        default_value: 0.0,
+        min_value: f32::MIN,
+        max_value: f32::MAX,
+        automation_rate: 0,
+    };
+}
+
+/// One quantum as a worklet sees it: its planes, how wide they are, and its parameters.
+///
+/// The plane layout is the one a managed processor's `AudioQuantum` indexes - port-major and
+/// channel-minor, sixteen planes per port - because it is the node's own arena and not a copy. That is
+/// the whole reason this is a struct of pointers rather than of buffers: a worklet reads and writes the
+/// memory the walk is going to read next, with nothing in between.
+#[repr(C)]
+pub struct KolvirGraphWorkletCallV1 {
+    /// The size of this struct, as a caller checks it before reading past what it understands.
+    pub size: u32,
+    /// Frames in this quantum: 128.
+    pub frames: u32,
+    pub sample_rate: u32,
+    /// How many input ports and how many output ports the node has.
+    pub input_count: u32,
+    pub output_count: u32,
+    /// `input_count * MAX_CHANNELS_PER_PORT` plane pointers: inputs, summed and mixed, port-major and
+    /// channel-minor within each port.
+    pub inputs: *const *const f32,
+    /// The same for the outputs, which the walk has already zeroed.
+    pub outputs: *mut *mut f32,
+    /// The channel count of each input port, then of each output port.
+    pub input_channels: *const u32,
+    pub output_channels: *const u32,
+    pub param_count: u32,
+    /// `param_count` pointers, each to `frames` values already resolved for this quantum, so a worklet
+    /// that wants sample-accurate automation reads it rather than reimplementing the ramp arithmetic.
+    pub param_values: *const *const f32,
+    /// Whatever the caller registered with, handed back untouched.
+    pub user_state: *mut c_void,
+}
+
+/// The application's own processing, as a function the walk calls once per quantum.
+///
+/// This is the callback the port exists to make: everything else in the graph is ours, and this is the
+/// one place where the application's own code - in whatever language - runs on the render thread inside
+/// a quantum. What it must not do is what the managed `AudioProcessor` must not do, for the same
+/// reasons: allocate, block, or let an exception out.
+pub type KolvirGraphWorkletProcess = unsafe extern "C" fn(*const KolvirGraphWorkletCallV1);
+
+/// A worklet node's callback and the state it was registered with.
+///
+/// Held in the node rather than behind the control half's pointer because both are a word: a node that
+/// had to chase a pointer for its own callback would be chasing it every quantum. The parameters it
+/// declared are not here - they were copied into the node's own tables when the registration arrived.
+#[derive(Clone, Copy)]
+struct WorkletState {
+    process: Option<KolvirGraphWorkletProcess>,
+    state: *mut c_void,
+}
+
+impl WorkletState {
+    const NONE: Self = Self {
+        process: None,
+        state: std::ptr::null_mut(),
+    };
+}
+
 /// One node: its parameters, the values they took for the quantum being rendered, its port planes,
 /// the edges feeding it, and whatever state its processor carries between quanta.
 pub struct Node {
@@ -1135,6 +1272,16 @@ pub struct Node {
     /// a response is megabytes, and freeing one on the render thread is the one thing worse than
     /// allocating one.
     convolver: Option<Box<ConvolverData>>,
+    /// A worklet's callback, the state its caller gave it, and the parameters it declared.
+    worklet: WorkletState,
+    /// How many parameters this node resolved when it was materialized, which a worklet decides for
+    /// itself and every other kind decides by its kind.
+    param_count: usize,
+    /// Which parameters take one value for the whole quantum, as a descriptor's `k-rate` says.
+    ///
+    /// Nothing but a worklet declares one today, and the flag is kept per node rather than per kind
+    /// because it is the descriptor's answer rather than the node's.
+    k_rate: [bool; MAX_PARAMS_PER_NODE],
     /// A convolver's four working spectra, of `CONVOLVER_SIZE` each: the transformed block, and the
     /// product being inverted. The node's own, because they are a few kilobytes rather than megabytes
     /// - the response itself is the control half's.
@@ -1206,6 +1353,9 @@ impl Node {
             source: SourceState::NONE,
             oscill: OscState::NONE,
             convolver: None,
+            worklet: WorkletState::NONE,
+            param_count: 0,
+            k_rate: [false; MAX_PARAMS_PER_NODE],
             convolver_scratch: vec![0.0; 4 * CONVOLVER_SIZE],
             analyser: std::ptr::null(),
         }
@@ -1246,6 +1396,11 @@ impl Node {
         // the promise a placeholder makes rather than for a case that happens.
         self.convolver = None;
         self.analyser = std::ptr::null();
+        // A worklet's callback is the registration's, and `attach_worklet` hands it over. Until then
+        // there is nothing to call, which the walk renders as silence.
+        self.worklet = WorkletState::NONE;
+        self.param_count = kind.param_count(config);
+        self.k_rate = [false; MAX_PARAMS_PER_NODE];
 
         for sample in self.convolver_scratch.iter_mut() {
             *sample = 0.0;
@@ -1269,14 +1424,40 @@ impl Node {
 
         for (index, param) in self.params.iter_mut().enumerate() {
             param.clear();
-            param.set_intrinsic(if index < kind.param_count() {
+            param.set_intrinsic(if index < self.param_count {
                 self.param_ranges[index].clamp(kind.param_default(index))
             } else {
                 0.0
             });
         }
 
-        self.layout(kind, width);
+        self.layout(kind, config);
+    }
+
+    /// Hands this node the callback the control half installed for it.
+    ///
+    /// The parameters are re-seeded from the descriptors here rather than in `materialize_at`, because
+    /// a worklet's bounds and defaults are its author's numbers and the walk has no way to know them
+    /// until the registration arrives. `materialize_at` has already given every parameter a slot.
+    fn attach_worklet(&mut self, data: *const WorkletSlot) {
+        // SAFETY: the control half installed this before the registration was enqueued and never
+        // frees it while the graph lives.
+        let data = unsafe { &*data };
+
+        self.worklet = WorkletState {
+            process: Some(data.process),
+            state: data.state,
+        };
+
+        for index in 0..self.param_count.min(MAX_PARAMS_PER_NODE) {
+            let param = data.params[index];
+            let range = Range::new(param.min_value, param.max_value);
+
+            self.param_ranges[index] = range;
+            self.k_rate[index] = param.automation_rate != 0;
+            self.params[index].clear();
+            self.params[index].set_intrinsic(range.clamp(param.default_value));
+        }
     }
 
     /// Hands this node the delay line the control half allocated for it.
@@ -1360,11 +1541,12 @@ impl Node {
     /// Places the ports in the arena. Sixteen channels of input and sixteen of output is the widest
     /// any layout can be, and a splitter spends the input half on one wide port and the output half on
     /// sixteen mono ones.
-    fn layout(&mut self, kind: NodeKind, width: usize) {
+    fn layout(&mut self, kind: NodeKind, config: Config) {
+        let width = config.width;
         self.inputs = [Port::default(); MAX_PORTS];
         self.outputs = [Port::default(); MAX_PORTS];
-        self.input_ports = kind.input_ports(width);
-        self.output_ports = kind.output_ports(width);
+        self.input_ports = kind.input_ports(config);
+        self.output_ports = kind.output_ports(config);
 
         let mut plane = 0usize;
 
@@ -1542,7 +1724,7 @@ impl Node {
 
     /// How many parameters this node has.
     pub fn param_count(&self) -> usize {
-        self.kind.map(NodeKind::param_count).unwrap_or(0)
+        self.param_count
     }
 
     /// One parameter's scheduled changes, for the control side to schedule on.
@@ -1916,10 +2098,36 @@ pub struct Control {
     waves: UnsafeCell<WaveBanks>,
     /// Which bank each slot's oscillator reads, by index into `waves`.
     osc_waves: UnsafeCell<Vec<Option<usize>>>,
+    /// One callback per slot, for a worklet. Small enough to reserve for every slot, unlike a line or a
+    /// response, but it still arrives before the registration that names it.
+    worklets: UnsafeCell<Vec<Option<WorkletSlot>>>,
     /// How many commands have been pushed, and how many consumed. The pair is what tells the control
     /// half when a box it handed over has come back.
     pushed: AtomicU64,
     consumed: AtomicU64,
+}
+
+/// Whether a worklet of this shape fits a node's planes and parameters.
+///
+/// Every port of a worklet is laid out as wide as a port can be, so the arena's whole plane budget is
+/// `(inputs + outputs) * MAX_CHANNELS_PER_PORT`. Checked before a slot is claimed rather than in the
+/// walk, because a node whose ports did not fit would write past its own planes.
+fn worklet_fits(inputs: usize, outputs: usize, params: usize) -> bool {
+    inputs <= MAX_PORTS
+        && outputs <= MAX_PORTS
+        && params <= MAX_PARAMS_PER_NODE
+        && (inputs + outputs) * MAX_CHANNELS_PER_PORT <= MAX_PORT_PLANES
+}
+
+/// One slot's worklet, as the control half installed it.
+///
+/// The callback and the state are the caller's; the descriptors are copied out of the array it passed,
+/// because that array is the caller's memory and may be freed the moment the registration returns.
+#[derive(Clone, Copy)]
+struct WorkletSlot {
+    process: KolvirGraphWorkletProcess,
+    state: *mut c_void,
+    params: [KolvirWorkletParamV1; MAX_PARAMS_PER_NODE],
 }
 
 /// One node's delay line: an allocation nobody but the render thread touches.
@@ -1980,6 +2188,7 @@ impl Control {
             analysers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             waves: UnsafeCell::new(WaveBanks::new()),
             osc_waves: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
+            worklets: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             pushed: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
         }
@@ -2264,6 +2473,94 @@ impl Control {
             }
             None => false,
         }
+    }
+
+    /// Copies one slot's worklet callback and the parameters it declared.
+    ///
+    /// The descriptors are the caller's array and are copied here, because the caller may free them the
+    /// moment this returns - and because the walk may not allocate a place to put them.
+    fn install_worklet(
+        &self,
+        slot: usize,
+        process: KolvirGraphWorkletProcess,
+        state: *mut c_void,
+        params: &[KolvirWorkletParamV1],
+    ) -> bool {
+        if params.len() > MAX_PARAMS_PER_NODE {
+            return false;
+        }
+
+        let mut slot_params = [KolvirWorkletParamV1::NONE; MAX_PARAMS_PER_NODE];
+
+        slot_params[..params.len()].copy_from_slice(params);
+
+        // SAFETY: this thread is the only writer, and only for a slot no registration has named yet.
+        let slots = unsafe { &mut *self.worklets.get() };
+
+        match slots.get_mut(slot) {
+            Some(entry) => {
+                *entry = Some(WorkletSlot {
+                    process,
+                    state,
+                    params: slot_params,
+                });
+
+                true
+            }
+
+            None => false,
+        }
+    }
+
+    /// One slot's worklet, for the render side to attach when the registration arrives.
+    fn worklet_of(&self, slot: usize) -> Option<*const WorkletSlot> {
+        // SAFETY: only this thread writes the vector, before the registration, so an entry read here
+        // is one this thread has already published.
+        let slots = unsafe { &*self.worklets.get() };
+
+        slots
+            .get(slot)
+            .and_then(|data| data.as_ref())
+            .map(|data| data as *const WorkletSlot)
+    }
+
+    /// Claims a slot for a worklet: a callback, the state it is given, and the parameters it declared.
+    ///
+    /// The port counts are checked against the arena here rather than in the walk, because a node whose
+    /// ports do not fit would write past its own planes - and because a registration that cannot be laid
+    /// out is a caller's bug, worth refusing loudly at the call that made it.
+    ///
+    /// # Returns
+    /// The slot, or None when the shape is one the arena cannot hold, the graph is full or the queue is.
+    pub fn reserve_worklet(
+        &self,
+        process: KolvirGraphWorkletProcess,
+        state: *mut c_void,
+        inputs: usize,
+        outputs: usize,
+        params: &[KolvirWorkletParamV1],
+    ) -> Option<usize> {
+        // Every port of a worklet is laid out as wide as a port can be, so the arena's whole plane
+        // budget is `(inputs + outputs) * MAX_CHANNELS_PER_PORT`.
+        if !worklet_fits(inputs, outputs, params.len()) {
+            return None;
+        }
+
+        let slot = self.claim()?;
+
+        if !self.install_worklet(slot, process, state, params) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        let config = Config::worklet(inputs, outputs, params.len());
+
+        if !self.push(Command::register(slot, NodeKind::Worklet, config)) {
+            self.next_slot.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
+        Some(slot)
     }
 
     /// Claims a slot for a convolver whose response travels with the claim.
@@ -3163,6 +3460,58 @@ impl Graph {
         Some(slot)
     }
 
+    /// Claims a slot for a worklet, from an application thread. See [`Control::reserve_worklet`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_node_of_worklet(
+        &self,
+        process: KolvirGraphWorkletProcess,
+        state: *mut c_void,
+        inputs: usize,
+        outputs: usize,
+        params: &[KolvirWorkletParamV1],
+    ) -> Option<usize> {
+        self.control()
+            .reserve_worklet(process, state, inputs, outputs, params)
+    }
+
+    /// Claims a slot for a worklet, materializing it here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_node_of_worklet(
+        &mut self,
+        process: KolvirGraphWorkletProcess,
+        state: *mut c_void,
+        inputs: usize,
+        outputs: usize,
+        params: &[KolvirWorkletParamV1],
+    ) -> Option<usize> {
+        let slot = self.slots;
+        let config = Config::worklet(inputs, outputs, params.len());
+
+        assert!(slot < self.nodes.len(), "the graph is out of node slots");
+
+        if !worklet_fits(inputs, outputs, params.len()) {
+            return None;
+        }
+
+        if !self.control().install_worklet(slot, process, state, params) {
+            return None;
+        }
+
+        let data = self.control().worklet_of(slot);
+
+        self.nodes[slot].materialize_at(NodeKind::Worklet, config, self.sample_rate);
+
+        let data = data?;
+
+        self.nodes[slot].attach_worklet(data);
+
+        self.slots += 1;
+        self.control().next_slot.store(self.slots, Ordering::Release);
+        self.order_dirty = true;
+
+        Some(slot)
+    }
+
     /// The analyser behind one slot, for a read.
     pub fn analyser(&self, index: usize) -> Option<&AnalyserData> {
         if index >= self.slots {
@@ -3393,6 +3742,9 @@ impl Graph {
                 let config = Config {
                     width: command.width as usize,
                     max_delay: command.max_delay,
+                    inputs: command.inputs as usize,
+                    outputs: command.outputs as usize,
+                    params: command.params as usize,
                 };
 
                 // Read before the node is borrowed, because the control half and the nodes are
@@ -3429,6 +3781,12 @@ impl Graph {
 
                 let analyser = if kind == NodeKind::Analyser {
                     self.control().analyser_of(node)
+                } else {
+                    None
+                };
+
+                let worklet = if kind == NodeKind::Worklet {
+                    self.control().worklet_of(node)
                 } else {
                     None
                 };
@@ -3484,6 +3842,15 @@ impl Graph {
                     // An analyser with no ring is a meter that can never be read, which is a caller's
                     // bug rather than a quiet node.
                     None if kind == NodeKind::Analyser => self.refused += 1,
+                    None => {}
+                }
+
+                match worklet {
+                    Some(data) => self.nodes[node].attach_worklet(data),
+
+                    // A worklet with nothing to call is a node that renders silence for ever, which is
+                    // a caller's bug rather than a quiet node.
+                    None if kind == NodeKind::Worklet => self.refused += 1,
                     None => {}
                 }
 
@@ -3856,8 +4223,22 @@ impl Graph {
 
             // Parameters are resolved here, per frame, which is what makes automation
             // sample-accurate without a node interpolating anything.
-            for param in 0..kind.param_count() {
+            for param in 0..node.param_count {
                 let base = param * FRAMES_PER_QUANTUM;
+
+                // A k-rate parameter takes one value for the whole quantum, which is what its
+                // descriptor asked for: the value at the quantum's first frame, held. That is the
+                // specification's meaning rather than the managed node's, which fills the first value
+                // and leaves the rest of the plane holding whatever the previous quantum put there.
+                if node.k_rate[param] {
+                    let value = node.params[param].evaluate(start);
+
+                    for frame in 0..FRAMES_PER_QUANTUM {
+                        node.values[base + frame] = value;
+                    }
+
+                    continue;
+                }
 
                 for frame in 0..FRAMES_PER_QUANTUM {
                     let value = node.params[param].evaluate(start + (frame as f64) * step);
@@ -4544,6 +4925,79 @@ impl Graph {
                     // half of one. The managed node advances the index per frame, so a reader there
                     // could see a quantum half-written; this is the same window narrowed.
                     data.set_write(write);
+                }
+
+                NodeKind::Worklet => {
+                    // The one place the walk calls somebody else's code. Everything the callback is
+                    // given is the node's own memory - the arena it writes is the arena downstream
+                    // reads, and the parameter planes are the ones resolved a few lines ago - so a
+                    // worklet that copies its input to its output costs one call and nothing else.
+                    let Some(process) = node.worklet.process else {
+                        // A registration with nothing to call is refused and counted, so this is only
+                        // the state of a slot that was never registered as a worklet.
+                        continue;
+                    };
+
+                    let mut input_channels = [0u32; MAX_PORTS];
+                    let mut output_channels = [0u32; MAX_PORTS];
+                    let mut param_values = [std::ptr::null(); MAX_PARAMS_PER_NODE];
+
+                    // The plane pointers, port-major and channel-minor, which is the layout a managed
+                    // `AudioQuantum` indexes. The planes themselves are the node's arena; only the
+                    // pointers are gathered here, because the arena's planes of one port are a stride
+                    // apart rather than contiguous with the port that follows.
+                    let mut input_planes = [std::ptr::null(); MAX_PORT_PLANES];
+                    let mut output_planes = [std::ptr::null_mut(); MAX_PORT_PLANES];
+
+                    for port in 0..node.input_ports {
+                        input_channels[port] = node.inputs[port].channels() as u32;
+
+                        for channel in 0..MAX_CHANNELS_PER_PORT {
+                            let plane = (node.inputs[port].plane as usize) + channel;
+
+                            input_planes[(port * MAX_CHANNELS_PER_PORT) + channel] =
+                                unsafe { node.arena.as_ptr().add(plane * FRAMES_PER_QUANTUM) };
+                        }
+                    }
+
+                    for port in 0..node.output_ports {
+                        output_channels[port] = node.outputs[port].channels() as u32;
+
+                        for channel in 0..MAX_CHANNELS_PER_PORT {
+                            let plane = (node.outputs[port].plane as usize) + channel;
+
+                            output_planes[(port * MAX_CHANNELS_PER_PORT) + channel] =
+                                unsafe { node.arena.as_ptr().add(plane * FRAMES_PER_QUANTUM) }
+                                    as *mut f32;
+                        }
+                    }
+
+                    for param in 0..node.param_count {
+                        param_values[param] =
+                            unsafe { node.values.as_ptr().add(param * FRAMES_PER_QUANTUM) };
+                    }
+
+                    let call = KolvirGraphWorkletCallV1 {
+                        size: std::mem::size_of::<KolvirGraphWorkletCallV1>() as u32,
+                        frames: FRAMES_PER_QUANTUM as u32,
+                        sample_rate: self.sample_rate,
+                        input_count: node.input_ports as u32,
+                        output_count: node.output_ports as u32,
+                        inputs: input_planes.as_ptr(),
+                        outputs: output_planes.as_mut_ptr(),
+                        input_channels: input_channels.as_ptr(),
+                        output_channels: output_channels.as_ptr(),
+                        param_count: node.param_count as u32,
+                        param_values: param_values.as_ptr(),
+                        user_state: node.worklet.state,
+                    };
+
+                    // SAFETY: the callback is the caller's own, and it was registered with this state
+                    // and this node. The pointers in `call` name the node's arena and its parameter
+                    // planes, and four arrays on this frame, all of which outlive the call. The
+                    // registration refused a shape whose ports would not fit in the arena, so every
+                    // plane pointer gathered above is inside `arena`.
+                    unsafe { process(&call) };
                 }
 
                 NodeKind::Convolver => {
@@ -7235,6 +7689,294 @@ mod tests {
         let allocations = crate::alloc_probe::end();
 
         assert_eq!(0, allocations, "the render thread allocated");
+    }
+
+    /// What a test worklet saw when it was called, written through the state it was registered with.
+    #[derive(Default)]
+    struct WorkletRecorder {
+        calls: usize,
+        frames: usize,
+        input_channels: usize,
+        output_channels: usize,
+        input_count: usize,
+        output_count: usize,
+        /// The first frame of each parameter, as it arrived.
+        params_first: [f32; MAX_PARAMS_PER_NODE],
+        /// The last frame of each parameter.
+        params_last: [f32; MAX_PARAMS_PER_NODE],
+    }
+
+    /// A worklet that records what it was handed and writes nothing.
+    unsafe extern "C" fn record_worklet(call: *const KolvirGraphWorkletCallV1) {
+        // SAFETY: the test registered this callback with a recorder as its state, and nothing else
+        // touches that recorder while the graph renders.
+        let call = unsafe { &*call };
+        let recorder = unsafe { &mut *(call.user_state as *mut WorkletRecorder) };
+
+        recorder.calls += 1;
+        recorder.frames = call.frames as usize;
+        recorder.input_count = call.input_count as usize;
+        recorder.output_count = call.output_count as usize;
+        recorder.input_channels = unsafe { *call.input_channels } as usize;
+        recorder.output_channels = unsafe { *call.output_channels } as usize;
+
+        for param in 0..call.param_count as usize {
+            // SAFETY: `param_values` is `param_count` pointers, each to `frames` values.
+            let values = unsafe { *call.param_values.add(param) };
+
+            // SAFETY: the same, for the two frames this reads out of each.
+            unsafe {
+                recorder.params_first[param] = *values;
+                recorder.params_last[param] = *values.add(call.frames as usize - 1);
+            }
+        }
+    }
+
+    /// A worklet that copies every input plane to the matching output plane.
+    unsafe extern "C" fn copy_worklet(call: *const KolvirGraphWorkletCallV1) {
+        // SAFETY: the pointers are the node's own planes, as wide as the call says.
+        let call = unsafe { &*call };
+
+        for port in 0..call.output_count as usize {
+            let channels = unsafe { *call.output_channels.add(port) } as usize;
+
+            for channel in 0..channels {
+                let from = unsafe { *call.inputs.add((port * MAX_CHANNELS_PER_PORT) + channel) };
+                let to = unsafe { *call.outputs.add((port * MAX_CHANNELS_PER_PORT) + channel) };
+
+                // SAFETY: two planes of `frames` floats, one readable and one writable, and the
+                // worklet owns neither.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(from, to, call.frames as usize);
+                }
+            }
+        }
+    }
+
+    /// A ramp through a worklet that copies it, which is the node's pass-through claim.
+    #[test]
+    fn a_worklet_reads_its_input_planes_and_writes_its_output_planes() {
+        let input = ramp(FRAMES_PER_QUANTUM);
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node_of_buffer(input.len(), 1, RATE, &input).expect("a source");
+        let worklet = graph
+            .add_node_of_worklet(copy_worklet, std::ptr::null_mut(), 1, 1, &[])
+            .expect("a worklet");
+
+        graph.connect(source, worklet).expect("connects");
+        graph.connect(worklet, DESTINATION).expect("connects");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        graph.render_quantum();
+
+        assert_eq!(input, graph.block(), "the input, plane for plane");
+    }
+
+    /// The call's own shape: how many ports, how wide, and how many frames.
+    #[test]
+    fn a_worklet_is_told_its_own_shape() {
+        let mut recorder = WorkletRecorder::default();
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        let worklet = graph
+            .add_node_of_worklet(
+                record_worklet,
+                &mut recorder as *mut WorkletRecorder as *mut c_void,
+                1,
+                2,
+                &[],
+            )
+            .expect("a worklet");
+
+        graph.connect(source, worklet).expect("connects");
+        graph.connect(worklet, DESTINATION).expect("connects");
+        graph.render_quantum();
+
+        assert_eq!(1, recorder.calls, "called once per quantum");
+        assert_eq!(FRAMES_PER_QUANTUM, recorder.frames, "and told how many frames");
+        assert_eq!(1, recorder.input_count, "one input port");
+        assert_eq!(2, recorder.output_count, "two output ports");
+        assert_eq!(1, recorder.input_channels, "a constant is mono");
+        assert_eq!(1, recorder.output_channels, "and so is what it feeds");
+        assert_eq!(0, graph.node_mut(worklet).unwrap().param_count(), "no parameters");
+    }
+
+    /// A worklet's parameters arrive as descriptor defaults, bounded by their declared ranges.
+    #[test]
+    fn a_worklets_parameter_is_bounded_by_its_descriptor() {
+        let mut recorder = WorkletRecorder::default();
+        let params = [
+            KolvirWorkletParamV1 {
+                default_value: 0.25,
+                min_value: 0.0,
+                max_value: 1.0,
+                automation_rate: 0,
+            },
+            KolvirWorkletParamV1 {
+                // A default outside its own range, which is the descriptor's bug rather than ours:
+                // the managed constructor clamps it and so does this one.
+                default_value: 40.0,
+                min_value: -10.0,
+                max_value: 10.0,
+                automation_rate: 0,
+            },
+        ];
+
+        let mut graph = Graph::new(RATE, 1);
+        let worklet = graph
+            .add_node_of_worklet(
+                record_worklet,
+                &mut recorder as *mut WorkletRecorder as *mut c_void,
+                0,
+                1,
+                &params,
+            )
+            .expect("a worklet");
+
+        graph.connect(worklet, DESTINATION).expect("connects");
+        assert_eq!(2, graph.node_mut(worklet).unwrap().param_count(), "two parameters");
+        assert!(graph.enqueue_set_value(worklet, 0, 0.75));
+        assert!(graph.enqueue_set_value(worklet, 1, 1_000.0));
+
+        graph.render_quantum();
+
+        assert_eq!(0.75, recorder.params_first[0], "the value the caller set");
+        assert_eq!(10.0, recorder.params_first[1], "and the one its range allows");
+    }
+
+    /// A k-rate parameter is one value for the whole quantum; an a-rate one moves inside it.
+    #[test]
+    fn a_k_rate_parameter_holds_its_value_for_the_whole_quantum() {
+        let params = [
+            KolvirWorkletParamV1 {
+                default_value: 0.0,
+                min_value: 0.0,
+                max_value: 1.0,
+                automation_rate: 1,
+            },
+            KolvirWorkletParamV1 {
+                default_value: 0.0,
+                min_value: 0.0,
+                max_value: 1.0,
+                automation_rate: 0,
+            },
+        ];
+        let mut recorder = WorkletRecorder::default();
+        let mut graph = Graph::new(RATE, 1);
+        let worklet = graph
+            .add_node_of_worklet(
+                record_worklet,
+                &mut recorder as *mut WorkletRecorder as *mut c_void,
+                0,
+                1,
+                &params,
+            )
+            .expect("a worklet");
+
+        graph.connect(worklet, DESTINATION).expect("connects");
+
+        let end = FRAMES_PER_QUANTUM as f64 / RATE as f64;
+
+        assert!(graph.enqueue_linear_ramp(worklet, 0, 1.0, end));
+        assert!(graph.enqueue_linear_ramp(worklet, 1, 1.0, end));
+
+        graph.render_quantum();
+
+        assert_eq!(
+            recorder.params_first[0], recorder.params_last[0],
+            "a k-rate parameter is the same value all quantum"
+        );
+        assert_ne!(
+            recorder.params_first[1], recorder.params_last[1],
+            "and an a-rate one is not"
+        );
+    }
+
+    /// The arena is the bound on how many ports a worklet can have, and it is checked at the call.
+    #[test]
+    fn a_worklet_whose_ports_do_not_fit_the_arena_is_refused() {
+        let mut graph = Graph::new(RATE, 1);
+
+        assert!(
+            graph
+                .add_node_of_worklet(copy_worklet, std::ptr::null_mut(), 2, 2, &[])
+                .is_some(),
+            "two inputs and two outputs is the arena exactly"
+        );
+        assert!(
+            graph
+                .add_node_of_worklet(copy_worklet, std::ptr::null_mut(), 3, 2, &[])
+                .is_none(),
+            "one more port than the arena has planes for"
+        );
+        assert!(
+            graph
+                .add_node_of_worklet(copy_worklet, std::ptr::null_mut(), 17, 0, &[])
+                .is_none(),
+            "and more ports than a node has, which is sixteen"
+        );
+    }
+
+    /// A worklet that declares more parameters than the node's table holds is refused.
+    #[test]
+    fn a_worklet_with_more_parameters_than_the_table_is_refused() {
+        let mut graph = Graph::new(RATE, 1);
+        let params = vec![KolvirWorkletParamV1::NONE; MAX_PARAMS_PER_NODE + 1];
+
+        assert!(
+            graph
+                .add_node_of_worklet(record_worklet, std::ptr::null_mut(), 0, 1, &params)
+                .is_none()
+        );
+    }
+
+    /// A worklet that writes nothing is silence, which is what a faulted processor renders.
+    #[test]
+    fn a_worklet_that_writes_nothing_renders_silence() {
+        let mut recorder = WorkletRecorder::default();
+        let mut graph = Graph::new(RATE, 1);
+        let worklet = graph
+            .add_node_of_worklet(
+                record_worklet,
+                &mut recorder as *mut WorkletRecorder as *mut c_void,
+                0,
+                1,
+                &[],
+            )
+            .expect("a worklet");
+
+        graph.connect(worklet, DESTINATION).expect("connects");
+        graph.render_quantum();
+
+        assert_eq!(1, recorder.calls);
+        assert!(graph.block().iter().all(|sample| *sample == 0.0));
+    }
+
+    /// The call itself allocates nothing: the planes and the parameter pointers are the node's, and
+    /// the three small arrays are on this frame.
+    #[test]
+    fn the_walk_calls_a_worklet_without_allocating() {
+        let mut recorder = WorkletRecorder::default();
+        let mut graph = Graph::new(RATE, 1);
+        let worklet = graph
+            .add_node_of_worklet(
+                copy_worklet,
+                &mut recorder as *mut WorkletRecorder as *mut c_void,
+                1,
+                1,
+                &[KolvirWorkletParamV1::NONE],
+            )
+            .expect("a worklet");
+
+        graph.connect(worklet, DESTINATION).expect("connects");
+        graph.render_quantum();
+
+        crate::alloc_probe::begin();
+        graph.render_quantum();
+        let allocated = crate::alloc_probe::end();
+        let freed = crate::alloc_probe::frees();
+
+        assert_eq!(0, allocated, "a worklet call allocated");
+        assert_eq!(0, freed, "and freed");
     }
 
     #[test]

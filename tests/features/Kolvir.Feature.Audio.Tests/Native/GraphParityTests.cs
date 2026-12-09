@@ -1930,6 +1930,302 @@ public sealed class GraphParityTests
     }
 
     [TestMethod]
+    public void AWorkletIsCalledWithTheSameQuantumOnBothSides()
+    {
+        // The one place the graph calls code that is not its own. The processor copies its input to its
+        // output, so any difference in the planes - a wrong port, a wrong channel count, a wrong
+        // stride - is a wrong sample rather than a sound that happens to be right.
+        var managed = RenderManagedWorklet(2, static () => new CopyProcessor(), 1, 1);
+        var native = RenderNativeWorklet(2, static () => new CopyProcessor(), 1, 1);
+
+        CollectionAssert.AreEqual(managed, native, "a sine through a worklet that copies it");
+        Assert.IsTrue(managed.Any(sample => sample != 0f), "and the worklet saw a signal");
+    }
+
+    [TestMethod]
+    public void AWorkletWithTwoInputsMixesThemTheSameWayOnBothSides()
+    {
+        // Two input ports, each as wide as what arrives at it, summed by the processor. A node whose
+        // second port shared the first's planes would double one tone and lose the other.
+        var managed = RenderManagedWorklet(1, static () => new SumProcessor(), 2, 1);
+        var native = RenderNativeWorklet(1, static () => new SumProcessor(), 2, 1);
+
+        CollectionAssert.AreEqual(managed, native, "two tones summed by the worklet");
+    }
+
+    [TestMethod]
+    public void AWorkletsParameterReachesItPerFrameTheSameWayOnBothSides()
+    {
+        // The parameter is the a-rate path: the processor writes its whole QuantumValues plane out, so
+        // the ramp is compared frame by frame rather than once per quantum. It ramps across the whole
+        // render rather than across one quantum, because a quantum whose parameter does not move is a
+        // quantum the managed node fills only the first value of - a quirk of that side rather than
+        // anything a processor should be able to see.
+        var managed = RenderManagedWorklet(
+            1,
+            static () => new PerFrameParameterProcessor(),
+            0,
+            1,
+            worklet =>
+            {
+                var level = worklet.Parameter("level");
+
+                level.Value = 0.25f;
+                level.LinearRampToValueAtTime(0.75f, Frames / (double)SampleRate);
+            });
+
+        var native = RenderNativeWorklet(
+            1,
+            static () => new PerFrameParameterProcessor(),
+            0,
+            1,
+            (graph, node) =>
+            {
+                Assert.IsTrue(graph.SetValue(node, 0, 0.25f));
+                Assert.IsTrue(graph.LinearRampToValueAtTime(node, 0, 0.75f, Frames / (double)SampleRate));
+            });
+
+        CollectionAssert.AreEqual(managed, native, "a ramped parameter, frame by frame");
+
+        Assert.AreEqual(0.25f, managed[0], 1e-6f, "and the ramp starts where it was set");
+        Assert.AreEqual(
+            0.25f + (0.5f * (Frames - 1) / Frames),
+            managed[^1],
+            1e-6f,
+            "and is one frame short of its arrival, which is the frame after the last one");
+    }
+
+    [TestMethod]
+    public void AWorkletsDeclaredRangeClampsItsParameterOnBothSides()
+    {
+        // A descriptor's bounds are the managed AudioParam's own clamp, so a value asked for outside them
+        // is the bound rather than the value - and both sides must agree on which.
+        var managed = RenderManagedWorklet(
+            1,
+            static () => new ConstantParameterProcessor(),
+            0,
+            1,
+            worklet => worklet.Parameter("level").Value = 5f);
+
+        var native = RenderNativeWorklet(
+            1,
+            static () => new ConstantParameterProcessor(),
+            0,
+            1,
+            (graph, node) => Assert.IsTrue(graph.SetValue(node, 0, 5f)));
+
+        CollectionAssert.AreEqual(managed, native, "a value past the top of its range");
+        Assert.AreEqual(1f, managed[0], 1e-6f, "which is the top of the range");
+    }
+
+    [TestMethod]
+    public void AWorkletThatThrowsIsSilentOnBothSides()
+    {
+        // The containment is the C# half's, and it has to be: an exception crossing an
+        // [UnmanagedCallersOnly] frame tears the process down. Both sides catch, stop calling, and render
+        // the silence the node wrote nothing into - and both report the exception rather than swallowing it.
+        var managed = RenderManagedWorkletAndFault(1, static () => new ThrowingWorkletProcessor(), out var managedFault);
+        var native = RenderNativeWorkletAndFault(1, static () => new ThrowingWorkletProcessor(), out var nativeFault);
+
+        CollectionAssert.AreEqual(managed, native, "a processor that threw");
+        Assert.IsTrue(managed.All(sample => sample == 0f), "the node is silent");
+        Assert.IsNotNull(managedFault, "the managed node reports it");
+        Assert.IsNotNull(nativeFault, "and so does the native one");
+        Assert.IsTrue(managedFault!.Message.Contains("deliberate"), "with the processor's own message");
+        Assert.AreEqual("deliberate", nativeFault!.Message, "which is the exception itself, not a copy of it");
+    }
+
+    /// <summary>
+    /// Renders a sine through a worklet on the managed side, and answers with the interleaved result.
+    /// </summary>
+    private static float[] RenderManagedWorklet<TProcessor>(
+        int channels,
+        Func<TProcessor> create,
+        int inputs,
+        int outputs,
+        Action<AudioWorkletNode<TProcessor>>? configure = null)
+        where TProcessor : AudioProcessor
+    {
+        using var context = new OfflineAudioContext(channels, Frames, SampleRate);
+        var worklet = new AudioWorkletNode<TProcessor>(context, create, inputs, outputs);
+
+        configure?.Invoke(worklet);
+
+        // One oscillator per input port, at different frequencies, so a port that read the wrong source
+        // is visible rather than merely quiet.
+        for (int port = 0; port < inputs; port++)
+        {
+            var oscillator = new OscillatorNode(context) { Type = OscillatorType.Sine };
+
+            oscillator.Frequency.Value = 440f + (port * 100f);
+            oscillator.Connect(worklet, 0, port);
+            oscillator.Start();
+        }
+
+        worklet.Connect(context.Destination);
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, channels, Frames);
+    }
+
+    /// <summary>The same graph natively, and the same result.</summary>
+    private static float[] RenderNativeWorklet<TProcessor>(
+        int channels,
+        Func<TProcessor> create,
+        int inputs,
+        int outputs,
+        Action<KolvirAudioGraph, int>? configure = null)
+        where TProcessor : AudioProcessor
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, channels);
+
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var worklet = graph.AddWorklet(create(), inputs, outputs);
+
+        configure?.Invoke(graph, worklet);
+
+        for (int port = 0; port < inputs; port++)
+        {
+            var oscillator = graph.AddOscillator(KolvirAudioAbi.WaveSine);
+
+            Assert.IsTrue(graph.SetValue(oscillator, 0, 440f + (port * 100f)));
+            Assert.IsTrue(graph.Connect(oscillator, 0, worklet, port));
+            Assert.IsTrue(graph.StartSource(oscillator, 0.0));
+        }
+
+        Assert.IsTrue(graph.Connect(worklet, KolvirAudioGraph.Destination));
+
+        var result = new float[Frames * channels];
+
+        graph.Render(result);
+        Assert.AreEqual(0u, graph.RefusedCommands, "a legal graph is not refused");
+
+        return result;
+    }
+
+    /// <summary>The managed worklet that throws, and the exception it kept.</summary>
+    private static float[] RenderManagedWorkletAndFault<TProcessor>(
+        int channels,
+        Func<TProcessor> create,
+        out Exception? fault)
+        where TProcessor : AudioProcessor
+    {
+        using var context = new OfflineAudioContext(channels, Frames, SampleRate);
+        var worklet = new AudioWorkletNode<TProcessor>(context, create, 0, 1);
+
+        worklet.Connect(context.Destination);
+
+        using var rendered = context.RenderToBuffer();
+
+        fault = context.Renderer.LastFault is { } text ? new Exception(text) : null;
+
+        return Interleave(rendered, channels, Frames);
+    }
+
+    /// <summary>The same natively, with the exception the processor threw.</summary>
+    private static float[] RenderNativeWorkletAndFault<TProcessor>(
+        int channels,
+        Func<TProcessor> create,
+        out Exception? fault)
+        where TProcessor : AudioProcessor
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, channels);
+
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var worklet = graph.AddWorklet(create(), 0, 1);
+
+        Assert.IsTrue(graph.Connect(worklet, KolvirAudioGraph.Destination));
+
+        var result = new float[Frames * channels];
+
+        graph.Render(result);
+
+        fault = graph.WorkletFault(worklet);
+
+        return result;
+    }
+
+    /// <summary>A worklet that copies every input plane to the matching output plane.</summary>
+    private sealed class CopyProcessor : AudioProcessor
+    {
+        public override TimeSpan TailTime => TimeSpan.Zero;
+
+        public override void Process(in AudioQuantum quantum)
+        {
+            for (int port = 0; port < quantum.OutputCount; port++)
+            {
+                for (int channel = 0; channel < quantum.GetOutputChannelCount(port); channel++)
+                {
+                    quantum.GetInput(port, channel).CopyTo(quantum.GetOutput(port, channel));
+                }
+            }
+        }
+    }
+
+    /// <summary>A worklet with two inputs that writes their sum to its one output.</summary>
+    private sealed class SumProcessor : AudioProcessor
+    {
+        public override TimeSpan TailTime => TimeSpan.Zero;
+
+        public override void Process(in AudioQuantum quantum)
+        {
+            var output = quantum.GetOutput(0, 0);
+            var second = quantum.GetInput(1, 0);
+
+            quantum.GetInput(0, 0).CopyTo(output);
+
+            for (int frame = 0; frame < output.Length; frame++)
+            {
+                output[frame] += second[frame];
+            }
+        }
+    }
+
+    /// <summary>A worklet that declares one parameter called "level", since two tests need one.</summary>
+    private abstract class ParameterWorklet : AudioProcessor
+    {
+        private static readonly AudioParamDescriptor[] Descriptors = [new("level", 0.25f, 0f, 1f)];
+
+        private protected IReadOnlyList<AudioParam> BoundParameters = [];
+
+        public override ReadOnlySpan<AudioParamDescriptor> ParameterDescriptors => Descriptors;
+
+        public override TimeSpan TailTime => TimeSpan.Zero;
+
+        public override void BindParameters(IReadOnlyList<AudioParam> parameters) => BoundParameters = parameters;
+    }
+
+    /// <summary>A worklet that writes its parameter's values frame by frame.</summary>
+    private sealed class PerFrameParameterProcessor : ParameterWorklet
+    {
+        public override void Process(in AudioQuantum quantum) =>
+            BoundParameters[0].QuantumValues.CopyTo(quantum.GetOutput(0, 0));
+    }
+
+    /// <summary>A worklet that writes the value its parameter held at the quantum's first frame.</summary>
+    private sealed class ConstantParameterProcessor : ParameterWorklet
+    {
+        public override void Process(in AudioQuantum quantum) =>
+            quantum.GetOutput(0, 0).Fill(BoundParameters[0].QuantumValues[0]);
+    }
+
+    /// <summary>A worklet that throws, which the trampoline has to contain.</summary>
+    private sealed class ThrowingWorkletProcessor : AudioProcessor
+    {
+        public override TimeSpan TailTime => TimeSpan.Zero;
+
+        public override void Process(in AudioQuantum quantum) =>
+            throw new InvalidOperationException("deliberate");
+    }
+
+    [TestMethod]
     public void ACycleThroughADelayRendersTheSameOnBothSides()
     {
         // The one thing a topological sort cannot do, and the reason a delay exists: the loop is legal

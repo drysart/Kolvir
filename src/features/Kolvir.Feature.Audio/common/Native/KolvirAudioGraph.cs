@@ -29,6 +29,12 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     private IntPtr _handle;
     private IntPtr _control;
 
+    /// <summary>The worklets this graph hosts, in the order they were added.</summary>
+    private readonly List<NativeWorklet> _worklets = [];
+
+    /// <summary>The slot of each entry in <see cref="_worklets"/>, which are not consecutive.</summary>
+    private readonly List<int> _workletSlots = [];
+
     private KolvirAudioGraph(IntPtr handle, IntPtr control, int channels)
     {
         _handle = handle;
@@ -317,6 +323,71 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     /// <summary>How many buffer sources have played to the end of their buffer by themselves.</summary>
     internal ulong Ended => KolvirAudioAbi.Ended(_handle);
 
+    /// <summary>Adds a node that hosts the application's own processing, and returns its slot.</summary>
+    /// <param name="processor">The processor, which the graph takes ownership of.</param>
+    /// <param name="inputPorts">How many input ports it reads.</param>
+    /// <param name="outputPorts">How many output ports it writes.</param>
+    /// <remarks>
+    /// This is the one callback the native graph makes, and the processor sees the same
+    /// <see cref="AudioQuantum"/> a managed node would have given it - over the native graph's own
+    /// planes, so nothing is copied. Its parameters are the graph's: <see cref="Parameters"/> returns
+    /// views whose <c>QuantumValues</c> are the render thread's resolution, and they are scheduled by
+    /// index through <see cref="SetValue"/> and its relatives.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// The graph refused the node: it is full, or the shape is one its arena cannot hold - every port of a
+    /// worklet is laid out as wide as a port can be, so two inputs and two outputs is all there is room
+    /// for.
+    /// </exception>
+    internal int AddWorklet(AudioProcessor processor, int inputPorts = 1, int outputPorts = 1)
+    {
+        ArgumentNullException.ThrowIfNull(processor);
+
+        var worklet = new NativeWorklet(processor);
+        var descriptors = worklet.Descriptors();
+        var slot = KolvirAudioAbi.AddWorklet(
+            _control,
+            NativeWorklet.EntryPoint,
+            worklet.State,
+            (uint)inputPorts,
+            (uint)outputPorts,
+            (uint)descriptors.Length,
+            descriptors);
+
+        if (slot < 0)
+        {
+            worklet.Dispose();
+
+            throw new InvalidOperationException(
+                "the graph refused the worklet: no room for another node, or a shape its arena cannot " +
+                "hold - two inputs and two outputs is the most, each of them up to sixteen channels");
+        }
+
+        _worklets.Add(worklet);
+        _workletSlots.Add(slot);
+
+        return slot;
+    }
+
+    /// <summary>The parameters of a worklet node, in the order its processor declared them.</summary>
+    /// <param name="node">The worklet's slot.</param>
+    /// <returns>The views, or an empty list for a slot that is not a worklet.</returns>
+    internal IReadOnlyList<AudioParam> Parameters(int node)
+    {
+        int index = _workletSlots.IndexOf(node);
+
+        return index >= 0 ? _worklets[index].Parameters : [];
+    }
+
+    /// <summary>The exception a worklet's processor threw, or null if it has not thrown one.</summary>
+    /// <param name="node">The worklet's slot.</param>
+    internal Exception? WorkletFault(int node)
+    {
+        int index = _workletSlots.IndexOf(node);
+
+        return index >= 0 ? _worklets[index].Fault : null;
+    }
+
     /// <summary>Connects one node's output port to another's input port.</summary>
     internal bool Connect(int source, int sourcePort, int destination, int destinationPort) =>
         Enqueue(
@@ -413,5 +484,14 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
         KolvirAudioAbi.DestroyGraph(_handle);
         _handle = IntPtr.Zero;
         _control = IntPtr.Zero;
+
+        // After the graph, so nothing can call a worklet once its state pointer is gone.
+        foreach (var worklet in _worklets)
+        {
+            worklet.Dispose();
+        }
+
+        _worklets.Clear();
+        _workletSlots.Clear();
     }
 }

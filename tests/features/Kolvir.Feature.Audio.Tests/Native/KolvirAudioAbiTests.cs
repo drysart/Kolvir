@@ -152,4 +152,16 @@ public sealed class KolvirAudioAbiTests
         Assert.AreEqual(KolvirAudioAbi.FilterNotch, (uint)BiquadFilterType.Notch);
         Assert.AreEqual(KolvirAudioAbi.FilterAllpass, (uint)BiquadFilterType.Allpass);
     }
+
+    [TestMethod]
+    public void TheWorkletCallStructIsTheSizeTheCratePinned()
+    {
+        // The crate pins the same two numbers by hand. A worklet reads its planes through the first of
+        // these structs, so a layout that drifted would not fail - it would read the wrong field and
+        // write the wrong memory, which is why both sides assert the size rather than recompute it.
+        KolvirAudioNative.EnsureLoaded();
+
+        Assert.AreEqual(80, Marshal.SizeOf<KolvirAudioAbi.GraphWorkletCall>());
+        Assert.AreEqual(16, Marshal.SizeOf<KolvirAudioAbi.WorkletParam>());
+    }
 }

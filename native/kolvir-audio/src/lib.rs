@@ -298,6 +298,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<KolvirParamRampV1>(), 20);
         assert_eq!(std::mem::size_of::<KolvirStatsV1>(), 64);
         assert_eq!(std::mem::size_of::<KolvirWorkletCallV1>(), 48);
+        // The graph's worklet call and the descriptor it is registered with. A worklet reads its planes
+        // through the first of these, so a layout that drifted from the C# struct would not fail - it
+        // would silently read the wrong field. The managed side pins the same numbers.
+        assert_eq!(std::mem::size_of::<crate::graph::KolvirGraphWorkletCallV1>(), 80);
+        assert_eq!(std::mem::size_of::<crate::graph::KolvirWorkletParamV1>(), 16);
         assert_eq!(KOLVIR_AUDIO_ABI_VERSION, 1);
     }
 
@@ -307,6 +312,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(KolvirParamRampV1, size), 0);
         assert_eq!(std::mem::offset_of!(KolvirStatsV1, size), 0);
         assert_eq!(std::mem::offset_of!(KolvirWorkletCallV1, size), 0);
+        assert_eq!(
+            std::mem::offset_of!(crate::graph::KolvirGraphWorkletCallV1, size),
+            0
+        );
     }
 
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

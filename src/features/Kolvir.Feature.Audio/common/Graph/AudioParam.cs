@@ -20,7 +20,11 @@ namespace Kolvir.Feature.Audio;
 /// </remarks>
 public sealed class AudioParam
 {
-    private readonly AudioContext _context;
+    /// <summary>
+    /// The context whose clock the timeline is measured against, or null for a parameter on the native
+    /// graph - where the value in force is resolved by the render thread rather than here.
+    /// </summary>
+    private readonly AudioContext? _context;
     private readonly AudioParamTimeline _timeline = new();
     private readonly float _minValue;
     private readonly float _maxValue;
@@ -30,13 +34,16 @@ public sealed class AudioParam
     private float _constantValue;
 
     /// <summary>Creates one parameter of one node.</summary>
-    /// <param name="context">The context whose clock the timeline is measured against.</param>
+    /// <param name="context">
+    /// The context whose clock the timeline is measured against, or null for a parameter on the native
+    /// graph, where the value in force is the render thread's to resolve.
+    /// </param>
     /// <param name="defaultValue">The value before anything is scheduled.</param>
     /// <param name="minValue">The lowest value the parameter accepts.</param>
     /// <param name="maxValue">The highest value the parameter accepts.</param>
     /// <param name="automationRate">How often the value is recomputed within a quantum.</param>
     internal AudioParam(
-        AudioContext context,
+        AudioContext? context,
         float defaultValue,
         float minValue,
         float maxValue,
@@ -54,11 +61,14 @@ public sealed class AudioParam
     /// The parameter's value now: the timeline evaluated at <see cref="AudioContext.CurrentTime"/>.
     /// </summary>
     /// <remarks>
-    /// Setting it schedules an event at the current time, which takes effect at the next quantum.
+    /// Setting it schedules an event at the current time, which takes effect at the next quantum. On the
+    /// native graph neither is available: there is no clock on this side to schedule against, and the
+    /// value in force is the one the render thread resolved, which a processor reads from
+    /// <see cref="QuantumValues"/> inside its own <c>Process</c>.
     /// </remarks>
     public float Value
     {
-        get => EvaluateAt(_context.CurrentTime);
+        get => _context is null ? throw NoClock(nameof(Value)) : EvaluateAt(_context.CurrentTime);
         set => AssignValue(value);
     }
 
@@ -117,6 +127,11 @@ public sealed class AudioParam
     /// <param name="value">The new value.</param>
     internal AudioParam AssignValue(float value)
     {
+        if (_context is null)
+        {
+            throw NoClock(nameof(AssignValue));
+        }
+
         float clamped = Clamp(value);
 
         // The intrinsic value is what the timeline falls back to before its first event, so an
@@ -278,6 +293,13 @@ public sealed class AudioParam
     }
 
     private float Clamp(float value) => Math.Clamp(value, _minValue, _maxValue);
+
+    /// <summary>The refusal for a parameter that has no clock to evaluate or schedule against.</summary>
+    private static InvalidOperationException NoClock(string member) =>
+        new($"AudioParam.{member} needs the context this parameter was built with, and a parameter on the " +
+            "native graph has none: the render thread resolves the value, so a processor reads " +
+            "QuantumValues inside its own Process. Schedule a native node's parameters through the graph that " +
+            "owns it.");
 
     private static double CheckTime(double time) =>
         double.IsFinite(time) && time >= 0

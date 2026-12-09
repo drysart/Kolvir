@@ -164,6 +164,15 @@ internal static class KolvirAudioAbi
     /// <summary>One input, one output, and a ring a caller reads between quanta.</summary>
     internal const uint NodeAnalyser = 13;
 
+    /// <summary>The application's own processing, called back with its own ports and parameters.</summary>
+    internal const uint NodeWorklet = 14;
+
+    /// <summary>A parameter recomputed for every frame, which is the sample-accurate one.</summary>
+    internal const uint AutomationRateA = 0;
+
+    /// <summary>A parameter recomputed once a quantum.</summary>
+    internal const uint AutomationRateK = 1;
+
     /// <summary>The smallest transform an analyser accepts, as the crate's own bound.</summary>
     internal const uint AnalyserMinFftSize = 32;
 
@@ -238,6 +247,44 @@ internal static class KolvirAudioAbi
 
         /// <summary>How many nodes the graph may ever hold. Zero asks the crate for its default.</summary>
         public uint NodeCapacity;
+    }
+
+    /// <summary>What a processor declared about one of its parameters, as the crate copies it.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct WorkletParam
+    {
+        public float DefaultValue;
+        public float MinValue;
+        public float MaxValue;
+
+        /// <summary>Zero for <see cref="AutomationRateA"/>, one for <see cref="AutomationRateK"/>.</summary>
+        public uint AutomationRate;
+    }
+
+    /// <summary>
+    /// One quantum as a worklet sees it: `kolvir_graph_worklet_call_v1` in the crate.
+    /// </summary>
+    /// <remarks>
+    /// The plane pointers are the node's own arena, port-major and channel-minor with
+    /// <see cref="AudioGraphConstants.MaxChannelsPerPort"/> planes per port, which is exactly the
+    /// layout <see cref="AudioQuantum"/> indexes - so a managed processor is handed the same view of a
+    /// native node that it is handed of a managed one.
+    /// </remarks>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct GraphWorkletCall
+    {
+        public uint Size;
+        public uint Frames;
+        public uint SampleRate;
+        public uint InputCount;
+        public uint OutputCount;
+        public float** Inputs;
+        public float** Outputs;
+        public uint* InputChannels;
+        public uint* OutputChannels;
+        public uint ParamCount;
+        public float** ParamValues;
+        public IntPtr UserState;
     }
 
     [DllImport(Library, EntryPoint = "kolvir_graph_create", ExactSpelling = true)]
@@ -330,6 +377,16 @@ internal static class KolvirAudioAbi
 
     [DllImport(Library, EntryPoint = "kolvir_node_analyser_byte_frequency_data", ExactSpelling = true)]
     internal static extern int AnalyserByteFrequencyData(IntPtr graph, int node, byte[] destination, uint length);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_add_worklet", ExactSpelling = true)]
+    internal static extern unsafe int AddWorklet(
+        IntPtr control,
+        delegate* unmanaged[Cdecl]<GraphWorkletCall*, void> process,
+        IntPtr userState,
+        uint inputPorts,
+        uint outputPorts,
+        uint paramCount,
+        WorkletParam[] parameters);
 
     [DllImport(Library, EntryPoint = "kolvir_node_start_source", ExactSpelling = true)]
     internal static extern int StartSource(IntPtr control, int node, double when, double offset, double duration);

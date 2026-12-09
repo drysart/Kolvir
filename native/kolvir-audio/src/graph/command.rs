@@ -93,6 +93,14 @@ pub struct Command {
     /// How many ports a splitter or a merger is built with, or a node's explicit channel count.
     pub width: u32,
 
+    /// How many input ports, output ports and parameters a worklet is built with.
+    ///
+    /// Three fields rather than one packed number, for the same reason every other field here is
+    /// named for exactly one thing.
+    pub inputs: u32,
+    pub outputs: u32,
+    pub params: u32,
+
     /// How long a delay line is, in seconds: the upper bound of its one parameter.
     pub max_delay: f32,
 
@@ -136,6 +144,9 @@ impl Command {
             port: 0,
             target_port: 0,
             width: 0,
+            inputs: 0,
+            outputs: 0,
+            params: 0,
             max_delay: 0.0,
             value: 0.0,
             time: 0.0,
@@ -237,6 +248,9 @@ impl Command {
             node: slot as u32,
             detail: kind as u32,
             width: config.width as u32,
+            inputs: config.inputs as u32,
+            outputs: config.outputs as u32,
+            params: config.params as u32,
             max_delay: config.max_delay,
             ..Self::empty()
         }

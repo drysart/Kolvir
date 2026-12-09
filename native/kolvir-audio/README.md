@@ -189,17 +189,18 @@ a *source of load*, this is the managed graph itself, ported against it as the r
   `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
   from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
   C#'s rather than a tidier one;
-- fourteen of the seventeen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
+- fifteen of the seventeen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
   responses, with its once-per-quantum coefficient recomputation), `StereoPannerNode`, `DelayNode`,
   `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`, `AudioBufferSourceNode`,
-  `OscillatorNode`, `ConvolverNode`, `AnalyserNode`, and the routing pair `ChannelSplitterNode` and
-  `ChannelMergerNode`, which are what the port model exists for;
+  `OscillatorNode`, `ConvolverNode`, `AnalyserNode`, `AudioWorkletNode` - which is the one node whose
+  work is not ours - and the routing pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what
+  the port model exists for;
 - a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
   graph's node list grows and an index is also what an edge is.
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Forty-eight cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Fifty-three cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
@@ -217,9 +218,11 @@ by channel, one with a mono response against a stereo input, one normalized and 
 response is replaced before it renders and one that gives its response up, three window lengths read
 oldest first, the same window as bytes, a spectrum at three transform sizes from sixty-four points to
 eight thousand, a spectrum read twice under a smoothing constant rather than a default, a byte spectrum
-between two decibel bounds, four
-feedback loops through a delay, and a cycle that nothing can break - and all forty-eight agree
-on Windows x64 and macOS arm64. Forty-one of them agree *exactly*; the five oscillator cases that
+between two decibel bounds, a worklet copying a sine through its own planes, one summing two input
+ports, a parameter ramped frame by frame and the same parameter clamped to its declared range, a
+processor that throws, four
+feedback loops through a delay, and a cycle that nothing can break - and all fifty-three agree
+on Windows x64 and macOS arm64. Forty-six of them agree *exactly*; the five oscillator cases that
 produce sound are compared within the cancellation floor described below, which is the only tolerance
 this harness has ever needed and the only place the two runtimes disagree, and the two analyser
 spectrum cases are compared to within a decibel's last place for a reason the analyser's own section
@@ -486,6 +489,56 @@ reads as full rather than wrapping - and a byte frequency read maps the two deci
 new transform over the ring it already has, which is what makes a size change a change of the meter
 rather than of the sound, and a read is not a command: a meter that waited for a quantum boundary would
 be showing the sound of a millisecond ago.
+
+## The worklet
+
+The one node whose work is not ours, and therefore the one place the walk calls code it did not write.
+`kolvir_graph_add_worklet` takes three things: a function pointer, an opaque state, and the descriptors
+of the parameters the caller's processor declared. Every quantum the walk resolves those parameters,
+mixes the inputs and then **calls that function with a pointer to one quantum** - `frames`, the sample
+rate, the port counts, a pointer per plane, a channel count per port, a pointer per parameter's values,
+and the state handed back untouched.
+
+Nothing is copied in either direction. The plane pointers name the node's own arena, which is already
+laid out port-major and channel-minor with sixteen planes per port - the layout a managed
+`AudioQuantum` indexes - so a worklet that passes its input through costs one call and no memory. The
+managed side is what makes that worth anything: `NativeWorklet` turns the same pointer into the same
+`AudioQuantum` a managed node would have been given, so a processor written against the managed graph
+runs here unchanged. That is the whole of the "worklets excepted" in the port's scope.
+
+Three things had to move to make room, and each is worth knowing where it settled:
+
+- **The arena.** A node's planes exist from construction because the render thread may not allocate,
+  and they used to be exactly two full ports - one in, one out. A worklet's ports are all as wide as a
+  port can be, so two in and two out is four ports, and `MAX_PORT_PLANES` doubled to 64. That is a
+  megabyte more at the default capacity for every graph, and it buys a sidechain or a crossfade.
+  A registration whose ports do not fit is **refused at the call** rather than in the walk, because a
+  node that wrote past its own planes is not a state to recover from.
+- **The parameters.** `MAX_PARAMS_PER_NODE` was five, because that is a compressor's threshold, knee,
+  ratio, attack and release. A worklet declares its own, so the bound is the port's now, at sixteen -
+  and a processor that declares seventeen is refused rather than truncated.
+- **The parameter planes.** A worklet's `AudioParam` is a *view*: the values are resolved by the walk,
+  and the managed side attaches each plane on the first call, once, because a node's array is a field
+  of the node and does not move. `QuantumValues` inside `Process` is the render thread's own
+  resolution - which is what makes a ramp sample-accurate across the boundary. Scheduling is the
+  graph's, by index, because a native node has no names.
+
+The containment is the C# half's and it has to be: an exception crossing an `[UnmanagedCallersOnly]`
+frame tears the process down, so the trampoline catches, latches, and stops entering the CLR - which
+leaves a node that writes nothing, which is silence. Both sides report it; the native one reports the
+exception itself rather than a string about it.
+
+Two divergences, both found by the parity cases rather than by reasoning:
+
+- **A quantum whose parameter does not move is not fully written on the managed side.** `FillQuantum`
+  notices that the parameter is constant, writes `_values[0]`, and stops - so a processor that copies
+  the whole `QuantumValues` plane sees the *previous* quantum's frames after the first. The crate fills
+  all 128. The parity case ramps across the entire render rather than across one quantum, so no quantum
+  is constant and the comparison is of the thing that matters; a crate test pins the k-rate behaviour
+  separately, which is the same quirk with a descriptor behind it.
+- **`Enqueue` is not ported.** The managed node's command carries a delegate, and a native command
+  carries numbers, so a worklet's out-of-band work has no path across yet. Everything continuously
+  valued belongs on a parameter anyway, and that path works.
 
 ## Cycles
 

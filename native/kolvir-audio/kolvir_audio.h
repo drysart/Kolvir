@@ -111,6 +111,15 @@
 #define KOLVIR_NODE_ANALYSER 13
 
 /**
+ * A worklet: the application's own processing, called back with its own ports and parameters.
+ *
+ * No entry point takes the bare kind. A worklet without a callback is a node that renders silence for
+ * ever, and the shape of its ports is the caller's - so `kolvir_graph_add_worklet` is the only entry
+ * point that can build one, and it carries all of it.
+ */
+#define KOLVIR_NODE_WORKLET 14
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -121,9 +130,14 @@
 #define MAX_CHANNELS_PER_PORT 16
 
 /**
- * The most parameters any node has, which is a compressor's threshold, knee, ratio, attack and release.
+ * The most parameters any node has.
+ *
+ * Five is a compressor's threshold, knee, ratio, attack and release. A worklet is the reason this is
+ * not five: it declares its own descriptors, so the bound is the port's rather than a node's, and
+ * sixteen is what a processor with a band's worth of controls reaches. A worklet that declares more
+ * is refused at the boundary rather than truncated.
  */
-#define MAX_PARAMS_PER_NODE 5
+#define MAX_PARAMS_PER_NODE 16
 
 /**
  * The most coefficients an `IIRFilterNode` takes in each direction.
@@ -140,8 +154,12 @@
 
 /**
  * Plane slots per node: sixteen channels of input plus sixteen of output, however they are spread.
+ *
+ * Doubled, because a worklet may be two inputs and two outputs - a crossfade or a sidechain - and
+ * each of its ports is laid out as wide as one can be. A node that is not a worklet still uses at
+ * most half of this.
  */
-#define MAX_PORT_PLANES (2 * MAX_CHANNELS_PER_PORT)
+#define MAX_PORT_PLANES (4 * MAX_CHANNELS_PER_PORT)
 
 /**
  * How many nodes a graph holds unless its options say otherwise.
@@ -347,6 +365,82 @@ typedef struct KolvirGraphOptionsV1 {
      */
     uint32_t node_capacity;
 } KolvirGraphOptionsV1;
+
+/**
+ * One quantum as a worklet sees it: its planes, how wide they are, and its parameters.
+ *
+ * The plane layout is the one a managed processor's `AudioQuantum` indexes - port-major and
+ * channel-minor, sixteen planes per port - because it is the node's own arena and not a copy. That is
+ * the whole reason this is a struct of pointers rather than of buffers: a worklet reads and writes the
+ * memory the walk is going to read next, with nothing in between.
+ */
+typedef struct KolvirGraphWorkletCallV1 {
+    /**
+     * The size of this struct, as a caller checks it before reading past what it understands.
+     */
+    uint32_t size;
+    /**
+     * Frames in this quantum: 128.
+     */
+    uint32_t frames;
+    uint32_t sample_rate;
+    /**
+     * How many input ports and how many output ports the node has.
+     */
+    uint32_t input_count;
+    uint32_t output_count;
+    /**
+     * `input_count * MAX_CHANNELS_PER_PORT` plane pointers: inputs, summed and mixed, port-major and
+     * channel-minor within each port.
+     */
+    const float *const *inputs;
+    /**
+     * The same for the outputs, which the walk has already zeroed.
+     */
+    float **outputs;
+    /**
+     * The channel count of each input port, then of each output port.
+     */
+    const uint32_t *input_channels;
+    const uint32_t *output_channels;
+    uint32_t param_count;
+    /**
+     * `param_count` pointers, each to `frames` values already resolved for this quantum, so a worklet
+     * that wants sample-accurate automation reads it rather than reimplementing the ramp arithmetic.
+     */
+    const float *const *param_values;
+    /**
+     * Whatever the caller registered with, handed back untouched.
+     */
+    void *user_state;
+} KolvirGraphWorkletCallV1;
+
+/**
+ * What a worklet's caller declared about one of its parameters.
+ *
+ * The managed `AudioParamDescriptor` is exactly these four numbers, and they are the ABI's because a
+ * parameter's bounds are what `AssignValue` clamps to - a worklet's parameter is bounded by what its
+ * author said rather than by anything the graph knows.
+ */
+typedef struct KolvirWorkletParamV1 {
+    /**
+     * What the parameter holds before anything is scheduled on it.
+     */
+    float default_value;
+    /**
+     * The lowest value it accepts.
+     */
+    float min_value;
+    /**
+     * The highest value it accepts.
+     */
+    float max_value;
+    /**
+     * Zero for sample-accurate automation, one for one value per quantum, matching
+     * `AudioParamAutomationRate`.
+     */
+    uint32_t automation_rate;
+} KolvirWorkletParamV1;
 
 /**
  * The ABI this build speaks, for a caller that checks it by name.
@@ -771,6 +865,31 @@ int32_t kolvir_node_analyser_byte_frequency_data(struct Graph *graph,
                                                  int32_t node,
                                                  uint8_t *destination,
                                                  uint32_t length);
+
+/**
+ * Claims a node slot for the application's own processing: a function the walk calls once per quantum.
+ *
+ * This is the port's one callback. `process` is the caller's code, `state` is handed back to it
+ * untouched on every call, and the parameters are the descriptors it declared - copied here, because
+ * the array is the caller's memory and may be freed the moment this returns.
+ *
+ * A worklet's ports are laid out as wide as a port can be, so `input_ports + output_ports` may be at
+ * most `MAX_PORT_PLANES / MAX_CHANNELS_PER_PORT` - two inputs and two outputs. That is the graph's
+ * arena rather than a decision about worklets: every slot's planes exist from construction, because the
+ * render thread may not allocate one.
+ *
+ * # Safety
+ * `control` must be a pointer [`kolvir_graph_control`] returned from a live graph; `process` must be a
+ * function that is safe to call on the render thread with the state it is given; and `params` must name
+ * at least `param_count` readable descriptors.
+ */
+int32_t kolvir_graph_add_worklet(struct Control *control,
+                                 void (*process)(const struct KolvirGraphWorkletCallV1*),
+                                 void *state,
+                                 uint32_t input_ports,
+                                 uint32_t output_ports,
+                                 uint32_t param_count,
+                                 const struct KolvirWorkletParamV1 *params);
 
 /**
  * Connects one node's output port to another's input port.

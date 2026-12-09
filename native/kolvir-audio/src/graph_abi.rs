@@ -9,7 +9,10 @@
 use std::os::raw::c_void;
 use std::slice;
 
-use crate::graph::{Config, Control, FilterType, Graph, NodeKind, MAX_CHANNELS_PER_PORT, MAX_IIR_TAPS};
+use crate::graph::{
+    Config, Control, FilterType, Graph, KolvirGraphWorkletCallV1, KolvirWorkletParamV1, NodeKind,
+    MAX_CHANNELS_PER_PORT, MAX_IIR_TAPS,
+};
 use crate::wavetable::Waveform;
 
 /// The graph's construction arguments.
@@ -83,6 +86,14 @@ pub const KOLVIR_NODE_CONVOLVER: u32 = 12;
 /// `kolvir_graph_add_node` accepts it, because an analyser with no ring still passes its input
 /// through - `kolvir_graph_add_analyser` is the entry point that also gives it a transform.
 pub const KOLVIR_NODE_ANALYSER: u32 = 13;
+
+/// A worklet: the application's own processing, called back with its own ports and parameters.
+///
+/// No entry point takes the bare kind. A worklet without a callback is a node that renders silence for
+/// ever, and the shape of its ports is the caller's - so `kolvir_graph_add_worklet` is the only entry
+/// point that can build one, and it carries all of it.
+#[allow(dead_code)]
+pub const KOLVIR_NODE_WORKLET: u32 = 14;
 
 /// The return codes every entry point uses.
 const OK: i32 = 0;
@@ -242,6 +253,7 @@ pub unsafe extern "C" fn kolvir_graph_add_node(
     let config = Config {
         width: width as usize,
         max_delay,
+        ..Config::plain()
     };
 
     match control.reserve(kind, config) {
@@ -956,6 +968,60 @@ pub unsafe extern "C" fn kolvir_node_analyser_byte_frequency_data(
         bins as i32
     } else {
         REFUSED
+    }
+}
+
+/// Claims a node slot for the application's own processing: a function the walk calls once per quantum.
+///
+/// This is the port's one callback. `process` is the caller's code, `state` is handed back to it
+/// untouched on every call, and the parameters are the descriptors it declared - copied here, because
+/// the array is the caller's memory and may be freed the moment this returns.
+///
+/// A worklet's ports are laid out as wide as a port can be, so `input_ports + output_ports` may be at
+/// most `MAX_PORT_PLANES / MAX_CHANNELS_PER_PORT` - two inputs and two outputs. That is the graph's
+/// arena rather than a decision about worklets: every slot's planes exist from construction, because the
+/// render thread may not allocate one.
+///
+/// # Safety
+/// `control` must be a pointer [`kolvir_graph_control`] returned from a live graph; `process` must be a
+/// function that is safe to call on the render thread with the state it is given; and `params` must name
+/// at least `param_count` readable descriptors.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_add_worklet(
+    control: *mut Control,
+    process: Option<unsafe extern "C" fn(*const KolvirGraphWorkletCallV1)>,
+    state: *mut c_void,
+    input_ports: u32,
+    output_ports: u32,
+    param_count: u32,
+    params: *const KolvirWorkletParamV1,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    let Some(process) = process else {
+        return INVALID_ARGUMENT;
+    };
+
+    let count = param_count as usize;
+
+    if count > 0 && params.is_null() {
+        return INVALID_ARGUMENT;
+    }
+
+    // SAFETY: the caller promises `count` readable descriptors behind the pointer.
+    let params = unsafe { slice::from_raw_parts(params, count) };
+
+    match control.reserve_worklet(
+        process,
+        state,
+        input_ports as usize,
+        output_ports as usize,
+        params,
+    ) {
+        Some(slot) => slot as i32,
+        None => REFUSED,
     }
 }
 
