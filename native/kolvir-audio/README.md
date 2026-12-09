@@ -299,10 +299,20 @@ harmonic never had.
 
 That is `src/wavetable.rs`, and it was ported *before* the oscillator rather than with it, because it
 asks the one question worth asking early: do the two runtimes' `sin`, `cos`, `sqrt`, `log2` and `pow`
-agree? They do - every sample of every table of all four waveforms at three sample rates is identical,
-along with the band a frequency selects and the interpolation between two samples at an arbitrary
-phase. So an oscillator built on these tables will read the same numbers rather than merely make the
-same sound.
+agree? Every sample of every table of all four waveforms at three sample rates is identical, the band a
+frequency selects matches over the whole range, and so does the interpolation between two samples at an
+arbitrary phase - with one exception, and it is the interesting one.
+
+Where a table *cancels* - the middle of a square wave, the end of a sawtooth - the residual is the
+accumulated last-place error of hundreds of terms, and on arm64 macOS .NET's `Math.Sin` and `Math.Cos`
+differ from the platform libm's in the last place for arguments in the thousands of radians. A square
+wave's zero crossing is then `4.11e-14` on one side and `4.07e-14` on the other: 270 dB below full
+scale, and the only place the two disagree. On Windows they agree exactly. The comparison is therefore
+exact everywhere except within 1e-9 of zero, where it is that wide - which keeps the harness able to
+say "the port is wrong" without saying it about two libms disagreeing about almost nothing.
+
+So an oscillator built on these tables will read the same numbers rather than merely make the same
+sound.
 
 ## Cycles
 

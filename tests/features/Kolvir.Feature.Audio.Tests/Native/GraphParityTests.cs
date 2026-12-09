@@ -1129,7 +1129,7 @@ public sealed class GraphParityTests
 
         first.Connect(second);
 
-        Assert.ThrowsException<InvalidOperationException>(() => second.Connect(first));
+        Assert.ThrowsExactly<InvalidOperationException>(() => second.Connect(first));
 
         KolvirAudioNative.EnsureLoaded();
 
