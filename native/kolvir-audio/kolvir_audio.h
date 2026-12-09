@@ -49,6 +49,11 @@
 #define KOLVIR_NODE_MERGER 4
 
 /**
+ * `StereoPannerNode`: one parameter - pan - and a stereo pair whatever arrives.
+ */
+#define KOLVIR_NODE_PANNER 5
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128

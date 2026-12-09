@@ -296,6 +296,106 @@ public sealed class GraphParityTests
         return result;
     }
 
+    [TestMethod]
+    public void APanCollapsesTheTwoLawsTheSameWayOnBothSides()
+    {
+        // Both pan laws, and both ends of each: a mono input splits by cos and sin, a stereo input
+        // folds one channel into the other. A panner that used the mono law for a stereo input is
+        // inaudible in the middle and wrong at every edge, which is exactly what -1 and +1 show.
+        foreach (var (pan, mono) in new[] { (-1f, true), (0f, true), (1f, true), (-1f, false), (-0.5f, false), (0f, false), (0.37f, false), (1f, false) })
+        {
+            var managed = RenderManagedPan(pan, mono);
+            var native = RenderNativePan(pan, mono);
+
+            CollectionAssert.AreEqual(managed, native, $"pan {pan} with {(mono ? "a mono" : "a stereo")} input");
+        }
+    }
+
+    [TestMethod]
+    public void APanBeyondHardRightIsClampedTheSameWayOnBothSides()
+    {
+        // The managed AudioParam clamps, so a slider dragged past the end stops at the end. Without the
+        // same clamp the panner would swing behind the listener on one side only.
+        var managed = RenderManagedPan(4f, mono: true);
+        var native = RenderNativePan(4f, mono: true);
+
+        CollectionAssert.AreEqual(managed, native, "a pan of 4");
+        Assert.AreEqual(0.6f, native[1], 1e-6f, "the whole signal, hard right");
+        Assert.AreEqual(0.0f, native[0], 1e-6f, "and nothing on the left");
+    }
+
+    /// <summary>0.8 and -0.4 merged into a stereo source, or 0.6 mono, into a panner at <paramref name="pan"/>.</summary>
+    private static float[] RenderManagedPan(float pan, bool mono)
+    {
+        using var context = new OfflineAudioContext(2, Frames, SampleRate);
+
+        var panner = new StereoPannerNode(context);
+        panner.Pan.Value = pan;
+        panner.Connect(context.Destination);
+
+        if (mono)
+        {
+            var source = new ConstantSourceNode(context);
+            source.Offset.Value = 0.6f;
+            source.Connect(panner);
+            source.Start();
+        }
+        else
+        {
+            var left = new ConstantSourceNode(context);
+            var right = new ConstantSourceNode(context);
+            var source = new ChannelMergerNode(context, numberOfInputs: 2);
+
+            left.Offset.Value = 0.8f;
+            right.Offset.Value = -0.4f;
+            left.Connect(source, output: 0, input: 0);
+            right.Connect(source, output: 0, input: 1);
+            source.Connect(panner);
+            left.Start();
+            right.Start();
+        }
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 2, Frames);
+    }
+
+    private static float[] RenderNativePan(float pan, bool mono)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 2);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var panner = graph.AddNode(KolvirAudioAbi.NodePanner);
+        Assert.IsTrue(graph.SetValue(panner, KolvirAudioAbi.NodeParam, pan));
+        Assert.IsTrue(graph.Connect(panner, KolvirAudioGraph.Destination));
+
+        if (mono)
+        {
+            var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+            Assert.IsTrue(graph.SetValue(source, KolvirAudioAbi.NodeParam, 0.6f));
+            Assert.IsTrue(graph.Connect(source, panner));
+        }
+        else
+        {
+            var left = graph.AddNode(KolvirAudioAbi.NodeConstant);
+            var right = graph.AddNode(KolvirAudioAbi.NodeConstant);
+            var source = graph.AddNode(KolvirAudioAbi.NodeMerger, width: 2);
+
+            Assert.IsTrue(graph.SetValue(left, KolvirAudioAbi.NodeParam, 0.8f));
+            Assert.IsTrue(graph.SetValue(right, KolvirAudioAbi.NodeParam, -0.4f));
+            Assert.IsTrue(graph.Connect(left, 0, source, 0));
+            Assert.IsTrue(graph.Connect(right, 0, source, 1));
+            Assert.IsTrue(graph.Connect(source, panner));
+        }
+
+        var result = new float[Frames * 2];
+        graph.Render(result);
+
+        return result;
+    }
+
     /// <summary>Builds a constant into a gain into the destination, and renders it.</summary>
     private static float[] RenderManaged(
         int channels,

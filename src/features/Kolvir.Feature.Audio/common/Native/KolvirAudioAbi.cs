@@ -138,6 +138,8 @@ internal static class KolvirAudioAbi
 
     internal const uint NodeMerger = 4;
 
+    internal const uint NodePanner = 5;
+
     /// <summary>How a node decides its own width, matching <c>ChannelCountMode</c> in the crate.</summary>
     internal const uint ChannelModeMax = 0;
 

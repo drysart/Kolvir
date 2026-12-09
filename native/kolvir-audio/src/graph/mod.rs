@@ -32,6 +32,33 @@ pub const MAX_CHANNELS_PER_PORT: usize = 16;
 /// The most parameters any node has, which is a filter's frequency, detune, Q and gain.
 pub const MAX_PARAMS_PER_NODE: usize = 4;
 
+/// The range a parameter accepts, as the managed `AudioParam` does.
+///
+/// A parameter's range is not decoration: `AssignValue` clamps to it, so a frequency asked for above
+/// Nyquist is Nyquist and a pan asked for beyond hard right is hard right. A port that skipped the
+/// clamp would diverge only for callers who asked for nonsense - which is exactly the kind of caller
+/// a slider makes.
+#[derive(Clone, Copy, Debug)]
+pub struct Range {
+    pub min: f32,
+    pub max: f32,
+}
+
+impl Range {
+    const UNBOUNDED: Self = Self {
+        min: f32::MIN,
+        max: f32::MAX,
+    };
+
+    const fn new(min: f32, max: f32) -> Self {
+        Self { min, max }
+    }
+
+    pub fn clamp(&self, value: f32) -> f32 {
+        value.clamp(self.min, self.max)
+    }
+}
+
 /// The most ports a node has: a splitter's sixteen outputs or a merger's sixteen inputs.
 pub const MAX_PORTS: usize = 16;
 
@@ -64,13 +91,15 @@ pub enum NodeKind {
     Splitter,
     /// Merges N mono inputs into one N-channel output.
     Merger,
+    /// Equal-power panning: one mono or stereo input in, stereo out.
+    Panner,
 }
 
 impl NodeKind {
     /// How many input ports a node of this kind has when it is built `width` wide.
     pub fn input_ports(self, width: usize) -> usize {
         match self {
-            Self::Destination | Self::Gain | Self::Biquad | Self::Splitter => 1,
+            Self::Destination | Self::Gain | Self::Biquad | Self::Splitter | Self::Panner => 1,
             Self::Constant => 0,
             Self::Merger => width.clamp(1, MAX_PORTS),
         }
@@ -80,8 +109,24 @@ impl NodeKind {
     pub fn output_ports(self, width: usize) -> usize {
         match self {
             Self::Destination => 0,
-            Self::Constant | Self::Gain | Self::Biquad | Self::Merger => 1,
+            Self::Constant | Self::Gain | Self::Biquad | Self::Merger | Self::Panner => 1,
             Self::Splitter => width.clamp(1, MAX_PORTS),
+        }
+    }
+
+    /// The range one of this node's parameters accepts, per the managed `AudioParam`'s own bounds.
+    fn param_range(self, index: usize, sample_rate: u32) -> Range {
+        match (self, index) {
+            // A gain and an offset are unbounded in the managed node.
+            (Self::Gain, 0) | (Self::Constant, 0) => Range::UNBOUNDED,
+            // The specification's own bounds, which the managed constructor passes as Nyquist and
+            // the widest detune a cent count can express.
+            (Self::Biquad, 0) => Range::new(0.0, sample_rate as f32 / 2.0),
+            (Self::Biquad, 1) => Range::new(-153_600.0, 153_600.0),
+            (Self::Biquad, 2) => Range::new(-770.0, 770.0),
+            (Self::Biquad, 3) => Range::new(-40.0, 40.0),
+            (Self::Panner, 0) => Range::new(-1.0, 1.0),
+            _ => Range::UNBOUNDED,
         }
     }
 }
@@ -127,6 +172,7 @@ impl NodeKind {
             3 => Some(Self::Biquad),
             4 => Some(Self::Splitter),
             5 => Some(Self::Merger),
+            6 => Some(Self::Panner),
             _ => None,
         }
     }
@@ -134,7 +180,7 @@ impl NodeKind {
     fn param_count(self) -> usize {
         match self {
             Self::Destination => 0,
-            Self::Gain | Self::Constant => 1,
+            Self::Gain | Self::Constant | Self::Panner => 1,
             Self::Splitter | Self::Merger => 0,
             // frequency, detune, Q, gain
             Self::Biquad => 4,
@@ -146,6 +192,8 @@ impl NodeKind {
         match (self, index) {
             // An unset gain passes its input through, and an unset constant source sounds.
             (Self::Gain, 0) | (Self::Constant, 0) => 1.0,
+            // Centred.
+            (Self::Panner, 0) => 0.0,
             // 350 Hz at no detune, Q of 1, no shelf gain: the specification's low-pass defaults.
             (Self::Biquad, 0) => 350.0,
             (Self::Biquad, 1) => 0.0,
@@ -204,6 +252,8 @@ pub struct Node {
     mode: ChannelCountMode,
     channel_count: usize,
     interpretation: Interpretation,
+    /// What each parameter accepts, captured when the node was materialized.
+    param_ranges: [Range; MAX_PARAMS_PER_NODE],
     incoming: Vec<Edge>,
     filter_type: FilterType,
     /// `b0, b1, b2, a1, a2`, recomputed once per quantum from the values at its start.
@@ -255,6 +305,7 @@ impl Node {
             mode: ChannelCountMode::Max,
             channel_count: 2,
             interpretation: Interpretation::Speakers,
+            param_ranges: [Range::UNBOUNDED; MAX_PARAMS_PER_NODE],
             incoming: Vec::with_capacity(EDGE_CAPACITY),
             filter_type: FilterType::Lowpass,
             coefficients: [1.0, 0.0, 0.0, 0.0, 0.0],
@@ -268,6 +319,12 @@ impl Node {
     /// node. Laying the ports out here rather than at render time is what keeps a registration from
     /// allocating: the arena exists, so materializing is a handful of writes into it.
     fn materialize(&mut self, kind: NodeKind, width: usize) {
+        self.materialize_at(kind, width, 48_000)
+    }
+
+    /// Fills a slot with a node of `kind`, told what the graph's sample rate is so a parameter's
+    /// bounds - a filter's frequency tops out at Nyquist - are the ones the managed node would use.
+    fn materialize_at(&mut self, kind: NodeKind, width: usize, sample_rate: u32) {
         let width = width.clamp(1, MAX_PORTS);
 
         self.kind = Some(kind);
@@ -280,6 +337,10 @@ impl Node {
         self.channel_count = 2;
         self.interpretation = Interpretation::Speakers;
 
+        for (index, range) in self.param_ranges.iter_mut().enumerate() {
+            *range = kind.param_range(index, sample_rate);
+        }
+
         for sample in self.history.iter_mut() {
             *sample = 0.0;
         }
@@ -287,13 +348,21 @@ impl Node {
         for (index, param) in self.params.iter_mut().enumerate() {
             param.clear();
             param.set_intrinsic(if index < kind.param_count() {
-                kind.param_default(index)
+                self.param_ranges[index].clamp(kind.param_default(index))
             } else {
                 0.0
             });
         }
 
         self.layout(kind, width);
+    }
+
+    /// One parameter's value, clamped the way the managed `AudioParam` clamps it.
+    fn clamp_param(&self, index: usize, value: f32) -> f32 {
+        self.param_ranges
+            .get(index)
+            .map(|range| range.clamp(value))
+            .unwrap_or(value)
     }
 
     /// Places the ports in the arena. Sixteen channels of input and sixteen of output is the widest
@@ -348,6 +417,11 @@ impl Node {
             // A source has no input to take its width from, so it says what it produces.
             NodeKind::Constant => {
                 self.fixed_outputs[0] = 1;
+            }
+
+            // A panner always produces a stereo pair, whatever arrives at it.
+            NodeKind::Panner => {
+                self.fixed_outputs[0] = 2;
             }
 
             _ => {}
@@ -776,7 +850,7 @@ impl Graph {
             "a node cannot be added directly while slots are reserved and waiting for a quantum"
         );
 
-        self.nodes[slot].materialize(kind, width);
+        self.nodes[slot].materialize_at(kind, width, self.sample_rate);
         self.slots += 1;
         self.control().next_slot.store(self.slots, Ordering::Release);
         self.order_dirty = true;
@@ -923,7 +997,8 @@ impl Graph {
                     return;
                 }
 
-                self.nodes[node].materialize(kind, command.width as usize);
+                let sample_rate = self.sample_rate;
+                self.nodes[node].materialize_at(kind, command.width as usize, sample_rate);
                 self.slots += 1;
                 self.order_dirty = true;
             }
@@ -1012,45 +1087,41 @@ impl Graph {
             }
 
             CommandKind::SetIntrinsic => {
-                match self.timeline_mut(node, command.detail as usize) {
-                    Some(timeline) => {
+                match self.param_mut_and_clamp(node, command.detail as usize, command.value) {
+                    Some((timeline, value)) => {
                         // Compaction first: the events this supersedes are behind the render thread's
                         // clock, and dropping them is what keeps an assignment from filling the
                         // timeline.
                         timeline.compact_for_step_at(now);
-                        timeline.set_intrinsic(command.value);
-                        timeline.set_value_at_time(command.value, now);
+                        timeline.set_intrinsic(value);
+                        timeline.set_value_at_time(value, now);
                     }
                     None => self.refused += 1,
                 }
             }
 
             CommandKind::SetValue => {
-                match self.timeline_mut(node, command.detail as usize) {
-                    Some(timeline) => {
-                        timeline.set_value_at_time(command.value, command.time);
+                match self.param_mut_and_clamp(node, command.detail as usize, command.value) {
+                    Some((timeline, value)) => {
+                        timeline.set_value_at_time(value, command.time);
                     }
                     None => self.refused += 1,
                 }
             }
 
             CommandKind::LinearRamp => {
-                match self.timeline_mut(node, command.detail as usize) {
-                    Some(timeline) => {
-                        timeline.linear_ramp_to_value_at_time(command.value, command.time);
+                match self.param_mut_and_clamp(node, command.detail as usize, command.value) {
+                    Some((timeline, value)) => {
+                        timeline.linear_ramp_to_value_at_time(value, command.time);
                     }
                     None => self.refused += 1,
                 }
             }
 
             CommandKind::SetTarget => {
-                match self.timeline_mut(node, command.detail as usize) {
-                    Some(timeline) => {
-                        timeline.set_target_at_time(
-                            command.value,
-                            command.time,
-                            command.time_constant,
-                        );
+                match self.param_mut_and_clamp(node, command.detail as usize, command.value) {
+                    Some((timeline, value)) => {
+                        timeline.set_target_at_time(value, command.time, command.time_constant);
                     }
                     None => self.refused += 1,
                 }
@@ -1069,9 +1140,22 @@ impl Graph {
         }
     }
 
-    /// One node's parameter, when the node and the parameter both exist.
-    fn timeline_mut(&mut self, node: usize, param: usize) -> Option<&mut Timeline> {
-        self.node_mut(node)?.param_mut(param)
+    /// One node's parameter, when the node and the parameter both exist, and the value the parameter
+    /// would accept.
+    fn param_mut_and_clamp(
+        &mut self,
+        node: usize,
+        param: usize,
+        value: f32,
+    ) -> Option<(&mut Timeline, f32)> {
+        if node >= self.slots {
+            return None;
+        }
+
+        let entry = &mut self.nodes[node];
+        let clamped = entry.clamp_param(param, value);
+
+        Some((entry.param_mut(param)?, clamped))
     }
 
     /// Chooses a biquad's response. A node of another kind ignores it.
@@ -1283,6 +1367,54 @@ impl Graph {
                         let to = (node.outputs[0].plane as usize + port) * FRAMES_PER_QUANTUM;
 
                         node.arena.copy_within(from..from + FRAMES_PER_QUANTUM, to);
+                    }
+                }
+
+                NodeKind::Panner => {
+                    // Equal power, and the two laws are different laws: a mono input is split by cos
+                    // and sin of a quarter turn, while a stereo input folds one channel into the
+                    // other as it moves. Getting them the wrong way round is inaudible in the middle
+                    // and wrong at every edge.
+                    const QUARTER_TURN: f64 = std::f64::consts::FRAC_PI_2;
+
+                    let channels = node.inputs[0].channels();
+                    let in_plane = node.inputs[0].plane as usize;
+                    let out_plane = node.outputs[0].plane as usize;
+                    let left = out_plane * FRAMES_PER_QUANTUM;
+                    let right = (out_plane + 1) * FRAMES_PER_QUANTUM;
+
+                    for frame in 0..FRAMES_PER_QUANTUM {
+                        let position = node.values[frame] as f64;
+
+                        if channels == 1 {
+                            let x = (position + 1.0) / 2.0;
+                            let sample = node.arena[in_plane * FRAMES_PER_QUANTUM + frame] as f64;
+
+                            node.arena[left + frame] = (sample * (x * QUARTER_TURN).cos()) as f32;
+                            node.arena[right + frame] = (sample * (x * QUARTER_TURN).sin()) as f32;
+                            continue;
+                        }
+
+                        let in_left =
+                            node.arena[(in_plane * FRAMES_PER_QUANTUM) + frame] as f64;
+                        let in_right =
+                            node.arena[((in_plane + 1) * FRAMES_PER_QUANTUM) + frame] as f64;
+
+                        if position <= 0.0 {
+                            // At -1 the right channel is gone into the left one.
+                            let x = position + 1.0;
+
+                            node.arena[left + frame] =
+                                (in_left + (in_right * (x * QUARTER_TURN).cos())) as f32;
+                            node.arena[right + frame] =
+                                (in_right * (x * QUARTER_TURN).sin()) as f32;
+                            continue;
+                        }
+
+                        node.arena[left + frame] =
+                            (in_left * (position * QUARTER_TURN).cos()) as f32;
+                        node.arena[right + frame] =
+                            (in_right + (in_left * (position * QUARTER_TURN).sin())) as f32;
                     }
                 }
             }
@@ -1880,6 +2012,112 @@ mod tests {
             .iter()
             .position(|node| node.kind() == Some(NodeKind::Splitter))
             .expect("a splitter")
+    }
+
+    fn graph_with_panner(channels: usize, pan: f32) -> Graph {
+        let mut graph = Graph::new(RATE, channels);
+        let panner = graph.add_node(NodeKind::Panner);
+
+        // A stereo source with distinguishable halves, so a panner that kept them the right way round
+        // is visible: 0.8 on the left and -0.4 on the right.
+        let left = graph.add_node(NodeKind::Constant);
+        let right = graph.add_node(NodeKind::Constant);
+        let source = graph.add_node_of_width(NodeKind::Merger, 2);
+
+        graph.enqueue_set_value(left, 0, 0.8);
+        graph.enqueue_set_value(right, 0, -0.4);
+        graph.enqueue_set_value(panner, 0, pan);
+        assert!(graph.enqueue_connect_ports(left, 0, source, 0));
+        assert!(graph.enqueue_connect_ports(right, 0, source, 1));
+        assert!(graph.enqueue_connect(source, panner));
+        assert!(graph.enqueue_connect(panner, DESTINATION));
+
+        graph
+    }
+
+    fn mono_graph_with_panner(channels: usize, pan: f32) -> Graph {
+        let mut graph = Graph::new(RATE, channels);
+        let panner = graph.add_node(NodeKind::Panner);
+        let mono = graph.add_node(NodeKind::Constant);
+
+        graph.enqueue_set_value(mono, 0, 1.0);
+        graph.enqueue_set_value(panner, 0, pan);
+        assert!(graph.enqueue_connect(mono, panner));
+        assert!(graph.enqueue_connect(panner, DESTINATION));
+
+        graph
+    }
+
+    #[test]
+    fn a_mono_input_is_split_by_equal_power() {
+        // cos and sin of a quarter turn: the centre is 0.707 of each rather than 0.5 of each, which is
+        // the whole point of equal power - a sound panned through the middle does not dip 3 dB.
+        let mut graph = mono_graph_with_panner(2, 0.0);
+        graph.render_quantum();
+
+        let expected = std::f64::consts::FRAC_PI_4.cos() as f32;
+
+        assert!((graph.block()[0] - expected).abs() < 1e-7, "left was {}", graph.block()[0]);
+        assert!((graph.block()[1] - expected).abs() < 1e-7, "right was {}", graph.block()[1]);
+    }
+
+    #[test]
+    fn a_mono_input_panned_hard_left_is_all_left() {
+        let mut graph = mono_graph_with_panner(2, -1.0);
+        graph.render_quantum();
+
+        assert_eq!(1.0, graph.block()[0], "the whole signal");
+        assert!(graph.block()[1].abs() < 1e-7, "and nothing on the right");
+    }
+
+    #[test]
+    fn a_stereo_input_panned_hard_left_folds_the_right_into_the_left() {
+        // The other law, and the one that gets written as if it were the mono law: at -1 the right
+        // channel is gone into the left rather than attenuated into it.
+        let mut graph = graph_with_panner(2, -1.0);
+        graph.render_quantum();
+
+        assert!((graph.block()[0] - 0.4).abs() < 1e-6, "left was {}", graph.block()[0]);
+        assert!(graph.block()[1].abs() < 1e-7, "right was {}", graph.block()[1]);
+    }
+
+    #[test]
+    fn a_stereo_input_panned_hard_right_is_the_mirror_image() {
+        let mut graph = graph_with_panner(2, 1.0);
+        graph.render_quantum();
+
+        assert!(graph.block()[0].abs() < 1e-7, "left was {}", graph.block()[0]);
+        assert!((graph.block()[1] - 0.4).abs() < 1e-6, "right was {}", graph.block()[1]);
+    }
+
+    #[test]
+    fn a_centred_stereo_input_passes_its_own_channels_through() {
+        let mut graph = graph_with_panner(2, 0.0);
+        graph.render_quantum();
+
+        assert!((graph.block()[0] - 0.8).abs() < 1e-6, "left was {}", graph.block()[0]);
+        assert!((graph.block()[1] + 0.4).abs() < 1e-6, "right was {}", graph.block()[1]);
+    }
+
+    #[test]
+    fn a_pan_beyond_hard_right_is_clamped_to_hard_right() {
+        // The managed AudioParam clamps, so a slider that is dragged past the end stops rather than
+        // panning somewhere behind the listener.
+        let mut graph = graph_with_panner(2, 7.0);
+        graph.render_quantum();
+
+        assert!(graph.block()[0].abs() < 1e-7, "left was {}", graph.block()[0]);
+        assert!((graph.block()[1] - 0.4).abs() < 1e-6, "right was {}", graph.block()[1]);
+    }
+
+    #[test]
+    fn a_panner_in_a_mono_graph_is_down_mixed_by_the_mixer() {
+        // Its output is a stereo pair whatever the graph is, so a mono context hears the average of
+        // the two - which is the mixer's 2-to-1 rule, not the panner's business.
+        let mut graph = mono_graph_with_panner(1, -1.0);
+        graph.render_quantum();
+
+        assert!((graph.block()[0] - 0.5).abs() < 1e-7, "got {}", graph.block()[0]);
     }
 
     #[test]

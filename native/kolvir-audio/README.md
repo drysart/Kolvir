@@ -189,18 +189,19 @@ a *source of load*, this is the managed graph itself, ported against it as the r
   `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
   from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
   C#'s rather than a tidier one;
-- five of the eighteen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
-  responses, with its once-per-quantum coefficient recomputation), and the routing pair
-  `ChannelSplitterNode` and `ChannelMergerNode`, which are what the port model exists for;
+- six of the eighteen nodes - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode` (all eight
+  responses, with its once-per-quantum coefficient recomputation), `StereoPannerNode`, and the routing
+  pair `ChannelSplitterNode` and `ChannelMergerNode`, which are what the port model exists for;
 - a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
   graph's node list grows and an index is also what an edge is.
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Seven cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Nine cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
-across the render, a shelf reading both gain and Q, and a splitter and merger routing both halves of
-a stereo signal - and all seven agree exactly on Windows x64 and macOS arm64. Every one of them builds
+across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
+a stereo signal, eight pan and width combinations, and a pan driven outside its range - and all nine
+agree exactly on Windows x64 and macOS arm64. Every one of them builds
 its graph through the command ring, so a mutation that arrived late or out of order would show up as a
 wrong sample rather than as a missing node.
 
@@ -221,9 +222,15 @@ Two things that harness taught, both of which would have been a wrong number lat
 - Slicing a port's arena at sixteen planes regardless of the port's width ran off the end for a
   splitter, whose outputs are one plane each. A port's arena is its own width now, which is also what
   makes a splitter's sixteen mono outputs fit in the same budget as one wide one.
+- `StereoPannerNode` has two laws, not one, and which applies is decided by the *input* width: a mono
+  input is split equal-power by `cos` and `sin` of a quarter turn, while a stereo input folds one
+  channel into the other. At hard right with `L = 0.8, R = -0.4` the right channel is `R + L` = **0.4**
+  rather than `0.8` - the first expectation I wrote was wrong, not the law. The pan parameter is
+  clamped to `[-1, 1]` on both sides, and that case is checked against the managed graph rather than
+  against a number I chose.
 
 Deliberately not here, and where the next slice starts: cycles, per-port channel counts that a node
-does not fix by name (a node with two inputs of different widths), and thirteen of the eighteen nodes.
+does not fix by name (a node with two inputs of different widths), and twelve of the eighteen nodes.
 
 ## The command ring
 

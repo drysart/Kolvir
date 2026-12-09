@@ -37,6 +37,9 @@ pub const KOLVIR_NODE_SPLITTER: u32 = 3;
 /// `ChannelMergerNode`: N mono inputs, one N-channel output.
 pub const KOLVIR_NODE_MERGER: u32 = 4;
 
+/// `StereoPannerNode`: one parameter - pan - and a stereo pair whatever arrives.
+pub const KOLVIR_NODE_PANNER: u32 = 5;
+
 /// The return codes every entry point uses.
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = -1;
@@ -49,6 +52,7 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
         KOLVIR_NODE_BIQUAD => Some(NodeKind::Biquad),
         KOLVIR_NODE_SPLITTER => Some(NodeKind::Splitter),
         KOLVIR_NODE_MERGER => Some(NodeKind::Merger),
+        KOLVIR_NODE_PANNER => Some(NodeKind::Panner),
         _ => None,
     }
 }
