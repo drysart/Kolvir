@@ -6,9 +6,10 @@ thread that holds the device's deadline, and does taking that thread out of the 
 
 The answer, measured on this machine, is yes and yes — a gen2 storm costs the managed render thread
 two orders of magnitude and blows the block deadline, and costs the Rust render thread nothing. With
-one qualifier that the last section of the measurement below makes unarguable: that holds for work
-that is itself native. The graph the feature actually ships, called from that thread through a
-managed worklet, is **worse off** than it was on a managed thread.
+one qualifier that the last part of the measurement below makes unarguable: that holds for work that
+is itself native. The graph the feature actually ships, called from that thread through a managed
+worklet, is no better off than it was on a managed thread — and on one of the two machines this was
+measured on, it is worse.
 
 ## The measurement
 
@@ -50,39 +51,46 @@ arms say what the difference is made of: `worklet` is a managed worklet that onl
 and `static` is that same thing reached through a plain static entry point instead of the per-call
 `GCHandle` lookup the binding uses.
 
+Calm, the whole graph renders in 0.10–0.20 ms of that 5.33 ms budget on Windows and 0.02–0.10 ms on
+macOS (the first pass on either costs a few milliseconds in JIT of the graph's render path, so the
+second pass is the number). Nothing overran, in any arm, without the storm.
+
+With the storm, on both machines - these are the `#1` rows; `#2` is the same shape:
+
 ```
-arm                     blocks    max block ns   overruns  render allocs  forced GCs
-graph, calm #1             376         4717000          0              0           0
-graph, storm #1            376        13579700          3              0       15567
-worklet, storm #1          361        17529800         26              0       19328
-static, storm #1           369        18042000         19              0       18571
-graph+rust, calm #1        377          114900          0              0           0
-graph+rust, storm #1       358        13252000         32              0       17479
-graph, calm #2             376          156000          0              0           0
-graph, storm #2            376         4859100          0              0       15709
-worklet, storm #2          357        13035800         25              0       19382
-static, storm #2           352        18889700         36              0       19780
-graph+rust, calm #2        378          193600          0              0           0
-graph+rust, storm #2       367        12327500         23              0       17270
+storm arms                  overruns / blocks       worst block        forced GCs
+                           Windows     macOS     Windows     macOS    Windows     macOS
+native, no managed code     0 / 756    0 / 843      9 µs       26 µs    19.5k      26.6k
+graph on a managed thread   3 / 376  210 / 375   13.6 ms    154 ms     15.6k     104.9k
+managed worklet (noop)     26 / 361   56 / 110   17.5 ms    139 ms     19.3k      27.2k
+managed worklet (static)   19 / 369    41 / 68   18.0 ms    113 ms     18.6k      27.4k
+graph on the native thread 32 / 358   56 /  82   13.3 ms    140 ms     17.5k      24.4k
 ```
 
-Read the `#2` calm rows for steady state: the whole graph renders in about 0.1–0.2 ms of a 5.33 ms
-budget. Pass `#1` pays for JIT of the graph's render path (4.7 ms), which is why both are shown.
+Two things are stable across both platforms and every run. **The arm with no managed code on the
+thread is immune** - tens of microseconds, never an overrun, storm or calm - and **no arrangement
+that runs managed code inside the block keeps the deadline**, whatever thread it runs on. On macOS
+that is unsparing: 41 overruns of 68 for the trivial worklet, 210 of 375 for the graph on its own
+managed thread.
 
-Under the storm the two arrangements separate, and not in the direction this prototype was hoping
-for. The managed driver missed 0–3 deadlines with a worst block of 4.9–13.6 ms; the native thread
-calling into the same graph missed **23–32** with a worst block of 12.3–13.3 ms. The mechanism is
-neither the graph nor the binding: `worklet` and `static` - a managed worklet that only zeroes the
-block, with and without the per-call handle lookup - miss 19–36 with 13–19 ms worst blocks, the same
-distribution. What costs the deadline is **entering managed code from a native thread while the
-collector is running**; every block crosses that boundary, so the graph's own cost never gets the
-chance to matter.
+What is *not* stable is the direction of the comparison between the two graph arms. On Windows the
+managed thread keeps the deadline and the native thread does not, by a factor of ten; on macOS both
+are mostly late and the difference disappears. The macOS storm was six times heavier (105k collections
+against 16k for the same two seconds of the same loop), so the two platforms are not measuring the
+same pressure - but within each platform the ordering holds, and the host thread is not what decides
+it.
 
-So moving the *thread* into Rust while the DSP stays managed makes the worst case worse than leaving
-it managed. The `native` arm at the top of this section is what immunity looks like - 9–400 µs with
-or without the storm, and never an overrun - and it is immune because nothing on it enters the CLR.
-That is the shape the engine would need for this to be worth shipping: the block's *work* native,
-not just the block's thread.
+The deciding variable looks like how much managed code the block runs: on macOS the 128-frame trivial
+stand-in at the top of this file was 6–13% late while the 256-frame graph on the same kind of thread
+was 56–67% late. That is consistent with a story where each safepoint a block passes is a chance to
+meet a collection in progress, and more managed work means more of them. Two arms make that the
+explanation rather than the graph's own cost: `worklet` and `static` only zero a block and are as
+late as `graph+rust`.
+
+So moving the *thread* into Rust while the DSP stays managed does not buy immunity - on Windows it
+costs it. The `native` arm is what immunity looks like, and it is immune because nothing on it enters
+the CLR. That is the shape the engine would need for this to be worth shipping: the block's *work*
+native, not just the block's thread.
 
 ### What this does and does not prove
 
@@ -95,9 +103,10 @@ not just the block's thread.
   mechanism. `static` and `worklet` show that the graph's work and the handle lookup are not what
   costs the deadline, which leaves the transition itself; whether that is a GC-poll handshake, a
   suspension, or both is not something this probe can see.
-- The storm is far more aggressive than a real application (20,000 forced gen2 collections in two
-  seconds). The number to trust is the **delta between calm and stormed within the same arm**, not
-  the absolute millisecond figures.
+- The storm is far more aggressive than a real application: the same forcing loop completed ~19,000
+  collections in two seconds on Windows and ~105,000 on macOS, so the two platforms are not under
+  the same pressure and their millisecond figures are not comparable across. The number to trust is
+  the **delta between calm and stormed within the same arm**, and the ordering within a platform.
 - Only the **null sink** was measured. The `cpal` device sink compiles and is behind the `device`
   feature, but no audio hardware was opened, so device latency, callback behaviour and
   `device_latency_us` are **unverified**.
