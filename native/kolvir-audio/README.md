@@ -121,7 +121,7 @@ native, not just the block's thread.
 
 ```pwsh
 cargo build --release            # native/kolvir-audio
-cargo test --release             # ABI layout, engine end to end, null-handle rejection
+cargo test --release             # ABI layout, engine end to end, allocation probe, the graph walk, automation
 cargo clippy --all-targets
 cargo fmt --check
 cbindgen --config cbindgen.toml --output kolvir_audio.h
@@ -173,6 +173,32 @@ owns the handle and the worklet's lifetime. Two things the trampoline has to do,
   thread attach; on a render thread that is a dropout, not a delay. `InstallWorklet` runs the
   worklet once against a scratch block, on the caller's thread, before the engine is started.
 
+## The graph
+
+Slice S0 of `dev-docs/NATIVE-AUDIO-PORT-SCOPE.md` - the walk, the port planes, the parameter
+resolution and the automation they read - is here. Where the earlier sections used the managed graph as
+a *source of load*, this is the managed graph itself, ported against it as the reference:
+
+- the walk and the port planes (`GraphRenderer`'s order, `AudioNodeCore`'s arena per port) in
+  `src/graph/mod.rs`, with the fan-in sum and the mono up-mix but no other part of the channel mixer;
+- parameter automation in `src/graph/automation.rs`, transcribed expression for expression from
+  `AudioParamTimeline.Evaluate`: a ramp starts at the previous event's time and value, a target decays
+  from the value in force when it starts, and the `f32`/`f64` split inside the interpolation is the
+  C#'s rather than a tidier one;
+- two of the eighteen nodes, `ConstantSourceNode` and `GainNode` - enough to be a graph;
+- a C ABI for it in `src/graph_abi.rs`, with nodes named by index rather than by pointer, because a
+  graph's node list grows and an index is also what an edge is.
+
+The point of it is `GraphParityTests` in the audio suite: the same graph built on
+`OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
+tolerance**. Three cases - a constant through a gain, a 128-frame ramp resolved per frame, and a mono
+source in a stereo context - and all three agree exactly on Windows x64 and macOS arm64. That is the
+harness the port scope says has to exist before any node is ported, and it now does.
+
+Deliberately not here, and where the next slice starts: the command ring (this graph is mutated
+directly from the control side, which is safe in a test and not in an application), the rest of the
+channel mixer, per-port channel counts, cycles, and sixteen of the eighteen nodes.
+
 ## What keeps it honest
 
 - `rust-toolchain.toml` pins the toolchain, and the test workflow reads the channel out of that file
@@ -192,6 +218,7 @@ This is an exploration branch. Deliberately absent:
   sizing are unverified.
 - The managed binding is a prototype's API surface, not the one this would ship behind: there is no
   `AudioProcessor` / `AudioWorkletNode` shape over it yet, and nothing in the graph selects it.
-  `KolvirAudioEngine` and the worklet path are reached by the tests and by `csharp/Probe`.
+  `KolvirAudioEngine`, `KolvirAudioGraph` and the worklet path are reached by the tests and by
+  `csharp/Probe`.
 
 Decide whether to move forward before any of the above is written.
