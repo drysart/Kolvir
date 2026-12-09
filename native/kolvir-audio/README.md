@@ -351,6 +351,29 @@ buffer source ends twice over - by running out and by being stopped - while an o
 its own to run into, so its stop is the only end there is. A test pins that the count is one, and that
 it is not incremented again on every later quantum.
 
+## The transform
+
+The convolver needs a transform every quantum in both directions and the analyser needs one whenever
+somebody reads a meter, and a second transform is a second thing to get wrong. So `src/fft.rs` is
+`Fft` transcribed, and like the wavetable bank it was ported before the nodes that need it: the
+interesting question is whether two runtimes build the same twiddles, and it is cheaper to answer that
+than to debug it later through a convolution.
+
+It is radix-2, iterative rather than recursive because it runs on the render thread, and it allocates
+nothing after construction - the bit-reversal order and the twiddles are computed once for the size it
+was built with. A span shorter than the transform is refused rather than padded, because a caller with
+fewer samples than points has a bug and filling the rest with zeroes would hide it; a span *longer*
+than the transform is transformed in its first points, which is what lets the convolver keep both
+halves of a real signal in one buffer.
+
+Every size from 2 to 4096, forwards and inverts identically on both sides, bin for bin, with **no
+tolerance at all** - and the round trip too, which is the same loop with a sign and a scale swapped and
+so the part a forward-only test would miss. That is worth contrasting with the wavetable bank: a
+twiddle's argument is `-2*pi*i/size`, which lies within one turn of zero, and in that range the two
+runtimes' `cos` and `sin` agree exactly. The bank could not say that, because a phasor's step for a high
+harmonic is an argument in the thousands of radians, and there they do not. Same two functions, opposite
+answers, decided entirely by how far round the circle the argument has been.
+
 ## Cycles
 
 A cycle is legal only through a `DelayNode`, and the walk needed nothing new for it: the DFS already
@@ -369,8 +392,8 @@ case pins both halves of it: the loop renders identically, and the illegal one i
 one by an exception and one by a counter.
 
 Deliberately not here, and where the next slice starts: four of the seventeen nodes - the convolver
-and the analyser, which need an FFT; the worklet, which is the one node that calls back into managed
-code on purpose; and the stream source.
+and the analyser, which now have the transform they need but not their nodes; the worklet, which is the
+one node that calls back into managed code on purpose; and the stream source.
 
 A gap that this list used to carry and that turned out not to exist: a node with two inputs of
 *different* widths. The only multi-input node in this graph is the merger, and its inputs are each

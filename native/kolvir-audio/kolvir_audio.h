@@ -200,6 +200,11 @@ typedef struct Control Control;
 typedef struct Engine Engine;
 
 /**
+ * One size's bit-reversal order and twiddles.
+ */
+typedef struct Fft Fft;
+
+/**
  * The graph: a destination, the nodes, and the order the walk visits them in.
  */
 typedef struct Graph Graph;
@@ -698,6 +703,55 @@ uint32_t kolvir_graph_pending_commands(struct Control *control);
  * `graph` must be a live graph pointer.
  */
 uint64_t kolvir_graph_refused_commands(struct Graph *graph);
+
+/**
+ * Builds a transform for `size` points and hands over its ownership.
+ *
+ * Returns null for a size a radix-2 transform cannot express, which is anything below two points or
+ * not a power of two.
+ */
+struct Fft *kolvir_fft_create(uint32_t size);
+
+/**
+ * Drops a transform. Null is a no-op, so a failed create needs no branch.
+ *
+ * # Safety
+ * `fft` must be a pointer [`kolvir_fft_create`] returned and not already dropped, or null.
+ */
+void kolvir_fft_destroy(struct Fft *fft);
+
+/**
+ * How many complex points a transform takes, or zero for a null pointer.
+ *
+ * # Safety
+ * `fft` must be a live transform pointer, or null.
+ */
+uint32_t kolvir_fft_size(struct Fft *fft);
+
+/**
+ * Transforms time domain to frequency domain, in place, over `size` points.
+ *
+ * # Returns
+ * Zero on success, and a negative code when the transform is null or the spans are shorter than the
+ * transform is: a caller with fewer samples than points has a bug rather than a short buffer.
+ *
+ * # Safety
+ * `fft` must be a live transform pointer, and each pointer must name at least `size` writable
+ * `f32`s.
+ */
+int32_t kolvir_fft_forward(struct Fft *fft, float *real, float *imaginary, uint32_t size);
+
+/**
+ * Transforms frequency domain back to time domain, in place, and scales by one over the size.
+ *
+ * # Returns
+ * Zero on success, and a negative code under the same conditions `kolvir_fft_forward` refuses.
+ *
+ * # Safety
+ * `fft` must be a live transform pointer, and each pointer must name at least `size` writable
+ * `f32`s.
+ */
+int32_t kolvir_fft_inverse(struct Fft *fft, float *real, float *imaginary, uint32_t size);
 
 /**
  * The samples in one table, so a caller sizes its copy without guessing.

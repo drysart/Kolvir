@@ -13,6 +13,8 @@
 mod alloc_probe;
 mod engine;
 mod graph_abi;
+pub mod fft;
+mod fft_abi;
 pub mod graph;
 mod render;
 mod sink;

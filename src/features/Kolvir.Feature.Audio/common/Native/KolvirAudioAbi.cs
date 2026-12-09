@@ -312,6 +312,21 @@ internal static class KolvirAudioAbi
     [DllImport(Library, EntryPoint = "kolvir_wavetable_read", ExactSpelling = true)]
     internal static extern float WaveTableRead(IntPtr bank, int band, double phase);
 
+    [DllImport(Library, EntryPoint = "kolvir_fft_create", ExactSpelling = true)]
+    internal static extern IntPtr FftCreate(uint size);
+
+    [DllImport(Library, EntryPoint = "kolvir_fft_destroy", ExactSpelling = true)]
+    internal static extern void FftDestroy(IntPtr fft);
+
+    [DllImport(Library, EntryPoint = "kolvir_fft_size", ExactSpelling = true)]
+    internal static extern uint FftSize(IntPtr fft);
+
+    [DllImport(Library, EntryPoint = "kolvir_fft_forward", ExactSpelling = true)]
+    internal static extern int FftForward(IntPtr fft, float[] real, float[] imaginary, uint size);
+
+    [DllImport(Library, EntryPoint = "kolvir_fft_inverse", ExactSpelling = true)]
+    internal static extern int FftInverse(IntPtr fft, float[] real, float[] imaginary, uint size);
+
     [DllImport(Library, EntryPoint = "kolvir_graph_connect", ExactSpelling = true)]
     internal static extern int ConnectNodes(
         IntPtr control,
