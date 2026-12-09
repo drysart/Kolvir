@@ -12,6 +12,8 @@
 
 mod alloc_probe;
 mod engine;
+mod graph_abi;
+pub mod graph;
 mod render;
 mod sink;
 

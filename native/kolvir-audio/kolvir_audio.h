@@ -23,7 +23,37 @@
 
 #define PARAM_COUNT 2
 
+/**
+ * `GainNode`: one parameter, `gain`.
+ */
+#define KOLVIR_NODE_GAIN 0
+
+/**
+ * `ConstantSourceNode`: one parameter, `offset`.
+ */
+#define KOLVIR_NODE_CONSTANT 1
+
+/**
+ * Frames in one render quantum: the specification's 128, the same on every machine for ever.
+ */
+#define FRAMES_PER_QUANTUM 128
+
+/**
+ * The widest one port of one node can be, as `AudioGraphConstants.MaxChannelsPerPort`.
+ */
+#define MAX_CHANNELS_PER_PORT 16
+
+/**
+ * The index of the destination, which every graph has from construction.
+ */
+#define DESTINATION 0
+
 typedef struct Engine Engine;
+
+/**
+ * The graph: a destination, the nodes, and the order the walk visits them in.
+ */
+typedef struct Graph Graph;
 
 typedef struct KolvirEngineOptionsV1 {
     uint32_t size;
@@ -93,6 +123,18 @@ typedef struct KolvirStatsV1 {
 } KolvirStatsV1;
 
 /**
+ * The graph's construction arguments.
+ */
+typedef struct KolvirGraphOptionsV1 {
+    /**
+     * `size_of::<KolvirGraphOptionsV1>()`. A caller smaller than this is refused.
+     */
+    uint32_t size;
+    uint32_t sample_rate;
+    uint32_t channels;
+} KolvirGraphOptionsV1;
+
+/**
  * The ABI this build speaks, for a caller that checks it by name.
  */
 uint32_t kolvir_audio_abi_version(void);
@@ -157,5 +199,94 @@ int32_t kolvir_engine_stats(struct Engine *engine, struct KolvirStatsV1 *stats);
  * `engine` must be a live handle.
  */
 const char *kolvir_engine_last_error(struct Engine *engine);
+
+/**
+ * Creates an empty graph: one destination node at index 0, and nothing else.
+ *
+ * # Safety
+ * `options` must point to a readable `KolvirGraphOptionsV1`, or be null.
+ */
+struct Graph *kolvir_graph_create(const struct KolvirGraphOptionsV1 *options);
+
+/**
+ * Destroys a graph. Null is a no-op, so a failed create needs no branch.
+ *
+ * # Safety
+ * `graph` must be a pointer this module returned and not already destroyed.
+ */
+void kolvir_graph_destroy(struct Graph *graph);
+
+/**
+ * The destination's index, which is always 0 and is here so a caller need not know that.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer, or null.
+ */
+int32_t kolvir_graph_destination(struct Graph *graph);
+
+/**
+ * Adds a node and returns its index, or a negative code.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_graph_add_node(struct Graph *graph, uint32_t kind);
+
+/**
+ * Connects one node's output to another's input.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_graph_connect(struct Graph *graph, int32_t source, int32_t destination);
+
+/**
+ * Sets a parameter's value in force before anything is scheduled on it, which is what an assignment
+ * to `AudioParam.Value` does when no automation is pending.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_set_value(struct Graph *graph, int32_t node, uint32_t param, float value);
+
+/**
+ * Steps a parameter to a value at a time and holds it.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_set_value_at_time(struct Graph *graph,
+                                      int32_t node,
+                                      uint32_t param,
+                                      float value,
+                                      double time);
+
+/**
+ * Ramps a parameter to a value at a time, from where the value would otherwise be.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+int32_t kolvir_node_linear_ramp_to_value_at_time(struct Graph *graph,
+                                                 int32_t node,
+                                                 uint32_t param,
+                                                 float value,
+                                                 double time);
+
+/**
+ * Renders `frames` frames into `out`, interleaved, advancing the graph's clock by the same amount.
+ *
+ * # Safety
+ * `out` must point to `frames * channels` writable floats.
+ */
+int32_t kolvir_graph_render(struct Graph *graph, float *out, uint32_t frames);
+
+/**
+ * How many channels the destination mixes, so a caller can size its buffer.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer.
+ */
+uint32_t kolvir_graph_channels(struct Graph *graph);
 
 #endif  /* KOLVIR_AUDIO_H */

@@ -121,4 +121,55 @@ internal static class KolvirAudioAbi
 
     [DllImport(Library, EntryPoint = "kolvir_engine_last_error", ExactSpelling = true)]
     internal static extern IntPtr LastError(IntPtr engine);
+
+    // The graph, which is slice S0 of dev-docs/NATIVE-AUDIO-PORT-SCOPE.md: the walk, the port planes,
+    // the parameter resolution, and two of the eighteen nodes. Nodes are named by index rather than by
+    // pointer because a graph's node list grows, and a pointer into it would be a stale copy after the
+    // first add - an index is also what an edge is, so the two spellings agree.
+
+    /// <summary>Which node to add, matching <c>KOLVIR_NODE_*</c> in the crate.</summary>
+    internal const uint NodeGain = 0;
+
+    internal const uint NodeConstant = 1;
+
+    /// <summary>The destination's index in every graph.</summary>
+    internal const int GraphDestination = 0;
+
+    /// <summary>Both ported nodes' only parameter: gain, and offset.</summary>
+    internal const uint NodeParam = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GraphOptions
+    {
+        public uint Size;
+        public uint SampleRate;
+        public uint Channels;
+    }
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_create", ExactSpelling = true)]
+    internal static extern IntPtr CreateGraph(ref GraphOptions options);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_destroy", ExactSpelling = true)]
+    internal static extern void DestroyGraph(IntPtr graph);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_add_node", ExactSpelling = true)]
+    internal static extern int AddNode(IntPtr graph, uint kind);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_connect", ExactSpelling = true)]
+    internal static extern int ConnectNodes(IntPtr graph, int source, int destination);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_value", ExactSpelling = true)]
+    internal static extern int SetParamValue(IntPtr graph, int node, uint param, float value);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_value_at_time", ExactSpelling = true)]
+    internal static extern int SetParamValueAtTime(IntPtr graph, int node, uint param, float value, double time);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_linear_ramp_to_value_at_time", ExactSpelling = true)]
+    internal static extern int RampParamToValueAtTime(IntPtr graph, int node, uint param, float value, double time);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_render", ExactSpelling = true)]
+    internal static extern unsafe int RenderGraph(IntPtr graph, float* output, uint frames);
+
+    [DllImport(Library, EntryPoint = "kolvir_graph_channels", ExactSpelling = true)]
+    internal static extern uint GraphChannelCount(IntPtr graph);
 }
