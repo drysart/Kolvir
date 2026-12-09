@@ -1094,6 +1094,138 @@ public sealed class GraphParityTests
         return result;
     }
 
+    [TestMethod]
+    public void ACycleThroughADelayRendersTheSameOnBothSides()
+    {
+        // The one thing a topological sort cannot do, and the reason a delay exists: the loop is legal
+        // because the delay supplies a quantum of latency, and the walk emits whichever node it reaches
+        // first - so that node reads the other's output from the quantum before. Every sample of the
+        // transient is compared, which is where a different reading of "a quantum late" would show.
+        foreach (var (delayFrames, extraGain, description) in new[]
+        {
+            (128.0, false, "one quantum of delay"),
+            (37.0, false, "a fractional quantum"),
+            (300.0, false, "more than a quantum"),
+            (128.0, true, "a longer loop"),
+        })
+        {
+            var managed = RenderManagedCycle(delayFrames, extraGain);
+            var native = RenderNativeCycle(delayFrames, extraGain);
+
+            CollectionAssert.AreEqual(managed, native, description);
+        }
+    }
+
+    [TestMethod]
+    public void ACycleThatNothingCanBreakIsRefusedOnBothSides()
+    {
+        // Nothing supplies latency, so there is nowhere for the loop to read from. The managed side
+        // throws at the call; the native side counts the refusal at the boundary, because the topology
+        // is the render half's - a difference a caller sees, and one worth pinning.
+        using var context = new OfflineAudioContext(1, Frames, SampleRate);
+
+        var first = new GainNode(context);
+        var second = new GainNode(context);
+
+        first.Connect(second);
+
+        Assert.ThrowsException<InvalidOperationException>(() => second.Connect(first));
+
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        var nativeFirst = graph.AddNode(KolvirAudioAbi.NodeGain);
+        var nativeSecond = graph.AddNode(KolvirAudioAbi.NodeGain);
+
+        Assert.IsTrue(graph.Connect(nativeFirst, nativeSecond), "the edge that is fine");
+        Assert.IsTrue(graph.Connect(nativeSecond, nativeFirst), "and the one that is not");
+
+        var result = new float[Frames];
+        graph.Render(result);
+
+        Assert.AreEqual(1u, graph.RefusedCommands, "refused at the boundary rather than at the call");
+    }
+
+    /// <summary>A constant through a gain, a delay, and back into the gain.</summary>
+    private static float[] RenderManagedCycle(double delayFrames, bool extraGain)
+    {
+        using var context = new OfflineAudioContext(1, Frames, SampleRate);
+
+        var source = new ConstantSourceNode(context);
+        var gain = new GainNode(context);
+        var delay = new DelayNode(context, 0.01);
+
+        gain.Gain.Value = 0.5f;
+        delay.DelayTime.Value = (float)(delayFrames / SampleRate);
+
+        source.Connect(gain);
+
+        if (extraGain)
+        {
+            // The loop goes through a second gain as well, so it is longer than the delay alone and
+            // the walk has more than one way to order it.
+            var second = new GainNode(context);
+
+            second.Gain.Value = 0.75f;
+            gain.Connect(second).Connect(delay);
+            delay.Connect(gain);
+            delay.Connect(context.Destination);
+        }
+        else
+        {
+            gain.Connect(delay);
+            delay.Connect(gain);
+            delay.Connect(context.Destination);
+        }
+
+        source.Start();
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 1, Frames);
+    }
+
+    private static float[] RenderNativeCycle(double delayFrames, bool extraGain)
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var gain = graph.AddNode(KolvirAudioAbi.NodeGain);
+        var delay = graph.AddNode(KolvirAudioAbi.NodeDelay, maxDelay: 0.01f);
+
+        Assert.IsTrue(graph.SetValue(gain, KolvirAudioAbi.NodeParam, 0.5f));
+        Assert.IsTrue(graph.SetValue(delay, KolvirAudioAbi.NodeParam, (float)(delayFrames / SampleRate)));
+
+        Assert.IsTrue(graph.Connect(source, gain));
+
+        if (extraGain)
+        {
+            var second = graph.AddNode(KolvirAudioAbi.NodeGain);
+
+            Assert.IsTrue(graph.SetValue(second, KolvirAudioAbi.NodeParam, 0.75f));
+            Assert.IsTrue(graph.Connect(gain, second));
+            Assert.IsTrue(graph.Connect(second, delay));
+            Assert.IsTrue(graph.Connect(delay, gain));
+            Assert.IsTrue(graph.Connect(delay, KolvirAudioGraph.Destination));
+        }
+        else
+        {
+            Assert.IsTrue(graph.Connect(gain, delay));
+            Assert.IsTrue(graph.Connect(delay, gain));
+            Assert.IsTrue(graph.Connect(delay, KolvirAudioGraph.Destination));
+        }
+
+        var result = new float[Frames];
+        graph.Render(result);
+
+        Assert.AreEqual(0u, graph.RefusedCommands, "a legal loop is not refused");
+
+        return result;
+    }
+
     /// <summary>Builds a constant into a gain into the destination, and renders it.</summary>
     private static float[] RenderManaged(
         int channels,

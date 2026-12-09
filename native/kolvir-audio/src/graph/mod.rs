@@ -5,12 +5,14 @@
 //! parameter resolution and the automation they read - plus the command ring, which is what makes the
 //! whole thing usable from an application thread rather than only from a test.
 //!
-//! Ported today: `AudioNodeCore`'s planes and edges, `GraphRenderer`'s walk and parameter fill,
+//! Ported today: `AudioNodeCore`'s planes and edges, `GraphRenderer`'s walk and parameter fill - and
+//! its handling of a cycle through a delay,
 //! `AudioParamTimeline`'s evaluation, `CommandRing`, the command application `ApplyCommands` does, the
 //! channel mixer, and eleven processors - `ConstantSourceNode`, `GainNode`, `BiquadFilterNode`,
 //! `StereoPannerNode`, `DelayNode`, `IIRFilterNode`, `WaveShaperNode`, `DynamicsCompressorNode`,
 //! `AudioBufferSourceNode`, `ChannelSplitterNode` and `ChannelMergerNode`.
-//! Not ported, and named where it matters: cycles, and seven of the eighteen nodes.
+//! Not ported, and named where it matters: seven of the eighteen nodes, and a node whose two inputs are
+//! of different widths.
 
 pub mod automation;
 pub mod command;
@@ -1086,6 +1088,9 @@ pub struct Graph {
     order: Vec<usize>,
     visited: Vec<bool>,
     stack: Vec<(usize, usize)>,
+    /// Scratch for the cycle check: which nodes it has already looked at, and what is left to look at.
+    cycle_marks: Vec<bool>,
+    cycle_stack: Vec<(usize, bool)>,
     scratch: Vec<f32>,
     block: Vec<f32>,
     order_dirty: bool,
@@ -1639,6 +1644,8 @@ impl Graph {
             order: Vec::with_capacity(node_capacity),
             visited: vec![false; node_capacity],
             stack: Vec::with_capacity(node_capacity),
+            cycle_marks: vec![false; node_capacity],
+            cycle_stack: Vec::with_capacity(node_capacity),
             scratch: vec![0.0; MAX_CHANNELS_PER_PORT * FRAMES_PER_QUANTUM],
             block: vec![0.0; channels * FRAMES_PER_QUANTUM],
             order_dirty: true,
@@ -2102,6 +2109,12 @@ impl Graph {
                 }
 
                 if self.nodes[other].incoming.len() == EDGE_CAPACITY {
+                    self.refused += 1;
+                    return;
+                }
+
+                // Before the edge exists, so the check never sees the loop it is being asked about.
+                if self.closes_an_unrenderable_cycle(node, other) {
                     self.refused += 1;
                     return;
                 }
@@ -3062,6 +3075,52 @@ impl Graph {
         }
 
         Ok(())
+    }
+
+    /// Whether connecting one node to another would close a cycle that nothing in it can render.
+    ///
+    /// A cycle is legal only through a `DelayNode`, which supplies a quantum of latency: the walk
+    /// emits whichever node of the loop it reaches first, so that node reads the other's output from
+    /// the quantum before. Without a delay there is no such reading - the loop would be a node feeding
+    /// itself out of nowhere - which is why the managed graph refuses the edge rather than rendering
+    /// something arbitrary.
+    ///
+    /// The managed check runs on the connection's own thread, because it keeps a copy of the topology.
+    /// This one runs where the topology lives, at the boundary that applies the edge, and counts the
+    /// refusal: the app-facing layer keeps its own edges and can still throw before it gets here.
+    fn closes_an_unrenderable_cycle(&mut self, source: usize, destination: usize) -> bool {
+        for mark in self.cycle_marks.iter_mut() {
+            *mark = false;
+        }
+
+        self.cycle_stack.clear();
+        self.cycle_stack.push((destination, false));
+
+        while let Some((node, breaker_seen)) = self.cycle_stack.pop() {
+            let breaks = breaker_seen || self.nodes[node].kind == Some(NodeKind::Delay);
+
+            if node == source {
+                return !breaks;
+            }
+
+            if self.cycle_marks[node] {
+                continue;
+            }
+
+            self.cycle_marks[node] = true;
+
+            // Every node this one feeds, which is a scan of the incoming lists: a connect is rare and
+            // a graph is small, and an adjacency index would be a second topology to keep in step.
+            for other in 0..self.slots {
+                for edge in self.nodes[other].incoming.iter() {
+                    if edge.source == node {
+                        self.cycle_stack.push((other, breaks));
+                    }
+                }
+            }
+        }
+
+        false
     }
 
     /// Recomputes the walk: each node after everything that feeds it, starting from the destination.
@@ -4403,6 +4462,78 @@ mod tests {
         let allocations = crate::alloc_probe::end();
 
         assert_eq!(0, allocations, "the render thread allocated");
+    }
+
+    #[test]
+    fn a_cycle_through_a_delay_is_accepted_and_fed_back_a_quantum_late() {
+        // The delay is what makes a loop legal: gain -> delay -> gain, with the delay's own output
+        // going into the delay again. The walk emits the gain first, so the gain reads what the delay
+        // produced a quantum ago - which is why the first quantum is silent and the second is not.
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+        let gain = graph.add_node(NodeKind::Gain);
+        let delay = graph.add_node_of_config(
+            NodeKind::Delay,
+            Config::delay(FRAMES_PER_QUANTUM as f32 / RATE as f32),
+        );
+
+        graph.enqueue_set_value(gain, 0, 0.5);
+        graph.enqueue_set_value(delay, 0, FRAMES_PER_QUANTUM as f32 / RATE as f32);
+
+        assert!(graph.enqueue_connect(source, gain));
+        assert!(graph.enqueue_connect(gain, delay));
+        assert!(graph.enqueue_connect(delay, gain), "the edge that closes the loop");
+        assert!(graph.enqueue_connect(delay, DESTINATION));
+
+        graph.render_quantum();
+        assert_eq!(0.0, graph.block()[0], "an empty line feeds back nothing");
+        assert_eq!(0, graph.refused_commands());
+
+        graph.render_quantum();
+        assert_eq!(0.5, graph.block()[0], "then the gain's own half");
+
+        graph.render_quantum();
+        assert_eq!(0.5, graph.block()[0], "and the same again, one quantum behind");
+
+        graph.render_quantum();
+        assert_eq!(0.75, graph.block()[0], "then the loop starts to build");
+    }
+
+    #[test]
+    fn a_cycle_with_nothing_to_break_it_is_refused() {
+        let mut graph = Graph::new(RATE, 1);
+        let first = graph.add_node(NodeKind::Gain);
+        let second = graph.add_node(NodeKind::Gain);
+        let source = graph.add_node(NodeKind::Constant);
+
+        assert!(graph.enqueue_connect(source, first));
+        assert!(graph.enqueue_connect(first, second));
+        assert!(graph.enqueue_connect(second, first), "which would close the loop");
+
+        graph.render_quantum();
+
+        assert_eq!(1, graph.refused_commands(), "refused at the boundary");
+    }
+
+    #[test]
+    fn a_cycle_whose_only_latency_is_two_hops_away_is_still_refused() {
+        // The delay has to be *on* the loop. A delay feeding a node that feeds back into it is fine;
+        // the same delay on a different branch is not, because the loop still has nowhere to read from.
+        let mut graph = Graph::new(RATE, 1);
+        let first = graph.add_node(NodeKind::Gain);
+        let second = graph.add_node(NodeKind::Gain);
+        let delay = graph.add_node_of_config(
+            NodeKind::Delay,
+            Config::delay(FRAMES_PER_QUANTUM as f32 / RATE as f32),
+        );
+
+        assert!(graph.enqueue_connect(first, delay), "the delay, but off the loop");
+        assert!(graph.enqueue_connect(first, second));
+        assert!(graph.enqueue_connect(second, first));
+
+        graph.render_quantum();
+
+        assert_eq!(1, graph.refused_commands(), "the loop between the two gains has no delay in it");
     }
 
     #[test]

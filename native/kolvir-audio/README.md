@@ -198,7 +198,7 @@ a *source of load*, this is the managed graph itself, ported against it as the r
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Twenty-six cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
+tolerance**. Thirty-one cases - a constant through a gain, a 128-frame ramp resolved per frame, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
@@ -208,7 +208,8 @@ delay asked for longer than its line, a stereo delay, a five-tap filter with fee
 entry, a shaper with no curve at all, a shaper given two curves before a boundary, four compressor
 curves across both sides of the threshold, four pairs of time constants, a compressor following a
 signal that arrives and leaves, a buffer source in four widths and rates, four combinations of start
-time and offset, three loop regions, and a source read at two rates - and all twenty-six agree exactly
+time and offset, three loop regions, a source read at two rates, four feedback loops through a delay,
+and a cycle that nothing can break - and all thirty-one agree exactly
 on Windows x64 and macOS arm64. Every one of them builds
 its graph through the command ring, so a mutation that arrived late or out of order would show up as a
 wrong sample rather than as a missing node.
@@ -288,8 +289,25 @@ What that harness has taught so far, each of which would have been a wrong numbe
   event raised after the walk; a native graph has no application callback in the render region, so it
   counts (`ended`) and a caller polls, which is a deliberate divergence rather than an oversight.
 
-Deliberately not here, and where the next slice starts: cycles, per-port channel counts that a node
-does not fix by name (a node with two inputs of different widths), and seven of the eighteen nodes.
+## Cycles
+
+A cycle is legal only through a `DelayNode`, and the walk needed nothing new for it: the DFS already
+marks a node before descending, so the node that closes a loop is simply never revisited - whichever
+node of the loop the walk reaches first is emitted first, and it reads the other's output plane from
+the quantum before. That is the delay's "128 frames whatever `DelayTime` says", and it is a property of
+the ordering rather than of the delay.
+
+What was missing was the refusal. A loop with nothing in it that supplies latency has no reading to do,
+so the managed graph throws when the edge is connected. The native check runs where the topology lives,
+at the boundary that applies the edge, and counts the refusal instead - because the topology is the
+render half's and a control half that kept a copy would be a second source of truth to keep in step.
+The app-facing layer keeps its own edges and can still throw before the command is ever enqueued; the
+native refusal is the backstop underneath it. That is a difference a caller can see today, and a parity
+case pins both halves of it: the loop renders identically, and the illegal one is refused on both sides,
+one by an exception and one by a counter.
+
+Deliberately not here, and where the next slice starts: per-port channel counts that a node does not
+fix by name (a node with two inputs of different widths), and seven of the eighteen nodes.
 
 ## The command ring
 
