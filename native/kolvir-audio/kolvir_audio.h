@@ -39,6 +39,16 @@
 #define KOLVIR_NODE_BIQUAD 2
 
 /**
+ * `ChannelSplitterNode`: one N-channel input, N mono outputs.
+ */
+#define KOLVIR_NODE_SPLITTER 3
+
+/**
+ * `ChannelMergerNode`: N mono inputs, one N-channel output.
+ */
+#define KOLVIR_NODE_MERGER 4
+
+/**
  * Frames in one render quantum: the specification's 128, the same on every machine for ever.
  */
 #define FRAMES_PER_QUANTUM 128
@@ -52,6 +62,16 @@
  * The most parameters any node has, which is a filter's frequency, detune, Q and gain.
  */
 #define MAX_PARAMS_PER_NODE 4
+
+/**
+ * The most ports a node has: a splitter's sixteen outputs or a merger's sixteen inputs.
+ */
+#define MAX_PORTS 16
+
+/**
+ * Plane slots per node: sixteen channels of input plus sixteen of output, however they are spread.
+ */
+#define MAX_PORT_PLANES (2 * MAX_CHANNELS_PER_PORT)
 
 /**
  * How many nodes a graph holds unless its options say otherwise.
@@ -305,28 +325,60 @@ int32_t kolvir_graph_destination(struct Graph *graph);
 /**
  * Adds a node and returns its slot, which becomes valid at the next quantum boundary.
  *
+ * `width` is how many ports a splitter or a merger is built with, and is ignored by every other kind.
+ *
  * # Safety
  * `control` must be a pointer [`kolvir_graph_control`] returned, and the graph it belongs to must be
  * live.
  */
 int32_t kolvir_graph_add_node(struct Control *control,
-                              uint32_t kind);
+                              uint32_t kind,
+                              uint32_t width);
 
 /**
- * Connects one node's output to another's input.
+ * Connects one node's output port to another's input port.
  *
  * # Safety
  * `control` must be a live control pointer.
  */
-int32_t kolvir_graph_connect(struct Control *control, int32_t source, int32_t destination);
+int32_t kolvir_graph_connect(struct Control *control,
+                             int32_t source,
+                             int32_t source_port,
+                             int32_t destination,
+                             int32_t destination_port);
 
 /**
- * Removes one edge between two nodes.
+ * Removes one edge between two node ports.
  *
  * # Safety
  * `control` must be a live control pointer.
  */
-int32_t kolvir_graph_disconnect(struct Control *control, int32_t source, int32_t destination);
+int32_t kolvir_graph_disconnect(struct Control *control,
+                                int32_t source,
+                                int32_t source_port,
+                                int32_t destination,
+                                int32_t destination_port);
+
+/**
+ * Chooses how a node decides its own width, as the managed `ChannelCountMode`'s value.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_channel_count(struct Control *control,
+                                      int32_t node,
+                                      uint32_t mode,
+                                      uint32_t count);
+
+/**
+ * Chooses how a node mixes what arrives: `0` for speakers, `1` for discrete.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_interpretation(struct Control *control,
+                                       int32_t node,
+                                       uint32_t interpretation);
 
 /**
  * Sets a parameter's value as soon as the render thread sees it, which is what an assignment to

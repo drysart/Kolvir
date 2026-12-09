@@ -68,24 +68,44 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     /// <summary>
     /// Adds a node and returns its slot, which becomes usable at the next quantum boundary.
     /// </summary>
-    internal int AddNode(uint kind)
+    /// <param name="kind">Which node, one of <c>KolvirAudioAbi.Node*</c>.</param>
+    /// <param name="width">Ports for a splitter or a merger; ignored by every other node.</param>
+    internal int AddNode(uint kind, int width = 1)
     {
-        var slot = KolvirAudioAbi.AddNode(_control, kind);
+        var slot = KolvirAudioAbi.AddNode(_control, kind, (uint)width);
 
         return slot >= 0
             ? slot
             : throw new InvalidOperationException("the graph has no room for another node");
     }
 
-    /// <summary>Connects one node's output to another's input.</summary>
-    /// <returns>False when the queue was full, in which case the edge was dropped and counted.</returns>
-    internal bool Connect(int source, int destination) =>
-        Enqueue(KolvirAudioAbi.ConnectNodes(_control, source, destination), "connection");
+    /// <summary>Connects one node's output port to another's input port.</summary>
+    internal bool Connect(int source, int sourcePort, int destination, int destinationPort) =>
+        Enqueue(
+            KolvirAudioAbi.ConnectNodes(_control, source, sourcePort, destination, destinationPort),
+            "connection");
 
-    /// <summary>Removes one edge between two nodes.</summary>
-    /// <returns>False when the queue was full.</returns>
-    internal bool Disconnect(int source, int destination) =>
-        Enqueue(KolvirAudioAbi.DisconnectNodes(_control, source, destination), "disconnection");
+    /// <summary>Connects two nodes' first ports.</summary>
+    internal bool Connect(int source, int destination) => Connect(source, 0, destination, 0);
+
+    /// <summary>Removes one edge between two ports.</summary>
+    internal bool Disconnect(int source, int sourcePort, int destination, int destinationPort) =>
+        Enqueue(
+            KolvirAudioAbi.DisconnectNodes(_control, source, sourcePort, destination, destinationPort),
+            "disconnection");
+
+    /// <summary>Removes one edge between two nodes' first ports.</summary>
+    internal bool Disconnect(int source, int destination) => Disconnect(source, 0, destination, 0);
+
+    /// <summary>Chooses how a node decides its own width.</summary>
+    internal bool SetChannelCount(int node, uint mode, int count) =>
+        Enqueue(KolvirAudioAbi.SetChannelCount(_control, node, mode, (uint)count), "channel count");
+
+    /// <summary>Chooses how a node mixes widths that differ.</summary>
+    internal bool SetInterpretation(int node, uint interpretation) =>
+        Enqueue(
+            KolvirAudioAbi.SetInterpretation(_control, node, interpretation),
+            "interpretation");
 
     /// <summary>Sets a parameter's value as soon as the render thread sees it.</summary>
     /// <returns>False when the queue was full.</returns>

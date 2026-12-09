@@ -217,6 +217,85 @@ public sealed class GraphParityTests
         return output;
     }
 
+    [TestMethod]
+    public void ASplitterAndAMergerRouteTheSameChannelsOnBothSides()
+    {
+        // The routing pair, and the port model's real test: a stereo source split, one half scaled,
+        // both halves merged back. A splitter whose ports were swapped, or a merger that skipped an
+        // input nobody connected, changes one of these samples.
+        var managed = RenderManagedRouting();
+        var native = RenderNativeRouting();
+
+        CollectionAssert.AreEqual(managed, native, "a splitter and a merger");
+
+        Assert.AreEqual(0.4f, native[0], 1e-7f, "the scaled left half");
+        Assert.AreEqual(-0.3f, native[1], 1e-7f, "the untouched right half");
+    }
+
+    /// <summary>Constant 0.8 and -0.3 into a merger, split, one half halved, merged back.</summary>
+    private static float[] RenderManagedRouting()
+    {
+        using var context = new OfflineAudioContext(2, Frames, SampleRate);
+
+        var left = new ConstantSourceNode(context);
+        var right = new ConstantSourceNode(context);
+        var source = new ChannelMergerNode(context, numberOfInputs: 2);
+        var splitter = new ChannelSplitterNode(context, numberOfOutputs: 2);
+        var gain = new GainNode(context);
+        var output = new ChannelMergerNode(context, numberOfInputs: 2);
+
+        left.Offset.Value = 0.8f;
+        right.Offset.Value = -0.3f;
+        gain.Gain.Value = 0.5f;
+
+        left.Connect(source, output: 0, input: 0);
+        right.Connect(source, output: 0, input: 1);
+        source.Connect(splitter);
+        splitter.Connect(gain, output: 0, input: 0);
+        gain.Connect(output, output: 0, input: 0);
+        splitter.Connect(output, output: 1, input: 1);
+        output.Connect(context.Destination);
+
+        left.Start();
+        right.Start();
+
+        using var rendered = context.RenderToBuffer();
+
+        return Interleave(rendered, 2, Frames);
+    }
+
+    private static float[] RenderNativeRouting()
+    {
+        KolvirAudioNative.EnsureLoaded();
+
+        using var graph = KolvirAudioGraph.Create(SampleRate, 2);
+        Assert.IsNotNull(graph, "the graph took its options");
+
+        var left = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var right = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var source = graph.AddNode(KolvirAudioAbi.NodeMerger, width: 2);
+        var splitter = graph.AddNode(KolvirAudioAbi.NodeSplitter, width: 2);
+        var gain = graph.AddNode(KolvirAudioAbi.NodeGain);
+        var output = graph.AddNode(KolvirAudioAbi.NodeMerger, width: 2);
+
+        graph.SetValue(left, KolvirAudioAbi.NodeParam, 0.8f);
+        graph.SetValue(right, KolvirAudioAbi.NodeParam, -0.3f);
+        graph.SetValue(gain, KolvirAudioAbi.NodeParam, 0.5f);
+
+        Assert.IsTrue(graph.Connect(left, 0, source, 0));
+        Assert.IsTrue(graph.Connect(right, 0, source, 1));
+        Assert.IsTrue(graph.Connect(source, splitter));
+        Assert.IsTrue(graph.Connect(splitter, 0, gain, 0));
+        Assert.IsTrue(graph.Connect(gain, 0, output, 0));
+        Assert.IsTrue(graph.Connect(splitter, 1, output, 1));
+        Assert.IsTrue(graph.Connect(output, KolvirAudioGraph.Destination));
+
+        var result = new float[Frames * 2];
+        graph.Render(result);
+
+        return result;
+    }
+
     /// <summary>Builds a constant into a gain into the destination, and renders it.</summary>
     private static float[] RenderManaged(
         int channels,

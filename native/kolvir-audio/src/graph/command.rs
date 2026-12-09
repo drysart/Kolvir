@@ -5,7 +5,7 @@
 //! has to be disposed with the nodes rather than before them. A native command carries numbers, so a
 //! command in flight holds nothing alive and a graph can be torn down without draining first.
 
-use crate::graph::{FilterType, NodeKind};
+use crate::graph::{FilterType, Interpretation, NodeKind};
 
 /// What a command does when its turn comes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -13,10 +13,10 @@ pub enum CommandKind {
     /// A slot exists and holds a node of the given kind: nothing may render it yet.
     Register,
 
-    /// Make one edge between two node slots.
+    /// Make one edge between two node ports.
     Connect,
 
-    /// Remove one edge between two node slots.
+    /// Remove one edge between two node ports.
     Disconnect,
 
     /// A parameter steps to a value as soon as the render thread sees it, which is what an assignment
@@ -34,9 +34,19 @@ pub enum CommandKind {
 
     /// A node's response changes, which only a filter responds to.
     SetFilterType,
+
+    /// A node changes how it decides its own width.
+    SetChannelCount,
+
+    /// A node changes how it mixes what arrives when the widths differ.
+    SetInterpretation,
 }
 
 /// One thing the render thread must do at the next quantum boundary.
+///
+/// Every field is a number, and each is named for what it means rather than reused: a port is a port
+/// and a width is a width. Overloading one field for two jobs is how a command ends up meaning
+/// something no reader can see.
 #[derive(Clone, Copy, Debug)]
 pub struct Command {
     pub kind: CommandKind,
@@ -44,11 +54,20 @@ pub struct Command {
     /// The node the command is about, or the slot a `Register` claims.
     pub node: u32,
 
-    /// A parameter index, a node kind, or a filter type, depending on `kind`.
+    /// A parameter index, a node kind, a filter type or a channel-count mode, depending on `kind`.
     pub detail: u32,
 
     /// The far end of an edge.
     pub other: u32,
+
+    /// The output port an edge leaves.
+    pub port: u32,
+
+    /// The input port an edge arrives at.
+    pub target_port: u32,
+
+    /// How many ports a splitter or a merger is built with, or a node's explicit channel count.
+    pub width: u32,
 
     /// The value a parameter takes.
     pub value: f32,
@@ -68,37 +87,55 @@ impl Command {
             node: 0,
             detail: 0,
             other: 0,
+            port: 0,
+            target_port: 0,
+            width: 0,
             value: 0.0,
             time: 0.0,
             time_constant: 0.0,
         }
     }
 
-    /// Asks for a slot to hold a node of `kind`.
-    pub const fn register(slot: usize, kind: NodeKind) -> Self {
+    /// Asks for a slot to hold a node of `kind`, `width` ports wide.
+    pub const fn register(slot: usize, kind: NodeKind, width: usize) -> Self {
         Self {
             node: slot as u32,
             detail: kind as u32,
+            width: width as u32,
             ..Self::empty()
         }
     }
 
-    /// Asks for an edge from `source`'s output to `destination`'s input.
-    pub const fn connect(source: usize, destination: usize) -> Self {
+    /// Asks for an edge from one output port to one input port.
+    pub const fn connect(
+        source: usize,
+        source_port: usize,
+        destination: usize,
+        destination_port: usize,
+    ) -> Self {
         Self {
             kind: CommandKind::Connect,
             node: source as u32,
+            port: source_port as u32,
             other: destination as u32,
+            target_port: destination_port as u32,
             ..Self::empty()
         }
     }
 
-    /// Asks for an edge between the same two nodes to be removed.
-    pub const fn disconnect(source: usize, destination: usize) -> Self {
+    /// Asks for one edge between two ports to be removed.
+    pub const fn disconnect(
+        source: usize,
+        source_port: usize,
+        destination: usize,
+        destination_port: usize,
+    ) -> Self {
         Self {
             kind: CommandKind::Disconnect,
             node: source as u32,
+            port: source_port as u32,
             other: destination as u32,
+            target_port: destination_port as u32,
             ..Self::empty()
         }
     }
@@ -139,7 +176,13 @@ impl Command {
     }
 
     /// Approaches `value` from `time`, with a time constant in seconds.
-    pub const fn set_target(node: usize, param: usize, value: f32, time: f64, time_constant: f64) -> Self {
+    pub const fn set_target(
+        node: usize,
+        param: usize,
+        value: f32,
+        time: f64,
+        time_constant: f64,
+    ) -> Self {
         Self {
             kind: CommandKind::SetTarget,
             node: node as u32,
@@ -157,6 +200,27 @@ impl Command {
             kind: CommandKind::SetFilterType,
             node: node as u32,
             detail: filter_type as u32,
+            ..Self::empty()
+        }
+    }
+
+    /// Changes how a node mixes what arrives when the widths differ.
+    pub const fn set_interpretation(node: usize, interpretation: Interpretation) -> Self {
+        Self {
+            kind: CommandKind::SetInterpretation,
+            node: node as u32,
+            detail: interpretation as u32,
+            ..Self::empty()
+        }
+    }
+
+    /// Changes how a node decides its own width.
+    pub const fn set_channel_count(node: usize, mode: u32, count: u32) -> Self {
+        Self {
+            kind: CommandKind::SetChannelCount,
+            node: node as u32,
+            detail: mode,
+            width: count,
             ..Self::empty()
         }
     }

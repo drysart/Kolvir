@@ -134,6 +134,22 @@ internal static class KolvirAudioAbi
 
     internal const uint NodeBiquad = 2;
 
+    internal const uint NodeSplitter = 3;
+
+    internal const uint NodeMerger = 4;
+
+    /// <summary>How a node decides its own width, matching <c>ChannelCountMode</c> in the crate.</summary>
+    internal const uint ChannelModeMax = 0;
+
+    internal const uint ChannelModeClampedMax = 1;
+
+    internal const uint ChannelModeExplicit = 2;
+
+    /// <summary>How a node mixes widths that differ, matching <c>Interpretation</c> in the crate.</summary>
+    internal const uint InterpretationSpeakers = 0;
+
+    internal const uint InterpretationDiscrete = 1;
+
     /// <summary>The destination's index in every graph.</summary>
     internal const int GraphDestination = 0;
 
@@ -195,13 +211,29 @@ internal static class KolvirAudioAbi
     internal static extern IntPtr GraphControl(IntPtr graph);
 
     [DllImport(Library, EntryPoint = "kolvir_graph_add_node", ExactSpelling = true)]
-    internal static extern int AddNode(IntPtr control, uint kind);
+    internal static extern int AddNode(IntPtr control, uint kind, uint width);
 
     [DllImport(Library, EntryPoint = "kolvir_graph_connect", ExactSpelling = true)]
-    internal static extern int ConnectNodes(IntPtr control, int source, int destination);
+    internal static extern int ConnectNodes(
+        IntPtr control,
+        int source,
+        int sourcePort,
+        int destination,
+        int destinationPort);
 
     [DllImport(Library, EntryPoint = "kolvir_graph_disconnect", ExactSpelling = true)]
-    internal static extern int DisconnectNodes(IntPtr control, int source, int destination);
+    internal static extern int DisconnectNodes(
+        IntPtr control,
+        int source,
+        int sourcePort,
+        int destination,
+        int destinationPort);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_channel_count", ExactSpelling = true)]
+    internal static extern int SetChannelCount(IntPtr control, int node, uint mode, uint count);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_interpretation", ExactSpelling = true)]
+    internal static extern int SetInterpretation(IntPtr control, int node, uint interpretation);
 
     [DllImport(Library, EntryPoint = "kolvir_node_set_value", ExactSpelling = true)]
     internal static extern int SetParamValue(IntPtr control, int node, uint param, float value);

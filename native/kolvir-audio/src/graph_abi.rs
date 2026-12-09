@@ -31,6 +31,12 @@ pub const KOLVIR_NODE_CONSTANT: u32 = 1;
 /// `BiquadFilterNode`: four parameters - frequency, detune, Q, gain - and a response.
 pub const KOLVIR_NODE_BIQUAD: u32 = 2;
 
+/// `ChannelSplitterNode`: one N-channel input, N mono outputs.
+pub const KOLVIR_NODE_SPLITTER: u32 = 3;
+
+/// `ChannelMergerNode`: N mono inputs, one N-channel output.
+pub const KOLVIR_NODE_MERGER: u32 = 4;
+
 /// The return codes every entry point uses.
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = -1;
@@ -41,6 +47,8 @@ fn node_kind(kind: u32) -> Option<NodeKind> {
         KOLVIR_NODE_GAIN => Some(NodeKind::Gain),
         KOLVIR_NODE_CONSTANT => Some(NodeKind::Constant),
         KOLVIR_NODE_BIQUAD => Some(NodeKind::Biquad),
+        KOLVIR_NODE_SPLITTER => Some(NodeKind::Splitter),
+        KOLVIR_NODE_MERGER => Some(NodeKind::Merger),
         _ => None,
     }
 }
@@ -141,11 +149,13 @@ pub unsafe extern "C" fn kolvir_graph_destination(graph: *mut Graph) -> i32 {
 
 /// Adds a node and returns its slot, which becomes valid at the next quantum boundary.
 ///
+/// `width` is how many ports a splitter or a merger is built with, and is ignored by every other kind.
+///
 /// # Safety
 /// `control` must be a pointer [`kolvir_graph_control`] returned, and the graph it belongs to must be
 /// live.
 #[no_mangle]
-pub unsafe extern "C" fn kolvir_graph_add_node(control: *mut Control, kind: u32) -> i32 {
+pub unsafe extern "C" fn kolvir_graph_add_node(control: *mut Control, kind: u32, width: u32) -> i32 {
     let Some(control) = demand(control) else {
         return INVALID_ARGUMENT;
     };
@@ -154,34 +164,45 @@ pub unsafe extern "C" fn kolvir_graph_add_node(control: *mut Control, kind: u32)
         return INVALID_ARGUMENT;
     };
 
-    match control.reserve(kind) {
+    match control.reserve(kind, width as usize) {
         Some(slot) => slot as i32,
         None => REFUSED,
     }
 }
 
-/// Connects one node's output to another's input.
+/// Connects one node's output port to another's input port.
 ///
 /// # Safety
 /// `control` must be a live control pointer.
 #[no_mangle]
-pub unsafe extern "C" fn kolvir_graph_connect(control: *mut Control, source: i32, destination: i32) -> i32 {
+pub unsafe extern "C" fn kolvir_graph_connect(
+    control: *mut Control,
+    source: i32,
+    source_port: i32,
+    destination: i32,
+    destination_port: i32,
+) -> i32 {
     let Some(control) = demand(control) else {
         return INVALID_ARGUMENT;
     };
 
-    if source < 0 || destination < 0 {
+    if source < 0 || destination < 0 || source_port < 0 || destination_port < 0 {
         return INVALID_ARGUMENT;
     }
 
-    if control.connect(source as usize, destination as usize) {
+    if control.connect(
+        source as usize,
+        source_port as usize,
+        destination as usize,
+        destination_port as usize,
+    ) {
         OK
     } else {
         REFUSED
     }
 }
 
-/// Removes one edge between two nodes.
+/// Removes one edge between two node ports.
 ///
 /// # Safety
 /// `control` must be a live control pointer.
@@ -189,17 +210,87 @@ pub unsafe extern "C" fn kolvir_graph_connect(control: *mut Control, source: i32
 pub unsafe extern "C" fn kolvir_graph_disconnect(
     control: *mut Control,
     source: i32,
+    source_port: i32,
     destination: i32,
+    destination_port: i32,
 ) -> i32 {
     let Some(control) = demand(control) else {
         return INVALID_ARGUMENT;
     };
 
-    if source < 0 || destination < 0 {
+    if source < 0 || destination < 0 || source_port < 0 || destination_port < 0 {
         return INVALID_ARGUMENT;
     }
 
-    if control.disconnect(source as usize, destination as usize) {
+    if control.disconnect(
+        source as usize,
+        source_port as usize,
+        destination as usize,
+        destination_port as usize,
+    ) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Chooses how a node decides its own width, as the managed `ChannelCountMode`'s value.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_channel_count(
+    control: *mut Control,
+    node: i32,
+    mode: u32,
+    count: u32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let Some(mode) = crate::graph::ChannelCountMode::from_u32(mode) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if count == 0 || count as usize > MAX_CHANNELS_PER_PORT {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.set_channel_count(node as usize, mode, count as usize) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Chooses how a node mixes what arrives: `0` for speakers, `1` for discrete.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_interpretation(
+    control: *mut Control,
+    node: i32,
+    interpretation: u32,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    let Some(interpretation) = crate::graph::Interpretation::from_u32(interpretation) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if control.set_interpretation(node as usize, interpretation) {
         OK
     } else {
         REFUSED

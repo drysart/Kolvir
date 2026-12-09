@@ -13,10 +13,12 @@
 
 pub mod automation;
 pub mod command;
+pub mod mixer;
 pub mod ring;
 
 use automation::Timeline;
 use command::{Command, CommandKind};
+pub use mixer::Interpretation;
 use ring::{Ring, DRAIN_LIMIT, RING_CAPACITY};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,6 +31,12 @@ pub const MAX_CHANNELS_PER_PORT: usize = 16;
 
 /// The most parameters any node has, which is a filter's frequency, detune, Q and gain.
 pub const MAX_PARAMS_PER_NODE: usize = 4;
+
+/// The most ports a node has: a splitter's sixteen outputs or a merger's sixteen inputs.
+pub const MAX_PORTS: usize = 16;
+
+/// Plane slots per node: sixteen channels of input plus sixteen of output, however they are spread.
+pub const MAX_PORT_PLANES: usize = 2 * MAX_CHANNELS_PER_PORT;
 
 /// How many nodes a graph holds unless its options say otherwise.
 ///
@@ -52,6 +60,30 @@ pub enum NodeKind {
     Constant,
     /// A two-pole, two-zero filter, with the eight responses the specification defines.
     Biquad,
+    /// Splits an N-channel input into N mono outputs.
+    Splitter,
+    /// Merges N mono inputs into one N-channel output.
+    Merger,
+}
+
+impl NodeKind {
+    /// How many input ports a node of this kind has when it is built `width` wide.
+    pub fn input_ports(self, width: usize) -> usize {
+        match self {
+            Self::Destination | Self::Gain | Self::Biquad | Self::Splitter => 1,
+            Self::Constant => 0,
+            Self::Merger => width.clamp(1, MAX_PORTS),
+        }
+    }
+
+    /// How many output ports a node of this kind has when it is built `width` wide.
+    pub fn output_ports(self, width: usize) -> usize {
+        match self {
+            Self::Destination => 0,
+            Self::Constant | Self::Gain | Self::Biquad | Self::Merger => 1,
+            Self::Splitter => width.clamp(1, MAX_PORTS),
+        }
+    }
 }
 
 /// The eight responses a biquad can take, in the order the managed `BiquadFilterType` declares them.
@@ -93,6 +125,8 @@ impl NodeKind {
             1 => Some(Self::Gain),
             2 => Some(Self::Constant),
             3 => Some(Self::Biquad),
+            4 => Some(Self::Splitter),
+            5 => Some(Self::Merger),
             _ => None,
         }
     }
@@ -101,6 +135,7 @@ impl NodeKind {
         match self {
             Self::Destination => 0,
             Self::Gain | Self::Constant => 1,
+            Self::Splitter | Self::Merger => 0,
             // frequency, detune, Q, gain
             Self::Biquad => 4,
         }
@@ -121,46 +156,55 @@ impl NodeKind {
     }
 }
 
-/// One port's samples: `channels` planes of one quantum, channel-major.
-pub struct Plane {
-    samples: Vec<f32>,
-    channels: usize,
+/// One port of one node: where its planes start in the node's arena, and how wide it is this quantum.
+///
+/// The arena is `MAX_PORT_PLANES` plane slots of 128 frames, which is enough for sixteen channels of
+/// input and sixteen of output however they are spread - a gain's single input and output, or a
+/// splitter's one wide input and sixteen mono outputs, which is the same thirty-two planes a different
+/// way round.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Port {
+    /// The first plane of this port within the node's arena.
+    plane: u8,
+    /// How many channels this port carries in the quantum being rendered.
+    channels: u8,
 }
 
-impl Plane {
-    fn new(channels: usize) -> Self {
-        Self {
-            samples: vec![0.0; channels * FRAMES_PER_QUANTUM],
-            channels,
-        }
-    }
-
+impl Port {
     /// How many channels this port carries.
     pub fn channels(&self) -> usize {
-        self.channels
-    }
-
-    /// The samples, channel-major: channel `c` occupies `[c * 128 .. (c + 1) * 128)`.
-    pub fn samples(&self) -> &[f32] {
-        &self.samples
-    }
-
-    /// The samples, for a processor writing its output.
-    pub fn samples_mut(&mut self) -> &mut [f32] {
-        &mut self.samples
+        self.channels as usize
     }
 }
 
-/// One node: its parameters, the values they took for the quantum being rendered, its planes, the
-/// nodes feeding it, and whatever state its processor carries between quanta.
+/// One edge into a node: which output of which node feeds which input port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edge {
+    pub source: usize,
+    pub source_port: u8,
+    pub target_port: u8,
+}
+
+/// One node: its parameters, the values they took for the quantum being rendered, its port planes,
+/// the edges feeding it, and whatever state its processor carries between quanta.
 pub struct Node {
     /// None until a `Register` command materializes the slot, or forever for an unused one.
     kind: Option<NodeKind>,
     params: [Timeline; MAX_PARAMS_PER_NODE],
     values: Vec<f32>,
-    input: Plane,
-    output: Plane,
-    incoming: Vec<usize>,
+    /// Every plane every one of this node's ports can use, allocated once at construction.
+    arena: Vec<f32>,
+    inputs: [Port; MAX_PORTS],
+    outputs: [Port; MAX_PORTS],
+    input_ports: usize,
+    output_ports: usize,
+    /// Channel counts a node fixes by name rather than by what arrives; zero means not fixed.
+    fixed_inputs: [u8; MAX_PORTS],
+    fixed_outputs: [u8; MAX_PORTS],
+    mode: ChannelCountMode,
+    channel_count: usize,
+    interpretation: Interpretation,
+    incoming: Vec<Edge>,
     filter_type: FilterType,
     /// `b0, b1, b2, a1, a2`, recomputed once per quantum from the values at its start.
     coefficients: [f64; 5],
@@ -168,31 +212,73 @@ pub struct Node {
     history: Vec<f64>,
 }
 
+/// How a node decides how wide its input is, as `ChannelCountMode`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ChannelCountMode {
+    /// As wide as the widest thing connected to it.
+    #[default]
+    Max,
+    /// As wide as the widest thing connected, but no wider than `channel_count`.
+    ClampedMax,
+    /// Exactly `channel_count`, whatever arrives.
+    Explicit,
+}
+
+impl ChannelCountMode {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Max),
+            1 => Some(Self::ClampedMax),
+            2 => Some(Self::Explicit),
+            _ => None,
+        }
+    }
+}
+
 impl Node {
     /// A slot holding nothing, sized for the widest node.
     ///
     /// Every slot a graph will ever use is one of these from construction, because a slot that had to
     /// allocate its planes when a node arrived would allocate on the render thread.
-    fn placeholder(channels: usize) -> Self {
+    fn placeholder() -> Self {
         Self {
             kind: None,
             params: [Timeline::new(0.0); MAX_PARAMS_PER_NODE],
             values: vec![0.0; MAX_PARAMS_PER_NODE * FRAMES_PER_QUANTUM],
-            input: Plane::new(channels),
-            output: Plane::new(channels),
+            arena: vec![0.0; MAX_PORT_PLANES * FRAMES_PER_QUANTUM],
+            inputs: [Port::default(); MAX_PORTS],
+            outputs: [Port::default(); MAX_PORTS],
+            input_ports: 0,
+            output_ports: 0,
+            fixed_inputs: [0; MAX_PORTS],
+            fixed_outputs: [0; MAX_PORTS],
+            mode: ChannelCountMode::Max,
+            channel_count: 2,
+            interpretation: Interpretation::Speakers,
             incoming: Vec::with_capacity(EDGE_CAPACITY),
             filter_type: FilterType::Lowpass,
             coefficients: [1.0, 0.0, 0.0, 0.0, 0.0],
-            history: vec![0.0; channels * 4],
+            history: vec![0.0; MAX_CHANNELS_PER_PORT * 4],
         }
     }
 
     /// Fills a slot with a node of `kind`, as if it had just been created.
-    fn materialize(&mut self, kind: NodeKind) {
+    ///
+    /// `width` is the port count a splitter or a merger is built with, and is ignored by every other
+    /// node. Laying the ports out here rather than at render time is what keeps a registration from
+    /// allocating: the arena exists, so materializing is a handful of writes into it.
+    fn materialize(&mut self, kind: NodeKind, width: usize) {
+        let width = width.clamp(1, MAX_PORTS);
+
         self.kind = Some(kind);
         self.incoming.clear();
         self.filter_type = FilterType::Lowpass;
         self.coefficients = [1.0, 0.0, 0.0, 0.0, 0.0];
+        self.fixed_inputs = [0; MAX_PORTS];
+        self.fixed_outputs = [0; MAX_PORTS];
+        self.mode = ChannelCountMode::Max;
+        self.channel_count = 2;
+        self.interpretation = Interpretation::Speakers;
 
         for sample in self.history.iter_mut() {
             *sample = 0.0;
@@ -206,11 +292,165 @@ impl Node {
                 0.0
             });
         }
+
+        self.layout(kind, width);
+    }
+
+    /// Places the ports in the arena. Sixteen channels of input and sixteen of output is the widest
+    /// any layout can be, and a splitter spends the input half on one wide port and the output half on
+    /// sixteen mono ones.
+    fn layout(&mut self, kind: NodeKind, width: usize) {
+        self.inputs = [Port::default(); MAX_PORTS];
+        self.outputs = [Port::default(); MAX_PORTS];
+        self.input_ports = kind.input_ports(width);
+        self.output_ports = kind.output_ports(width);
+
+        let mut plane = 0usize;
+
+        for port in 0..self.input_ports {
+            self.inputs[port].plane = plane as u8;
+
+            plane += match kind {
+                // A merger's inputs are one channel each; everything else takes what arrives.
+                NodeKind::Merger => 1,
+                NodeKind::Splitter => MAX_CHANNELS_PER_PORT,
+                _ => MAX_CHANNELS_PER_PORT,
+            }
+            .max(1);
+        }
+
+        for port in 0..self.output_ports {
+            self.outputs[port].plane = plane as u8;
+            plane += match kind {
+                // A splitter's outputs are one channel each.
+                NodeKind::Splitter => 1,
+                _ => MAX_CHANNELS_PER_PORT,
+            };
+        }
+
+        match kind {
+            NodeKind::Splitter => {
+                self.fixed_inputs[0] = width as u8;
+
+                for port in 0..self.output_ports {
+                    self.fixed_outputs[port] = 1;
+                }
+            }
+
+            NodeKind::Merger => {
+                for port in 0..self.input_ports {
+                    self.fixed_inputs[port] = 1;
+                }
+
+                self.fixed_outputs[0] = width as u8;
+            }
+
+            // A source has no input to take its width from, so it says what it produces.
+            NodeKind::Constant => {
+                self.fixed_outputs[0] = 1;
+            }
+
+            _ => {}
+        }
     }
 
     /// What this node does with its input, or None for a slot nothing has been registered in.
     pub fn kind(&self) -> Option<NodeKind> {
         self.kind
+    }
+
+    /// How many input ports this node has.
+    pub fn input_ports(&self) -> usize {
+        self.input_ports
+    }
+
+    /// How many output ports this node has.
+    pub fn output_ports(&self) -> usize {
+        self.output_ports
+    }
+
+    /// How many channels one input port carries in the quantum being rendered.
+    pub fn input_channels(&self, port: usize) -> usize {
+        self.inputs.get(port).map(Port::channels).unwrap_or(0)
+    }
+
+    /// How many channels one output port carries in the quantum being rendered.
+    pub fn output_channels(&self, port: usize) -> usize {
+        self.outputs.get(port).map(Port::channels).unwrap_or(0)
+    }
+
+    /// One channel of one input port, channel-major.
+    pub fn input(&self, port: usize, channel: usize) -> &[f32] {
+        self.plane(self.inputs[port].plane as usize + channel)
+    }
+
+    /// One channel of one output port, for a processor writing it.
+    pub fn output(&mut self, port: usize, channel: usize) -> &mut [f32] {
+        let plane = self.outputs[port].plane as usize + channel;
+        let start = plane * FRAMES_PER_QUANTUM;
+
+        &mut self.arena[start..start + FRAMES_PER_QUANTUM]
+    }
+
+    /// One channel of one output port, as a reader sees it.
+    pub fn output_plane(&self, port: usize, channel: usize) -> &[f32] {
+        self.plane(self.outputs[port].plane as usize + channel)
+    }
+
+    fn plane(&self, plane: usize) -> &[f32] {
+        let start = plane * FRAMES_PER_QUANTUM;
+
+        &self.arena[start..start + FRAMES_PER_QUANTUM]
+    }
+
+    /// Every plane of one input port, for the mixer to add an edge into, at the port's own width.
+    fn input_port_arena(&mut self, port: usize) -> &mut [f32] {
+        let first = self.inputs[port].plane as usize * FRAMES_PER_QUANTUM;
+        let channels = self.inputs[port].channels().max(1);
+        let last = first + (channels * FRAMES_PER_QUANTUM);
+
+        &mut self.arena[first..last]
+    }
+
+    /// Every plane of one output port, for the mixer to read an edge from, at the port's own width.
+    fn output_port_arena(&self, port: usize) -> &[f32] {
+        let first = self.outputs[port].plane as usize * FRAMES_PER_QUANTUM;
+        let channels = self.outputs[port].channels().max(1);
+        let last = first + (channels * FRAMES_PER_QUANTUM);
+
+        &self.arena[first..last]
+    }
+
+    /// Every plane of one output port, for clearing it.
+    fn output_port_arena_mut(&mut self, port: usize) -> &mut [f32] {
+        let first = self.outputs[port].plane as usize * FRAMES_PER_QUANTUM;
+        let channels = self.outputs[port].channels().max(1);
+        let last = first + (channels * FRAMES_PER_QUANTUM);
+
+        &mut self.arena[first..last]
+    }
+
+    /// Records this quantum's port widths.
+    fn resolve_ports(&mut self, inputs: &[u8; MAX_PORTS], outputs: &[u8; MAX_PORTS]) {
+        for port in 0..self.input_ports {
+            self.inputs[port].channels = inputs[port];
+        }
+
+        for port in 0..self.output_ports {
+            self.outputs[port].channels = outputs[port];
+        }
+    }
+
+    /// How this node decides its input's width, and what it says its width is when it says so.
+    fn width_policy(&self) -> (ChannelCountMode, usize) {
+        (self.mode, self.channel_count)
+    }
+
+    /// The width a node fixes for a port by name, or zero when the port takes what arrives.
+    fn fixed_width(&self, port: usize, output: bool) -> usize {
+        let table = if output { &self.fixed_outputs } else { &self.fixed_inputs };
+
+        table[port] as usize
     }
 
     /// How many parameters this node has.
@@ -251,9 +491,11 @@ impl Node {
         self.values.get((index * FRAMES_PER_QUANTUM) + frame).copied()
     }
 
-    /// This node's output plane after the last quantum rendered.
-    pub fn output(&self) -> &Plane {
-        &self.output
+    /// Every plane of one output port after the last quantum rendered.
+    pub fn rendered_output(&self, port: usize, channel: usize) -> &[f32] {
+        let plane = self.outputs[port].plane as usize + channel;
+
+        &self.arena[plane * FRAMES_PER_QUANTUM..(plane + 1) * FRAMES_PER_QUANTUM]
     }
 }
 
@@ -308,14 +550,14 @@ impl Control {
         }
     }
 
-    /// Claims a slot for a node of `kind`, without materializing it.
+    /// Claims a slot for a node of `kind`, `width` ports wide, without materializing it.
     ///
     /// The slot is a valid name for an edge immediately: the queue is first in, first out, so the
     /// render thread registers the slot before it sees any edge to it.
     ///
     /// # Returns
     /// The slot, or None when the graph has no room left or the queue is full.
-    pub fn reserve(&self, kind: NodeKind) -> Option<usize> {
+    pub fn reserve(&self, kind: NodeKind, width: usize) -> Option<usize> {
         let slot = self.next_slot.fetch_add(1, Ordering::AcqRel);
 
         if slot >= self.node_capacity {
@@ -323,7 +565,7 @@ impl Control {
             return None;
         }
 
-        if !self.commands.push(Command::register(slot, kind)) {
+        if !self.commands.push(Command::register(slot, kind, width)) {
             // A claimed slot nothing will fill would leave a hole in the numbering that every later
             // registration would have to step over, so give it back.
             self.next_slot.fetch_sub(1, Ordering::AcqRel);
@@ -333,14 +575,35 @@ impl Control {
         Some(slot)
     }
 
-    /// Asks for an edge. Returns false when the queue was full.
-    pub fn connect(&self, source: usize, destination: usize) -> bool {
-        self.commands.push(Command::connect(source, destination))
+    /// Asks for an edge between one output port and one input port. Returns false when the queue was
+    /// full.
+    pub fn connect(&self, source: usize, source_port: usize, destination: usize, destination_port: usize) -> bool {
+        self.commands
+            .push(Command::connect(source, source_port, destination, destination_port))
     }
 
-    /// Asks for an edge to be removed. Returns false when the queue was full.
-    pub fn disconnect(&self, source: usize, destination: usize) -> bool {
-        self.commands.push(Command::disconnect(source, destination))
+    /// Asks for one edge to be removed. Returns false when the queue was full.
+    pub fn disconnect(
+        &self,
+        source: usize,
+        source_port: usize,
+        destination: usize,
+        destination_port: usize,
+    ) -> bool {
+        self.commands
+            .push(Command::disconnect(source, source_port, destination, destination_port))
+    }
+
+    /// Changes how a node decides its own width. Returns false when the queue was full.
+    pub fn set_channel_count(&self, node: usize, mode: ChannelCountMode, count: usize) -> bool {
+        self.commands
+            .push(Command::set_channel_count(node, mode as u32, count as u32))
+    }
+
+    /// Changes how a node mixes what arrives when the widths differ.
+    pub fn set_interpretation(&self, node: usize, interpretation: Interpretation) -> bool {
+        self.commands
+            .push(Command::set_interpretation(node, interpretation))
     }
 
     /// Asks for a parameter to step to a value as soon as it arrives.
@@ -416,19 +679,26 @@ impl Graph {
             control: Box::into_raw(Box::new(Control::new(node_capacity))),
             sample_rate,
             channels,
-            nodes: (0..node_capacity).map(|_| Node::placeholder(channels)).collect(),
+            nodes: (0..node_capacity).map(|_| Node::placeholder()).collect(),
             slots: 0,
             refused: 0,
             order: Vec::with_capacity(node_capacity),
             visited: vec![false; node_capacity],
             stack: Vec::with_capacity(node_capacity),
-            scratch: vec![0.0; channels * FRAMES_PER_QUANTUM],
+            scratch: vec![0.0; MAX_CHANNELS_PER_PORT * FRAMES_PER_QUANTUM],
             block: vec![0.0; channels * FRAMES_PER_QUANTUM],
             order_dirty: true,
             frames_rendered: 0,
         };
 
         graph.add_node(NodeKind::Destination);
+
+        // The destination is as wide as the device, not as wide as what happens to be connected: a
+        // mono source in a stereo context is up-mixed into both channels, which is what a listener
+        // with two speakers hears.
+        graph.nodes[DESTINATION].mode = ChannelCountMode::Explicit;
+        graph.nodes[DESTINATION].channel_count = channels;
+
         graph.rebuild_order();
 
         graph
@@ -490,6 +760,13 @@ impl Graph {
     /// This is the single-threaded form: it materializes the node here. [`Self::reserve_node`] is the
     /// form an application thread uses, and it defers the materialization to the render thread.
     pub fn add_node(&mut self, kind: NodeKind) -> usize {
+        self.add_node_of_width(kind, 1)
+    }
+
+    /// Claims a slot for a node of `kind` with `width` ports, materializing it here.
+    ///
+    /// `width` is what a splitter or a merger is built with, and is ignored by every other node.
+    pub fn add_node_of_width(&mut self, kind: NodeKind, width: usize) -> usize {
         let slot = self.slots;
 
         assert!(slot < self.nodes.len(), "the graph is out of node slots");
@@ -499,7 +776,7 @@ impl Graph {
             "a node cannot be added directly while slots are reserved and waiting for a quantum"
         );
 
-        self.nodes[slot].materialize(kind);
+        self.nodes[slot].materialize(kind, width);
         self.slots += 1;
         self.control().next_slot.store(self.slots, Ordering::Release);
         self.order_dirty = true;
@@ -522,17 +799,45 @@ impl Graph {
     /// This is the application thread's form: it touches the queue and a counter, never the nodes, so
     /// it cannot race the walk. See [`Control::reserve`].
     pub fn reserve_node(&self, kind: NodeKind) -> Option<usize> {
-        self.control().reserve(kind)
+        self.control().reserve(kind, 1)
     }
 
-    /// Asks for an edge, from an application thread. See [`Control::connect`].
+    /// Claims a slot for a node of `kind` with `width` ports, from an application thread.
+    pub fn reserve_node_of_width(&self, kind: NodeKind, width: usize) -> Option<usize> {
+        self.control().reserve(kind, width)
+    }
+
+    /// Asks for an edge between two nodes' first ports, from an application thread. See
+    /// [`Control::connect`].
     pub fn enqueue_connect(&self, source: usize, destination: usize) -> bool {
-        self.control().connect(source, destination)
+        self.control().connect(source, 0, destination, 0)
     }
 
-    /// Asks for an edge to be removed, from an application thread. See [`Control::disconnect`].
+    /// Asks for an edge between two named ports, from an application thread.
+    pub fn enqueue_connect_ports(
+        &self,
+        source: usize,
+        source_port: usize,
+        destination: usize,
+        destination_port: usize,
+    ) -> bool {
+        self.control().connect(source, source_port, destination, destination_port)
+    }
+
+    /// Asks for one edge between two nodes' first ports to be removed.
     pub fn enqueue_disconnect(&self, source: usize, destination: usize) -> bool {
-        self.control().disconnect(source, destination)
+        self.control().disconnect(source, 0, destination, 0)
+    }
+
+    /// Asks for one edge between two named ports to be removed.
+    pub fn enqueue_disconnect_ports(
+        &self,
+        source: usize,
+        source_port: usize,
+        destination: usize,
+        destination_port: usize,
+    ) -> bool {
+        self.control().disconnect(source, source_port, destination, destination_port)
     }
 
     /// Asks for a parameter to step to a value as soon as the render thread sees it.
@@ -618,15 +923,24 @@ impl Graph {
                     return;
                 }
 
-                self.nodes[node].materialize(kind);
+                self.nodes[node].materialize(kind, command.width as usize);
                 self.slots += 1;
                 self.order_dirty = true;
             }
 
             CommandKind::Connect => {
                 let other = command.other as usize;
+                let source_port = command.port as usize;
+                let target_port = command.target_port as usize;
 
                 if node >= self.slots || other >= self.slots || node == other {
+                    self.refused += 1;
+                    return;
+                }
+
+                if source_port >= self.nodes[node].output_ports
+                    || target_port >= self.nodes[other].input_ports
+                {
                     self.refused += 1;
                     return;
                 }
@@ -636,12 +950,18 @@ impl Graph {
                     return;
                 }
 
-                self.nodes[other].incoming.push(node);
+                self.nodes[other].incoming.push(Edge {
+                    source: node,
+                    source_port: source_port as u8,
+                    target_port: target_port as u8,
+                });
                 self.order_dirty = true;
             }
 
             CommandKind::Disconnect => {
                 let other = command.other as usize;
+                let source_port = command.port as u8;
+                let target_port = command.target_port as u8;
 
                 if node >= self.slots || other >= self.slots {
                     self.refused += 1;
@@ -649,13 +969,45 @@ impl Graph {
                 }
 
                 let incoming = &mut self.nodes[other].incoming;
+                let wanted = Edge {
+                    source: node,
+                    source_port,
+                    target_port,
+                };
 
                 // One edge, the newest, as the managed disconnect removes one at a time.
-                if let Some(position) = incoming.iter().rposition(|source| *source == node) {
+                if let Some(position) = incoming.iter().rposition(|edge| *edge == wanted) {
                     incoming.remove(position);
                     self.order_dirty = true;
                 } else {
                     self.refused += 1;
+                }
+            }
+
+            CommandKind::SetChannelCount => {
+                let Some(mode) = ChannelCountMode::from_u32(command.detail) else {
+                    self.refused += 1;
+                    return;
+                };
+
+                match self.node_mut(node) {
+                    Some(entry) => {
+                        entry.mode = mode;
+                        entry.channel_count = (command.width as usize).clamp(1, MAX_CHANNELS_PER_PORT);
+                    }
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::SetInterpretation => {
+                let Some(interpretation) = Interpretation::from_u32(command.detail) else {
+                    self.refused += 1;
+                    return;
+                };
+
+                match self.node_mut(node) {
+                    Some(entry) => entry.interpretation = interpretation,
+                    None => self.refused += 1,
                 }
             }
 
@@ -750,7 +1102,11 @@ impl Graph {
             return Err("too many edges into one node");
         }
 
-        self.nodes[destination].incoming.push(source);
+        self.nodes[destination].incoming.push(Edge {
+            source,
+            source_port: 0,
+            target_port: 0,
+        });
         self.order_dirty = true;
 
         Ok(())
@@ -769,31 +1125,26 @@ impl Graph {
         let sample_rate = self.sample_rate as f64;
         let start = self.frames_rendered as f64 / sample_rate;
         let step = 1.0 / sample_rate;
-        let channels = self.channels;
 
         for position in 0..self.order.len() {
             let index = self.order[position];
 
-            // Every edge that lands here, summed into the input plane. Sources come earlier in the
-            // order, so their planes are this quantum's.
-            self.scratch.fill(0.0);
+            // Port widths first, because everything after this needs them: what the mixer up-mixes
+            // to, how many planes a processor writes, and what an edge downstream will see.
+            let (inputs, outputs) = Self::resolve_widths(&self.nodes, index);
+            self.nodes[index].resolve_ports(&inputs, &outputs);
 
-            {
-                let nodes = &self.nodes;
+            self.mix_inputs(index);
+            self.clear_outputs(index);
 
-                for &source in nodes[index].incoming.iter() {
-                    add_plane(&mut self.scratch, channels, &nodes[source].output);
-                }
-            }
-
+            let sample_rate = sample_rate;
+            let (start, step) = (start, step);
             let node = &mut self.nodes[index];
-            node.input.samples.copy_from_slice(&self.scratch);
 
             let Some(kind) = node.kind else {
                 // A slot nothing registered in. It is never in the order - an edge to it cannot be
                 // applied before its registration - but a graph that walked one anyway must not
                 // render whatever the slot held before.
-                node.output.samples.fill(0.0);
                 continue;
             };
 
@@ -810,22 +1161,28 @@ impl Graph {
 
             match kind {
                 NodeKind::Constant => {
+                    let channels = node.outputs[0].channels();
+
                     for channel in 0..channels {
                         let base = channel * FRAMES_PER_QUANTUM;
 
                         for frame in 0..FRAMES_PER_QUANTUM {
-                            node.output.samples[base + frame] = node.values[frame];
+                            node.arena[base + frame] = node.values[frame];
                         }
                     }
                 }
 
                 NodeKind::Gain => {
+                    let channels = node.outputs[0].channels();
+                    let in_plane = node.inputs[0].plane as usize;
+                    let out_plane = node.outputs[0].plane as usize;
+
                     for channel in 0..channels {
-                        let base = channel * FRAMES_PER_QUANTUM;
+                        let from = (in_plane + channel) * FRAMES_PER_QUANTUM;
+                        let to = (out_plane + channel) * FRAMES_PER_QUANTUM;
 
                         for frame in 0..FRAMES_PER_QUANTUM {
-                            node.output.samples[base + frame] =
-                                node.input.samples[base + frame] * node.values[frame];
+                            node.arena[to + frame] = node.arena[from + frame] * node.values[frame];
                         }
                     }
                 }
@@ -835,12 +1192,24 @@ impl Graph {
                     // device takes, and a device takes full scale. Without this a ported node that runs
                     // hot would sound different on the two sides for a reason that has nothing to do
                     // with the node.
+                    let channels = node.inputs[0].channels().min(self.channels);
+                    let in_plane = node.inputs[0].plane as usize;
+                    let block_channels = self.channels;
+                    let block = &mut self.block;
+
                     for channel in 0..channels {
-                        let base = channel * FRAMES_PER_QUANTUM;
+                        let from = (in_plane + channel) * FRAMES_PER_QUANTUM;
 
                         for frame in 0..FRAMES_PER_QUANTUM {
-                            self.block[(frame * channels) + channel] =
-                                node.input.samples[base + frame].clamp(-1.0, 1.0);
+                            block[(frame * block_channels) + channel] =
+                                node.arena[from + frame].clamp(-1.0, 1.0);
+                        }
+                    }
+
+                    // A block wider than the mix is silence, not the last quantum's leftovers.
+                    for channel in channels..block_channels {
+                        for frame in 0..FRAMES_PER_QUANTUM {
+                            block[(frame * block_channels) + channel] = 0.0;
                         }
                     }
                 }
@@ -851,9 +1220,13 @@ impl Graph {
                     update_biquad(node, sample_rate);
 
                     let [b0, b1, b2, a1, a2] = node.coefficients;
+                    let channels = node.outputs[0].channels();
+                    let in_plane = node.inputs[0].plane as usize;
+                    let out_plane = node.outputs[0].plane as usize;
 
                     for channel in 0..channels {
-                        let base = channel * FRAMES_PER_QUANTUM;
+                        let from = (in_plane + channel) * FRAMES_PER_QUANTUM;
+                        let to = (out_plane + channel) * FRAMES_PER_QUANTUM;
                         let state = channel * 4;
 
                         let (mut x1, mut x2, mut y1, mut y2) = (
@@ -864,10 +1237,10 @@ impl Graph {
                         );
 
                         for frame in 0..FRAMES_PER_QUANTUM {
-                            let x = node.input.samples[base + frame] as f64;
+                            let x = node.arena[from + frame] as f64;
                             let y = (b0 * x) + (b1 * x1) + (b2 * x2) - (a1 * y1) - (a2 * y2);
 
-                            node.output.samples[base + frame] = y as f32;
+                            node.arena[to + frame] = y as f32;
 
                             x2 = x1;
                             x1 = x;
@@ -881,10 +1254,147 @@ impl Graph {
                         node.history[state + 3] = y2;
                     }
                 }
+
+                NodeKind::Splitter => {
+                    // One channel of the input to each mono output, and nothing to a port the input is
+                    // too narrow for - which is what makes a splitter after a mono node have one live
+                    // output and the rest silent.
+                    let inputs = node.inputs[0].channels();
+
+                    for port in 0..node.output_ports {
+                        if port >= inputs {
+                            continue;
+                        }
+
+                        let from = (node.inputs[0].plane as usize + port) * FRAMES_PER_QUANTUM;
+                        let to = node.outputs[port].plane as usize * FRAMES_PER_QUANTUM;
+
+                        node.arena.copy_within(from..from + FRAMES_PER_QUANTUM, to);
+                    }
+                }
+
+                NodeKind::Merger => {
+                    // One input per channel, in port order, and an input nobody connected is silence
+                    // rather than being skipped.
+                    let channels = node.outputs[0].channels();
+
+                    for port in 0..node.input_ports.min(channels) {
+                        let from = node.inputs[port].plane as usize * FRAMES_PER_QUANTUM;
+                        let to = (node.outputs[0].plane as usize + port) * FRAMES_PER_QUANTUM;
+
+                        node.arena.copy_within(from..from + FRAMES_PER_QUANTUM, to);
+                    }
+                }
             }
         }
 
         self.frames_rendered += FRAMES_PER_QUANTUM as u64;
+    }
+
+    /// How wide every port of one node is this quantum.
+    ///
+    /// Read from the node's own rules and, for a port that takes what arrives, from the widths its
+    /// sources reported - which are this quantum's, because the walk resolves in order and a source
+    /// always comes earlier.
+    fn resolve_widths(nodes: &[Node], index: usize) -> ([u8; MAX_PORTS], [u8; MAX_PORTS]) {
+        let node = &nodes[index];
+        let (mode, channel_count) = node.width_policy();
+        let channel_count = channel_count.clamp(1, MAX_CHANNELS_PER_PORT);
+        let mut inputs = [1u8; MAX_PORTS];
+        let mut outputs = [1u8; MAX_PORTS];
+
+        for port in 0..node.input_ports {
+            let fixed = node.fixed_width(port, false);
+
+            inputs[port] = if fixed > 0 {
+                fixed.clamp(1, MAX_CHANNELS_PER_PORT) as u8
+            } else if mode == ChannelCountMode::Explicit {
+                channel_count as u8
+            } else {
+                let mut width = 0usize;
+
+                for edge in node.incoming.iter().filter(|edge| edge.target_port as usize == port) {
+                    width = width.max(nodes[edge.source].outputs[edge.source_port as usize].channels());
+                }
+
+                if width == 0 {
+                    // Nothing connected is one channel of silence, not zero: a node never branches on
+                    // "there is no input".
+                    1
+                } else if mode == ChannelCountMode::ClampedMax {
+                    width.min(channel_count) as u8
+                } else {
+                    width.min(MAX_CHANNELS_PER_PORT) as u8
+                }
+            };
+        }
+
+        for port in 0..node.output_ports {
+            let fixed = node.fixed_width(port, true);
+
+            outputs[port] = if fixed > 0 {
+                fixed.clamp(1, MAX_CHANNELS_PER_PORT) as u8
+            } else if node.input_ports == 0 {
+                // A source has no input to take its width from, so it produces mono until something
+                // asks for more, which the connection's up-mix then does.
+                1
+            } else {
+                inputs[0]
+            };
+        }
+
+        (inputs, outputs)
+    }
+
+    /// Sums every edge into one node's input ports, through the channel mixer.
+    fn mix_inputs(&mut self, index: usize) {
+        for port in 0..self.nodes[index].input_ports {
+            let channels = self.nodes[index].input_channels(port);
+
+            mixer::clear(self.nodes[index].input_port_arena(port), channels);
+        }
+
+        for position in 0..self.nodes[index].incoming.len() {
+            let edge = self.nodes[index].incoming[position];
+            let source = edge.source;
+            let source_port = edge.source_port as usize;
+            let target_port = edge.target_port as usize;
+
+            let source_channels = self.nodes[source].output_channels(source_port);
+            let target_channels = self.nodes[index].input_channels(target_port);
+
+            if source_channels == 0 || target_channels == 0 {
+                continue;
+            }
+
+            let interpretation = self.nodes[index].interpretation;
+            let count = source_channels * FRAMES_PER_QUANTUM;
+
+            // Through a scratch plane, because the source and the destination are both nodes and one
+            // of them is borrowed mutably: this is one copy of at most sixteen planes, against an
+            // edge that would otherwise need the nodes' arenas split by index.
+            self.scratch[..count]
+                .copy_from_slice(&self.nodes[source].output_port_arena(source_port)[..count]);
+
+            mixer::add(
+                &self.scratch[..count],
+                source_channels,
+                self.nodes[index].input_port_arena(target_port),
+                target_channels,
+                interpretation,
+            );
+        }
+    }
+
+    /// Zeroes a node's output ports, which a processor then writes over.
+    fn clear_outputs(&mut self, index: usize) {
+        for port in 0..self.nodes[index].output_ports {
+            let channels = self.nodes[index].output_channels(port);
+
+            if channels > 0 {
+                mixer::clear(self.nodes[index].output_port_arena_mut(port), channels);
+            }
+        }
     }
 
     /// Renders `frames` frames into `out`, interleaved.
@@ -930,7 +1440,7 @@ impl Graph {
                     top.1 += 1;
                 }
 
-                let source = self.nodes[node].incoming[position];
+                let source = self.nodes[node].incoming[position].source;
 
                 if !self.visited[source] {
                     self.visited[source] = true;
@@ -1078,28 +1588,6 @@ fn update_biquad(node: &mut Node, sample_rate: f64) {
     };
 
     node.coefficients = [b0 / a0, b1 / a0, b2 / a0, a1, a2];
-}
-
-/// Adds one port's samples into a plane sum, up-mixing a mono source to every channel.
-/// The other channel-count changes need the channel mixer, which this slice does not port: a down-mix
-/// or a 2-to-1 up-mix contributes nothing rather than contributing something that would only look
-/// right for one graph.
-fn add_plane(target: &mut [f32], channels: usize, plane: &Plane) {
-    if plane.channels == channels {
-        for (destination, source) in target.iter_mut().zip(plane.samples.iter()) {
-            *destination += *source;
-        }
-    } else if plane.channels == 1 {
-        let mono = &plane.samples[..FRAMES_PER_QUANTUM];
-
-        for channel in 0..channels {
-            let base = channel * FRAMES_PER_QUANTUM;
-
-            for frame in 0..FRAMES_PER_QUANTUM {
-                target[base + frame] += mono[frame];
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1251,6 +1739,147 @@ mod tests {
 
         assert_eq!(allocated, 0, "a quantum allocated while applying commands");
         assert_eq!(6, graph.node_count(), "the destination, the constant and four gains");
+    }
+
+    #[test]
+    fn a_splitter_gives_one_mono_output_per_channel() {
+        // A stereo source - a merger of two constants - split, with only one half scaled and both
+        // halves merged back. If the splitter's ports were swapped or shared, one channel would be
+        // the other's value.
+        let mut graph = Graph::new(RATE, 2);
+
+        let left_source = graph.add_node(NodeKind::Constant);
+        let right_source = graph.add_node(NodeKind::Constant);
+        let source = graph.add_node_of_width(NodeKind::Merger, 2);
+        let splitter = graph.add_node_of_width(NodeKind::Splitter, 2);
+        let gain = graph.add_node(NodeKind::Gain);
+        let output = graph.add_node_of_width(NodeKind::Merger, 2);
+
+        graph.enqueue_set_value(left_source, 0, 0.8);
+        graph.enqueue_set_value(right_source, 0, -0.4);
+        graph.enqueue_set_value(gain, 0, 0.5);
+
+        assert!(graph.enqueue_connect_ports(left_source, 0, source, 0));
+        assert!(graph.enqueue_connect_ports(right_source, 0, source, 1));
+        assert!(graph.enqueue_connect(source, splitter));
+        assert!(graph.enqueue_connect_ports(splitter, 0, gain, 0));
+        assert!(graph.enqueue_connect_ports(gain, 0, output, 0));
+        assert!(graph.enqueue_connect_ports(splitter, 1, output, 1));
+        assert!(graph.enqueue_connect(output, DESTINATION));
+
+        graph.render_quantum();
+
+        assert_eq!(0.4, graph.block()[0], "the scaled left half");
+        assert_eq!(-0.4, graph.block()[1], "and the untouched right half");
+        assert_eq!(1, graph.node(splitter).unwrap().output_channels(0), "each output is mono");
+        assert_eq!(2, graph.node(splitter).unwrap().output_ports());
+        assert_eq!(0, graph.refused_commands());
+    }
+
+    #[test]
+    fn a_merger_puts_each_mono_input_in_its_own_channel() {
+        let mut graph = Graph::new(RATE, 2);
+        let left = graph.add_node(NodeKind::Constant);
+        let right = graph.add_node(NodeKind::Constant);
+        let merger = graph.add_node_of_width(NodeKind::Merger, 2);
+
+        graph.enqueue_set_value(left, 0, 0.25);
+        graph.enqueue_set_value(right, 0, -0.5);
+        assert!(graph.enqueue_connect_ports(left, 0, merger, 0));
+        assert!(graph.enqueue_connect_ports(right, 0, merger, 1));
+        assert!(graph.enqueue_connect(merger, DESTINATION));
+
+        graph.render_quantum();
+
+        assert_eq!(0.25, graph.block()[0], "left channel");
+        assert_eq!(-0.5, graph.block()[1], "right channel");
+    }
+
+    #[test]
+    fn a_merger_input_nobody_connected_is_silence_rather_than_skipped() {
+        let mut graph = Graph::new(RATE, 2);
+        let left = graph.add_node(NodeKind::Constant);
+        let merger = graph.add_node_of_width(NodeKind::Merger, 2);
+
+        graph.enqueue_set_value(left, 0, 0.25);
+        assert!(graph.enqueue_connect_ports(left, 0, merger, 0));
+        assert!(graph.enqueue_connect(merger, DESTINATION));
+
+        graph.render_quantum();
+
+        assert_eq!(0.25, graph.block()[0], "the connected channel");
+        assert_eq!(0.0, graph.block()[1], "and the one that is not");
+        assert_eq!(3, graph.node_count(), "the constant, the merger and the destination");
+    }
+
+    #[test]
+    fn a_stereo_source_folded_into_a_mono_destination_is_the_half_sum() {
+        // The down-mix the mixer exists for: two channels into one is the average, not the left one.
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node_of_width(NodeKind::Merger, 2);
+
+        let left = graph.add_node(NodeKind::Constant);
+        let right = graph.add_node(NodeKind::Constant);
+
+        graph.enqueue_set_value(left, 0, 0.5);
+        graph.enqueue_set_value(right, 0, 0.25);
+        assert!(graph.enqueue_connect_ports(left, 0, source, 0));
+        assert!(graph.enqueue_connect_ports(right, 0, source, 1));
+        assert!(graph.enqueue_connect(source, DESTINATION));
+
+        graph.render_quantum();
+
+        assert!((graph.block()[0] - 0.375).abs() < 1e-7, "got {}", graph.block()[0]);
+    }
+
+    #[test]
+    fn a_mono_source_into_a_splitter_fills_what_the_mix_says_it_should() {
+        // A splitter's input is as wide as its output count, so a mono source arriving at it is up-mixed
+        // first - and how that is done decides whether the second output is live. Under the speaker
+        // table (the default) mono goes to both channels, which is what a stereo listener hears; under
+        // discrete it stays in the first, which is what the splitter's own note describes.
+        for (interpretation, expected) in [(Interpretation::Speakers, 1.0), (Interpretation::Discrete, 0.0)] {
+            let mut graph = Graph::new(RATE, 2);
+            let mono = graph.add_node(NodeKind::Constant);
+            let splitter = graph.add_node_of_width(NodeKind::Splitter, 2);
+            let merger = graph.add_node_of_width(NodeKind::Merger, 2);
+
+            graph.enqueue_set_value(mono, 0, 1.0);
+            assert!(graph.enqueue_connect(mono, splitter));
+            assert!(graph.enqueue_connect_ports(splitter, 0, merger, 0));
+            assert!(graph.enqueue_connect_ports(splitter, 1, merger, 1));
+            assert!(graph.enqueue_connect(merger, DESTINATION));
+
+            if interpretation == Interpretation::Discrete {
+                assert!(graph.control().set_interpretation(splitter, interpretation));
+            }
+
+            graph.render_quantum();
+
+            assert_eq!(1.0, graph.block()[0], "{interpretation:?}: the first output");
+            assert_eq!(expected, graph.block()[1], "{interpretation:?}: the second output");
+        }
+    }
+
+    #[test]
+    fn an_edge_to_a_port_a_node_does_not_have_is_refused() {
+        let mut graph = Graph::new(RATE, 1);
+        let source = graph.add_node(NodeKind::Constant);
+
+        assert!(graph.enqueue_connect_ports(source, 3, DESTINATION, 0));
+
+        graph.render_quantum();
+
+        assert_eq!(1, graph.refused_commands(), "a constant has one output port");
+    }
+
+    fn src_splitter(graph: &Graph) -> usize {
+        // The splitter is the node after the source in the tests above.
+        graph
+            .nodes
+            .iter()
+            .position(|node| node.kind() == Some(NodeKind::Splitter))
+            .expect("a splitter")
     }
 
     #[test]
