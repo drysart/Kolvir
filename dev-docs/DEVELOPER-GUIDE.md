@@ -8539,6 +8539,29 @@ header it cannot read, on every machine, whether or not there is anything to hea
 that is corrupt further in surfaces at playback as a faulted voice rather than as silence. There is no
 whole-file decode and no decoded-size limit: WAV and raw PCM stream like the compressed formats.
 
+**The Rust render thread is a third native library, and it folds into an AOT publish the same way.**
+`native/kolvir-audio.targets` builds it with cargo, and it is the one native here the build *makes*
+rather than resolves from a package, so it needs its own arrangement: when `PublishAot` is on and the
+project being published is an application, the same file's later targets gzip the artifact, embed it
+as `Kolvir.Feature.Audio.Native.kolvir_audio.dll.gz`, and keep the loose copy out of the publish
+output. `KolvirAudioNative` extracts it on first use to
+`%LOCALAPPDATA%\Kolvir\native\audio\<version>-<size>\kolvir_audio.dll` (`~/.local/share/Kolvir` on
+Linux, `~/Library/Application Support/Kolvir` on macOS) and redirects the imports at it. Nothing has
+to call it: `NativeAudioGraph.Create` loads the library before it makes a graph, which is the same
+"no line in `Main`" rule the backend's Skia load follows. Measured on the demo: **the executable is
+30,574,592 bytes and the publish folder contains no `kolvir_audio.dll`** - the archive is 178,654
+bytes and the extracted library 375,296 - and a NativeAOT publish of an application that only creates
+a native context starts, extracts, and reports `RendererKind.Native`. Set `EmbedAudioNative` to
+`false` for the old shape, and the publish is the executable plus a loose `kolvir_audio.*` again.
+
+Two things about that are worth knowing rather than discovering. The audio artifact used to reach
+`bin/` and stop there: a target that copies a file into `$(OutDir)` is not something `dotnet publish`
+knows about, so a RID-specific publish *without* AOT produced a folder that could not find the
+library either. The same targets now add it to the publish list in that case, which is why
+`dotnet publish -r win-x64` carries what `dotnet build` already had. And macOS is excluded for the
+reason the HarfBuzz native is: a `net10.0-macos` publish is an `.app` bundle that already carries its
+natives as loose files.
+
 ### The processing graph
 
 The clip API is a facade over a node graph, and the graph is public: `audio.GetContext(device)` hands

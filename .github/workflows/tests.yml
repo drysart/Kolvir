@@ -590,6 +590,16 @@ jobs:
           )
           echo KolvirDemoApp.exe is %EXE_BYTES% bytes of native code.
 
+          rem The audio feature's Rust library is the third native folded into this image, by the same
+          rem kind of build assets Skia and HarfBuzz use. The assertion is the absence of a loose copy:
+          rem a publish that leaves kolvir_audio.dll beside the executable is one that would fail at
+          rem the first sound on a machine that has only the executable, and the image carrying the
+          rem resource is what KolvirAudioNative extracts from.
+          if exist "src\demo\Kolvir.Demo.App\bin\Release\net10.0-windows\win-x64\publish\kolvir_audio.dll" (
+            echo The audio library was left beside the executable instead of being embedded in it.
+            exit /b 1
+          )
+
       # The virtual DOM sample's --check is the test a test project cannot be: it mounts the real
       # application, drives the real controls through the headless backend, and asserts what the nodes
       # described - including the cell positions an extension property set and the handler an

@@ -62,4 +62,150 @@
     <Copy SourceFiles="$(_KolvirAudioArtifact)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
 
+  <!-- ============================================================================
+       Folding the library into the executable
+
+       A NativeAOT publish emits one native executable, and a single-file publish bundles the
+       assemblies, so in either case the library cargo wrote cannot simply sit next to the result: it
+       is either dropped on the floor or left behind as the one file a "single file" publish is not.
+       These targets compress the same artifact and embed it in the consuming application, which
+       KolvirAudioNative extracts to a per-user cache and loads from before the first sound. Set
+       $(EmbedAudioNative) to false to leave it as a loose file beside the executable instead.
+
+       This mirrors src/core/Kolvir/buildTransitive/Kolvir.targets (Skia) and
+       src/features/Kolvir.Feature.Svg/buildTransitive/Kolvir.Feature.Svg.targets (HarfBuzz). The one
+       difference is where the library comes from: those two are package assets the build resolved,
+       while this one is an artifact the target above made, so it is located here rather than read out
+       of the package graph. The packaged name is still accepted as a fallback, so a consumer of a
+       feature package that carries one is covered by the same code. -->
+
+  <PropertyGroup>
+    <!-- Decided once, so every target below shares one condition. The shape of the test is the same
+         as the core targets', and for the same reasons: OutputType is part of it because PublishAot
+         can arrive as a global property and then reaches every project the publish touches, and only
+         an application has an executable to embed a library in; macOS is excluded because a
+         net10.0-macos publish is an .app bundle, which already carries its natives as loose files. -->
+    <_KolvirAudioEmbedNative
+        Condition="'$(_KolvirAudioEmbedNative)' == ''
+                   and '$(PublishAot)' == 'true'
+                   and '$(EmbedAudioNative)' != 'false'
+                   and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe')
+                   and !$([MSBuild]::IsOSPlatform('osx'))">true</_KolvirAudioEmbedNative>
+  </PropertyGroup>
+
+  <UsingTask TaskName="KolvirAudioGZipFile"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Source ParameterType="System.String" Required="true" />
+      <Destination ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.IO.Compression" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        using (var input = File.OpenRead(Source))
+        using (var output = File.Create(Destination))
+        using (var gzip = new GZipStream(output, CompressionLevel.Optimal))
+        {
+            input.CopyTo(gzip);
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <!-- Locates the library and registers the compressed copy as an embedded resource. It hooks
+       CreateManifestResourceNames because that is what turns @(EmbeddedResource) into compiler
+       inputs, and it depends on the cargo build because BeforeTargets="Build" puts that target after
+       the compile rather than before it: without the dependency a clean build would look for the
+       artifact before anything had made it.
+
+       A missing library is an error, unlike in the SVG feature's equivalent. There the native is
+       optional per platform; here it is the whole feature, and the failure it would otherwise cause
+       is a drop message at the first sound rather than one at the publish. -->
+  <Target Name="_KolvirAudioLocateNative"
+          Condition="'$(_KolvirAudioEmbedNative)' == 'true'"
+          DependsOnTargets="_KolvirBuildAudioNative;ResolvePackageAssets"
+          BeforeTargets="CreateManifestResourceNames">
+    <ItemGroup>
+      <_KolvirAudioBuiltNative Include="$(_KolvirAudioArtifact)"
+                               Condition="Exists('$(_KolvirAudioArtifact)')" />
+      <!-- The packaged name, for a consumer of a feature package that ships the library: cargo's
+           file names, minus the symbol files the same drop can contain. -->
+      <_KolvirAudioPackagedNative Include="@(NativeCopyLocalItems)"
+                                  Condition="('%(_KolvirAudioPackagedNative.Filename)' == 'kolvir_audio' or '%(_KolvirAudioPackagedNative.Filename)' == 'libkolvir_audio')
+                                             and ('%(_KolvirAudioPackagedNative.Extension)' == '.dll' or '%(_KolvirAudioPackagedNative.Extension)' == '.so' or '%(_KolvirAudioPackagedNative.Extension)' == '.dylib')" />
+      <_KolvirAudioNativeAsset Include="@(_KolvirAudioBuiltNative)"
+                               Condition="'@(_KolvirAudioBuiltNative)' != ''" />
+      <_KolvirAudioNativeAsset Include="@(_KolvirAudioPackagedNative)"
+                               Condition="'@(_KolvirAudioBuiltNative)' == ''" />
+    </ItemGroup>
+
+    <Error Condition="'@(_KolvirAudioNativeAsset)' == ''"
+           Text="Could not find $(_KolvirAudioArtifactFileName) to embed in the executable, so a publish would produce a build that cannot play a sound. Set EmbedAudioNative to false to publish it as a loose file beside the executable instead, or run cargo build --release in $(KolvirAudioCrateDirectory)." />
+
+    <PropertyGroup>
+      <!-- IntermediateOutputPath is only known at execution time, so the archive path is computed
+           here. Forward slashes so the same path works on Windows and Unix. -->
+      <_KolvirAudioNativeFileName>@(_KolvirAudioNativeAsset->'%(Filename)%(Extension)')</_KolvirAudioNativeFileName>
+      <_KolvirAudioNativeArchive>$(IntermediateOutputPath)native/$(_KolvirAudioNativeFileName).gz</_KolvirAudioNativeArchive>
+    </PropertyGroup>
+
+    <ItemGroup>
+      <!-- Type/WithCulture are what CreateManifestResourceNames and _GenerateCompileInputs key off;
+           without them the SDK drops non-resx resources on the floor. The logical name is the
+           contract with KolvirAudioNative, which looks the archive up by the file name it expects. -->
+      <EmbeddedResource Include="$(_KolvirAudioNativeArchive)"
+                        LogicalName="Kolvir.Feature.Audio.Native.$(_KolvirAudioNativeFileName).gz">
+        <Type>Non-Resx</Type>
+        <WithCulture>false</WithCulture>
+      </EmbeddedResource>
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_KolvirAudioCompressNative"
+          Condition="'$(_KolvirAudioEmbedNative)' == 'true'"
+          DependsOnTargets="_KolvirAudioLocateNative"
+          BeforeTargets="CreateManifestResourceNames"
+          Inputs="@(_KolvirAudioNativeAsset->'%(FullPath)')"
+          Outputs="$(_KolvirAudioNativeArchive)">
+    <MakeDir Directories="$(IntermediateOutputPath)native" />
+    <KolvirAudioGZipFile Source="@(_KolvirAudioNativeAsset->'%(FullPath)')"
+                         Destination="$(_KolvirAudioNativeArchive)" />
+  </Target>
+
+  <!-- The library now lives inside the executable, so keep it out of the publish directory. What is
+       left is the executable and its own symbol file, which the native compiler writes outside this
+       item list. -->
+  <Target Name="_KolvirAudioExcludeNativeFromPublish"
+          Condition="'$(_KolvirAudioEmbedNative)' == 'true' and '$(_KolvirAudioNativeFileName)' != ''"
+          AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+                             Condition="'%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == '$(_KolvirAudioNativeFileName)'" />
+    </ItemGroup>
+  </Target>
+
+  <!-- The other half of the same gap: a publish copies what the SDK knows about, and a file a target
+       dropped into $(OutDir) is not one of those, so a runtime-specific publish without AOT would
+       leave the library behind in bin/ and publish an executable that cannot find it. Adding it to
+       the publish list here is what makes `dotnet publish -r <rid>` carry the library that
+       `dotnet build` already put beside the executable. -->
+  <Target Name="_KolvirAudioIncludeNativeInPublish"
+          Condition="'$(_KolvirAudioEmbedNative)' != 'true'
+                     and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe')
+                     and Exists('$(_KolvirAudioArtifact)')"
+          DependsOnTargets="_KolvirBuildAudioNative"
+          AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(_KolvirAudioArtifact)">
+        <RelativePath>$(_KolvirAudioArtifactFileName)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <!-- A self-extracting single-file publish unpacks this at startup, which is what a plain
+             single-file publish of a non-AOT application needs. -->
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+
 </Project>

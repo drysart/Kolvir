@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 
@@ -16,11 +17,24 @@ namespace Kolvir.Feature.Audio;
 /// looking for.
 /// </para>
 /// <para>
-/// Two locations, in order, because two kinds of build produce them. A build or a test run copies the
-/// library next to the executable, and that is the only location a portable build's default probing
-/// searches. A RID-specific publish keeps the asset tree under <c>runtimes/&lt;rid&gt;/native/</c>,
+/// Two locations on disk, in order, because two kinds of build produce them. A build or a test run
+/// copies the library next to the executable, and that is the only location a portable build's default
+/// probing searches. A RID-specific publish keeps the asset tree under <c>runtimes/&lt;rid&gt;/native/</c>,
 /// which the SDK copies but never puts on the search path - measured, and recorded as D4 of
 /// <c>dev-docs/NATIVE-PACKAGING-PLAN.md</c> - so it is found by path here and not by name.
+/// </para>
+/// <para>
+/// A third location exists for the build that has no directory of its own to search. A NativeAOT
+/// publish is one native executable and a single-file publish is one managed archive, and neither
+/// carries a loose library beside it: the build assets compress it into the application's assembly
+/// instead, and this extracts that archive into a per-user cache and loads it from there. The same
+/// three-cornered arrangement Skia and HarfBuzz use, and for the same reason - one file is the whole
+/// premise of the publish, so the native has to travel inside it.
+/// </para>
+/// <para>
+/// The resource belongs to the <em>application</em>, not to this assembly, because the copy the build
+/// embedded is the one built for the host. This is why the archive is looked for in the entry assembly
+/// first and only then here: a class library has nothing to embed in.
 /// </para>
 /// <para>
 /// The resolver is registered against <em>this</em> assembly, because this is where the imports are
@@ -37,18 +51,24 @@ internal static class KolvirAudioNative
 
     private static bool _loaded;
 
+    /// <summary>The copy extracted out of an embedded archive, once one has been found.</summary>
+    private static string? _extracted;
+
     /// <summary>The file the crate produces on this platform, which is cargo's name for it.</summary>
     internal static string FileName { get; } =
         OperatingSystem.IsWindows() ? "kolvir_audio.dll"
         : OperatingSystem.IsMacOS() ? "libkolvir_audio.dylib"
         : "libkolvir_audio.so";
 
+    /// <summary>The logical name the build assets embed the compressed library under.</summary>
+    internal static string EmbeddedResourceName => $"Kolvir.Feature.Audio.Native.{FileName}.gz";
+
     /// <summary>
     /// Loads the library once, or throws with the reason it could not.
     /// </summary>
     /// <returns>The full path the library was loaded from.</returns>
     /// <exception cref="InvalidOperationException">
-    /// No copy of the library was found in either location.
+    /// No copy of the library was found in any location.
     /// </exception>
     internal static string EnsureLoaded()
     {
@@ -61,10 +81,12 @@ internal static class KolvirAudioNative
 
             var path = Locate()
                 ?? throw new InvalidOperationException(
-                    $"The Rust render thread's native library is missing. Expected {FileName} either beside the "
-                    + $"executable ({AppContext.BaseDirectory}) or under runtimes/{RuntimeInformation.RuntimeIdentifier}/native/. "
-                    + $"The audio feature's build assets build it with cargo for the host; if they did not run, "
-                    + $"{FileName} was never produced.");
+                    $"The Rust render thread's native library is missing. Expected {FileName} beside the "
+                    + $"executable ({AppContext.BaseDirectory}), under "
+                    + $"runtimes/{RuntimeInformation.RuntimeIdentifier}/native/, or embedded in the "
+                    + $"application assembly as {EmbeddedResourceName}. The audio feature's build assets "
+                    + $"build it with cargo for the host and fold it into a NativeAOT publish; if they did "
+                    + $"not run, {FileName} was never produced.");
 
             RegisterResolver();
 
@@ -78,7 +100,7 @@ internal static class KolvirAudioNative
     }
 
     /// <summary>
-    /// The full path of the library, or null when neither location has it.
+    /// The full path of the library, or null when no location has it.
     /// </summary>
     internal static string? Locate()
     {
@@ -91,8 +113,107 @@ internal static class KolvirAudioNative
         var published = Path.Combine(
             AppContext.BaseDirectory, "runtimes", RuntimeInformation.RuntimeIdentifier, "native", FileName);
 
-        return File.Exists(published) ? published : null;
+        if (File.Exists(published))
+        {
+            return published;
+        }
+
+        // Remembered, because the resolver below is called per import and an archive that is not there
+        // should not be asked for on every one of them.
+        return _extracted ??= ExtractEmbedded(Assembly.GetEntryAssembly());
     }
+
+    /// <summary>
+    /// Extracts the library out of an assembly that carries it, or null when none does.
+    /// </summary>
+    /// <param name="application">The application's assembly, which is the one a publish embeds in.</param>
+    /// <returns>The path of the extracted copy, or null.</returns>
+    internal static string? ExtractEmbedded(Assembly? application)
+    {
+        foreach (var assembly in Candidates(application))
+        {
+            using var archive = assembly.GetManifestResourceStream(EmbeddedResourceName);
+
+            if (archive is null)
+            {
+                continue;
+            }
+
+            // A per-user cache rather than the executable's folder: the application may live somewhere
+            // it cannot write, and two builds of different sizes want different copies of this file.
+            return ExtractTo(
+                archive,
+                Path.Combine(CacheRoot, $"{Version(assembly)}-{archive.Length:x}"));
+        }
+
+        return null;
+    }
+
+    /// <summary>The assemblies an embedded library could be in, most likely first.</summary>
+    private static IEnumerable<Assembly> Candidates(Assembly? application)
+    {
+        if (application is { } found)
+        {
+            yield return found;
+        }
+
+        var own = typeof(KolvirAudioNative).Assembly;
+
+        if (!ReferenceEquals(application, own))
+        {
+            yield return own;
+        }
+    }
+
+    /// <summary>Decompresses an archive into <paramref name="directory"/>, or returns the copy already there.</summary>
+    /// <param name="archive">The compressed library.</param>
+    /// <param name="directory">The directory the extracted file belongs in.</param>
+    /// <returns>The full path of the extracted file.</returns>
+    internal static string ExtractTo(Stream archive, string directory)
+    {
+        var path = Path.Combine(directory, FileName);
+
+        if (File.Exists(path))
+        {
+            return path;
+        }
+
+        Directory.CreateDirectory(directory);
+
+        // Written to a unique temporary file first, so a second process starting at the same moment
+        // never sees a half-written library - the same arrangement SkiaNativeLoader uses.
+        var temporary = $"{path}.{Environment.ProcessId:x}.tmp";
+
+        try
+        {
+            using (var file = File.Create(temporary))
+            using (var gzip = new GZipStream(archive, CompressionMode.Decompress))
+            {
+                gzip.CopyTo(file);
+            }
+
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+            {
+                File.Delete(temporary);
+            }
+        }
+
+        return path;
+    }
+
+    /// <summary>Where an extracted copy lives, under the same per-user folder the Skia loader uses.</summary>
+    private static string CacheRoot =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Kolvir",
+            "native",
+            "audio");
+
+    private static string Version(Assembly assembly) => assembly.GetName().Version?.ToString() ?? "0";
 
     private static void RegisterResolver()
     {
