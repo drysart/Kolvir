@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -52,6 +53,9 @@ internal static class KolvirAudioNative
 
     private static bool _loaded;
 
+    /// <summary>Why the library could not be loaded, once it has been tried and failed.</summary>
+    private static string? _failure;
+
     /// <summary>The copy extracted out of an embedded archive, once one has been found.</summary>
     private static string? _extracted;
 
@@ -80,24 +84,86 @@ internal static class KolvirAudioNative
                 return Locate()!;
             }
 
-            var path = Locate()
-                ?? throw new InvalidOperationException(
-                    $"The Rust render thread's native library is missing. Expected {FileName} beside the "
-                    + $"executable ({AppContext.BaseDirectory}), under "
-                    + $"runtimes/{RuntimeInformation.RuntimeIdentifier}/native/, or embedded in the "
-                    + $"application assembly as {EmbeddedResourceName}. The audio feature's build assets "
-                    + $"build it with cargo for the host and fold it into a NativeAOT publish; if they did "
-                    + $"not run, {FileName} was never produced.");
+            if (_failure is { } failure)
+            {
+                // Remembered rather than retried: the answer cannot change inside a process that has
+                // already looked, and a caller asking per context should not pay for the search.
+                throw new InvalidOperationException(failure);
+            }
 
-            RegisterResolver();
-
-            // Load now rather than at the first engine call, so a library that is present but not
-            // loadable fails here with its path in hand instead of at the first sound.
-            NativeLibrary.Load(path);
-
+            var path = LoadLocked();
             _loaded = true;
             return path;
         }
+    }
+
+    /// <summary>
+    /// Loads the library if this machine has one, or says why it cannot.
+    /// </summary>
+    /// <param name="reason">Why the library could not be loaded, when it could not.</param>
+    /// <returns>Whether the library is loaded.</returns>
+    /// <remarks>
+    /// The non-throwing half of <see cref="EnsureLoaded"/>, and the answer for the question a context
+    /// asks before it has a sound to fail: whether this build can render natively at all. A package
+    /// carries six RIDs and a machine can be a seventh - musl, or an architecture nobody built - and
+    /// that has to be a context that walks the graph rather than an application that will not start.
+    ///
+    /// Every failure is caught, not the three that are usual: the point of this call is that the
+    /// caller has an answer either way, and a library that is present but wrong in some way this code
+    /// did not anticipate is exactly as unusable as one that is missing. The message is kept, so a
+    /// caller that shows it is not reducing a real failure to "unavailable".
+    /// </remarks>
+    internal static bool TryLoad([NotNullWhen(false)] out string? reason)
+    {
+        lock (Gate)
+        {
+            if (_loaded)
+            {
+                reason = null;
+                return true;
+            }
+
+            if (_failure is { } failure)
+            {
+                reason = failure;
+                return false;
+            }
+
+            try
+            {
+                LoadLocked();
+                _loaded = true;
+                reason = null;
+                return true;
+            }
+            catch (Exception error)
+            {
+                _failure = error.Message;
+                reason = _failure;
+                return false;
+            }
+        }
+    }
+
+    /// <summary>Finds, registers and loads the library, throwing if any of that fails.</summary>
+    private static string LoadLocked()
+    {
+        var path = Locate()
+            ?? throw new InvalidOperationException(
+                $"The Rust render thread's native library is missing. Expected {FileName} beside the "
+                + $"executable ({AppContext.BaseDirectory}), under "
+                + $"runtimes/{RuntimeInformation.RuntimeIdentifier}/native/, or embedded in the "
+                + $"application assembly as {EmbeddedResourceName}. The audio feature's build assets "
+                + $"build it with cargo for the host and fold it into a NativeAOT publish; if they did "
+                + $"not run, {FileName} was never produced.");
+
+        RegisterResolver();
+
+        // Load now rather than at the first engine call, so a library that is present but not
+        // loadable fails here with its path in hand instead of at the first sound.
+        NativeLibrary.Load(path);
+
+        return path;
     }
 
     /// <summary>

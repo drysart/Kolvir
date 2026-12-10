@@ -8578,6 +8578,16 @@ producing a package with no library in it. They are built by
 `KolvirAudioRequireNatives` and nothing else does, which is the whole of the difference between a
 package that ships and one a developer is inspecting.
 
+**A context renders natively, and falls back only where it has to.** `AudioContext.RendererKind` says
+which arithmetic made the sound and `AudioContext.CurrentRendererKind` answers the same question for a
+context that does not exist yet; both are public, and the demo's Audio page shows one of them. The
+default is the native graph. Where the library cannot be loaded - a RID the package carries no artifact
+for, or a publish that folded in none - the context walks the graph in managed code instead of failing
+to start, and `AudioContext.NativeRendererUnavailableReason` carries the loader's own sentence saying
+what it looked for; the demo prints that on the same label. Two callers say which one they want out
+loud: the audio suite, which runs its whole set through both with `KOLVIR_AUDIO_NATIVE=0` and `=1`, and
+a developer comparing them by hand with the same variable. Nothing about the API differs between them.
+
 ### The processing graph
 
 The clip API is a facade over a node graph, and the graph is public: `audio.GetContext(device)` hands

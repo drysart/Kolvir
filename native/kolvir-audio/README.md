@@ -327,11 +327,12 @@ something ended.
 
 Two implementations satisfy it. `GraphRenderer` walks the managed processors, which is what the
 library has always done, and `NativeGraphRenderer` builds the same nodes in this crate and renders one
-quantum at a time into the block the driver handed it. A context chooses with the `AppContext` switch
-`Kolvir.Feature.Audio.NativeRenderer`, or the environment variable `KOLVIR_AUDIO_NATIVE=1`, so the
-switch is not yet the default and the application-facing API is identical either way - which is the
-whole point of doing it in this order, because a parity case can hold both sides to the same samples
-while the managed side is still there to be the reference.
+quantum at a time into the block the driver handed it. A context takes the native one and falls back to
+the walk only where the library cannot be loaded - a RID the package carries no artifact for - so the
+application-facing API is identical either way, which is the whole point of doing it in this order: a
+parity case can hold both sides to the same samples while the managed side is still there to be the
+reference, and `KOLVIR_AUDIO_NATIVE=0` is how the suite forces that side now that it is no longer the
+default.
 
 - **Construction is on the application's thread, and it is synchronous.** The ring is single-producer,
   so a node is added by `INativeNodeBuilder.Add` as the node's core is built rather than by a command
@@ -751,14 +752,10 @@ This is an exploration branch. What is genuinely outstanding:
   package ships, so this is about latency reporting and callback sizing rather than about whether the
   artifact builds. Everything else in this library is driven by the managed tests through the null
   sink.
-- **The default renderer has not moved to this one.** `NativeGraphRenderer` is a second
-  `IAudioGraphRenderer` that renders every node the graph has, chosen by
-  `Kolvir.Feature.Audio.NativeRenderer` or `KOLVIR_AUDIO_NATIVE=1`; an application that asks for
-  neither still walks the graph in managed code. See "The renderer seam" above for what is left, and
-  `dev-docs/NATIVE-PACKAGING-PLAN.md` for the delivery that has to be in place before the default can
-  move: a RID the package does not carry has no library to load, and that has to degrade rather than
-  fail.
 - **The managed binding's shape is a prototype's.** `KolvirAudioEngine`, `KolvirAudioGraph` and the
   worklet path were the first C# over this ABI; the shipped seam is `NativeGraphRenderer` and the
   managed `AudioProcessor` / `AudioWorkletNode` surface over it, which is what the tests and the demo
   drive.
+- **The managed walk has not been deleted.** It is the fallback for a platform the package carries no
+  artifact for, and the reference the parity cases compare against, so it stays until both of those
+  are answered some other way.

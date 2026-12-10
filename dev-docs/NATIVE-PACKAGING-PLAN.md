@@ -157,6 +157,32 @@ workflow and the cargo command, rather than a package that plays a sound on thei
 nowhere else. The check in D3 is the second gate: it looks at the package that was actually built,
 which is the only thing that can catch a RID that was staged and then dropped.
 
+## D10: the default renderer is native, with the walk as the floor
+
+The point of packaging all six RIDs was to make this possible: a context renders natively unless
+something says otherwise, and `KolvirAudioNative.TryLoad` is the question that decides it.
+
+- **Nobody asked:** native when the library loads, the managed walk when it does not. The second case
+  is a machine the package carries nothing for - musl, or an architecture nobody built - and it is a
+  context that plays in managed code rather than an application that will not start.
+- **Asked for one:** `KOLVIR_AUDIO_NATIVE=1` or `=0`, or the `Kolvir.Feature.Audio.NativeRenderer`
+  AppContext switch, forces either. An explicit request for the native renderer is not answered with a
+  fallback: it throws the loader's reason instead, because a caller that said which one it wanted is
+  the one caller a silent substitution would mislead.
+- **The fallback is visible.** `AudioContext.NativeRendererUnavailableReason` is null when the native
+  renderer is in use, null when the walk was asked for, and the loader's own sentence - the file, the
+  folders, the RID - when this build has no library. The demo's Audio page shows it on the renderer
+  label, so a fallback is something a person sees rather than something the samples quietly absorb.
+
+The order of preference is not a matter of taste: native is the destination of the port, and the walk
+is what keeps a platform the artifacts do not cover from being a platform where the audio feature
+cannot be loaded at all. Deciding it per context rather than per assembly is the same rule the switch
+already followed - a context is rendered one way for its whole life.
+
+`KOLVIR_AUDIO_NATIVE=0` is now the only way to reach the walk on a platform that has a library, which
+makes it the thing that would rot unnoticed: the `Tests` workflow runs the whole audio suite a second
+time with it set, on all three operating systems.
+
 ## What is verified, and how
 
 - `dotnet pack` of the feature with one staged RID produces exactly
@@ -179,11 +205,6 @@ which is the only thing that can catch a RID that was staged and then dropped.
 
 ## Not done
 
-- **The default renderer has not moved.** A context still walks the graph in managed code unless
-  `KOLVIR_AUDIO_NATIVE=1` or the `Kolvir.Feature.Audio.NativeRenderer` switch asks for the native one.
-  The remaining step is a fallback that reports rather than throws: a machine whose RID is not in the
-  package's list - musl, above all - has no library to load, and `CreateRenderer` needs to say that
-  and carry on rather than fail the first sound.
 - **The `cpal` device sink has not been exercised against hardware.** The default feature set builds
   it on all six RIDs, and every managed test drives the graph through the null sink, so the artifact
   links and loads - but a release that claims device output on arm64 Linux is claiming something
@@ -191,3 +212,6 @@ which is the only thing that can catch a RID that was staged and then dropped.
 - **The artifacts are not cached in CI.** Six legs build the crate from nothing on every pull
   request; a `Swatinem/rust-cache` step keyed on the crate directory and the target would take most of
   that away, and was left out until the matrix is known to be green on all three operating systems.
+- **The managed walk has not been deleted.** It is D10's floor and the reference the parity cases
+  compare against. Removing it means deciding what a platform with no artifact does instead, which is
+  the next question rather than part of this one.

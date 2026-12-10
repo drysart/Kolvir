@@ -298,8 +298,17 @@ internal sealed class AudioPage : DemoPage
             kind = engine.GetContext().RendererKind;
         }
 
-        return kind == AudioRendererKind.Native
-            ? "Rendering: native (Rust), behind the same C# API"
+        if (kind == AudioRendererKind.Native)
+        {
+            return "Rendering: native (Rust), behind the same C# API";
+        }
+
+        // The walk is either the answer to a question the application asked - KOLVIR_AUDIO_NATIVE=0,
+        // which is how the two are compared by hand - or the floor under a machine this build has no
+        // library for. The second is worth saying out loud, with the loader's own sentence, rather
+        // than presenting a fallback as a choice.
+        return AudioContext.NativeRendererUnavailableReason is { } reason
+            ? $"Rendering: managed (C#), the walk over the graph's processors - the native library could not be loaded: {reason}"
             : "Rendering: managed (C#), the walk over the graph's processors";
     }
 

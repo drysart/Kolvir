@@ -6,9 +6,10 @@ namespace Kolvir.Feature.Audio.Tests;
 /// <remarks>
 /// These are the rows that have to pass before a native renderer can be given to a context at all:
 /// that a context renders through the renderer it was handed rather than through one it made for
-/// itself, and that the walk is still the default. Nothing here asserts anything about sound - the
-/// suite's other 179 cases do that - because the point of a seam is that nothing about the sound
-/// changes when you move what is on the other side of it.
+/// itself, and that the choice between native and the walk is the rule it claims to be - native where
+/// the library loads, the walk where it does not, and whatever was asked for above both. Nothing here
+/// asserts anything about sound - the suite's other cases do that - because the point of a seam is
+/// that nothing about the sound changes when you move what is on the other side of it.
 /// </remarks>
 [TestClass]
 public sealed class RendererSeamTests
@@ -134,6 +135,61 @@ public sealed class RendererSeamTests
         {
             Assert.AreEqual(0.5f, played[frame], 0f, $"frame {frame} came through the seam");
         }
+    }
+
+    [TestMethod]
+    public void TheDefaultRendererIsTheNativeOneWhereItCanLoad()
+    {
+        // The destination of the port, asserted where it can be: nobody asked for anything, and the
+        // library this suite's own build put beside the test host loads.
+        Assert.AreEqual(
+            AudioRendererKind.Native,
+            AudioContext.ChooseRenderer(requested: null, nativeLoads: true),
+            "a context that asked for nothing renders natively when the library is there");
+    }
+
+    [TestMethod]
+    public void TheDefaultRendererIsTheWalkWhereTheLibraryCannotLoad()
+    {
+        // The floor under it: a machine this package has no artifact for - a RID nobody built - still
+        // plays, in managed code, rather than failing to start.
+        Assert.AreEqual(
+            AudioRendererKind.Managed,
+            AudioContext.ChooseRenderer(requested: null, nativeLoads: false),
+            "a context that asked for nothing walks the graph when there is no library to render with");
+    }
+
+    [TestMethod]
+    public void AnApplicationThatAsksForOneRendererGetsIt()
+    {
+        // The two ways of saying so: the AppContext switch, and KOLVIR_AUDIO_NATIVE set to 0 or 1,
+        // which is how the suite runs the same assertions through both renderers.
+        Assert.AreEqual(
+            AudioRendererKind.Native,
+            AudioContext.ChooseRenderer(AudioRendererKind.Native, nativeLoads: false),
+            "asking for the native renderer is not answered with a fallback");
+
+        Assert.AreEqual(
+            AudioRendererKind.Managed,
+            AudioContext.ChooseRenderer(AudioRendererKind.Managed, nativeLoads: true),
+            "and asking for the walk is not overridden by a library that happens to be there");
+    }
+
+    [TestMethod]
+    public void TheLibraryIsThereWhereverThisSuiteRuns()
+    {
+        // Every case above and in the rest of this suite that reaches the native renderer depends on
+        // this, and the build assets are what put the library beside the test host, so a broken
+        // delivery fails here with the loader's own sentence rather than as a mystery about samples.
+        Assert.IsTrue(
+            KolvirAudioNative.TryLoad(out string? reason),
+            $"the render thread's library loads beside the test host: {reason}");
+
+        Assert.IsNull(reason, "and a library that loaded has nothing to say for itself");
+
+        string path = KolvirAudioNative.EnsureLoaded();
+
+        Assert.IsTrue(File.Exists(path), $"{path} is the file that was loaded");
     }
 
     [TestMethod]
