@@ -234,7 +234,27 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
 
         CollectEnded();
         CollectFaults();
+        WakeStreams();
         FlushEnded();
+    }
+
+    /// <summary>
+    /// Tells every streamed source that the quantum made room in its ring.
+    /// </summary>
+    /// <remarks>
+    /// The managed walk signals this from the stream's processor, which runs inside the node that owns the
+    /// feeder. A native graph renders a slot, so the signal belongs here, after the quantum - without it a
+    /// feeder fills its ring once and then waits for a wake that never comes.
+    /// </remarks>
+    private void WakeStreams()
+    {
+        foreach (var pair in _slots)
+        {
+            if (pair.Key.Native?.Kind == KolvirAudioAbi.NodeStreamSource)
+            {
+                pair.Key.StreamWaker?.WakeIfRoom();
+            }
+        }
     }
 
     /// <summary>

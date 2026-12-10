@@ -197,6 +197,18 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     internal IEndedNotifier? EndedNotifier { get; set; }
 
     /// <summary>
+    /// Who to tell that a native graph made room in this node's ring, or null for a node that has none.
+    /// </summary>
+    /// <remarks>
+    /// The managed walk raises this from the processor, which runs on the render thread and can signal
+    /// directly. A native graph renders a slot and nothing else, so the renderer signals after the
+    /// quantum - and this is what turns a slot back into the feeder thread that is waiting for room.
+    /// Without it a feeder that has filled its ring waits for a wake that never comes; without a wake the
+    /// next refill is a stall in the sound rather than a decode behind it.
+    /// </remarks>
+    internal IStreamWaker? StreamWaker { get; set; }
+
+    /// <summary>
     /// What a native graph offers a streamed source, or null under a renderer that walks the managed ones.
     /// </summary>
     /// <remarks>

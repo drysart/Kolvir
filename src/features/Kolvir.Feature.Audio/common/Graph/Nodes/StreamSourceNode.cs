@@ -48,7 +48,7 @@ namespace Kolvir.Feature.Audio;
 /// and resumes hides it entirely.
 /// </para>
 /// </remarks>
-public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNotifier
+public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNotifier, IStreamWaker
 {
     /// <summary>How many frames the feeder decodes at a time.</summary>
     internal const int BlockFrames = 1024;
@@ -91,6 +91,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     private int _retired;
 
     private readonly ManualResetEventSlim _wake = new(false);
+    private long _wakeGeneration;
 
     private Thread? _feeder;
     private int _feeding = 1;
@@ -195,6 +196,48 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             });
 
         _core.EndedNotifier = this;
+
+        // Only a native graph needs telling: the managed processor runs inside the node and signals the
+        // feeder itself, at the point where it has consumed a quantum.
+        if (_core.NativeIndex >= 0)
+        {
+            _core.StreamWaker = this;
+        }
+    }
+
+    /// <summary>Whether this source's feeder is waiting rather than looking for work.</summary>
+    /// <remarks>
+    /// The feeder blocks when the ring has no room, so this is the difference between a feeder that is
+    /// parked and one that is spinning - a distinction no sample comparison can make, and the one that
+    /// decides whether a streamed sound costs a core or nothing.
+    /// </remarks>
+    internal bool FeederIsWaiting =>
+        _feeder is { } feeder && (feeder.ThreadState & ThreadState.WaitSleepJoin) != 0;
+
+    /// <summary>Tells the feeder there is room to read into, if there is.</summary>
+    /// <remarks>
+    /// Called by the renderer after the quantum, because a native graph renders a slot rather than a
+    /// processor and has no other way to reach this thread. Asking first is what keeps a full ring from
+    /// waking the decoder only to find nothing to do.
+    /// </remarks>
+    void IStreamWaker.WakeIfRoom()
+    {
+        if (FreeFrames >= BlockFrames)
+        {
+            Wake();
+        }
+    }
+
+    /// <summary>Wakes the feeder, counting the wake so one that arrives while it is deciding is kept.</summary>
+    /// <remarks>
+    /// The count moves before the event is set, so a feeder that snapshotted it before this wake cannot
+    /// then take it for the wake it has already had. The event alone cannot say that: it is a level, and
+    /// a reset destroys a wake nobody has looked at yet.
+    /// </remarks>
+    private void Wake()
+    {
+        Interlocked.Increment(ref _wakeGeneration);
+        _wake.Set();
     }
 
     /// <summary>Raised on the render thread when the decoder reaches the end of its input.</summary>
@@ -226,7 +269,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         Volatile.Write(ref _inputEnded, 1);
         Volatile.Write(ref _retired, 1);
         Native?.MarkInputEnded(_core);
-        _wake.Set();
+        Wake();
     }
 
     /// <summary>
@@ -315,7 +358,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
                 Volatile.Write(ref _wrappedEmpty, 0);
             }
 
-            _wake.Set();
+            Wake();
         }
     }
 
@@ -445,7 +488,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
 
         if (_threaded)
         {
-            _wake.Set();
+            Wake();
 
             return;
         }
@@ -486,7 +529,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         Volatile.Write(ref _buffering, 1);
         Volatile.Write(ref _seekRequested, 1);
         Native?.Seek(_core, frames);
-        _wake.Set();
+        Wake();
     }
 
     /// <summary>How many frames the ring holds, which is the bound on how far the feeder can read ahead.</summary>
@@ -571,7 +614,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     public void Dispose()
     {
         Volatile.Write(ref _feeding, 0);
-        _wake.Set();
+        Wake();
         _core.Dispose();
     }
 
@@ -744,6 +787,10 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     {
         while (Volatile.Read(ref _feeding) != 0)
         {
+            // Taken before the decision, so a wake that arrives between the decision and the wait is
+            // seen as new rather than being cleared by the reset below and lost with it.
+            long wake = Volatile.Read(ref _wakeGeneration);
+
             if (!Feed(applySeek: true, readBlock: true))
             {
                 // The decoder failed: there is nothing left to fill, and the render thread is the
@@ -761,17 +808,26 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             if (Volatile.Read(ref _seekRequested) != 0
                 || Volatile.Read(ref _inputEnded) != 0
                 || Volatile.Read(ref _faulted) != 0
-                || _ring.FreeFrames < BlockFrames)
+                || FreeFrames < BlockFrames)
             {
-                // Nothing to do until something is consumed, so wait for that rather than spin. The
-                // reset-then-check is what keeps a wake-up that arrives between them from being lost.
+                // Nothing to do until something is consumed, so wait for that rather than spin.
+                //
+                // The ring asked about is the one this feeder fills, which under a native renderer is the
+                // crate's and not `_ring`: asking the managed one there answers "always room", the wait is
+                // never taken, and the thread spins for the life of the sound.
+                //
+                // A reset alone is not enough to make the wait safe: a wake that arrives after `Wait`
+                // returned and before the reset is cleared by it, and if the producer then stops - which
+                // is what the end of a block does - that last wake is lost and the feeder sleeps with room
+                // to spare. The generation is what distinguishes a new wake from the one just taken.
                 _wake.Reset();
 
                 if (Volatile.Read(ref _feeding) != 0
                     && Volatile.Read(ref _seekRequested) == 0
+                    && Volatile.Read(ref _wakeGeneration) == wake
                     && (Volatile.Read(ref _inputEnded) != 0
                         || Volatile.Read(ref _faulted) != 0
-                        || _ring.FreeFrames < BlockFrames))
+                        || FreeFrames < BlockFrames))
                 {
                     _wake.Wait();
                 }
@@ -942,7 +998,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             // Room was made, so a feeder waiting for some can go on.
             if (ring.FreeFrames >= BlockFrames)
             {
-                owner._wake.Set();
+                owner.Wake();
             }
         }
     }

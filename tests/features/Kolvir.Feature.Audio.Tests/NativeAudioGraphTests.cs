@@ -370,6 +370,52 @@ public sealed class NativeAudioGraphTests
     }
 
     [TestMethod]
+    public void AThreadedFeederWaitsWhenItsRingIsFull()
+    {
+        // The bug this exists for: the loop that decides whether to wait asked the *managed* ring, which
+        // a native graph never writes to, so it always answered "room" and the feeder thread spun for the
+        // life of the sound - a whole core, on a stream that sounded perfect. The ring it asks about has
+        // to be the one it fills, and this is the shape of that: fill the ring, stop consuming, and the
+        // thread must be parked rather than looking for work.
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount));
+
+        var samples = new float[Rate * 2];
+        var decoder = new SyntheticDecoder(samples, duration: TimeSpan.FromSeconds(2));
+        var stream = new StreamSourceNode(context, decoder, thread: true);
+
+        try
+        {
+            stream.Connect(context.Destination);
+            stream.Start();
+            context.ResumeAsync().GetAwaiter().GetResult();
+
+            // Enough quanta to fill the ring, then nothing: a feeder with room left would be reading.
+            TestGraph.Pump(context, blocks: 40);
+
+            var waited = SpinWait.SpinUntil(() => stream.FeederIsWaiting, TimeSpan.FromSeconds(2));
+
+            Assert.IsTrue(waited, "the feeder is parked once the ring has no room");
+
+            // And a quantum of consumption wakes it, which is the other half of the same arrangement.
+            long before = decoder.Reads;
+            TestGraph.Pump(context, blocks: 40);
+
+            Assert.IsTrue(
+                SpinWait.SpinUntil(() => decoder.Reads > before, TimeSpan.FromSeconds(2)),
+                "and the render thread's room wakes it to read more");
+        }
+        finally
+        {
+            stream.Dispose();
+        }
+    }
+
+    [TestMethod]
     public void TheDemosChainRendersTheSameThroughTheNativeRenderer()
     {
         // The graph the demo's page builds, with its delay switched on: a sawtooth through a lowpass and
