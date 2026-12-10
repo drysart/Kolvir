@@ -689,8 +689,13 @@ pub struct AnalyserData {
     /// boxed, because pushing onto the list must not move a spectrum a reader is already inside.
     /// Written only by the control thread and never read by anybody else.
     retired: UnsafeCell<Vec<Box<AnalyserSpectrum>>>,
-    /// How much of the previous read carries into the next, as `f32` bits.
-    smoothing: AtomicU32,
+    /// How much of the previous read carries into the next, as `f64` bits.
+    ///
+    /// `f64` rather than `f32`, unlike the decibel bounds: the managed constant is a `double` and its
+    /// default 0.8 is not representable in `f32`, so a widened `f32` moved every reading by a fraction
+    /// of a decibel - `1 - 0.8f32` times the floor is `-199.99999` where the walk has `-200`. A meter
+    /// is compared against the other renderer's, so the constant has to be the same number.
+    smoothing: AtomicU64,
     /// The decibels a byte read maps to zero, and to 255, as `f32` bits.
     min_decibels: AtomicU32,
     max_decibels: AtomicU32,
@@ -705,7 +710,7 @@ impl AnalyserData {
             write: AtomicUsize::new(0),
             spectrum: AtomicPtr::new(Box::into_raw(Box::new(spectrum))),
             retired: UnsafeCell::new(Vec::new()),
-            smoothing: AtomicU32::new(0.8f32.to_bits()),
+            smoothing: AtomicU64::new(0.8f64.to_bits()),
             min_decibels: AtomicU32::new((-100.0f32).to_bits()),
             max_decibels: AtomicU32::new((-30.0f32).to_bits()),
         }))
@@ -761,12 +766,12 @@ impl AnalyserData {
     }
 
     fn smoothing(&self) -> f64 {
-        f32::from_bits(self.smoothing.load(Ordering::Acquire)) as f64
+        f64::from_bits(self.smoothing.load(Ordering::Acquire))
     }
 
     fn set_smoothing(&self, value: f64) {
         // The managed setter clamps to the range a time constant may take.
-        let clamped = value.clamp(0.0, 1.0) as f32;
+        let clamped = value.clamp(0.0, 1.0);
 
         self.smoothing.store(clamped.to_bits(), Ordering::Release);
     }

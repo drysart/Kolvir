@@ -330,6 +330,46 @@ public sealed class NativeAudioGraphTests
     }
 
     [TestMethod]
+    public void AnAnalyserReadsTheSameDecibelsOnBothSides()
+    {
+        // The meter's own arithmetic: a Blackman window, a transform, and the smoothing constant leaning
+        // on the previous read. Silence is the case that exposes it, because every bin lands on the
+        // floor and then walks towards it one smoothing step at a time - so a wrong constant or a wrong
+        // floor shows up in the second read rather than only in the first.
+        static float[][] ReadTwice(bool native)
+        {
+            var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+            using var context = new AudioContext(
+                new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+                created => new RealtimeDriver(created, manual: true, () => sink),
+                native
+                    ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                    : null);
+
+            var analyser = new AnalyserNode(context);
+            var first = new float[analyser.FrequencyBinCount];
+
+            analyser.GetFloatFrequencyData(first);
+            TestGraph.Pump(context, blocks: 1);
+
+            var second = new float[analyser.FrequencyBinCount];
+            analyser.GetFloatFrequencyData(second);
+
+            return [first, second];
+        }
+
+        var walked = ReadTwice(native: false);
+        var rendered = ReadTwice(native: true);
+
+        CollectionAssert.AreEqual(walked[0], rendered[0], "the first read of silence");
+        CollectionAssert.AreEqual(
+            walked[1],
+            rendered[1],
+            "and the second, which is where the smoothing constant shows");
+    }
+
+    [TestMethod]
     public void TheDemosChainRendersTheSameThroughTheNativeRenderer()
     {
         // The graph the demo's page builds, with its delay switched on: a sawtooth through a lowpass and

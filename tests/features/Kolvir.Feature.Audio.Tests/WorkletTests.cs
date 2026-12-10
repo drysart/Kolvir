@@ -152,6 +152,9 @@ public sealed class WorkletTests
             () => ((OfflineDriver)context.Driver).RenderToBuffer());
 
         Assert.IsTrue(error.Message.Contains("allocated"), "the guard says what it saw");
+        Assert.IsTrue(
+            error.Message.Contains(nameof(AllocatingProcessor)),
+            "and names the processor that did it, which is the node whose code is the application's own");
     }
 #endif
 

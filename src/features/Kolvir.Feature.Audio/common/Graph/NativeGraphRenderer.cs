@@ -200,6 +200,12 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
         // costs that are nobody's per-quantum allocation, and measuring them would make the guard fire
         // on every healthy graph.
         bool guarded = _quantaRendered >= GuardWarmupQuanta;
+
+        if (guarded)
+        {
+            NativeWorklet.BeginQuantum();
+        }
+
         long allocatedBefore = guarded ? GC.GetAllocatedBytesForCurrentThread() : 0;
 #endif
         _graph.Render(new Span<float>(_block + offset, frames * _channels));
@@ -210,10 +216,15 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
 
             if (allocatedAfter != allocatedBefore)
             {
+                // The name is what makes this actionable: it is the one node whose code is not ours.
+                string where = NativeWorklet.Executing is { } processor
+                    ? $"the application's {processor} processor"
+                    : "a node";
+
                 throw new InvalidOperationException(
-                    $"The graph allocated {allocatedAfter - allocatedBefore} byte(s) while rendering a quantum. " +
-                    "A node renders from memory the graph owns: an allocation here is a click on a loaded machine " +
-                    "and an invisible one on a quiet one.");
+                    $"The graph allocated {allocatedAfter - allocatedBefore} byte(s) while rendering a quantum, "
+                    + $"in {where}. A node renders from memory the graph owns: an allocation here is a click on "
+                    + "a loaded machine and an invisible one on a quiet one.");
             }
         }
 #endif

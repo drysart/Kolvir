@@ -84,6 +84,24 @@ internal sealed unsafe class NativeWorklet : IDisposable
     /// <summary>The parameters the processor declared, in the order it declared them.</summary>
     internal IReadOnlyList<AudioParam> Parameters => _parameters;
 
+    /// <summary>
+    /// The processor that ran most recently on this thread, or null when none did since the quantum began.
+    /// </summary>
+    /// <remarks>
+    /// An allocation the debug guard catches has to be attributable: "the graph allocated" says nothing
+    /// about where, and the one node whose code is the application's own is the one worth naming. The
+    /// trampoline is the only place that knows, so it leaves the name behind and the renderer clears it
+    /// at the start of every quantum.
+    /// </remarks>
+    [ThreadStatic]
+    private static string? _executing;
+
+    /// <summary>The name of the processor that ran last in this quantum, or null.</summary>
+    internal static string? Executing => _executing;
+
+    /// <summary>Forgets which processor ran, which the renderer does at the start of a quantum.</summary>
+    internal static void BeginQuantum() => _executing = null;
+
     /// <summary>The state pointer the graph hands back to the trampoline.</summary>
     internal IntPtr State => GCHandle.ToIntPtr(_self);
 
@@ -181,6 +199,9 @@ internal sealed unsafe class NativeWorklet : IDisposable
             }
 
             target.Bind(call);
+
+            // Which node is about to run, for the debug guard's message if it allocates.
+            _executing = target._processor.GetType().Name;
 
             var quantum = new AudioQuantum(
                 (int)call->Frames,
