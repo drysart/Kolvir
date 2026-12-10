@@ -55,7 +55,7 @@ internal interface INativeNodeBuilder
 /// <c>Ended</c> events cannot be raised from here until the crate can name the node that finished.
 /// </para>
 /// </remarks>
-internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeNodeBuilder
+internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeNodeBuilder, INativeStreamSink, INativeAnalyserSink
 {
     private readonly AudioContext _context;
     private readonly NativeAudioGraph _graph;
@@ -138,10 +138,20 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     /// <param name="duration">How long it plays, or zero for as long as it has.</param>
     public void Start(AudioNodeCore core, double when, double offset = 0, double duration = 0)
     {
-        if (_slots.TryGetValue(core, out int slot))
+        if (!_slots.TryGetValue(core, out int slot))
         {
-            _graph.StartSource(slot, when, offset, duration);
+            return;
         }
+
+        // A stream is started by its own call: it has a decoder behind it and a ring to refill, and the
+        // buffer source's start knows nothing about either.
+        if (core.Native?.Kind == KolvirAudioAbi.NodeStreamSource)
+        {
+            _graph.StartStream(slot, when);
+            return;
+        }
+
+        _graph.StartSource(slot, when, offset, duration);
     }
 
     /// <summary>Stops a source natively, without that being an end.</summary>
@@ -149,10 +159,18 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     /// <param name="when">When it stops, in context seconds.</param>
     public void Stop(AudioNodeCore core, double when)
     {
-        if (_slots.TryGetValue(core, out int slot))
+        if (!_slots.TryGetValue(core, out int slot))
         {
-            _graph.StopSource(slot, when);
+            return;
         }
+
+        if (core.Native?.Kind == KolvirAudioAbi.NodeStreamSource)
+        {
+            _graph.StopStream(slot, when);
+            return;
+        }
+
+        _graph.StopSource(slot, when);
     }
 
     /// <summary>
@@ -301,7 +319,18 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     /// <summary>Tells the crate a source now repeats, or no longer does.</summary>
     public void SetLoop(AudioNodeCore node, bool enabled)
     {
-        if (HasSlot(node) && !_graph.SetLoop(node.NativeIndex, enabled))
+        if (!HasSlot(node))
+        {
+            return;
+        }
+
+        // A stream's loop is the walk's own decision - it wraps ahead of the tail it has already fed -
+        // so it is set on the stream rather than on the source's transport.
+        bool queued = node.Native?.Kind == KolvirAudioAbi.NodeStreamSource
+            ? _graph.SetStreamLoop(node.NativeIndex, enabled)
+            : _graph.SetLoop(node.NativeIndex, enabled);
+
+        if (!queued)
         {
             ReportFault("A source's loop could not be queued.");
         }
@@ -316,6 +345,24 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
         }
     }
 
+    /// <summary>Tells the crate how a node decides its width.</summary>
+    public void SetChannelCount(AudioNodeCore node, ChannelCountMode mode, int count)
+    {
+        if (HasSlot(node) && !_graph.SetChannelCount(node.NativeIndex, (uint)mode, count))
+        {
+            ReportFault("A node's channel count could not be queued.");
+        }
+    }
+
+    /// <summary>Tells the crate how a node mixes what arrives when the widths differ.</summary>
+    public void SetInterpretation(AudioNodeCore node, ChannelInterpretation interpretation)
+    {
+        if (HasSlot(node) && !_graph.SetInterpretation(node.NativeIndex, (uint)interpretation))
+        {
+            ReportFault("A node's channel interpretation could not be queued.");
+        }
+    }
+
     /// <summary>Whether the native graph has a slot for a node, which a setting needs to have one to reach.</summary>
     /// <remarks>
     /// A node with no slot was never built natively, and there is nothing to send a setting to. That is
@@ -323,6 +370,154 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     /// is unaffected either way.
     /// </remarks>
     private static bool HasSlot(AudioNodeCore node) => node.NativeIndex >= 0;
+
+    /// <summary>How many frames a stream's ring would take right now.</summary>
+    public long FreeFrames(AudioNodeCore node) => _graph.StreamFreeFrames(node.NativeIndex);
+    /// <summary>How many frames a stream's ring holds in all.</summary>
+    public long CapacityFrames(AudioNodeCore node) => _graph.StreamCapacityFrames(node.NativeIndex);
+
+    /// <summary>Appends interleaved frames to a stream's ring, as many as fit.</summary>
+    public int Write(AudioNodeCore node, float[] samples, int frames) =>
+        (int)_graph.WriteStream(node.NativeIndex, samples, frames);
+
+    /// <summary>Pauses a stream, or resumes one that is paused.</summary>
+    public bool SetPaused(AudioNodeCore node, bool paused) =>
+        HasSlot(node) && _graph.SetStreamPaused(node.NativeIndex, paused);
+
+    /// <summary>Asks a stream to move to a frame of its own timeline.</summary>
+    public bool Seek(AudioNodeCore node, long frame) =>
+        HasSlot(node) && _graph.SeekStream(node.NativeIndex, frame);
+
+    /// <summary>Reports that a seek's target has been refilled.</summary>
+    public bool FinishSeek(AudioNodeCore node, long frame) =>
+        HasSlot(node) && _graph.FinishStreamSeek(node.NativeIndex, frame);
+
+    /// <summary>Whether a looping stream's whole pass has been fed.</summary>
+    public bool WantsWrap(AudioNodeCore node) => HasSlot(node) && _graph.WantsStreamWrap(node.NativeIndex);
+
+    /// <summary>Records that the caller wrapped a stream back to its start.</summary>
+    public void Wrapped(AudioNodeCore node)
+    {
+        if (HasSlot(node) && !_graph.WrappedStream(node.NativeIndex))
+        {
+            ReportFault("A stream's wrap could not be queued.");
+        }
+    }
+
+    /// <summary>Marks a stream's input as spent.</summary>
+    public void MarkInputEnded(AudioNodeCore node)
+    {
+        if (HasSlot(node) && !_graph.MarkStreamInputEnded(node.NativeIndex))
+        {
+            ReportFault("A stream's end could not be recorded.");
+        }
+    }
+
+    /// <summary>Records that a stream's decoder failed.</summary>
+    public void Fault(AudioNodeCore node)
+    {
+        if (HasSlot(node) && !_graph.FaultStream(node.NativeIndex))
+        {
+            ReportFault("A stream's fault could not be recorded.");
+        }
+    }
+
+    /// <summary>How many frames a stream has played.</summary>
+    public long FramesPlayed(AudioNodeCore node) =>
+        HasSlot(node) ? _graph.StreamFramesPlayed(node.NativeIndex) : 0;
+
+    /// <summary>How many quanta a stream played silence for want of frames.</summary>
+    public long Underruns(AudioNodeCore node) =>
+        HasSlot(node) ? _graph.StreamUnderruns(node.NativeIndex) : 0;
+
+    /// <summary>How many times a stream has been wrapped by its caller.</summary>
+    public long Wraps(AudioNodeCore node) => HasSlot(node) ? _graph.StreamWraps(node.NativeIndex) : 0;
+
+    /// <summary>Whether the last quantum a stream rendered played silence.</summary>
+    public bool Buffering(AudioNodeCore node) => HasSlot(node) && _graph.StreamBuffering(node.NativeIndex);
+
+    /// <summary>Changes how many samples an analyser's transform looks at.</summary>
+    public void SetSize(AudioNodeCore node, int size)
+    {
+        if (HasSlot(node) && !_graph.SetAnalyserSize(node.NativeIndex, size))
+        {
+            ReportFault("An analyser's transform size could not be queued.");
+        }
+    }
+
+    /// <summary>Changes how much of an analyser's previous spectrum carries into the next read.</summary>
+    public void SetSmoothing(AudioNodeCore node, double smoothing)
+    {
+        if (HasSlot(node) && !_graph.SetAnalyserSmoothing(node.NativeIndex, smoothing))
+        {
+            ReportFault("An analyser's smoothing could not be queued.");
+        }
+    }
+
+    /// <summary>Changes the levels an analyser's byte read maps to zero and to 255.</summary>
+    public void SetDecibels(AudioNodeCore node, double min, double max)
+    {
+        if (HasSlot(node) && !_graph.SetAnalyserDecibels(node.NativeIndex, min, max))
+        {
+            ReportFault("An analyser's levels could not be queued.");
+        }
+    }
+
+    /// <summary>Copies an analyser's most recent frames, unscaled.</summary>
+    public void ReadTimeDomain(AudioNodeCore node, Span<float> destination)
+    {
+        if (!HasSlot(node))
+        {
+            return;
+        }
+
+        float[] buffer = destination.ToArray();
+
+        _graph.ReadAnalyserTimeDomain(node.NativeIndex, buffer);
+        buffer.CopyTo(destination);
+    }
+
+    /// <summary>Copies an analyser's most recent frames as bytes, centred on 128.</summary>
+    public void ReadByteTimeDomain(AudioNodeCore node, Span<byte> destination)
+    {
+        if (!HasSlot(node))
+        {
+            return;
+        }
+
+        byte[] buffer = destination.ToArray();
+
+        _graph.ReadAnalyserByteTimeDomain(node.NativeIndex, buffer);
+        buffer.CopyTo(destination);
+    }
+
+    /// <summary>Computes an analyser's spectrum and copies it in decibels.</summary>
+    public void ReadFrequencyData(AudioNodeCore node, Span<float> destination)
+    {
+        if (!HasSlot(node))
+        {
+            return;
+        }
+
+        float[] buffer = destination.ToArray();
+
+        _graph.ReadAnalyserFrequencyData(node.NativeIndex, buffer);
+        buffer.CopyTo(destination);
+    }
+
+    /// <summary>Computes an analyser's spectrum and copies it scaled between its two levels.</summary>
+    public void ReadByteFrequencyData(AudioNodeCore node, Span<byte> destination)
+    {
+        if (!HasSlot(node))
+        {
+            return;
+        }
+
+        byte[] buffer = destination.ToArray();
+
+        _graph.ReadAnalyserByteFrequencyData(node.NativeIndex, buffer);
+        buffer.CopyTo(destination);
+    }
 
     /// <summary>Applies what the ring carried in, up to the same bound the managed walk applies.</summary>
     private void ApplyCommands()

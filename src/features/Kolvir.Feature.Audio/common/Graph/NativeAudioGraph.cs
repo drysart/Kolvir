@@ -174,6 +174,138 @@ internal sealed class NativeAudioGraph : IDisposable
     /// <returns>True when the change was queued.</returns>
     public bool ClearImpulse(int node) => _graph.ClearImpulse(node);
 
+    /// <summary>How many frames a stream's ring would take right now.</summary>
+    /// <param name="node">Its slot.</param>
+    public long StreamFreeFrames(int node) => _graph.StreamFreeFrames(node);
+
+    /// <summary>How many frames a stream's ring holds in all.</summary>
+    /// <param name="node">Its slot.</param>
+    public long StreamCapacityFrames(int node) => _graph.StreamCapacityFrames(node);
+
+    /// <summary>Appends interleaved frames to a stream's ring, as many as fit.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="samples">Interleaved frames.</param>
+    /// <param name="frames">How many frames there are.</param>
+    /// <returns>How many were taken.</returns>
+    public long WriteStream(int node, float[] samples, int frames) => _graph.WriteStream(node, samples, frames);
+
+    /// <summary>Starts a stream at a time.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="when">When, in context seconds.</param>
+    public bool StartStream(int node, double when) => _graph.StartStream(node, when);
+
+    /// <summary>Stops a stream at a time, which is not an end.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="when">When, in context seconds.</param>
+    public bool StopStream(int node, double when) => _graph.StopStream(node, when);
+
+    /// <summary>Pauses a stream, or resumes one that is paused.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="paused">Whether to pause.</param>
+    public bool SetStreamPaused(int node, bool paused) => _graph.SetStreamPaused(node, paused);
+
+    /// <summary>Chooses whether a stream wraps at the end of its input.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="looping">Whether it wraps.</param>
+    public bool SetStreamLoop(int node, bool looping) => _graph.SetStreamLoop(node, looping);
+
+    /// <summary>Asks a stream to move to a frame of its own timeline.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="frame">The target frame.</param>
+    public bool SeekStream(int node, long frame) => _graph.SeekStream(node, frame);
+
+    /// <summary>Reports that a seek's target has been refilled.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="frame">The target the seek named.</param>
+    public bool FinishStreamSeek(int node, long frame) => _graph.FinishStreamSeek(node, frame);
+
+    /// <summary>Whether a looping stream's whole pass has been fed.</summary>
+    /// <param name="node">Its slot.</param>
+    public bool WantsStreamWrap(int node) => _graph.WantsStreamWrap(node);
+
+    /// <summary>Records that the caller wrapped a stream back to its start.</summary>
+    /// <param name="node">Its slot.</param>
+    public bool WrappedStream(int node) => _graph.WrappedStream(node);
+
+    /// <summary>Marks a stream's input as spent.</summary>
+    /// <param name="node">Its slot.</param>
+    public bool MarkStreamInputEnded(int node) => _graph.MarkStreamInputEnded(node);
+
+    /// <summary>Records that a stream's decoder failed.</summary>
+    /// <param name="node">Its slot.</param>
+    public bool FaultStream(int node) => _graph.FaultStream(node);
+
+    /// <summary>How many frames a stream has played.</summary>
+    /// <param name="node">Its slot.</param>
+    public long StreamFramesPlayed(int node) => _graph.StreamFramesPlayed(node);
+
+    /// <summary>How many quanta a stream played silence for want of frames.</summary>
+    /// <param name="node">Its slot.</param>
+    public long StreamUnderruns(int node) => _graph.StreamUnderruns(node);
+
+    /// <summary>How many times a stream has been wrapped by its caller.</summary>
+    /// <param name="node">Its slot.</param>
+    public long StreamWraps(int node) => _graph.StreamWraps(node);
+
+    /// <summary>Whether the last quantum a stream rendered played silence.</summary>
+    /// <param name="node">Its slot.</param>
+    public bool StreamBuffering(int node) => _graph.StreamBuffering(node);
+
+    /// <summary>Changes how many samples an analyser's transform looks at.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="size">A power of two from 32 to 32768.</param>
+    public bool SetAnalyserSize(int node, int size) => _graph.SetAnalyserSize(node, size);
+
+    /// <summary>Changes how much of an analyser's previous spectrum carries into the next read.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="smoothing">From 0 to 1.</param>
+    public bool SetAnalyserSmoothing(int node, double smoothing) =>
+        _graph.SetAnalyserSmoothing(node, smoothing);
+
+    /// <summary>Changes the levels an analyser's byte read maps to zero and to 255.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="min">The level that maps to zero.</param>
+    /// <param name="max">The level that maps to 255.</param>
+    public bool SetAnalyserDecibels(int node, double min, double max) =>
+        _graph.SetAnalyserDecibels(node, min, max);
+
+    /// <summary>Copies an analyser's most recent frames, unscaled.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="destination">The buffer to fill.</param>
+    public void ReadAnalyserTimeDomain(int node, float[] destination) =>
+        _graph.ReadAnalyserTimeDomain(node, destination);
+
+    /// <summary>Copies an analyser's most recent frames as bytes, centred on 128.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="destination">The buffer to fill.</param>
+    public void ReadAnalyserByteTimeDomain(int node, byte[] destination) =>
+        _graph.ReadAnalyserByteTimeDomain(node, destination);
+
+    /// <summary>Computes an analyser's spectrum and copies it in decibels.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="destination">The buffer to fill.</param>
+    public void ReadAnalyserFrequencyData(int node, float[] destination) =>
+        _graph.ReadAnalyserFrequencyData(node, destination);
+
+    /// <summary>Computes an analyser's spectrum and copies it scaled between its two levels.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="destination">The buffer to fill.</param>
+    public void ReadAnalyserByteFrequencyData(int node, byte[] destination) =>
+        _graph.ReadAnalyserByteFrequencyData(node, destination);
+
+    /// <summary>Tells the crate how a node decides its width.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="mode">How it decides.</param>
+    /// <param name="count">The count it names, for the modes that use one.</param>
+    /// <returns>True when the change was queued.</returns>
+    public bool SetChannelCount(int node, uint mode, int count) => _graph.SetChannelCount(node, mode, count);
+
+    /// <summary>Tells the crate how a node mixes what arrives when the widths differ.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="interpretation">Speakers or discrete.</param>
+    /// <returns>True when the change was queued.</returns>
+    public bool SetInterpretation(int node, uint interpretation) => _graph.SetInterpretation(node, interpretation);
+
     /// <summary>Gives a node up in the native graph, so its slot is the next one built.</summary>
     /// <param name="node">Its slot.</param>
     /// <returns>True when the retirement was queued.</returns>

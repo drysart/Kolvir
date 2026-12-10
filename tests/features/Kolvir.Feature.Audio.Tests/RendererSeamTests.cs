@@ -84,6 +84,12 @@ public sealed class RendererSeamTests
 
         public void SetLoopPoints(AudioNodeCore node, double start, double end) =>
             Inner.SetLoopPoints(node, start, end);
+
+        public void SetChannelCount(AudioNodeCore node, ChannelCountMode mode, int count) =>
+            Inner.SetChannelCount(node, mode, count);
+
+        public void SetInterpretation(AudioNodeCore node, ChannelInterpretation interpretation) =>
+            Inner.SetInterpretation(node, interpretation);
     }
 
     [TestMethod]

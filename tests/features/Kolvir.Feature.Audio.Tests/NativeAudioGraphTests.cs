@@ -520,6 +520,176 @@ public sealed class NativeAudioGraphTests
         return sink.Floats();
     }
 
+    [TestMethod]
+    public void AStreamedSourceRendersTheSameOnBothSides()
+    {
+        // The node every clip goes through, and the one whose state lives on both sides of a thread
+        // boundary: the feeder here is driven by hand, which is the same code the feeder thread runs one
+        // step at a time, so both renderers see identical feeding and the comparison is about the walk.
+        var walked = RenderStream(native: false);
+        var rendered = RenderStream(native: true);
+
+        CollectionAssert.AreEqual(walked, rendered, "a streamed source, walked and native");
+        Assert.IsTrue(walked.Any(sample => sample != 0f), "the decoder's samples arrived");
+    }
+
+    /// <summary>Renders a synthetic stream through either renderer, feeding it by hand.</summary>
+    /// <param name="native">Whether to build the node in the crate instead of walking it.</param>
+    /// <returns>The interleaved output, as the sink received it.</returns>
+    private static float[] RenderStream(bool native)
+    {
+        const int frames = 4096;
+        var samples = new float[frames];
+
+        for (int i = 0; i < frames; i++)
+        {
+            samples[i] = (float)i / frames;
+        }
+
+        var decoder = new SyntheticDecoder(samples, channels: 1, rate: Rate);
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            native
+                ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
+
+        using var source = new StreamSourceNode(context, decoder, thread: false);
+
+        source.Connect(context.Destination);
+        source.Start();
+
+        for (int quantum = 0; quantum < 8; quantum++)
+        {
+            source.Fill();
+            TestGraph.Pump(context, 1);
+        }
+
+        return sink.Floats();
+    }
+
+    [TestMethod]
+    public void ALoopingStreamWrapsTheSameOnBothSides()
+    {
+        // The wrap-ahead is the part with no obvious right answer: the feeder seeks back before the tail
+        // has been consumed, so the junction is a continuous read rather than a gap. Both sides have to
+        // make that decision at the same moment, which is why the count is checked as well as the sound.
+        var walked = RenderLoopingStream(native: false, out long walkedWraps);
+        var rendered = RenderLoopingStream(native: true, out long nativeWraps);
+
+        CollectionAssert.AreEqual(walked, rendered, "a looping stream, walked and native");
+        Assert.IsTrue(walkedWraps > 0, "the walked source wrapped");
+        Assert.AreEqual(walkedWraps, nativeWraps, "and the native one wrapped as often");
+    }
+
+    /// <summary>Renders a looping synthetic stream through either renderer, feeding it by hand.</summary>
+    /// <param name="native">Whether to build the node in the crate instead of walking it.</param>
+    /// <param name="wraps">How many times the source wrapped.</param>
+    /// <returns>The interleaved output, as the sink received it.</returns>
+    private static float[] RenderLoopingStream(bool native, out long wraps)
+    {
+        const int frames = 1024;
+        var samples = new float[frames];
+
+        for (int i = 0; i < frames; i++)
+        {
+            samples[i] = (float)i / frames;
+        }
+
+        var decoder = new SyntheticDecoder(
+            samples,
+            channels: 1,
+            rate: Rate,
+            duration: TimeSpan.FromSeconds((double)frames / Rate));
+
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            native
+                ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
+
+        using var source = new StreamSourceNode(context, decoder, thread: false, loop: true);
+
+        source.Connect(context.Destination);
+        source.Start();
+
+        for (int quantum = 0; quantum < 40; quantum++)
+        {
+            source.Fill();
+            TestGraph.Pump(context, 1);
+        }
+
+        wraps = source.Wraps;
+
+        return sink.Floats();
+    }
+
+    [TestMethod]
+    public void ANativeAnalyserIsReadable()
+    {
+        // The one part of the API whose output is looked at rather than heard. Both the size and the
+        // smoothing are set after the node is built, so this also covers the two settings reaching the
+        // crate rather than only the default transform it was constructed with.
+        var walked = ReadAnalyser(native: false);
+        var rendered = ReadAnalyser(native: true);
+
+        Assert.AreEqual(walked.Bins, rendered.Bins, "the same number of bins");
+
+        // One ulp, which is what the parity suite sanctions for a decibel: `10 * log10` of the same
+        // magnitude through two different `f32` expressions differs in the last place and nowhere else.
+        for (int bin = 0; bin < walked.Bins; bin++)
+        {
+            SampleParity.AssertSameDecibels(walked.Spectrum[bin], rendered.Spectrum[bin], $"bin {bin}");
+        }
+
+        Assert.IsTrue(
+            rendered.Spectrum.Any(bin => bin > -100f),
+            "the native meter is not flat: something was transformed");
+
+        Assert.IsTrue(
+            rendered.Spectrum.Any(bin => bin > -100f),
+            "the native meter is not flat: something was transformed");
+    }
+
+    /// <summary>Renders a constant through an analyser and reads the spectrum.</summary>
+    /// <param name="native">Whether to build the nodes in the crate instead of walking them.</param>
+    /// <returns>The spectrum in decibels, and how many bins it has.</returns>
+    private static (float[] Spectrum, int Bins) ReadAnalyser(bool native)
+    {
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            native
+                ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
+
+        var source = new ConstantSourceNode(context);
+        var analyser = new AnalyserNode(context);
+
+        source.Offset.Value = 0.5f;
+        analyser.FftSize = 256;
+        analyser.SmoothingTimeConstant = 0.8;
+
+        source.Connect(analyser).Connect(context.Destination);
+        source.Start();
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, 4);
+
+        var spectrum = new float[analyser.FrequencyBinCount];
+
+        analyser.GetFloatFrequencyData(spectrum);
+
+        return (spectrum, analyser.FrequencyBinCount);
+    }
+
     /// <summary>A processor that writes nothing, for the node that exists to be refused.</summary>
     private sealed class NoopProcessor : AudioProcessor
     {

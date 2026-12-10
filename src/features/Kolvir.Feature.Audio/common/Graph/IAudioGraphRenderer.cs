@@ -134,4 +134,20 @@ internal interface IAudioGraphRenderer
     /// <param name="start">Where the region begins, in seconds into the buffer.</param>
     /// <param name="end">Where it ends, in seconds; zero means the end of the buffer.</param>
     void SetLoopPoints(AudioNodeCore node, double start, double end);
+
+    /// <summary>Tells the renderer how a node decides its width, after it was built.</summary>
+    /// <param name="node">The node.</param>
+    /// <param name="mode">How it decides.</param>
+    /// <param name="count">The count it names, for the modes that use one.</param>
+    /// <remarks>
+    /// Three properties on every node, and none of them a parameter: an application can set them after
+    /// construction, and a native graph mixing with a different rule is a channel bug nobody would hear
+    /// as a bug - a stereo signal folded by the wrong table just sounds a little different.
+    /// </remarks>
+    void SetChannelCount(AudioNodeCore node, ChannelCountMode mode, int count);
+
+    /// <summary>Tells the renderer how a node mixes what arrives when the widths differ.</summary>
+    /// <param name="node">The node.</param>
+    /// <param name="interpretation">Speakers or discrete.</param>
+    void SetInterpretation(AudioNodeCore node, ChannelInterpretation interpretation);
 }

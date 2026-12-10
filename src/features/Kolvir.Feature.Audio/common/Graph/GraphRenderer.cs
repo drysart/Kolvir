@@ -446,6 +446,16 @@ internal sealed unsafe class GraphRenderer : IAudioGraphRenderer
     {
     }
 
+    /// <inheritdoc/>
+    public void SetChannelCount(AudioNodeCore node, ChannelCountMode mode, int count)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetInterpretation(AudioNodeCore node, ChannelInterpretation interpretation)
+    {
+    }
+
     /// <summary>Applies what the UI thread asked for, before the quantum renders.</summary>
     private void ApplyCommands()
     {

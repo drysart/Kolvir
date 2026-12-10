@@ -182,7 +182,17 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             // The decoder's format decides the width, exactly as the buffer decides it for a decoded
             // clip: a stereo stream is a stereo output port, so its two planes reach the destination
             // as two channels instead of one plane spread across both speakers.
-            fixedOutputChannels: [Math.Max(1, _channels)]);
+            fixedOutputChannels: [Math.Max(1, _channels)],
+            // The ring is the crate's when the crate renders, and its depth is the crate's own sizing
+            // for this rate - which is the same half second, rounded up to a power of two.
+            native: new StreamNodeSpec(
+                Math.Max(1, _channels),
+                _sourceRate,
+                _loopFrames,
+                _loop)
+            {
+                Kind = KolvirAudioAbi.NodeStreamSource,
+            });
 
         _core.EndedNotifier = this;
     }
@@ -215,8 +225,38 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     {
         Volatile.Write(ref _inputEnded, 1);
         Volatile.Write(ref _retired, 1);
+        Native?.MarkInputEnded(_core);
         _wake.Set();
     }
+
+    /// <summary>
+    /// What a native graph offers this source, or null when the managed walk renders it.
+    /// </summary>
+    /// <remarks>
+    /// A stream is the only node whose state lives on both sides of the thread boundary, so it is the
+    /// only node whose feeder has a native form: the ring and the flags belong to the crate there, and
+    /// the feeder drives them instead of its own. Everything else about the feeder - the decoder, the
+    /// read-ahead, the wrap-ahead - is the same code on both paths, which is what keeps the two from
+    /// drifting.
+    /// </remarks>
+    private INativeStreamSink? Native => _core.NativeIndex >= 0 ? _core.StreamSink : null;
+
+    /// <summary>How many frames the ring would take right now.</summary>
+    private long FreeFrames => Native is { } native ? native.FreeFrames(_core) : _ring.FreeFrames;
+
+    /// <summary>Appends interleaved frames, as many as fit, and answers with how many that was.</summary>
+    private int Write(float[] samples, int count) =>
+        Native is { } native ? native.Write(_core, samples, count / _channels) : _ring.Write(samples.AsSpan(0, count));
+
+    /// <summary>Whether a looping pass is whole and due to wrap.</summary>
+    private bool WantsWrap =>
+        Native is { } native
+            ? native.WantsWrap(_core)
+            : _loop && _loopFrames > 0 && _decodedThisPass >= _loopFrames;
+
+    /// <summary>How many frames the walk has played, in the source's own timeline.</summary>
+    private long PlayedFrames =>
+        Native is { } native ? native.FramesPlayed(_core) : Interlocked.Read(ref _playedFrames);
 
     /// <inheritdoc />
     AudioNodeCore IAudioNodeInternal.Core => _core;
@@ -225,7 +265,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     public AudioFormat Format => _decoder.Format;
 
     /// <summary>How many source frames have been handed to the graph.</summary>
-    public long FramesPlayed => Interlocked.Read(ref _playedFrames);
+    public long FramesPlayed => PlayedFrames;
 
     /// <summary>
     /// Whether this source wraps at the end of its input rather than ending, which may be changed
@@ -264,6 +304,8 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
 
             _loop = value;
 
+            Context.Renderer.SetLoop(_core, value);
+
             if (value)
             {
                 // A pass that ran to its end left the node believing the stream was spent. Clearing
@@ -278,7 +320,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     }
 
     /// <summary>How many times a loop has wrapped, which a test reads to prove the junction happened.</summary>
-    internal long Wraps => Interlocked.Read(ref _wraps);
+    internal long Wraps => Native is { } native ? native.Wraps(_core) : Interlocked.Read(ref _wraps);
 
     /// <summary>
     /// The frames a wrap can rely on already being decoded: the ring's depth less one block.
@@ -294,10 +336,11 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     internal long LoopFrames => _loopFrames;
 
     /// <summary>How many quanta had to be filled with silence because the ring ran dry.</summary>
-    public long Underruns => Interlocked.Read(ref _underruns);
+    public long Underruns => Native is { } native ? native.Underruns(_core) : Interlocked.Read(ref _underruns);
 
     /// <summary>Whether the last quantum played silence because the ring ran dry.</summary>
-    public bool IsBuffering => Volatile.Read(ref _buffering) != 0;
+    public bool IsBuffering =>
+        Native is { } native ? native.Buffering(_core) : Volatile.Read(ref _buffering) != 0;
 
     /// <summary>Whether the decoder failed, which is an end with a reason rather than a finish.</summary>
     public bool Faulted => Volatile.Read(ref _faulted) != 0;
@@ -311,7 +354,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         get
         {
             int rate = _sourceRate > 0 ? _sourceRate : 1;
-            long played = Interlocked.Read(ref _playedFrames);
+            long played = PlayedFrames;
 
             // A looping source reports the position inside a pass, so a progress bar wraps with the
             // sound; the frame count underneath stays monotonic because the ring is a FIFO.
@@ -367,13 +410,22 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     {
         Context.ThrowIfDisposed();
 
-        _processor.Begin(when <= 0 ? Context.CurrentTime : when);
+        double at = when <= 0 ? Context.CurrentTime : when;
+
+        _processor.Begin(at);
+        _core.StartNatively(at);
         StartFeeder();
     }
 
     /// <summary>Stops playback at a time, without raising <see cref="Ended"/>.</summary>
     /// <param name="when">When to stop, in context seconds; zero means as soon as possible.</param>
-    public void Stop(double when = 0) => _processor.Halt(when <= 0 ? Context.CurrentTime : when);
+    public void Stop(double when = 0)
+    {
+        double at = when <= 0 ? Context.CurrentTime : when;
+
+        _processor.Halt(at);
+        _core.StopNatively(at);
+    }
 
     /// <summary>
     /// Continues a source that was stopped, from where it stopped.
@@ -389,6 +441,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
 
         Volatile.Write(ref _parked, 0);
         _processor.Continue();
+        Native?.SetPaused(_core, false);
 
         if (_threaded)
         {
@@ -407,7 +460,11 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     /// The node stops consuming and outputs silence; the feeder fills the ring and then blocks, so
     /// resuming picks up exactly where the read position stopped, on a stream that cannot seek.
     /// </remarks>
-    public void Pause() => Volatile.Write(ref _parked, 1);
+    public void Pause()
+    {
+        Volatile.Write(ref _parked, 1);
+        Native?.SetPaused(_core, true);
+    }
 
     /// <summary>Moves the stream to a position, refilling the ring from there.</summary>
     /// <param name="position">Where to move to, in the stream's own timeline.</param>
@@ -428,11 +485,12 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         Interlocked.Exchange(ref _seekTargetFrames, frames);
         Volatile.Write(ref _buffering, 1);
         Volatile.Write(ref _seekRequested, 1);
+        Native?.Seek(_core, frames);
         _wake.Set();
     }
 
     /// <summary>How many frames the ring holds, which is the bound on how far the feeder can read ahead.</summary>
-    internal int CapacityFrames => _ring.CapacityFrames;
+    internal int CapacityFrames => Native is { } native ? (int)native.CapacityFrames(_core) : _ring.CapacityFrames;
 
     /// <summary>Feeds one block by hand: one step of what the feeder thread does in a loop.</summary>
     /// <remarks>
@@ -466,7 +524,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             return true;
         }
 
-        if (_ring.FreeFrames < BlockFrames)
+        if (FreeFrames < BlockFrames)
         {
             return true;
         }
@@ -475,7 +533,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         // is still in the ring: the frames already decoded cover the seek and the refill. Wrapping
         // when the decoder reports its end instead would leave the ring empty for exactly the time
         // the decode takes, which is the gap this exists to remove.
-        if (_loop && _loopFrames > 0 && _decodedThisPass >= _loopFrames && !Wrap())
+        if (WantsWrap && !Wrap())
         {
             return false;
         }
@@ -528,11 +586,19 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             _decoder.Seek(TimeSpan.FromSeconds((double)target / _sourceRate));
 
             // The ring is renumbered so the next frame written is the one the seek asked for, which
-            // is what lets the render thread name its position with a plain frame number.
-            _ring.Clear(target);
+            // is what lets the render position be named by a plain frame number.
+            if (Native is { } native)
+            {
+                native.FinishSeek(_core, target);
+            }
+            else
+            {
+                _ring.Clear(target);
 
-            // A seek moves the pass as well: the next wrap is due a pass further on, from here.
-            _decodedThisPass = target;
+                // A seek moves the pass as well: the next wrap is due a pass further on, from here.
+                _decodedThisPass = target;
+            }
+
             Volatile.Write(ref _wrappedEmpty, 0);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -576,13 +642,18 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             }
 
             Volatile.Write(ref _inputEnded, 1);
+            Native?.MarkInputEnded(_core);
             return true;
         }
 
         Volatile.Write(ref _wrappedEmpty, 0);
-        _decodedThisPass += read / _channels;
 
-        _ring.Write(_scratch.AsSpan(0, read));
+        if (Native is null)
+        {
+            _decodedThisPass += read / _channels;
+        }
+
+        Write(_scratch, read);
 
         return true;
     }
@@ -607,7 +678,15 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         }
 
         _decodedThisPass = 0;
-        Interlocked.Increment(ref _wraps);
+
+        if (Native is { } native)
+        {
+            native.Wrapped(_core);
+        }
+        else
+        {
+            Interlocked.Increment(ref _wraps);
+        }
 
         return true;
     }
@@ -616,6 +695,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     {
         Volatile.Write(ref _failure, ex.Message);
         Volatile.Write(ref _faulted, 1);
+        Native?.Fault(_core);
     }
 
     private void StartFeeder()

@@ -61,6 +61,16 @@ public sealed class AnalyserNode : IAudioNode, IAudioNodeInternal
     private double _minDecibels = -100;
     private double _maxDecibels = -30;
 
+    /// <summary>
+    /// What a native graph offers this analyser, or null when the managed walk renders it.
+    /// </summary>
+    /// <remarks>
+    /// The reads are the reason this exists: a meter is the one part of an audio API whose output is
+    /// looked at rather than heard, so a native graph that kept its own ring would leave every meter flat
+    /// while the sound was perfect.
+    /// </remarks>
+    private INativeAnalyserSink? Native => _core.NativeIndex >= 0 ? _core.AnalyserSink : null;
+
     /// <summary>The number of samples the analyser looks at, 32 to 32768 and a power of two.</summary>
     /// <exception cref="ArgumentOutOfRangeException">The size is out of range or not a power of two.</exception>
     public int FftSize
@@ -84,6 +94,7 @@ public sealed class AnalyserNode : IAudioNode, IAudioNodeInternal
             _fftSize = value;
             _transform = new Fft(value);
             _lastMagnitudes = new float[value / 2];
+            Native?.SetSize(_core, value);
         }
     }
 
@@ -94,21 +105,33 @@ public sealed class AnalyserNode : IAudioNode, IAudioNodeInternal
     public double SmoothingTimeConstant
     {
         get => _smoothingTimeConstant;
-        set => _smoothingTimeConstant = Math.Clamp(value, 0, 1);
+        set
+        {
+            _smoothingTimeConstant = Math.Clamp(value, 0, 1);
+            Native?.SetSmoothing(_core, _smoothingTimeConstant);
+        }
     }
 
     /// <summary>The level a byte read maps to zero.</summary>
     public double MinDecibels
     {
         get => _minDecibels;
-        set => _minDecibels = value;
+        set
+        {
+            _minDecibels = value;
+            Native?.SetDecibels(_core, _minDecibels, _maxDecibels);
+        }
     }
 
     /// <summary>The level a byte read maps to 255.</summary>
     public double MaxDecibels
     {
         get => _maxDecibels;
-        set => _maxDecibels = value;
+        set
+        {
+            _maxDecibels = value;
+            Native?.SetDecibels(_core, _minDecibels, _maxDecibels);
+        }
     }
 
     /// <summary>Copies the most recent frames, unscaled, into <paramref name="destination"/>.</summary>
@@ -116,6 +139,12 @@ public sealed class AnalyserNode : IAudioNode, IAudioNodeInternal
     public void GetFloatTimeDomainData(Span<float> destination)
     {
         Check(destination);
+
+        if (Native is { } native)
+        {
+            native.ReadTimeDomain(_core, destination);
+            return;
+        }
 
         for (int i = 0; i < _fftSize; i++)
         {
@@ -128,6 +157,12 @@ public sealed class AnalyserNode : IAudioNode, IAudioNodeInternal
     public void GetByteTimeDomainData(Span<byte> destination)
     {
         Check(destination);
+
+        if (Native is { } native)
+        {
+            native.ReadByteTimeDomain(_core, destination);
+            return;
+        }
 
         for (int i = 0; i < _fftSize; i++)
         {
@@ -142,6 +177,13 @@ public sealed class AnalyserNode : IAudioNode, IAudioNodeInternal
     public void GetFloatFrequencyData(Span<float> destination)
     {
         CheckBins(destination);
+
+        if (Native is { } native)
+        {
+            native.ReadFrequencyData(_core, destination);
+            return;
+        }
+
         Compute();
 
         float[] magnitudes = _lastMagnitudes;
@@ -157,6 +199,13 @@ public sealed class AnalyserNode : IAudioNode, IAudioNodeInternal
     public void GetByteFrequencyData(Span<byte> destination)
     {
         CheckBins(destination);
+
+        if (Native is { } native)
+        {
+            native.ReadByteFrequencyData(_core, destination);
+            return;
+        }
+
         Compute();
 
         double range = _maxDecibels - _minDecibels;

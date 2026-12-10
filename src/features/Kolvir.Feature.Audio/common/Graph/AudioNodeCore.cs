@@ -61,6 +61,12 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     private int* _inputChannelCounts;
     private int* _outputChannelCounts;
     private int _channelCount;
+
+    /// <summary>How the node decides its input width, which a renderer needs to be told.</summary>
+    private ChannelCountMode _channelCountMode;
+
+    /// <summary>Whether it mixes by the speaker table or discretely, which a renderer needs to be told.</summary>
+    private ChannelInterpretation _channelInterpretation = ChannelInterpretation.Speakers;
     private bool _disposed;
     private bool _retired;
 
@@ -104,9 +110,12 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         OutputCount = outputCount;
         Processor = processor;
         Parameters = parameters;
-        ChannelCountMode = channelCountMode;
-        _channelCount = channelCount;
-        FixedInputChannels = fixedInputChannels;
+        // The backing fields, not the properties: the native node does not exist yet, so a forward here
+        // would name the wrong slot - slot zero is the destination, which would be a channel-count
+        // command for a node nobody asked about. The mode is forwarded once, below, when the slot is
+        // known.
+        _channelCountMode = channelCountMode;
+        _channelCount = channelCount;        FixedInputChannels = fixedInputChannels;
         FixedOutputChannels = fixedOutputChannels;
         Native = native;
 
@@ -150,7 +159,14 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         // command ring is single-producer and belongs to this half, so a node is not something the
         // render thread can add. A node it cannot build throws here, at the call that made it, which
         // is the only place a caller can be told.
-        NativeIndex = context.Renderer is INativeNodeBuilder builder ? builder.Add(this) : NoNativeNode;
+        _nativeIndex = context.Renderer is INativeNodeBuilder builder ? builder.Add(this) : NoNativeNode;
+        StreamSink = context.Renderer as INativeStreamSink;
+        AnalyserSink = context.Renderer as INativeAnalyserSink;
+
+        // Now that the slot is known, the mode the node was built with reaches the crate: a native node
+        // is materialized with the engine's defaults, and a splitter built `Explicit` would have mixed
+        // its input by the wrong rule until somebody changed the property.
+        context.Renderer.SetChannelCount(this, _channelCountMode, _channelCount);
 
         context.Track(this);
         context.Renderer.Commands.TryEnqueue(GraphCommand.Register(this));
@@ -160,7 +176,13 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     internal const int NoNativeNode = -1;
 
     /// <summary>This node's slot in a native graph, or <see cref="NoNativeNode"/>.</summary>
-    internal int NativeIndex { get; }
+    internal int NativeIndex => _nativeIndex;
+
+    /// <summary>
+    /// The slot, once a renderer has built the node. Starts at "no slot" rather than zero, because zero
+    /// is the destination and a core that has not been built yet must not name it.
+    /// </summary>
+    private readonly int _nativeIndex = NoNativeNode;
 
     /// <summary>
     /// Who to tell when a native graph notices this node ended, or null for a node that cannot.
@@ -172,6 +194,26 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     /// assigns it once, when it is built; nothing else has an end to report.
     /// </remarks>
     internal IEndedNotifier? EndedNotifier { get; set; }
+
+    /// <summary>
+    /// What a native graph offers a streamed source, or null under a renderer that walks the managed ones.
+    /// </summary>
+    /// <remarks>
+    /// A stream is the only node whose state lives on both sides of the thread boundary, so it is the only
+    /// node that needs more than a description: its feeder fills a ring the renderer owns, and this is the
+    /// way to that ring. Every other node finds everything it needs in <see cref="Native"/> and its sink.
+    /// </remarks>
+    internal INativeStreamSink? StreamSink { get; }
+
+    /// <summary>
+    /// What a native graph offers an analyser, or null under a renderer that walks the managed ones.
+    /// </summary>
+    /// <remarks>
+    /// An analyser's state is read by an application rather than heard, so it is the one node whose
+    /// correctness a listener cannot check: a native graph that kept its own ring would leave every meter
+    /// flat while the sound was perfect. This is the way to the ring the walk actually writes.
+    /// </remarks>
+    internal INativeAnalyserSink? AnalyserSink { get; }
 
     /// <summary>
     /// Starts this source in a native graph as well, when it has one.
@@ -250,10 +292,26 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     public NativeNodeSpec? Native { get; }
 
     /// <summary>How the node decides how many channels its input has.</summary>
-    public ChannelCountMode ChannelCountMode { get; set; }
+    public ChannelCountMode ChannelCountMode
+    {
+        get => _channelCountMode;
+        set
+        {
+            _channelCountMode = value;
+            Context.Renderer.SetChannelCount(this, _channelCountMode, _channelCount);
+        }
+    }
 
     /// <summary>How channels are mixed when a connection does not match the node's input count.</summary>
-    public ChannelInterpretation ChannelInterpretation { get; set; } = ChannelInterpretation.Speakers;
+    public ChannelInterpretation ChannelInterpretation
+    {
+        get => _channelInterpretation;
+        set
+        {
+            _channelInterpretation = value;
+            Context.Renderer.SetInterpretation(this, _channelInterpretation);
+        }
+    }
 
     /// <summary>The channel count the node asks for.</summary>
     public int ChannelCount
@@ -263,7 +321,9 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(value, AudioGraphConstants.MaxChannelsPerPort);
+
             _channelCount = value;
+            Context.Renderer.SetChannelCount(this, _channelCountMode, _channelCount);
         }
     }
 
