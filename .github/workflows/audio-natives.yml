@@ -62,7 +62,14 @@ jobs:
     # release, with no runner ever assigned - and a leg that never starts publishes nothing, because
     # the pack job needs every RID. The toolchain is installed from rustup inside the step below, so
     # the runner needs nothing prepared beyond git, curl and a compiler.
-    runs-on: ${{ startsWith(matrix.rid, 'win-') && 'windows-latest' || startsWith(matrix.rid, 'osx-') && 'self-hosted' || 'ubuntu-latest' }}
+    #
+    # They ask for two labels rather than the bare `self-hosted` label. A runner carries `self-hosted`
+    # plus one naming its operating system, so `macOS` is the one that says this job needs the Mac -
+    # without it, any other self-hosted runner registered against the repository would be eligible
+    # for an artifact it cannot build. fromJSON is how an array is written inside an expression; a
+    # non-empty array is truthy, so the chain still falls through to the next platform when the first
+    # test is false.
+    runs-on: ${{ startsWith(matrix.rid, 'osx-') && fromJSON('["self-hosted", "macOS"]') || (startsWith(matrix.rid, 'win-') && 'windows-latest' || 'ubuntu-latest') }}
     steps:
       - name: Check out
         uses: actions/checkout@v4
