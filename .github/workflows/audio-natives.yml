@@ -158,11 +158,22 @@ jobs:
           esac
 
           echo "building $RID as $platform in $image on $CHANNEL"
+          case "$RID" in
+            win-*) name=kolvir_audio.dll ;;
+            osx-*) name=libkolvir_audio.dylib ;;
+            *)     name=libkolvir_audio.so ;;
+          esac
+
           # sh rather than bash, because Alpine does not have bash until the install below runs - and
-          # nothing in these three commands needs it.
+          # nothing in these commands needs it.
+          #
+          # The artifact is copied out from inside the container rather than left for a later step to
+          # find: the container writes into the same directory the runner reads, but not every way of
+          # mounting it makes every file visible from both sides, and an artifact that exists here and
+          # not there is a worse failure than a copy.
           docker run --rm --platform "$platform" \
             -v "$PWD:/work" -w /work/native/kolvir-audio \
-            -e TARGET="$TARGET" -e CHANNEL="$CHANNEL" -e INSTALL="$install" \
+            -e TARGET="$TARGET" -e CHANNEL="$CHANNEL" -e INSTALL="$install" -e NAME="$name" \
             "$image" sh -eu -c '
               eval "$INSTALL" >/dev/null
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -170,6 +181,20 @@ jobs:
               export PATH="$HOME/.cargo/bin:$PATH"
               cargo --version
               cargo build --release --locked --target "$TARGET"
+
+              staged=/work/.audio-native-stage
+              rm -rf "$staged"
+              mkdir -p "$staged"
+              if [ -f "target/$TARGET/release/$NAME" ]; then
+                cp "target/$TARGET/release/$NAME" "$staged/$NAME"
+              elif [ -f "target/release/$NAME" ]; then
+                cp "target/release/$NAME" "$staged/$NAME"
+              else
+                echo "no $NAME under target/ after the build:"
+                find target -name "libkolvir_audio*" -o -name "*.so" | head -n 20
+                exit 1
+              fi
+              echo "staged $NAME, $(wc -c < "$staged/$NAME") bytes"
             '
 
       # The container wrote them as root; the runner reads them and the next step copies one out.
@@ -198,12 +223,16 @@ jobs:
           esac
 
           artifact="native/kolvir-audio/target/$TARGET/release/$name"
+          if [ ! -f "$artifact" ] && [ -f ".audio-native-stage/$name" ]; then
+            # What a container leg copied out from inside its own container, which is the view that
+            # built it. See the build step for why the two can disagree.
+            artifact=".audio-native-stage/$name"
+          fi
+
           if [ ! -f "$artifact" ]; then
             # Cargo does not always use a folder named after the target: it writes straight to
             # target/release when the triple it was given is the machine it is running on, which is
-            # every container leg - the container *is* the target. Both are tried, and then the
-            # whole workspace, because which one a cargo version picks is not something a build
-            # script should be pinning.
+            # every container leg - the container *is* the target.
             artifact="native/kolvir-audio/target/release/$name"
           fi
 
@@ -215,7 +244,6 @@ jobs:
           if [ ! -f "$artifact" ]; then
             echo "::error::cargo reported success but no $name was found under $GITHUB_WORKSPACE"
             find native/kolvir-audio/target -maxdepth 4 -type d || true
-            find native/kolvir-audio/target -name '*.so*' -o -name '*.dylib*' -o -name '*.dll' | head -n 20 || true
             ls -la "native/kolvir-audio/target/$TARGET/release" 2>/dev/null | head -n 20 || true
             ls -la native/kolvir-audio/target/release 2>/dev/null | head -n 20 || true
             exit 1
