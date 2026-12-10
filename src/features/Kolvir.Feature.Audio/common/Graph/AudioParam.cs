@@ -32,6 +32,7 @@ public sealed class AudioParam
     private unsafe float* _values;
     private bool _constant;
     private float _constantValue;
+    private IAudioParamSink? _sink;
 
     /// <summary>Creates one parameter of one node.</summary>
     /// <param name="context">
@@ -117,8 +118,15 @@ public sealed class AudioParam
     /// <param name="value">The value to step to, clamped to the parameter's range.</param>
     /// <param name="when">When, in context seconds.</param>
     /// <returns>This parameter, so that scheduling can be chained.</returns>
-    public AudioParam SetValueAtTime(float value, double when) =>
-        Schedule(new ParamEvent(ParamEventType.SetValue, CheckTime(when), Clamp(value)));
+    public AudioParam SetValueAtTime(float value, double when)
+    {
+        float clamped = Clamp(value);
+        double time = CheckTime(when);
+
+        _sink?.SetValueAtTime(clamped, time);
+
+        return Schedule(new ParamEvent(ParamEventType.SetValue, time, clamped));
+    }
 
     /// <summary>
     /// Assigns the value: an event at the current time that is allowed to land before one already
@@ -139,6 +147,8 @@ public sealed class AudioParam
         // does not, which is why setValueAtTime for the future leaves the value now alone.
         _intrinsicValue = clamped;
 
+        _sink?.Assign(clamped);
+
         return Schedule(
             new ParamEvent(ParamEventType.SetValue, _context.CurrentTime, clamped),
             mayBeEarlier: true);
@@ -151,8 +161,15 @@ public sealed class AudioParam
     /// <param name="value">The value the ramp arrives at.</param>
     /// <param name="when">When, in context seconds.</param>
     /// <returns>This parameter, so that scheduling can be chained.</returns>
-    public AudioParam LinearRampToValueAtTime(float value, double when) =>
-        Schedule(new ParamEvent(ParamEventType.LinearRamp, CheckTime(when), Clamp(value)));
+    public AudioParam LinearRampToValueAtTime(float value, double when)
+    {
+        float clamped = Clamp(value);
+        double time = CheckTime(when);
+
+        _sink?.LinearRampToValueAtTime(clamped, time);
+
+        return Schedule(new ParamEvent(ParamEventType.LinearRamp, time, clamped));
+    }
 
     /// <summary>
     /// Ramps geometrically from the previous event's value to <paramref name="value"/>, which is a
@@ -161,8 +178,15 @@ public sealed class AudioParam
     /// <param name="value">The value the ramp arrives at. Both ends must be non-zero and of one sign.</param>
     /// <param name="when">When, in context seconds.</param>
     /// <returns>This parameter, so that scheduling can be chained.</returns>
-    public AudioParam ExponentialRampToValueAtTime(float value, double when) =>
-        Schedule(new ParamEvent(ParamEventType.ExponentialRamp, CheckTime(when), Clamp(value)));
+    public AudioParam ExponentialRampToValueAtTime(float value, double when)
+    {
+        float clamped = Clamp(value);
+        double time = CheckTime(when);
+
+        _sink?.ExponentialRampToValueAtTime(clamped, time);
+
+        return Schedule(new ParamEvent(ParamEventType.ExponentialRamp, time, clamped));
+    }
 
     /// <summary>
     /// Approaches <paramref name="target"/> exponentially from the value in force, never arriving.
@@ -174,12 +198,16 @@ public sealed class AudioParam
     /// positive.
     /// </param>
     /// <returns>This parameter, so that scheduling can be chained.</returns>
-    public AudioParam SetTargetAtTime(float target, double startTime, double timeConstant) =>
-        Schedule(new ParamEvent(
-            ParamEventType.SetTarget,
-            CheckTime(startTime),
-            Clamp(target),
-            timeConstant: CheckTimeConstant(timeConstant)));
+    public AudioParam SetTargetAtTime(float target, double startTime, double timeConstant)
+    {
+        float clamped = Clamp(target);
+        double start = CheckTime(startTime);
+        double constant = CheckTimeConstant(timeConstant);
+
+        _sink?.SetTargetAtTime(clamped, start, constant);
+
+        return Schedule(new ParamEvent(ParamEventType.SetTarget, start, clamped, timeConstant: constant));
+    }
 
     /// <summary>
     /// Follows a curve over a window, then holds its last sample.
@@ -202,11 +230,16 @@ public sealed class AudioParam
             curve[i] = Clamp(values[i]);
         }
 
+        double start = CheckTime(startTime);
+        double length = CheckTime(duration);
+
+        _sink?.SetValueCurveAtTime(curve, start, length);
+
         return Schedule(new ParamEvent(
             ParamEventType.SetCurve,
-            CheckTime(startTime),
+            start,
             curve[0],
-            duration: CheckTime(duration),
+            duration: length,
             curve: curve));
     }
 
@@ -222,7 +255,11 @@ public sealed class AudioParam
     /// </remarks>
     public AudioParam CancelScheduledValues(double cancelTime)
     {
-        _timeline.CancelFrom(CheckTime(cancelTime), _intrinsicValue);
+        double time = CheckTime(cancelTime);
+
+        _sink?.CancelScheduledValues(time);
+
+        _timeline.CancelFrom(time, _intrinsicValue);
         return this;
     }
 
@@ -233,7 +270,11 @@ public sealed class AudioParam
     /// <returns>This parameter, so that scheduling can be chained.</returns>
     public AudioParam CancelAndHoldAtTime(double cancelTime)
     {
-        _timeline.CancelAndHoldFrom(CheckTime(cancelTime), _intrinsicValue);
+        double time = CheckTime(cancelTime);
+
+        _sink?.CancelAndHoldAtTime(time);
+
+        _timeline.CancelAndHoldFrom(time, _intrinsicValue);
         return this;
     }
 
@@ -285,6 +326,15 @@ public sealed class AudioParam
     /// <summary>Points this parameter at the plane its node owns.</summary>
     /// <param name="values">A plane of at least <see cref="AudioGraphConstants.FramesPerQuantum"/> floats.</param>
     internal unsafe void AttachValues(float* values) => _values = values;
+
+    /// <summary>Points this parameter's automation at whatever renders its node.</summary>
+    /// <param name="sink">Where every scheduling verb is also posted, from now on.</param>
+    /// <remarks>
+    /// The timeline keeps every event as well, which is what lets <see cref="Value"/> answer with the
+    /// value the audio is using while both implementations exist. See
+    /// <see cref="IAudioParamSink"/> for why that duplication is temporary rather than convenient.
+    /// </remarks>
+    internal void AttachSink(IAudioParamSink sink) => _sink = sink;
 
     private AudioParam Schedule(in ParamEvent @event, bool mayBeEarlier = false)
     {

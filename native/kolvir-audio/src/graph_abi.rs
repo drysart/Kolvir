@@ -1553,6 +1553,34 @@ pub unsafe extern "C" fn kolvir_node_linear_ramp_to_value_at_time(
     }
 }
 
+/// Approaches a parameter's value exponentially from where it would otherwise be, from a time.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_target_at_time(
+    control: *mut Control,
+    node: i32,
+    param: u32,
+    value: f32,
+    time: f64,
+    time_constant: f64,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.set_target(node as usize, param as usize, value, time, time_constant) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
 /// Renders `frames` frames into `out`, interleaved, advancing the graph's clock by the same amount.
 ///
 /// # Safety

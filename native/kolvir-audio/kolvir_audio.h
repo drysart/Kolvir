@@ -1163,6 +1163,19 @@ int32_t kolvir_node_linear_ramp_to_value_at_time(struct Control *control,
                                                  double time);
 
 /**
+ * Approaches a parameter's value exponentially from where it would otherwise be, from a time.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_set_target_at_time(struct Control *control,
+                                       int32_t node,
+                                       uint32_t param,
+                                       float value,
+                                       double time,
+                                       double time_constant);
+
+/**
  * Renders `frames` frames into `out`, interleaved, advancing the graph's clock by the same amount.
  *
  * # Safety

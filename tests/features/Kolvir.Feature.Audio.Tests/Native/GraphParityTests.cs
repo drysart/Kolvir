@@ -49,6 +49,33 @@ public sealed class GraphParityTests
     }
 
     [TestMethod]
+    public void ATargetApproachIsTheSameOnBothSides()
+    {
+        // SetTargetAtTime is the one automation verb the ABI did not carry: the crate had the timeline
+        // case for it - it was ported with the rest - but nothing could reach it, so nothing proved it.
+        // An approach from one to a quarter over eight frames' worth of time constant moves inside the
+        // render and is still curved, which is the shape a step cannot imitate.
+        var timeConstant = 8.0 / SampleRate;
+
+        var managed = RenderManaged(1, Frames, (context, source, gain) =>
+        {
+            source.Offset.Value = 1.0f;
+            gain.Gain.SetValueAtTime(1.0f, 0.0);
+            gain.Gain.SetTargetAtTime(0.25f, 0.0, timeConstant);
+            source.Start();
+        });
+
+        var native = RenderNative(1, Frames, (graph, source, gain) =>
+        {
+            graph.SetValue(source, KolvirAudioAbi.NodeParam, 1.0f);
+            graph.SetValueAtTime(gain, KolvirAudioAbi.NodeParam, 1.0f, 0.0);
+            graph.SetTargetAtTime(gain, KolvirAudioAbi.NodeParam, 0.25f, 0.0, timeConstant);
+        });
+
+        CollectionAssert.AreEqual(managed, native, "a target approach");
+    }
+
+    [TestMethod]
     public void ARampIsResolvedPerFrameTheSameWayOnBothSides()
     {
         var rampEnd = 128.0 / SampleRate;

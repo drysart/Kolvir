@@ -556,6 +556,13 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     internal bool LinearRampToValueAtTime(int node, uint param, float value, double time) =>
         Enqueue(KolvirAudioAbi.RampParamToValueAtTime(_control, node, param, value, time), "ramp");
 
+    /// <summary>Approaches a parameter's value exponentially from where it would otherwise be.</summary>
+    /// <returns>False when the queue was full.</returns>
+    internal bool SetTargetAtTime(int node, uint param, float value, double time, double timeConstant) =>
+        Enqueue(
+            KolvirAudioAbi.ParamSetTargetAtTime(_control, node, param, value, time, timeConstant),
+            "target");
+
     /// <summary>Chooses a biquad's response.</summary>
     /// <returns>False when the queue was full.</returns>
     internal bool SetFilterType(int node, uint filterType) =>

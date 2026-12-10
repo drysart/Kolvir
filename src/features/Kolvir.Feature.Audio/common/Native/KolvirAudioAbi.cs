@@ -541,6 +541,15 @@ internal static class KolvirAudioAbi
     [DllImport(Library, EntryPoint = "kolvir_node_linear_ramp_to_value_at_time", ExactSpelling = true)]
     internal static extern int RampParamToValueAtTime(IntPtr control, int node, uint param, float value, double time);
 
+    [DllImport(Library, EntryPoint = "kolvir_node_set_target_at_time", ExactSpelling = true)]
+    internal static extern int ParamSetTargetAtTime(
+        IntPtr control,
+        int node,
+        uint param,
+        float value,
+        double time,
+        double timeConstant);
+
     [DllImport(Library, EntryPoint = "kolvir_graph_render", ExactSpelling = true)]
     internal static extern unsafe int RenderGraph(IntPtr graph, float* output, uint frames);
 
