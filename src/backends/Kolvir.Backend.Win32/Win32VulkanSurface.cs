@@ -121,46 +121,56 @@ internal sealed unsafe class Win32VulkanDevice : IDisposable
         var engineName = System.Runtime.InteropServices.Marshal.StringToCoTaskMemUTF8("kolvir");
         var surfaceExtension = System.Runtime.InteropServices.Marshal.StringToCoTaskMemUTF8("VK_KHR_surface");
         var win32Extension = System.Runtime.InteropServices.Marshal.StringToCoTaskMemUTF8("VK_KHR_win32_surface");
-        nint[] extensions = [surfaceExtension, win32Extension];
-        IntPtr instance = IntPtr.Zero;
-
-        fixed (nint* extensionPtrs = extensions)
+        try
         {
-            var application = new VkApplicationInfo
-            {
-                sType = StructureTypeApplicationInfo,
-                pApplicationName = applicationName,
-                applicationVersion = 1,
-                pEngineName = engineName,
-                engineVersion = 1,
-                apiVersion = (1u << 22) | (1u << 12),
-            };
+            nint[] extensions = [surfaceExtension, win32Extension];
+            IntPtr instance = IntPtr.Zero;
 
-            var createInfo = new VkInstanceCreateInfo
+            fixed (nint* extensionPtrs = extensions)
             {
-                sType = StructureTypeInstanceCreateInfo,
-                pApplicationInfo = (IntPtr)(&application),
-                enabledExtensionCount = 2,
-                ppEnabledExtensionNames = (IntPtr)extensionPtrs,
-            };
+                var application = new VkApplicationInfo
+                {
+                    sType = StructureTypeApplicationInfo,
+                    pApplicationName = applicationName,
+                    applicationVersion = 1,
+                    pEngineName = engineName,
+                    engineVersion = 1,
+                    apiVersion = (1u << 22) | (1u << 12),
+                };
 
-            var create = (delegate* unmanaged<VkInstanceCreateInfo*, IntPtr, IntPtr*, int>)getInstanceProc;
-            int result = create(&createInfo, IntPtr.Zero, &instance);
+                var createInfo = new VkInstanceCreateInfo
+                {
+                    sType = StructureTypeInstanceCreateInfo,
+                    pApplicationInfo = (IntPtr)(&application),
+                    enabledExtensionCount = 2,
+                    ppEnabledExtensionNames = (IntPtr)extensionPtrs,
+                };
 
-            if (result == ErrorIncompatibleDriver)
-            {
-                failure = $"vulkan: no driver installed ({result})";
-                return IntPtr.Zero;
+                var create = (delegate* unmanaged<VkInstanceCreateInfo*, IntPtr, IntPtr*, int>)getInstanceProc;
+                int result = create(&createInfo, IntPtr.Zero, &instance);
+
+                if (result == ErrorIncompatibleDriver)
+                {
+                    failure = $"vulkan: no driver installed ({result})";
+                    return IntPtr.Zero;
+                }
+
+                if (result != 0)
+                {
+                    failure = $"vulkan: vkCreateInstance {result}";
+                    return IntPtr.Zero;
+                }
             }
 
-            if (result != 0)
-            {
-                failure = $"vulkan: vkCreateInstance {result}";
-                return IntPtr.Zero;
-            }
+            return instance;
         }
-
-        return instance;
+        finally
+        {
+            System.Runtime.InteropServices.Marshal.FreeCoTaskMem(applicationName);
+            System.Runtime.InteropServices.Marshal.FreeCoTaskMem(engineName);
+            System.Runtime.InteropServices.Marshal.FreeCoTaskMem(surfaceExtension);
+            System.Runtime.InteropServices.Marshal.FreeCoTaskMem(win32Extension);
+        }
     }
 
     internal static Win32VulkanDevice? TryCreate(IntPtr hwnd, out string failure) =>
@@ -210,6 +220,7 @@ internal sealed unsafe class Win32VulkanDevice : IDisposable
 
         if (!SelectPhysicalDevice(loader, instance, surface, deviceKey, out var physical, out var family, out var renderer, out var chosen, out failure))
         {
+            DestroySurface(loader, instance, surface);
             DestroyInstance(loader, instance);
             return null;
         }
@@ -242,10 +253,14 @@ internal sealed unsafe class Win32VulkanDevice : IDisposable
             if (createDevice(physical, &deviceInfo, IntPtr.Zero, &device) != 0)
             {
                 failure = "vulkan: no device";
+                System.Runtime.InteropServices.Marshal.FreeCoTaskMem(swapChainExtension);
+                DestroySurface(loader, instance, surface);
                 DestroyInstance(loader, instance);
                 return null;
             }
         }
+
+        System.Runtime.InteropServices.Marshal.FreeCoTaskMem(swapChainExtension);
 
         var getQueue = (delegate* unmanaged<IntPtr, uint, uint, IntPtr*, void>)loader.DeviceProc(device, instance, "vkGetDeviceQueue");
         IntPtr queue = IntPtr.Zero;
@@ -258,6 +273,7 @@ internal sealed unsafe class Win32VulkanDevice : IDisposable
         if (createFence(device, &fenceInfo, IntPtr.Zero, &fence) != 0)
         {
             failure = "vulkan: no fence";
+            DestroySurface(loader, instance, surface);
             DestroyDevice(loader, device, instance);
             DestroyInstance(loader, instance);
             return null;
@@ -270,6 +286,8 @@ internal sealed unsafe class Win32VulkanDevice : IDisposable
         if (createSemaphore == null || createSemaphore(device, &semaphoreInfo, IntPtr.Zero, &renderSemaphore) != 0)
         {
             failure = "vulkan: no render semaphore";
+            DestroyFence(loader, device, instance, fence);
+            DestroySurface(loader, instance, surface);
             DestroyDevice(loader, device, instance);
             DestroyInstance(loader, instance);
             return null;
@@ -568,6 +586,26 @@ internal sealed unsafe class Win32VulkanDevice : IDisposable
         }
     }
 
+    private static void DestroySurface(VulkanLoader loader, IntPtr instance, IntPtr surface)
+    {
+        var destroy = (delegate* unmanaged<IntPtr, IntPtr, IntPtr, void>)loader.InstanceProc(instance, "vkDestroySurfaceKHR");
+
+        if (destroy != null && surface != IntPtr.Zero)
+        {
+            destroy(instance, surface, IntPtr.Zero);
+        }
+    }
+
+    private static void DestroyFence(VulkanLoader loader, IntPtr device, IntPtr instance, IntPtr fence)
+    {
+        var destroy = (delegate* unmanaged<IntPtr, IntPtr, IntPtr, void>)loader.DeviceProc(device, instance, "vkDestroyFence");
+
+        if (destroy != null && fence != IntPtr.Zero)
+        {
+            destroy(device, fence, IntPtr.Zero);
+        }
+    }
+
     private static void DestroyDevice(VulkanLoader loader, IntPtr device, IntPtr instance)
     {
         var destroy = (delegate* unmanaged<IntPtr, IntPtr, void>)loader.DeviceProc(device, instance, "vkDestroyDevice");
@@ -607,6 +645,8 @@ internal sealed unsafe class Win32VulkanDevice : IDisposable
             }
         }
 
+        DestroyFence(_loader, Device, Instance, Fence);
+        DestroySurface(_loader, Instance, Surface);
         DestroyDevice(_loader, Device, Instance);
         DestroyInstance(_loader, Instance);
     }

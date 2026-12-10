@@ -835,7 +835,10 @@ internal sealed unsafe class Win32D3D12Surface : IWin32GpuSurface
             return null;
         }
 
-        if (!surface.CreateRetained())
+        // NegotiateRung already settled a retained surface through SettleWorkingSurface (including
+        // the fresh-window case where _retained was null), so a second CreateRetained here would
+        // allocate a throwaway full-size surface on every window creation.
+        if (!surface.EnsureRetained())
         {
             failure = "d3d12: no retained surface";
             surface.Dispose();
