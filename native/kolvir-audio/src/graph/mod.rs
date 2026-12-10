@@ -4697,12 +4697,40 @@ impl Graph {
 
             match kind {
                 NodeKind::Constant => {
+                    // A constant is a source, so it is silent until it is started and silent again
+                    // once it is stopped: what the parameter says is what it *would* emit, not what
+                    // it emits before anybody asks. The oscillator has always been gated this way;
+                    // this arm was not, which is what a native context playing a constant with no
+                    // start() call revealed.
+                    let source = node.source;
+
+                    if !source.started || source.finished {
+                        continue;
+                    }
+
+                    let quantum_start = start;
+                    let quantum_end = quantum_start + (FRAMES_PER_QUANTUM as f64 / sample_rate);
+
+                    if quantum_end <= source.start_time {
+                        continue;
+                    }
+
                     let channels = node.outputs[0].channels();
 
                     for channel in 0..channels {
                         let base = channel * FRAMES_PER_QUANTUM;
 
                         for frame in 0..FRAMES_PER_QUANTUM {
+                            let time = quantum_start + (frame as f64 / sample_rate);
+
+                            if time >= source.stop_time {
+                                break;
+                            }
+
+                            if time < source.start_time {
+                                continue;
+                            }
+
                             node.arena[base + frame] = node.values[frame];
                         }
                     }
@@ -6060,6 +6088,7 @@ mod tests {
     fn graph_with_gain(gain: f32) -> Graph {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let gain_node = graph.add_node(NodeKind::Gain);
 
         graph.connect(source, gain_node).expect("connects");
@@ -6093,6 +6122,7 @@ mod tests {
         assert_eq!(2, graph.node_count(), "nothing has been materialized yet");
         assert_eq!(1, graph.pending_commands(), "the registration is queued");
 
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         assert!(graph.enqueue_connect(source, gain));
         assert!(graph.enqueue_connect(gain, DESTINATION));
         assert!(graph.enqueue_set_value(source, 0, 1.0));
@@ -6131,6 +6161,7 @@ mod tests {
     fn a_command_for_a_node_that_does_not_exist_is_refused_and_counted() {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
 
         assert!(graph.enqueue_connect(source, 99));
         assert!(graph.enqueue_set_value(99, 0, 1.0));
@@ -6160,7 +6191,12 @@ mod tests {
         // responding. The managed implementation does exactly that until it throws at 4096 events.
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         graph.connect(source, DESTINATION).expect("connects");
+
+        // The start is a command like any other, so it is drained here: the rounds below count only
+        // the assignments they make.
+        graph.render_quantum();
 
         for round in 0..20 {
             for step in 0..DRAIN_LIMIT {
@@ -6182,6 +6218,7 @@ mod tests {
     fn applying_commands_does_not_allocate() {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
 
         crate::alloc_probe::begin();
 
@@ -6210,7 +6247,9 @@ mod tests {
         let mut graph = Graph::new(RATE, 2);
 
         let left_source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(left_source, 0.0, 0.0, 0.0));
         let right_source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(right_source, 0.0, 0.0, 0.0));
         let source = graph.add_node_of_width(NodeKind::Merger, 2);
         let splitter = graph.add_node_of_width(NodeKind::Splitter, 2);
         let gain = graph.add_node(NodeKind::Gain);
@@ -6241,7 +6280,9 @@ mod tests {
     fn a_merger_puts_each_mono_input_in_its_own_channel() {
         let mut graph = Graph::new(RATE, 2);
         let left = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(left, 0.0, 0.0, 0.0));
         let right = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(right, 0.0, 0.0, 0.0));
         let merger = graph.add_node_of_width(NodeKind::Merger, 2);
 
         graph.enqueue_set_value(left, 0, 0.25);
@@ -6260,6 +6301,7 @@ mod tests {
     fn a_merger_input_nobody_connected_is_silence_rather_than_skipped() {
         let mut graph = Graph::new(RATE, 2);
         let left = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(left, 0.0, 0.0, 0.0));
         let merger = graph.add_node_of_width(NodeKind::Merger, 2);
 
         graph.enqueue_set_value(left, 0, 0.25);
@@ -6280,7 +6322,9 @@ mod tests {
         let source = graph.add_node_of_width(NodeKind::Merger, 2);
 
         let left = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(left, 0.0, 0.0, 0.0));
         let right = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(right, 0.0, 0.0, 0.0));
 
         graph.enqueue_set_value(left, 0, 0.5);
         graph.enqueue_set_value(right, 0, 0.25);
@@ -6302,6 +6346,7 @@ mod tests {
         for (interpretation, expected) in [(Interpretation::Speakers, 1.0), (Interpretation::Discrete, 0.0)] {
             let mut graph = Graph::new(RATE, 2);
             let mono = graph.add_node(NodeKind::Constant);
+            assert!(graph.start_source(mono, 0.0, 0.0, 0.0));
             let splitter = graph.add_node_of_width(NodeKind::Splitter, 2);
             let merger = graph.add_node_of_width(NodeKind::Merger, 2);
 
@@ -6326,6 +6371,7 @@ mod tests {
     fn an_edge_to_a_port_a_node_does_not_have_is_refused() {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
 
         assert!(graph.enqueue_connect_ports(source, 3, DESTINATION, 0));
 
@@ -6350,7 +6396,9 @@ mod tests {
         // A stereo source with distinguishable halves, so a panner that kept them the right way round
         // is visible: 0.8 on the left and -0.4 on the right.
         let left = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(left, 0.0, 0.0, 0.0));
         let right = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(right, 0.0, 0.0, 0.0));
         let source = graph.add_node_of_width(NodeKind::Merger, 2);
 
         graph.enqueue_set_value(left, 0, 0.8);
@@ -6368,6 +6416,7 @@ mod tests {
         let mut graph = Graph::new(RATE, channels);
         let panner = graph.add_node(NodeKind::Panner);
         let mono = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(mono, 0.0, 0.0, 0.0));
 
         graph.enqueue_set_value(mono, 0, 1.0);
         graph.enqueue_set_value(panner, 0, pan);
@@ -6487,6 +6536,7 @@ mod tests {
         // done since. A line that stopped running while its input was silent would lose the tail.
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let delay = graph.add_node_of_config(
             NodeKind::Delay,
             Config::delay(2.0 * FRAMES_PER_QUANTUM as f32 / RATE as f32),
@@ -6517,7 +6567,9 @@ mod tests {
     fn a_stereo_delay_keeps_its_two_channels_apart() {
         let mut graph = Graph::new(RATE, 2);
         let left = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(left, 0.0, 0.0, 0.0));
         let right = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(right, 0.0, 0.0, 0.0));
         let source = graph.add_node_of_width(NodeKind::Merger, 2);
         let delay = graph.add_node_of_config(
             NodeKind::Delay,
@@ -6546,6 +6598,7 @@ mod tests {
         // line is the control half's, made here, and the walk only attaches it.
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let delay = graph
             .reserve_node_of_config(NodeKind::Delay, Config::delay(0.05))
             .expect("a slot");
@@ -6564,6 +6617,7 @@ mod tests {
     fn graph_with_delay(max_delay: f32, delay_time: f32) -> Graph {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let delay = graph.add_node_of_config(NodeKind::Delay, Config::delay(max_delay));
 
         graph.connect(source, delay).expect("connects");
@@ -6581,6 +6635,7 @@ mod tests {
     fn graph_with_iir_at(feedforward: &[f64], feedback: &[f64], amplitude: f32) -> Graph {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let filter = graph.add_node_of_iir(feedforward, feedback).expect("a filter");
 
         graph.enqueue_set_value(source, 0, amplitude);
@@ -6681,7 +6736,9 @@ mod tests {
     fn a_stereo_iir_filter_keeps_its_two_histories_apart() {
         let mut graph = Graph::new(RATE, 2);
         let left = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(left, 0.0, 0.0, 0.0));
         let right = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(right, 0.0, 0.0, 0.0));
         let source = graph.add_node_of_width(NodeKind::Merger, 2);
         let filter = graph.add_node_of_iir(&[1.0], &[1.0, -0.5]).expect("a filter");
 
@@ -6706,6 +6763,7 @@ mod tests {
     fn an_iir_filter_whose_coefficients_are_copied_renders_without_allocating() {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let filter = graph.reserve_node_of_iir(&[1.0], &[1.0, -0.5]).expect("a slot");
 
         graph.enqueue_connect(source, filter);
@@ -6722,6 +6780,7 @@ mod tests {
     fn graph_with_curve(curve: Option<&[f32]>, amplitude: f32) -> Graph {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let shaper = graph.add_node(NodeKind::WaveShaper);
 
         graph.enqueue_set_value(source, 0, amplitude);
@@ -6845,6 +6904,7 @@ mod tests {
     fn graph_with_compressor(amplitude: f32, configure: impl FnOnce(&Graph, usize)) -> Graph {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let compressor = graph.add_node(NodeKind::Compressor);
 
         graph.enqueue_set_value(source, 0, amplitude);
@@ -6993,7 +7053,9 @@ mod tests {
         // collapsing towards whichever side was loudest.
         let mut graph = Graph::new(RATE, 2);
         let left = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(left, 0.0, 0.0, 0.0));
         let right = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(right, 0.0, 0.0, 0.0));
         let source = graph.add_node_of_width(NodeKind::Merger, 2);
         let compressor = graph.add_node(NodeKind::Compressor);
 
@@ -8368,6 +8430,7 @@ mod tests {
         let mut recorder = WorkletRecorder::default();
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let worklet = graph
             .add_node_of_worklet(
                 record_worklet,
@@ -8883,6 +8946,7 @@ mod tests {
         // produced a quantum ago - which is why the first quantum is silent and the second is not.
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let gain = graph.add_node(NodeKind::Gain);
         let delay = graph.add_node_of_config(
             NodeKind::Delay,
@@ -8917,6 +8981,7 @@ mod tests {
         let first = graph.add_node(NodeKind::Gain);
         let second = graph.add_node(NodeKind::Gain);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
 
         assert!(graph.enqueue_connect(source, first));
         assert!(graph.enqueue_connect(first, second));
@@ -8960,6 +9025,7 @@ mod tests {
 
         let mut inverted = Graph::new(RATE, 1);
         let source = inverted.add_node(NodeKind::Constant);
+        assert!(inverted.start_source(source, 0.0, 0.0, 0.0));
         inverted.connect(source, DESTINATION).expect("connects");
         inverted.node_mut(source).unwrap().param_mut(0).unwrap().set_intrinsic(-3.0);
         inverted.render_quantum();
@@ -8973,6 +9039,7 @@ mod tests {
     fn graph_with_filter(filter_type: FilterType) -> Graph {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
         let filter = graph.add_node(NodeKind::Biquad);
 
         graph.connect(source, filter).expect("connects");
@@ -9054,7 +9121,9 @@ mod tests {
         let mut graph = Graph::new(RATE, 1);
 
         let first = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(first, 0.0, 0.0, 0.0));
         let second = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(second, 0.0, 0.0, 0.0));
         let gain_node = graph.add_node(NodeKind::Gain);
 
         for source in [first, second] {
@@ -9100,6 +9169,7 @@ mod tests {
     fn a_mono_source_reaches_every_channel_of_a_stereo_destination() {
         let mut graph = Graph::new(RATE, 2);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
 
         graph.node_mut(source).unwrap().param_mut(0).unwrap().set_intrinsic(0.75);
         graph.connect(source, DESTINATION).expect("connects");
@@ -9116,6 +9186,7 @@ mod tests {
     fn a_node_that_never_reaches_the_destination_is_not_rendered() {
         let mut graph = graph_with_gain(0.5);
         let orphan = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(orphan, 0.0, 0.0, 0.0));
 
         graph.node_mut(orphan).unwrap().param_mut(0).unwrap().set_intrinsic(1000.0);
         graph.render_quantum();
@@ -9127,6 +9198,7 @@ mod tests {
     fn connecting_after_a_render_rewalks_the_graph() {
         let mut graph = Graph::new(RATE, 1);
         let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
 
         graph.node_mut(source).unwrap().param_mut(0).unwrap().set_intrinsic(0.5);
         graph.render_quantum();
