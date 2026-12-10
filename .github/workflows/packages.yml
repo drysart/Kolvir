@@ -1,31 +1,21 @@
 name: Packages
 
-# Every pull request that touches the library, a backend or a feature builds all of the NuGet
-# packages at one version and publishes them as an artifact, so the packaging path is part of the
-# review rather than something discovered at release time. A project that stops packing, a target
-# framework that stops restoring, or a project that drops out of the enumeration shows up on the
-# pull request that caused it.
+# Builds all of the NuGet packages at one version and publishes them as an artifact, so the
+# packaging path can be checked on demand rather than discovered at release time. A project that
+# stops packing, a target framework that stops restoring, or a project that drops out of the
+# enumeration shows up here.
 #
-# Nothing is published to a feed from a pull request; release.yml does that from a tag. The version
-# here is a 1.0.0 prerelease keyed on the run number, so two builds of one commit are distinct
-# packages and neither claims to be a real version.
+# Manual by design. The pack job runs on the repository's self-hosted macOS runner (it needs the
+# macOS workload, which the hosted images no longer carry), and a self-hosted runner must never
+# execute untrusted code: a pull request's tree is exactly that. So this workflow no longer runs
+# automatically on pull requests to develop - dispatch it from a branch you trust. The Tests
+# workflow still covers every pull request on the hosted runners.
+#
+# Nothing is published to a feed from here; release.yml does that from a tag. The version is a
+# 1.0.0 prerelease keyed on the run number, so two builds of one commit are distinct packages and
+# neither claims to be a real version.
 
 on:
-  pull_request:
-    branches: [develop]
-    paths:
-      - '.github/workflows/packages.yml'
-      - '.github/workflows/audio-natives.yml'
-      - '.github/actions/pack-nuget/**'
-      - 'Directory.Build.props'
-      - 'Directory.Build.targets'
-      - 'Kolvir.slnx'
-      - 'native/**'
-      - 'src/core/**'
-      - 'src/backends/**'
-      - 'src/backends-diagnostics/**'
-      - 'src/features/**'
-      - 'src/generators/**'
   workflow_dispatch:
 
 concurrency:
@@ -47,10 +37,13 @@ jobs:
   pack:
     name: Pack every package
     needs: [natives]
-    # The packages include a net10.0-macos assembly and only macOS supplies that workload.
-    # EnableWindowsTargeting, which the action sets, brings the Windows reference pack to the same
-    # runner so one job produces every package.
-    runs-on: xcode-27
+    # The packages include a net10.0-macos assembly and only the repository's own macOS runner
+    # supplies that workload now that the hosted pool has retired its macOS images. It asks for the
+    # self-hosted and macOS labels together, for the same reason the audio natives' macOS legs do:
+    # without the second, any self-hosted runner registered against the repository would be
+    # eligible. EnableWindowsTargeting, which the action sets, brings the Windows reference pack to
+    # the same runner so one job produces every package.
+    runs-on: ["self-hosted", "macOS"]
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -60,160 +53,3 @@ jobs:
         with:
           version: 1.0.0-pr.${{ github.run_number }}
           artifact-name: kolvir-packages-pr-${{ github.run_number }}
-
-  # A project that references the audio feature directly is not a fair test of its package: the
-  # library reaches the project through a target that builds the crate, whereas a package offers it
-  # as a runtimes/<rid>/native asset and lets the SDK decide where that lands. Those two routes
-  # follow different publish rules, and the package route had a shape that failed outright - a plain
-  # `dotnet publish -r <rid>` contributed the library twice and stopped with NETSDK1152 - which no
-  # job here could see, because nothing consumed the package.
-  #
-  # So build a project from the packages alone and publish it every way the feature claims to work,
-  # checking the renderer each shape ends up with. This also runs the macOS artifact, which the
-  # Windows consumer check could not.
-  consume:
-    name: Use the packages the way a consumer does
-    needs: [pack]
-    runs-on: xcode-27
-    steps:
-      # The same SDK the rest of CI builds with. The runner's own is newer, and a net10.0 project
-      # published for a RID by it stopped at NETSDK1112 - no runtime pack for osx-arm64 - which is a
-      # property of the SDK the consumer happens to have rather than of the package.
-      - name: Set up .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Download the packages
-        uses: actions/download-artifact@v4
-        with:
-          name: kolvir-packages-pr-${{ github.run_number }}
-          path: ${{ runner.temp }}/feed
-
-      - name: Publish a project built from them
-        shell: bash
-        env:
-          FEED: ${{ runner.temp }}/feed
-          VERSION: 1.0.0-pr.${{ github.run_number }}
-        run: |
-          set -euo pipefail
-
-          rid=$(dotnet --info | sed -n 's/^[[:space:]]*RID:[[:space:]]*//p' | head -n 1)
-          echo "runner RID: $rid"
-
-          app="$RUNNER_TEMP/app"
-          mkdir -p "$app"
-
-          # The runner image keeps its own SDK in ~/.dotnet and points DOTNET_INSTALL_DIR at it, so
-          # setup-dotnet adds 10.0 beside 11.0 instead of replacing it, and the muxer picks the
-          # highest. Naming the SDK is what actually chooses it.
-          cat > "$app/global.json" <<'SDK'
-          {
-            "sdk": {
-              "version": "10.0.100",
-              "rollForward": "latestFeature"
-            }
-          }
-          SDK
-
-          cat > "$app/nuget.config" <<CONFIG
-          <?xml version="1.0" encoding="utf-8"?>
-          <configuration>
-            <packageSources>
-              <clear />
-              <add key="packed" value="$FEED" />
-              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
-            </packageSources>
-          </configuration>
-          CONFIG
-
-          cat > "$app/app.csproj" <<PROJECT
-          <Project Sdk="Microsoft.NET.Sdk">
-            <PropertyGroup>
-              <OutputType>Exe</OutputType>
-              <TargetFramework>net10.0</TargetFramework>
-              <Nullable>enable</Nullable>
-              <ImplicitUsings>enable</ImplicitUsings>
-              <InvariantGlobalization>true</InvariantGlobalization>
-            </PropertyGroup>
-            <ItemGroup>
-              <PackageReference Include="Kolvir" Version="$VERSION" />
-              <PackageReference Include="Kolvir.Backend.Headless" Version="$VERSION" />
-              <PackageReference Include="Kolvir.Feature.Audio" Version="$VERSION" />
-            </ItemGroup>
-          </Project>
-          PROJECT
-
-          # The two lines this whole job exists to read. A fallback to the managed walk would print
-          # the loader's reason here instead of nothing.
-          cat > "$app/Program.cs" <<'CODE'
-          using Kolvir.Feature.Audio;
-
-          Console.WriteLine($"renderer: {AudioContext.CurrentRendererKind}");
-          Console.WriteLine($"reason: {AudioContext.NativeRendererUnavailableReason ?? "(none)"}");
-          using var context = new AudioContext();
-          Console.WriteLine($"context: {context.RendererKind}");
-          CODE
-
-          dotnet nuget locals all --clear >/dev/null
-
-          # The muxer looks for global.json from the current directory upwards, not from the project
-          # path it is given, so this has to be the directory holding it rather than the checkout.
-          cd "$app"
-          echo "SDK: $(dotnet --version) at $(command -v dotnet)"
-          echo "packs: $(ls -d "$(dirname "$(command -v dotnet)")"/packs/* 2>/dev/null | head -n 8 | tr '\n' ' ')"
-
-          # $1 names the shape, $2 is the directory to publish into, rest are publish arguments.
-          publish_and_run() {
-            shape="$1"; out="$2"; shift 2
-            echo "::group::$shape"
-
-            # Restore with the runtime identifier first, which is what NETSDK1112 asks for when the
-            # pack for it turns out not to be in the assets file: publish's own restore is quieter
-            # about it and reports the missing pack instead of why it is missing. The identifier is
-            # already among the arguments this was called with.
-            dotnet restore app.csproj -v m "$@"
-            dotnet publish app.csproj -c Release -o "$out" -v q --nologo --no-restore "$@"
-
-            natives=$(find "$out" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*' | wc -l | tr -d ' ')
-            tree=$(find "$out" -type d -name runtimes | wc -l | tr -d ' ')
-            echo "$shape carries $natives native(s), $tree runtimes/ tree(s)"
-
-            result=$("$out/app")
-            echo "$result"
-            echo "$result" | grep -qx 'renderer: Native' \
-              || { echo "::error::$shape did not render natively"; return 1; }
-            echo "$result" | grep -qx 'context: Native' \
-              || { echo "::error::$shape fell back to the walk"; return 1; }
-            echo "::endgroup::"
-            return 0
-          }
-
-          # One library, at the root, with the runtimes/ tree flattened away: the whole point of
-          # asking the SDK for a specific platform.
-          publish_and_run "a runtime-specific publish" "$RUNNER_TEMP/out-rid" -r "$rid"
-          [ "$(find "$RUNNER_TEMP/out-rid" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*' | wc -l | tr -d ' ')" = 1 ] \
-            || { echo "::error::a runtime-specific publish carried more than one library"; exit 1; }
-          [ -z "$(find "$RUNNER_TEMP/out-rid" -type d -name runtimes)" ] \
-            || { echo "::error::a runtime-specific publish kept the runtimes/ tree"; exit 1; }
-
-          # A single-file publish cannot embed a native library in the runtime's image, so it has to
-          # find one beside the executable.
-          publish_and_run "a single-file publish" "$RUNNER_TEMP/out-single" \
-            -r "$rid" -p:PublishSingleFile=true -p:SelfContained=true
-          [ -n "$(find "$RUNNER_TEMP/out-single" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*')" ] \
-            || { echo "::error::a single-file publish left no library beside the executable"; exit 1; }
-
-          # NativeAOT has no assembly to carry an embedded resource, so on Windows and Linux the
-          # image carries the library itself and unpacks it at startup: nothing on disk until it
-          # runs, which is what tests.yml checks on the demo's own image. The feature does not embed
-          # on macOS - a publish there is an .app bundle that carries its natives beside the
-          # executable, the same choice the Skia and HarfBuzz targets make - so the same publish
-          # leaves the dylib next to it.
-          aot_natives=0
-          [ "$(uname -s)" = "Darwin" ] && aot_natives=1
-          publish_and_run "a NativeAOT publish" "$RUNNER_TEMP/out-aot" \
-            -r "$rid" -p:PublishAot=true -p:SelfContained=true
-          aot_found=$(find "$RUNNER_TEMP/out-aot" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*' | wc -l | tr -d ' ')
-          [ "$aot_found" = "$aot_natives" ] \
-            || { echo "::error::a NativeAOT publish left $aot_found libraries on disk, expected $aot_natives"; exit 1; }

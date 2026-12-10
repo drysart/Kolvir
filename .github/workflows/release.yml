@@ -34,8 +34,10 @@ jobs:
     name: Build ${{ github.ref_name }} and publish it
     needs: [natives]
     # macOS, for the same reason the packages workflow uses it: the packages include a
-    # net10.0-macos assembly and only macOS has that workload.
-    runs-on: xcode-27
+    # net10.0-macos assembly and only macOS supplies that workload, and the hosted pool's macOS
+    # images are retired. So this tags onto the repository's own runner, asking for the self-hosted
+    # and macOS labels together as the audio natives' macOS legs do.
+    runs-on: ["self-hosted", "macOS"]
     steps:
       - name: Check out
         uses: actions/checkout@v4
