@@ -109,19 +109,35 @@ public sealed class NativeAudioGraphTests
     [TestMethod]
     public void ANodeWithNoDescriptionIsRefusedRatherThanGuessedAt()
     {
-        // A worklet is the one node whose construction is a callback rather than numbers, so it is the
-        // one with no description yet. Building it has to fail at the call: a native renderer that
-        // guessed would render the wrong node, which is the bug this port exists to make impossible.
+        // Every node an application can build has a description now, so the refusal is pinned the only way
+        // left: a core built without one, under a native renderer. It has to fail at construction - a
+        // renderer that guessed would render the wrong node, which is the bug this port exists to make
+        // impossible, and a node that rendered as silence would be the same bug without a symptom.
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var native = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount));
+
+        var refusal = Assert.ThrowsExactly<NotSupportedException>(() => new AudioNodeCore(
+            native,
+            "UndescribedNode",
+            inputCount: 1,
+            outputCount: 1,
+            new NoopProcessor(),
+            [],
+            ChannelCountMode.Max,
+            channelCount: 2));
+
+        StringAssert.Contains(refusal.Message, "no native description", "and it says why");
+
+        // And the composition check that made this test worth having: nothing an application builds is
+        // left undescribed, the worklet included - it is described by its port counts.
         using var context = new AudioContext(new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 });
         var worklet = new AudioWorkletNode<NoopProcessor>(context, static () => new NoopProcessor());
 
-        Assert.IsNull(Core(worklet).Native, "a worklet has no description yet");
-
-        using var native = NativeAudioGraph.Create(Rate, 1);
-
-        var refusal = Assert.ThrowsExactly<NotSupportedException>(() => native.Build(Core(worklet)));
-
-        StringAssert.Contains(refusal.Message, "no native description", "and it says why");
+        Assert.IsNotNull(Core(worklet).Native, "a worklet is described too");
     }
 
     private static AudioNodeCore Core(IAudioNode node) => ((IAudioNodeInternal)node).Core;
