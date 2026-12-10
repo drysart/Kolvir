@@ -121,19 +121,29 @@ neither visible from the crate's source:
   An application that merely references the feature then cannot publish at all, hence
   `-Wl,-headerpad_max_install_names`.
 
-## D7: a NativeAOT publish carries the library inside the executable
+## D7: a NativeAOT publish carries exactly one library, inside the executable
 
 The same arrangement Skia and HarfBuzz use, and for the same reason: one executable is the premise of
-the publish, so a library cannot sit beside it. The build gzips the artifact, embeds it as
-`Kolvir.Feature.Audio.Native.<file>.gz`, and keeps the loose copy out of the publish output;
-`KolvirAudioNative` extracts it to `%LOCALAPPDATA%\Kolvir\native\audio\<version>-<size>\` (and the
-equivalents on Linux and macOS) and redirects the imports at it.
+the publish, so a library cannot sit beside it. The build picks **one** file - the artifact cargo just
+built in this repository, or this package's `runtimes/<host RID>/native/`, or what the SDK resolved for
+the RID being published, in that order - gzips it, embeds it as `Kolvir.Feature.Audio.Native.<file>.gz`,
+and keeps every loose copy out of the publish output. `KolvirAudioNative` extracts it to
+`%LOCALAPPDATA%\Kolvir\native\audio\<version>-<size>\` (and the equivalents on Linux and macOS) and
+redirects the imports at it.
+
+Exactly one is an invariant, not a consequence: a package carries eight RIDs, the archive is embedded
+under a name the loader looks up, so two copies would travel as one file and a silent choice about
+which. `_KolvirAudioLocateNative` fails the publish when its candidate list holds more than one, naming
+them. The `Tests` workflow then asserts the other end of it on the demo's own publish: no `kolvir_audio.*`
+beside the executable, no `runtimes/` tree in the output, exactly one archive in the intermediate folder,
+and that archive decompressing to the host's artifact byte for byte - which is what would catch another
+RID's library being the one that got folded in rather than this RID's.
 
 Measured end to end from a package, cold cache: the publish folder held `Consumer.exe` and
 `Consumer.pdb` and nothing else, and running it produced
 `%LOCALAPPDATA%\Kolvir\native\audio\1.0.0.0-2c083\kolvir_audio.dll` and `renderer=Native`. Measured in
-this repository: the demo publishes to a 30,578,176-byte executable with no loose `kolvir_audio.dll`
-in `publish/`, which is what the `Tests` workflow asserts on every pull request.
+this repository: the demo publishes to a ~30.6 MB executable with no loose `kolvir_audio.dll` and one
+180 KB archive inside it, which is what the `Tests` workflow asserts on every pull request.
 
 macOS is excluded from the embed, as it is for HarfBuzz: a `net10.0-macos` publish is an `.app`
 bundle that already carries its natives as loose files, and folding a library into an executable

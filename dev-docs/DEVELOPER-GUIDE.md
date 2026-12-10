@@ -8549,17 +8549,21 @@ tree, whichever shape the SDK produced for the build being run
 ([NATIVE-PACKAGING-PLAN.md](NATIVE-PACKAGING-PLAN.md) D4 has the measurements).
 
 For a publish, the same file's later targets fold the library into the output. When `PublishAot` is on
-and the project being published is an application, they gzip the artifact, embed it as
-`Kolvir.Feature.Audio.Native.kolvir_audio.dll.gz`, and keep the loose copy out of the publish output.
-`KolvirAudioNative` extracts it on first use to
+and the project being published is an application, they pick **one** file for the RID being published -
+never the package's whole set - gzip it, embed it as `Kolvir.Feature.Audio.Native.kolvir_audio.dll.gz`,
+and keep the loose copies out. Two copies would be embedded under one name, so the build fails the
+publish if it ever finds more than one, and CI checks the demo's own image: no `kolvir_audio.*` beside
+it, no `runtimes/` tree, one archive, and that archive decompressing to the host's artifact byte for
+byte. `KolvirAudioNative` extracts it on first use to
 `%LOCALAPPDATA%\Kolvir\native\audio\<version>-<size>\kolvir_audio.dll` (`~/.local/share/Kolvir` on
 Linux, `~/Library/Application Support/Kolvir` on macOS) and redirects the imports at it. Nothing has
 to call it: `NativeAudioGraph.Create` loads the library before it makes a graph, which is the same
 "no line in `Main`" rule the backend's Skia load follows. Measured on the demo: **the executable is
-30,574,592 bytes and the publish folder contains no `kolvir_audio.dll`** - the archive is 178,654
-bytes and the extracted library 375,296 - and a NativeAOT publish of an application that only creates
-a native context starts, extracts, and reports `RendererKind.Native`. Set `EmbedAudioNative` to
-`false` for the old shape, and the publish is the executable plus a loose `kolvir_audio.*` again.
+about 30.6 MB and the publish folder contains no `kolvir_audio.dll`** - the archive is 180,355 bytes,
+the extracted library 377,856, and the archive's contents are the win-x64 artifact rather than one of
+the package's other seven - and a NativeAOT publish of an application that only creates a native
+context starts, extracts, and reports `RendererKind.Native`. Set `EmbedAudioNative` to `false` for the
+old shape, and the publish is the executable plus a loose `kolvir_audio.*` again.
 
 Three things about that are worth knowing rather than discovering. The audio artifact used to reach
 `bin/` and stop there: a target that copies a file into `$(OutDir)` is not something `dotnet publish`

@@ -191,6 +191,14 @@
     <Error Condition="'@(_KolvirAudioNativeAsset)' == ''"
            Text="Could not find $(_KolvirAudioArtifactFileName) to embed in the executable, so a publish would produce a build that cannot play a sound. Set EmbedAudioNative to false to publish it as a loose file beside the executable instead. Looked for it at $(_KolvirAudioArtifact), at $(_KolvirAudioPackagedNative), and among the resolved native assets for $(_KolvirAudioHostRid)." />
 
+    <!-- One library, not a set. The archive is embedded under a name the loader looks up, so two
+         copies would travel as one file and a silent choice about which - and a package carries eight
+         RIDs, so "more than one" is the mistake a filter that stopped filtering would make. The three
+         sources above are conditioned so that only one of them supplies the list; this states that as
+         an invariant of the publish rather than as a consequence of the conditions. -->
+    <Error Condition="'@(_KolvirAudioNativeAsset->Count())' > 1"
+           Text="Found @(_KolvirAudioNativeAsset->Count()) native libraries to embed, but a publish is for one RID and the executable must carry exactly one: @(_KolvirAudioNativeAsset->'%(FullPath)', ', '). Check that the resolved native assets agree with the package's runtimes/$(_KolvirAudioHostRid)/native/ tree about which copy this publish is for." />
+
     <PropertyGroup>
       <!-- IntermediateOutputPath is only known at execution time, so the archive path is computed
            here. Forward slashes so the same path works on Windows and Unix. -->

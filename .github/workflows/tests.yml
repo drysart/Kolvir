@@ -620,6 +620,39 @@ jobs:
             exit /b 1
           )
 
+      # The user-visible half of that: a package carries a library per RID and a publish is for one, so
+      # what ends up inside the executable has to be that one and nothing else. The step above says the
+      # library is not beside the image; this says there is exactly one of it inside, that it is this
+      # host's artifact byte for byte rather than another platform's, and that no runtimes/ tree came
+      # along for the loader to prefer over the embedded copy.
+      - name: Check the AOT image carries exactly one audio native
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          publish=src/demo/Kolvir.Demo.App/bin/Release/net10.0-windows/win-x64/publish
+          intermediate=src/demo/Kolvir.Demo.App/obj/Release/net10.0-windows/win-x64/native
+          artifact=native/kolvir-audio/target/release/kolvir_audio.dll
+
+          if [ -d "$publish/runtimes" ]; then
+            echo "::error::the publish carries a runtimes/ tree, so a copy beside the image could be loaded instead of the embedded one"
+            exit 1
+          fi
+
+          count=$(find "$intermediate" -name 'kolvir_audio.*.gz' | wc -l | tr -d ' ')
+          if [ "$count" -ne 1 ]; then
+            echo "::error::expected exactly one embedded audio archive, found $count"
+            find "$intermediate" -name '*.gz'
+            exit 1
+          fi
+
+          if ! gunzip -c "$intermediate"/kolvir_audio.*.gz | cmp -s - "$artifact"; then
+            echo "::error::the embedded library is not this host's artifact ($artifact)"
+            exit 1
+          fi
+
+          echo "one archive, $(wc -c < "$artifact") bytes of this host's library"
+
       # The virtual DOM sample's --check is the test a test project cannot be: it mounts the real
       # application, drives the real controls through the headless backend, and asserts what the nodes
       # described - including the cell positions an extension property set and the handler an
