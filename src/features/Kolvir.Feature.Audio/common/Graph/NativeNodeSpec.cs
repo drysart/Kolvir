@@ -1,5 +1,7 @@
 namespace Kolvir.Feature.Audio;
 
+using System.Diagnostics.CodeAnalysis;
+
 /// <summary>
 /// What a node is, in the terms a native graph builds one with.
 /// </summary>
@@ -24,7 +26,14 @@ namespace Kolvir.Feature.Audio;
 /// </remarks>
 internal abstract record NativeNodeSpec
 {
-    /// <summary>The ABI's node kind, matching a <see cref="KolvirAudioAbi"/> constant.</summary>
+    /// <summary>
+    /// The ABI's node kind, matching a <see cref="KolvirAudioAbi"/> constant.
+    /// </summary>
+    /// <remarks>
+    /// Required rather than defaulted on purpose: the first kind the ABI names is a gain, so a
+    /// description that forgot its kind would be a gain by accident, and a node that renders the
+    /// wrong arithmetic is the one failure this port cannot allow.
+    /// </remarks>
     public required uint Kind { get; init; }
 }
 
@@ -80,3 +89,19 @@ internal sealed record AnalyserNodeSpec(int Size) : NativeNodeSpec;
 /// <param name="Looping">Whether the caller wraps the ring instead of ending the sound.</param>
 internal sealed record StreamNodeSpec(int Channels, int SourceRate, long LoopFrames, bool Looping)
     : NativeNodeSpec;
+
+/// <summary>
+/// A context's output, which every graph has from construction and no caller builds.
+/// </summary>
+/// <remarks>
+/// It carries no meaningful kind because a native graph does not build one: the destination is the
+/// slot every graph starts with, so describing it is a way to say "this node is already there" rather
+/// than a way to add something. Without it a context could not be built natively at all, because
+/// building the destination is the first thing its constructor does.
+/// </remarks>
+internal sealed record DestinationNodeSpec : NativeNodeSpec
+{
+    /// <summary>Describes the slot the graph already has, and adds nothing.</summary>
+    [SetsRequiredMembers]
+    public DestinationNodeSpec() => Kind = 0;
+}

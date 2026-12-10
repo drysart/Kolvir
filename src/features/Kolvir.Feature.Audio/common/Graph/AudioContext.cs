@@ -69,7 +69,7 @@ public class AudioContext : IDisposable, IAsyncDisposable
 
         SampleRate = options.SampleRate;
         ChannelCount = options.ChannelCount;
-        Renderer = rendererFactory?.Invoke(this) ?? new GraphRenderer(this, SampleRate, ChannelCount);
+        Renderer = rendererFactory?.Invoke(this) ?? CreateRenderer(this);
         Destination = new AudioDestinationNode(this, ChannelCount);
         _driver = driverFactory(this);
     }
@@ -87,6 +87,30 @@ public class AudioContext : IDisposable, IAsyncDisposable
 
     /// <summary>What the context is doing.</summary>
     public AudioContextState State => (AudioContextState)Volatile.Read(ref _state);
+
+    /// <summary>
+    /// The AppContext switch that renders this context natively instead of walking it in managed code.
+    /// </summary>
+    /// <remarks>
+    /// <b>Temporary, and internal on purpose.</b> The port's destination is a context that always
+    /// renders natively, with no switch and nothing for an application to know about; this is how that
+    /// is reached one node at a time. It is read once per context, so it is a decision about a context
+    /// rather than something that can change under one. The environment variable of the same name does
+    /// the same thing, which is how the demo is run against the native renderer by hand:
+    /// <c>KOLVIR_AUDIO_NATIVE=1</c>.
+    /// </remarks>
+    internal const string NativeRendererSwitch = "Kolvir.Feature.Audio.NativeRenderer";
+
+    /// <summary>Chooses the renderer for a context that was not handed one.</summary>
+    private static IAudioGraphRenderer CreateRenderer(AudioContext context)
+    {
+        bool native = AppContext.TryGetSwitch(NativeRendererSwitch, out bool switched) && switched ||
+            Environment.GetEnvironmentVariable("KOLVIR_AUDIO_NATIVE") is "1" or "true";
+
+        return native
+            ? new NativeGraphRenderer(context, context.SampleRate, context.ChannelCount)
+            : new GraphRenderer(context, context.SampleRate, context.ChannelCount);
+    }
 
     /// <summary>
     /// How long between a sample being rendered and it being heard, as far as the context can say.

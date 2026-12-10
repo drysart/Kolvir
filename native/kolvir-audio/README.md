@@ -309,6 +309,43 @@ What that harness has taught so far, each of which would have been a wrong numbe
   event raised after the walk; a native graph has no application callback in the render region, so it
   counts (`ended`) and a caller polls, which is a deliberate divergence rather than an oversight.
 
+- A source that was never started is silent, and that includes the constant: the managed
+  `ConstantSourceNode` returns from its processor before it writes until `Start()` has been called, so
+  the crate's constant arm is gated on the same `started`/`finished`/`start_time`/`stop_time` flags the
+  oscillator's is. This is the one place the port's own tests had to learn something: forty-two of them
+  built a constant straight into a gain and rendered it, which had silently relied on an ungated arm, so
+  they now start their source the way an application does. The parity harness does the same, in
+  `AddStartedConstant`, because the walked side it compares against always calls `Start()`.
+
+## The renderer seam
+
+An application does not talk to a graph; it talks to a context, and a context talks to a renderer. That
+is the whole of the seam: `IAudioGraphRenderer` is thirteen members, and everything a graph asks of the
+thing that turns it into sound is one of them - a block to fill, a queue to drain, the configuration of
+a node, the two transports a source has, and the note that something ended.
+
+Two implementations satisfy it. `GraphRenderer` walks the managed processors, which is what the
+library has always done, and `NativeGraphRenderer` builds the same nodes in this crate and renders one
+quantum at a time into the block the driver handed it. A context chooses with the `AppContext` switch
+`Kolvir.Feature.Audio.NativeRenderer`, or the environment variable `KOLVIR_AUDIO_NATIVE=1`, so the
+switch is not yet the default and the application-facing API is identical either way - which is the
+whole point of doing it in this order, because a parity case can hold both sides to the same samples
+while the managed side is still there to be the reference.
+
+- **Construction is on the application's thread, and it is synchronous.** The ring is single-producer,
+  so a node is added by `INativeNodeBuilder.Add` as the node's core is built rather than by a command
+  the render thread would have to apply. That is why there is no `Register` command in the ring at all:
+  the node exists before the first command that names it can be queued.
+- **Automation does not cross the ring.** A parameter holds its timeline and forwards the same clamped
+  values to a sink bound to its slot and index when the node is built - so an application that
+  scheduled automation before the node existed would be scheduling on the managed side only, which is
+  why the sink is attached at construction and not later.
+- **Two members are honest placeholders.** `Retire` removes the node's edges and nothing else, because
+  the crate has no `kolvir_graph_retire_node`; a graph that creates and destroys without bound will
+  exhaust its node capacity, which is what the managed `Voice` does - one stream per playback - so that
+  call is the next thing this needs. And `MarkEnded` is unwired: the crate counts an end but cannot
+  attribute it to a node, so there is nothing to raise.
+
 ## The wavetable bank
 
 An oscillator reads one cycle of its waveform from a table and interpolates, so a table that differs in

@@ -84,6 +84,9 @@ public sealed class NativeAudioGraphTests
 
         source.Connect(gain).Connect(context.Destination);
         source.Start();
+        Assert.IsTrue(
+            native.StartSource(nativeSource, 0.0, 0.0, 0.0),
+            "the native constant is started at the same point, or it renders the silence a source is before its start");
 
         context.ResumeAsync().GetAwaiter().GetResult();
         TestGraph.Pump(context, 2);
@@ -122,6 +125,75 @@ public sealed class NativeAudioGraphTests
     }
 
     private static AudioNodeCore Core(IAudioNode node) => ((IAudioNodeInternal)node).Core;
+
+    [TestMethod]
+    public void AContextWithANativeRendererPlaysTheSameSound()
+    {
+        // The whole seam, end to end: the same public API, the same scheduling calls, one context
+        // walking the graph in managed code and one asking the crate for every quantum.
+        var walked = RenderConstantIntoGain(native: false);
+        var rendered = RenderConstantIntoGain(native: true);
+
+        CollectionAssert.AreEqual(walked, rendered, "a native context against a walked one");
+
+        Assert.AreEqual(0.5f, rendered[200], 0f, "and the native side is not silent");
+
+        Assert.IsTrue(rendered.Length > 0, "two blocks were rendered");
+    }
+
+    [TestMethod]
+    public void ANativeSourceHasToBeToldToStart()
+    {
+        // A library source is unstarted until it is told, so a node that starts only its managed
+        // processor would be silent under a native renderer - the failure this seam exists to make
+        // impossible rather than to discover by ear.
+        var started = RenderConstantIntoGain(native: true);
+        var notStarted = RenderConstantIntoGain(native: true, start: false);
+
+        Assert.IsTrue(started[200] > 0f, "started, the constant is heard");
+
+        for (int frame = 0; frame < notStarted.Length; frame++)
+        {
+            Assert.AreEqual(0f, notStarted[frame], 0f, $"frame {frame} of an unstarted source is silence");
+        }
+    }
+
+    /// <summary>Renders a constant through an automating gain, natively or through the walk.</summary>
+    private static float[] RenderConstantIntoGain(bool native, bool start = true)
+    {
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            native
+                ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
+
+        if (native)
+        {
+            Assert.IsInstanceOfType<NativeGraphRenderer>(context.Renderer, "the native renderer was taken");
+        }
+
+        var source = new ConstantSourceNode(context);
+        var gain = new GainNode(context);
+
+        source.Offset.Value = 0.5f;
+        gain.Gain.SetValueAtTime(0f, 0.0);
+        gain.Gain.LinearRampToValueAtTime(1f, 128.0 / Rate);
+
+        source.Connect(gain).Connect(context.Destination);
+
+        if (start)
+        {
+            source.Start();
+        }
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, 2);
+
+        return sink.Floats();
+    }
 
     /// <summary>A processor that writes nothing, for the node that exists to be refused.</summary>
     private sealed class NoopProcessor : AudioProcessor

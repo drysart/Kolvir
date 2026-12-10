@@ -1,0 +1,334 @@
+namespace Kolvir.Feature.Audio;
+
+/// <summary>
+/// A renderer that builds its nodes natively, synchronously, on the thread that constructs them.
+/// </summary>
+/// <remarks>
+/// Separate from <see cref="IAudioGraphRenderer"/> because the two halves belong to different threads
+/// and fail differently. This one is called by a node's constructor, on the application's thread,
+/// which owns the native control half - so it may post commands and may throw at the caller.
+/// Rendering is called by the render thread and has nobody to throw at.
+/// </remarks>
+internal interface INativeNodeBuilder
+{
+    /// <summary>Builds one node in the native graph and points its parameters at it.</summary>
+    /// <param name="core">The node's core, which carries the description and the parameters.</param>
+    /// <returns>The node's slot.</returns>
+    /// <exception cref="NotSupportedException">The node has no native description yet.</exception>
+    int Add(AudioNodeCore core);
+
+    /// <summary>Starts a source that was built natively, at a time on the context's clock.</summary>
+    /// <param name="core">The source's core.</param>
+    /// <param name="when">When it starts, in context seconds.</param>
+    /// <param name="offset">Where into what it plays it starts reading, in seconds.</param>
+    /// <param name="duration">How long it plays, or zero for as long as it has.</param>
+    void Start(AudioNodeCore core, double when, double offset, double duration);
+
+    /// <summary>Stops a source that was built natively, without that being an end.</summary>
+    /// <param name="core">The source's core.</param>
+    /// <param name="when">When it stops, in context seconds.</param>
+    void Stop(AudioNodeCore core, double when);
+}
+
+/// <summary>
+/// The native renderer: one native graph per context, drained and rendered a quantum at a time.
+/// </summary>
+/// <remarks>
+/// <para>
+/// It is the same shape as <see cref="GraphRenderer"/> deliberately, because the drivers, the
+/// destination and the block contract do not change: render a quantum into the block, hand the block
+/// to a sink. What changes is that the arithmetic is the crate's. The command ring stays the managed
+/// one - it is the queue the nodes already post into, and it is single-producer on the application's
+/// thread - so this drains it at the boundary and mirrors what it finds onto the native graph.
+/// </para>
+/// <para>
+/// <b>Nodes are not added here.</b> A node is built when it is constructed, by
+/// <see cref="INativeNodeBuilder.Add"/>, because the native ring's producer is the application's
+/// thread and a render thread that added nodes would be a second producer. This half only learns
+/// which edges to make and which nodes to let go, and it learns it from the same commands the
+/// managed walk reads.
+/// </para>
+/// <para>
+/// Two things this cannot do yet, and both are gaps rather than decisions: a node is never freed
+/// natively, because the crate has no retire, so its slot lives as long as the graph; and a source
+/// reaching its end is counted by the crate but not attributed to a node, so the managed
+/// <c>Ended</c> events cannot be raised from here until the crate can name the node that finished.
+/// </para>
+/// </remarks>
+internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeNodeBuilder
+{
+    private readonly AudioContext _context;
+    private readonly NativeAudioGraph _graph;
+    private readonly CommandRing _commands = new();
+    private readonly int _channels;
+    private float* _block;
+    private readonly NativeBlockMemoryManager _blockMemory;
+    private readonly Dictionary<AudioNodeCore, int> _slots = [];
+    private readonly IEndedNotifier?[] _ended = new IEndedNotifier?[64];
+    private long _framesRendered;
+    private int _quantaRendered;
+    private int _endedCount;
+    private long _faultCount;
+    private string? _lastFault;
+    private bool _released;
+
+    /// <summary>Builds the native graph and the block its destination writes into.</summary>
+    /// <param name="context">The context being rendered.</param>
+    /// <param name="sampleRate">The rate to render at, in Hz.</param>
+    /// <param name="channels">How many channels the destination has.</param>
+    public NativeGraphRenderer(AudioContext context, int sampleRate, int channels)
+    {
+        _context = context;
+        _channels = channels;
+        _graph = NativeAudioGraph.Create(sampleRate, channels);
+
+        int blockFloats = AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum * channels;
+
+        _block = NativeAudioMemory.AllocateZeroed<float>(blockFloats);
+        _blockMemory = new NativeBlockMemoryManager(_block, blockFloats * sizeof(float));
+    }
+
+    /// <summary>The queue the application's thread adds nodes, edges and work to.</summary>
+    public CommandRing Commands => _commands;
+
+    /// <summary>How many nodes the native graph holds, which is how a test sees a node arrive.</summary>
+    public int NodeCount => _slots.Count;
+
+    /// <summary>How many commands were dropped because the ring was full.</summary>
+    public long DroppedCommands => _commands.DroppedCount;
+
+    /// <summary>How many times a node failed while rendering.</summary>
+    public long FaultCount => Interlocked.Read(ref _faultCount);
+
+    /// <summary>The most recent fault, or null.</summary>
+    public string? LastFault => Volatile.Read(ref _lastFault);
+
+    /// <summary>How many frames have been rendered, which is the context's clock.</summary>
+    public long FramesRendered => Interlocked.Read(ref _framesRendered);
+
+    /// <summary>The block as bytes, which is what a driver hands a sink.</summary>
+    public ReadOnlyMemory<byte> OutputBlock => _blockMemory.Memory;
+
+    /// <summary>The block's first sample.</summary>
+    public float* BlockStart => _block;
+
+    /// <summary>Where in the block the quantum being rendered belongs.</summary>
+    public int BlockOffsetFrames =>
+        (_quantaRendered % AudioGraphConstants.QuantaPerBlock) * AudioGraphConstants.FramesPerQuantum;
+
+    /// <summary>How many channels the block is interleaved by.</summary>
+    public int Channels => _channels;
+
+    /// <summary>Builds one node natively and remembers the slot it was given.</summary>
+    /// <param name="core">The node's core, which carries the description and the parameters.</param>
+    /// <returns>The node's slot.</returns>
+    public int Add(AudioNodeCore core)
+    {
+        int slot = _graph.Build(core);
+
+        _slots[core] = slot;
+
+        return slot;
+    }
+
+    /// <summary>Starts a source natively, which an unstarted source does not do on its own.</summary>
+    /// <param name="core">The source's core.</param>
+    /// <param name="when">When it starts, in context seconds.</param>
+    /// <param name="offset">Where into what it plays it starts reading, in seconds.</param>
+    /// <param name="duration">How long it plays, or zero for as long as it has.</param>
+    public void Start(AudioNodeCore core, double when, double offset = 0, double duration = 0)
+    {
+        if (_slots.TryGetValue(core, out int slot))
+        {
+            _graph.StartSource(slot, when, offset, duration);
+        }
+    }
+
+    /// <summary>Stops a source natively, without that being an end.</summary>
+    /// <param name="core">The source's core.</param>
+    /// <param name="when">When it stops, in context seconds.</param>
+    public void Stop(AudioNodeCore core, double when)
+    {
+        if (_slots.TryGetValue(core, out int slot))
+        {
+            _graph.StopSource(slot, when);
+        }
+    }
+
+    /// <summary>
+    /// Renders one quantum: applies what the application's thread asked for, then asks the crate for
+    /// the frames.
+    /// </summary>
+    public void RenderQuantum()
+    {
+        ApplyCommands();
+
+        int frames = AudioGraphConstants.FramesPerQuantum;
+        int offset = BlockOffsetFrames * _channels;
+
+        _graph.Render(new Span<float>(_block + offset, frames * _channels));
+
+        Interlocked.Exchange(ref _framesRendered, _framesRendered + frames);
+        _quantaRendered++;
+
+        FlushEnded();
+    }
+
+    /// <summary>Remembers a node that finished, to be told after the quantum.</summary>
+    /// <param name="node">The node whose handler has to run.</param>
+    public void MarkEnded(IEndedNotifier node)
+    {
+        if (_endedCount < _ended.Length)
+        {
+            _ended[_endedCount++] = node;
+        }
+    }
+
+    /// <summary>Releases the native graph and the block, once nothing can render again.</summary>
+    public void Release()
+    {
+        if (_released)
+        {
+            return;
+        }
+
+        _released = true;
+
+        foreach (var node in _slots.Keys)
+        {
+            node.Release();
+        }
+
+        _slots.Clear();
+        _graph.Dispose();
+        NativeAudioMemory.Free(ref _block);
+    }
+
+    /// <summary>Records a node's failure, which is contained rather than thrown.</summary>
+    /// <param name="message">What went wrong, for <see cref="LastFault"/>.</param>
+    public void ReportFault(string message)
+    {
+        Interlocked.Increment(ref _faultCount);
+        Volatile.Write(ref _lastFault, message);
+    }
+
+    /// <summary>Applies what the ring carried in, up to the same bound the managed walk applies.</summary>
+    private void ApplyCommands()
+    {
+        for (int applied = 0; applied < CommandRing.DrainLimit; applied++)
+        {
+            if (!_commands.TryDequeue(out var command))
+            {
+                return;
+            }
+
+            try
+            {
+                Apply(command);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                ReportFault($"A {command.Kind} command could not be applied: {exception.Message}");
+            }
+        }
+    }
+
+    private void Apply(in GraphCommand command)
+    {
+        switch (command.Kind)
+        {
+            case GraphCommandKind.Register:
+                // The node was added when it was constructed, on the thread that owns the control
+                // half. There is nothing left to do with it here.
+                break;
+
+            case GraphCommandKind.Connect:
+                if (Slots(command.Node, command.Other) is { } edge)
+                {
+                    _graph.Connect(edge.Source, command.Output, edge.Destination, command.Input);
+                }
+
+                break;
+
+            case GraphCommandKind.Disconnect:
+                if (Slots(command.Node, command.Other) is { } cut)
+                {
+                    _graph.Disconnect(cut.Source, command.Output, cut.Destination, command.Input);
+                }
+
+                break;
+
+            case GraphCommandKind.Retire:
+                if (command.Node is { } retired)
+                {
+                    Retire(retired);
+                }
+
+                break;
+
+            case GraphCommandKind.Work:
+                command.Work?.Invoke(command.Target!);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Lets a node go: every edge it was feeding is removed, so nothing plays it again.
+    /// </summary>
+    /// <remarks>
+    /// The slot itself stays allocated, because the crate has no retire and a fixed slot is what keeps
+    /// the render thread from allocating. A graph that creates and destroys nodes without bound will
+    /// exhaust its capacity until that exists, which is a gap worth naming rather than hiding.
+    /// </remarks>
+    private void Retire(AudioNodeCore core)
+    {
+        if (!_slots.Remove(core, out int slot))
+        {
+            return;
+        }
+
+        foreach (var edge in core.Outgoing)
+        {
+            if (_slots.TryGetValue(edge.Destination, out int destination))
+            {
+                _graph.Disconnect(slot, edge.Output, destination, edge.Input);
+            }
+        }
+    }
+
+    /// <summary>Both ends of a command's edge as slots, or null when either has none.</summary>
+    private (int Source, int Destination)? Slots(AudioNodeCore? source, AudioNodeCore? destination) =>
+        source is not null &&
+        destination is not null &&
+        _slots.TryGetValue(source, out int from) &&
+        _slots.TryGetValue(destination, out int to)
+            ? (from, to)
+            : null;
+
+    /// <summary>Runs the handlers of everything that finished, outside the render region.</summary>
+    private void FlushEnded()
+    {
+        if (_endedCount == 0)
+        {
+            return;
+        }
+
+        int count = _endedCount;
+        _endedCount = 0;
+
+        for (int i = 0; i < count; i++)
+        {
+            var node = _ended[i];
+            _ended[i] = null;
+
+            try
+            {
+                node?.RaiseEnded();
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                ReportFault($"A handler for a finished source threw: {exception.Message}");
+            }
+        }
+    }
+}

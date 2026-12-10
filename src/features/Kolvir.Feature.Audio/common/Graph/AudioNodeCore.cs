@@ -146,8 +146,49 @@ internal sealed unsafe class AudioNodeCore : IDisposable
             }
         }
 
+        // A native renderer builds the node now, on this thread, from the description: the native
+        // command ring is single-producer and belongs to this half, so a node is not something the
+        // render thread can add. A node it cannot build throws here, at the call that made it, which
+        // is the only place a caller can be told.
+        NativeIndex = context.Renderer is INativeNodeBuilder builder ? builder.Add(this) : NoNativeNode;
+
         context.Track(this);
         context.Renderer.Commands.TryEnqueue(GraphCommand.Register(this));
+    }
+
+    /// <summary>The index of a node that has no slot in a native graph.</summary>
+    internal const int NoNativeNode = -1;
+
+    /// <summary>This node's slot in a native graph, or <see cref="NoNativeNode"/>.</summary>
+    internal int NativeIndex { get; }
+
+    /// <summary>
+    /// Starts this source in a native graph as well, when it has one.
+    /// </summary>
+    /// <param name="when">When it starts, in context seconds.</param>
+    /// <param name="offset">Where into what it plays it starts reading, in seconds.</param>
+    /// <param name="duration">How long it plays, or zero for as long as it has.</param>
+    /// <remarks>
+    /// Both sides are told, like a parameter's automation: the managed processor keeps its own state so
+    /// the walked side still starts, and the native source learns what a library source has to be told
+    /// or it never plays at all. It disappears with the managed processors.
+    /// </remarks>
+    internal void StartNatively(double when, double offset = 0, double duration = 0)
+    {
+        if (Context.Renderer is INativeNodeBuilder builder)
+        {
+            builder.Start(this, when, offset, duration);
+        }
+    }
+
+    /// <summary>Stops this source in a native graph as well, when it has one.</summary>
+    /// <param name="when">When it stops, in context seconds.</param>
+    internal void StopNatively(double when)
+    {
+        if (Context.Renderer is INativeNodeBuilder builder)
+        {
+            builder.Stop(this, when);
+        }
     }
 
     /// <summary>The context the node renders in.</summary>
@@ -178,6 +219,13 @@ internal sealed unsafe class AudioNodeCore : IDisposable
 
     /// <summary>Per-port output channel counts the node insists on, or null for the usual rule.</summary>
     public int[]? FixedOutputChannels { get; }
+
+    /// <summary>The edges this node is feeding, as the application's thread knows them.</summary>
+    /// <remarks>
+    /// A native renderer needs them for one thing the crate cannot do yet: retiring a node, which is
+    /// only meaningful once the edges it fed are gone.
+    /// </remarks>
+    public IReadOnlyList<OutgoingEdge> Outgoing => _outgoing;
 
     /// <summary>
     /// What this node is in the terms a native graph builds it with, or null for a node that has not

@@ -31,8 +31,9 @@ public sealed class CommandRingTests
         var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
         graph.Connect(source, KolvirAudioGraph.Destination);
         graph.SetValue(source, KolvirAudioAbi.NodeParam, 0.5f);
+        graph.StartSource(source, 0.0);
 
-        Assert.AreEqual(3u, graph.PendingCommands, "the node, the edge and the value are all queued");
+        Assert.AreEqual(4u, graph.PendingCommands, "the node, the edge, the value and the start are all queued");
 
         var output = new float[Frames];
         graph.Render(output);

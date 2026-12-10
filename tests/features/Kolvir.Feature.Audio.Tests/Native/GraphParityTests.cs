@@ -313,7 +313,7 @@ public sealed class GraphParityTests
         using var graph = KolvirAudioGraph.Create(SampleRate, 1);
         Assert.IsNotNull(graph, "the graph took its options");
 
-        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var source = AddStartedConstant(graph);
         var filter = graph.AddNode(KolvirAudioAbi.NodeBiquad);
 
         graph.Connect(source, filter);
@@ -386,8 +386,8 @@ public sealed class GraphParityTests
         using var graph = KolvirAudioGraph.Create(SampleRate, 2);
         Assert.IsNotNull(graph, "the graph took its options");
 
-        var left = graph.AddNode(KolvirAudioAbi.NodeConstant);
-        var right = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var left = AddStartedConstant(graph);
+        var right = AddStartedConstant(graph);
         var source = graph.AddNode(KolvirAudioAbi.NodeMerger, width: 2);
         var splitter = graph.AddNode(KolvirAudioAbi.NodeSplitter, width: 2);
         var gain = graph.AddNode(KolvirAudioAbi.NodeGain);
@@ -488,14 +488,14 @@ public sealed class GraphParityTests
 
         if (mono)
         {
-            var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+            var source = AddStartedConstant(graph);
             Assert.IsTrue(graph.SetValue(source, KolvirAudioAbi.NodeParam, 0.6f));
             Assert.IsTrue(graph.Connect(source, panner));
         }
         else
         {
-            var left = graph.AddNode(KolvirAudioAbi.NodeConstant);
-            var right = graph.AddNode(KolvirAudioAbi.NodeConstant);
+            var left = AddStartedConstant(graph);
+            var right = AddStartedConstant(graph);
             var source = graph.AddNode(KolvirAudioAbi.NodeMerger, width: 2);
 
             Assert.IsTrue(graph.SetValue(left, KolvirAudioAbi.NodeParam, 0.8f));
@@ -588,7 +588,7 @@ public sealed class GraphParityTests
         using var graph = KolvirAudioGraph.Create(SampleRate, 1);
         Assert.IsNotNull(graph, "the graph took its options");
 
-        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var source = AddStartedConstant(graph);
         var delay = graph.AddNode(KolvirAudioAbi.NodeDelay, maxDelay: maxDelayTime);
 
         Assert.IsTrue(graph.Connect(source, delay));
@@ -680,8 +680,8 @@ public sealed class GraphParityTests
         using var graph = KolvirAudioGraph.Create(SampleRate, 2);
         Assert.IsNotNull(graph, "the graph took its options");
 
-        var left = graph.AddNode(KolvirAudioAbi.NodeConstant);
-        var right = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var left = AddStartedConstant(graph);
+        var right = AddStartedConstant(graph);
         var source = graph.AddNode(KolvirAudioAbi.NodeMerger, width: 2);
         var delay = graph.AddNode(KolvirAudioAbi.NodeDelay, maxDelay: 0.01f);
 
@@ -770,7 +770,7 @@ public sealed class GraphParityTests
         using var graph = KolvirAudioGraph.Create(SampleRate, 1);
         Assert.IsNotNull(graph, "the graph took its options");
 
-        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var source = AddStartedConstant(graph);
         var filter = graph.AddIir(feedforward, feedback);
 
         Assert.IsTrue(graph.Connect(source, filter));
@@ -862,7 +862,7 @@ public sealed class GraphParityTests
         using var graph = KolvirAudioGraph.Create(SampleRate, 1);
         Assert.IsNotNull(graph, "the graph took its options");
 
-        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var source = AddStartedConstant(graph);
         var shaper = graph.AddNode(KolvirAudioAbi.NodeWaveShaper);
 
         if (curve is not null)
@@ -908,7 +908,7 @@ public sealed class GraphParityTests
         using var graph = KolvirAudioGraph.Create(SampleRate, 1);
         Assert.IsNotNull(graph, "the graph took its options");
 
-        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var source = AddStartedConstant(graph);
         var shaper = graph.AddNode(KolvirAudioAbi.NodeWaveShaper);
 
         Assert.IsTrue(graph.SetValue(source, KolvirAudioAbi.NodeParam, 0.5f));
@@ -1021,7 +1021,7 @@ public sealed class GraphParityTests
         using var graph = KolvirAudioGraph.Create(SampleRate, 1);
         Assert.IsNotNull(graph, "the graph took its options");
 
-        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var source = AddStartedConstant(graph);
         var compressor = graph.AddNode(KolvirAudioAbi.NodeCompressor);
 
         Assert.IsTrue(graph.SetValue(compressor, 1, knee));
@@ -2740,7 +2740,7 @@ public sealed class GraphParityTests
         using var graph = KolvirAudioGraph.Create(SampleRate, 1);
         Assert.IsNotNull(graph, "the graph took its options");
 
-        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var source = AddStartedConstant(graph);
         var gain = graph.AddNode(KolvirAudioAbi.NodeGain);
         var delay = graph.AddNode(KolvirAudioAbi.NodeDelay, maxDelay: 0.01f);
 
@@ -2812,6 +2812,22 @@ public sealed class GraphParityTests
         return interleaved;
     }
 
+    /// <summary>Adds a constant source and starts it, which is what the managed side's <c>Start()</c> does.</summary>
+    /// <remarks>
+    /// A constant that was never started emits silence on both sides: the walked node returns before it
+    /// writes, and the crate's constant arm is gated on the same flag. Every parity case with a constant
+    /// therefore starts one, and the case that proves the gating is
+    /// <c>NativeAudioGraphTests.ANativeSourceHasToBeToldToStart</c>.
+    /// </remarks>
+    private static int AddStartedConstant(KolvirAudioGraph graph)
+    {
+        int source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+
+        Assert.IsTrue(graph.StartSource(source, 0.0), "the constant starts");
+
+        return source;
+    }
+
     /// <summary>Builds the same graph natively and renders the same number of frames.</summary>
     private static float[] RenderNative(
         int channels,
@@ -2823,7 +2839,7 @@ public sealed class GraphParityTests
         using var graph = KolvirAudioGraph.Create(SampleRate, channels);
         Assert.IsNotNull(graph, "the graph took its options");
 
-        var source = graph.AddNode(KolvirAudioAbi.NodeConstant);
+        var source = AddStartedConstant(graph);
         var gain = graph.AddNode(KolvirAudioAbi.NodeGain);
 
         Assert.IsTrue(source > 0, $"a constant node was added, got {source}");

@@ -114,11 +114,23 @@ public sealed class ConstantSourceNode : IAudioNode, IAudioNodeInternal, IEndedN
     /// source rather than a constant and what the specification's <c>start()</c> does. Calling it
     /// twice is a no-op, because a source starts once.
     /// </remarks>
-    public void Start(double when = 0) => _processor.Begin(when <= 0 ? Context.CurrentTime : when);
+    public void Start(double when = 0)
+    {
+        double at = when <= 0 ? Context.CurrentTime : when;
+
+        _processor.Begin(at);
+        _core.StartNatively(at);
+    }
 
     /// <summary>Stops the source, now or at a time on the context's clock.</summary>
     /// <param name="when">When to stop, in seconds, or 0 for now.</param>
-    public void Stop(double when = 0) => _processor.Halt(when <= 0 ? Context.CurrentTime : when);
+    public void Stop(double when = 0)
+    {
+        double at = when <= 0 ? Context.CurrentTime : when;
+
+        _processor.Halt(at);
+        _core.StopNatively(at);
+    }
     /// <summary>Writes the offset into a mono output, between the start and the stop.</summary>
     private sealed class ConstantProcessor(
         ConstantSourceNode owner,

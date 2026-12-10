@@ -76,6 +76,7 @@ internal sealed class NativeAudioGraph : IDisposable
     /// <returns>Its slot.</returns>
     public int Add(NativeNodeSpec spec) => spec switch
     {
+        DestinationNodeSpec => Destination,
         SimpleNodeSpec simple => _graph.AddNode(simple.Kind, simple.Width, simple.MaxDelay),
         IirNodeSpec iir => _graph.AddIir(iir.Feedforward, iir.Feedback),
         BufferNodeSpec buffer => AddBuffer(buffer),
@@ -116,6 +117,21 @@ internal sealed class NativeAudioGraph : IDisposable
 
         _framesRendered += output.Length / Math.Max(1, _graph.Channels);
     }
+
+    /// <summary>Starts a source in the native graph, which an unstarted source otherwise never does.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="when">When it starts, in context seconds.</param>
+    /// <param name="offset">Where into what it plays it starts reading, in seconds.</param>
+    /// <param name="duration">How long it plays, or zero for as long as it has.</param>
+    /// <returns>True when the start was queued.</returns>
+    public bool StartSource(int node, double when, double offset, double duration) =>
+        _graph.StartSource(node, when, offset, duration);
+
+    /// <summary>Stops a source in the native graph, without that being an end.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="when">When it stops, in context seconds.</param>
+    /// <returns>True when the stop was queued.</returns>
+    public bool StopSource(int node, double when) => _graph.StopSource(node, when);
 
     /// <summary>Releases the native graph, which is every node, plane and ring in it.</summary>
     public void Dispose() => _graph.Dispose();

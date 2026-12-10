@@ -152,11 +152,23 @@ public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotif
     /// <summary>Starts the oscillator, now or at a time on the context's clock.</summary>
     /// <param name="when">When to start, in seconds, or 0 for now.</param>
     /// <remarks>Calling it twice is a no-op, because a source starts once and there is no second start.</remarks>
-    public void Start(double when = 0) => _processor.Begin(when <= 0 ? Context.CurrentTime : when);
+    public void Start(double when = 0)
+    {
+        double at = when <= 0 ? Context.CurrentTime : when;
+
+        _processor.Begin(at);
+        _core.StartNatively(at);
+    }
 
     /// <summary>Stops the oscillator, now or at a time on the context's clock.</summary>
     /// <param name="when">When to stop, in seconds, or 0 for now.</param>
-    public void Stop(double when = 0) => _processor.Halt(when <= 0 ? Context.CurrentTime : when);
+    public void Stop(double when = 0)
+    {
+        double at = when <= 0 ? Context.CurrentTime : when;
+
+        _processor.Halt(at);
+        _core.StopNatively(at);
+    }
 
     /// <inheritdoc/>
     public IAudioNode Connect(IAudioNode destination, int output = 0, int input = 0)

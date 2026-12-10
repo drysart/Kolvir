@@ -33,7 +33,8 @@ public sealed class AudioDestinationNode : IAudioNode, IAudioNodeInternal
             new DestinationProcessor(context),
             [],
             ChannelCountMode.Explicit,
-            channels);
+            channels,
+            native: new DestinationNodeSpec());
     }
 
     /// <summary>The widest the device takes, which is the most channels anything can arrive on.</summary>
