@@ -115,6 +115,27 @@ internal sealed class AllocatingProcessor : AudioProcessor
     public override void Process(in AudioQuantum quantum) => _ = new object();
 }
 
+/// <summary>One processor that allocates exactly once, on the first quantum the guard measures.</summary>
+/// <remarks>
+/// The guard tolerates a single quantum's allocation and fails the second in a row, because the
+/// runtime makes one-off ones of its own. This is the processor that proves the tolerated half: the
+/// third quantum is the first one measured, so its allocation has to be held rather than reported.
+/// </remarks>
+internal sealed class AllocatingOnceProcessor : AudioProcessor
+{
+    private int _quanta;
+
+    public override TimeSpan TailTime => TimeSpan.Zero;
+
+    public override void Process(in AudioQuantum quantum)
+    {
+        if (++_quanta == 3)
+        {
+            _ = new object();
+        }
+    }
+}
+
 /// <summary>One processor that throws, which the renderer is supposed to contain.</summary>
 internal sealed class ThrowingProcessor : AudioProcessor
 {

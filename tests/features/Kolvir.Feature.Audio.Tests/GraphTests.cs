@@ -290,6 +290,44 @@ public sealed class GraphTests
             context.Dispose();
         }
     }
+
+    [TestMethod]
+    public void OneQuantumThatAllocatedIsNotAFaultUntilTheNextOne()
+    {
+        // The other half of the guard's rule. A node that allocates while rendering does it every
+        // quantum, so the second one is still the first chance to catch a regression - but a single
+        // quantum can allocate for reasons that are the runtime's rather than the node's, and has:
+        // the first quanta of a graph were measured at 368 bytes of binary-type resolution, and CI
+        // has produced a 1224-byte one on a stream source that renders from a ring and calls
+        // nothing that allocates. This processor allocates in the third quantum, which is the first
+        // one the guard measures, and in none after it.
+        var (context, _) = TestGraph.Realtime(managed: true);
+
+        try
+        {
+            var destination = ((IAudioNodeInternal)context.Destination).Core;
+            var node = new AudioNodeCore(
+                context,
+                "OnceAllocatingNode",
+                1,
+                1,
+                new AllocatingOnceProcessor(),
+                [],
+                ChannelCountMode.Max,
+                1);
+
+            node.Connect(destination, 0, 0);
+
+            // Two blocks is four quanta, and the guard starts at the third, so this covers the
+            // allocation and the quantum after it. A third block says it stays quiet.
+            TestGraph.Pump(context, blocks: 2);
+            TestGraph.Pump(context, blocks: 1);
+        }
+        finally
+        {
+            context.Dispose();
+        }
+    }
 #endif
 
     [TestMethod]

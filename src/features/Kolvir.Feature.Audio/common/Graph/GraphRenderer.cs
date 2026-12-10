@@ -26,6 +26,11 @@ internal sealed class NodeEntry(AudioNodeCore node)
 
     /// <summary>True once a processor threw, which keeps it out of the following quanta.</summary>
     public bool Failed { get; set; }
+
+#if DEBUG
+    /// <summary>What the last guarded quantum allocated, which the next one is compared against.</summary>
+    public long LastQuantumAllocatedBytes { get; set; }
+#endif
 }
 
 /// <summary>A node whose processing can finish, and whose handler must run after the render walk.</summary>
@@ -287,14 +292,26 @@ internal sealed unsafe class GraphRenderer : IAudioGraphRenderer
         if (guarded && !entry.Failed)
         {
             long allocatedAfter = GC.GetAllocatedBytesForCurrentThread();
+            long allocated = allocatedAfter - allocatedBefore;
 
-            if (allocatedAfter != allocatedBefore)
+            // Two quanta running, not one. A node that allocates while rendering does it every
+            // quantum, so the second one is still the first opportunity to notice a regression -
+            // but a single quantum can allocate for the runtime's own reasons, and has: the first
+            // quanta of a graph were measured at 368 bytes for binary-type resolution before the
+            // warm-up was introduced, and CI has since produced a 1224-byte one on a stream
+            // source that renders from a ring and calls nothing that allocates. Holding one
+            // quantum costs a quantum of latency and turns a debug guard that fails a build once
+            // in a while into one that names the node and the amounts.
+            if (allocated != 0 && entry.LastQuantumAllocatedBytes != 0)
             {
                 throw new InvalidOperationException(
-                    $"The {node.Name} allocated {allocatedAfter - allocatedBefore} byte(s) while rendering a quantum. " +
-                    "A node renders from memory the graph owns: an allocation here is a click on a loaded machine and " +
-                    "an invisible one on a quiet one.");
+                    $"The {node.Name} allocated {allocated} byte(s) while rendering a quantum, after " +
+                    $"{entry.LastQuantumAllocatedBytes} in the one before it. A node renders from memory " +
+                    "the graph owns: an allocation here is a click on a loaded machine and an invisible " +
+                    "one on a quiet one.");
             }
+
+            entry.LastQuantumAllocatedBytes = allocated;
         }
 #endif
     }
