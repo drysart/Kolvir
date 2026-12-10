@@ -263,6 +263,23 @@
                                  Condition="'@(_KolvirAudioPublishNative)' == '' and Exists('$(_KolvirAudioPackagedNative)')" />
     </ItemGroup>
 
+    <PropertyGroup>
+      <_KolvirAudioPublishNativeName>@(_KolvirAudioPublishNative->'%(Filename)%(Extension)')</_KolvirAudioPublishNativeName>
+    </PropertyGroup>
+
+    <!-- A runtime-specific publish already has the library: the SDK resolves the package's
+         runtimes/<rid>/native asset to the root of the publish folder, which is the same place this
+         target puts it, and two files of the same name is NETSDK1152 rather than a harmless copy.
+         This target is for the publishes that would otherwise not carry it at all - a portable
+         publish, where the SDK keeps the runtimes/ tree, and a single-file one, which is why the
+         copy is compared by its relative path rather than by whether a RID was given. -->
+    <ItemGroup>
+      <_KolvirAudioAlreadyInPublish Include="@(ResolvedFileToPublish)"
+                                    Condition="'%(ResolvedFileToPublish.RelativePath)' == '$(_KolvirAudioPublishNativeName)'" />
+      <_KolvirAudioPublishNative Remove="@(_KolvirAudioPublishNative)"
+                                 Condition="'@(_KolvirAudioAlreadyInPublish)' != ''" />
+    </ItemGroup>
+
     <ItemGroup>
       <!-- A self-extracting single-file publish unpacks this at startup, which is what a plain
            single-file publish of a non-AOT application needs. -->

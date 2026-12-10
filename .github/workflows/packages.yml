@@ -60,3 +60,121 @@ jobs:
         with:
           version: 1.0.0-pr.${{ github.run_number }}
           artifact-name: kolvir-packages-pr-${{ github.run_number }}
+
+  # A project that references the audio feature directly is not a fair test of its package: the
+  # library reaches the project through a target that builds the crate, whereas a package offers it
+  # as a runtimes/<rid>/native asset and lets the SDK decide where that lands. Those two routes
+  # follow different publish rules, and the package route had a shape that failed outright - a plain
+  # `dotnet publish -r <rid>` contributed the library twice and stopped with NETSDK1152 - which no
+  # job here could see, because nothing consumed the package.
+  #
+  # So build a project from the packages alone and publish it every way the feature claims to work,
+  # checking the renderer each shape ends up with. This also runs the macOS artifact, which the
+  # Windows consumer check could not.
+  consume:
+    name: Use the packages the way a consumer does
+    needs: [pack]
+    runs-on: xcode-27
+    steps:
+      - name: Download the packages
+        uses: actions/download-artifact@v4
+        with:
+          name: kolvir-packages-pr-${{ github.run_number }}
+          path: ${{ runner.temp }}/feed
+
+      - name: Publish a project built from them
+        shell: bash
+        env:
+          FEED: ${{ runner.temp }}/feed
+          VERSION: 1.0.0-pr.${{ github.run_number }}
+        run: |
+          set -euo pipefail
+
+          rid=$(dotnet --info | awk -F': ' '/^ RID:/ {print $2}')
+          echo "runner RID: $rid"
+
+          app="$RUNNER_TEMP/app"
+          mkdir -p "$app"
+
+          cat > "$app/nuget.config" <<CONFIG
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="packed" value="$FEED" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          CONFIG
+
+          cat > "$app/app.csproj" <<PROJECT
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <Nullable>enable</Nullable>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <InvariantGlobalization>true</InvariantGlobalization>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="Kolvir" Version="$VERSION" />
+              <PackageReference Include="Kolvir.Backend.Headless" Version="$VERSION" />
+              <PackageReference Include="Kolvir.Feature.Audio" Version="$VERSION" />
+            </ItemGroup>
+          </Project>
+          PROJECT
+
+          # The two lines this whole job exists to read. A fallback to the managed walk would print
+          # the loader's reason here instead of nothing.
+          cat > "$app/Program.cs" <<'CODE'
+          using Kolvir.Feature.Audio;
+
+          Console.WriteLine($"renderer: {AudioContext.CurrentRendererKind}");
+          Console.WriteLine($"reason: {AudioContext.NativeRendererUnavailableReason ?? "(none)"}");
+          using var context = new AudioContext();
+          Console.WriteLine($"context: {context.RendererKind}");
+          CODE
+
+          dotnet nuget locals all --clear >/dev/null
+
+          # $1 names the shape, $2 is the directory to publish into, rest are publish arguments.
+          publish_and_run() {
+            shape="$1"; out="$2"; shift 2
+            echo "::group::$shape"
+            dotnet publish "$app/app.csproj" -c Release -o "$out" -v q --nologo "$@"
+
+            natives=$(find "$out" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*' | wc -l | tr -d ' ')
+            tree=$(find "$out" -type d -name runtimes | wc -l | tr -d ' ')
+            echo "$shape carries $natives native(s), $tree runtimes/ tree(s)"
+
+            result=$("$out/app")
+            echo "$result"
+            echo "$result" | grep -qx 'renderer: Native' \
+              || { echo "::error::$shape did not render natively"; return 1; }
+            echo "$result" | grep -qx 'context: Native' \
+              || { echo "::error::$shape fell back to the walk"; return 1; }
+            echo "::endgroup::"
+            return 0
+          }
+
+          # One library, at the root, with the runtimes/ tree flattened away: the whole point of
+          # asking the SDK for a specific platform.
+          publish_and_run "a runtime-specific publish" "$RUNNER_TEMP/out-rid" -r "$rid"
+          [ "$(find "$RUNNER_TEMP/out-rid" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*' | wc -l | tr -d ' ')" = 1 ] \
+            || { echo "::error::a runtime-specific publish carried more than one library"; exit 1; }
+          [ -z "$(find "$RUNNER_TEMP/out-rid" -type d -name runtimes)" ] \
+            || { echo "::error::a runtime-specific publish kept the runtimes/ tree"; exit 1; }
+
+          # A single-file publish cannot embed a native library in the runtime's image, so it has to
+          # find one beside the executable.
+          publish_and_run "a single-file publish" "$RUNNER_TEMP/out-single" \
+            -r "$rid" -p:PublishSingleFile=true -p:SelfContained=true
+          [ -n "$(find "$RUNNER_TEMP/out-single" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*')" ] \
+            || { echo "::error::a single-file publish left no library beside the executable"; exit 1; }
+
+          # NativeAOT has no assembly to carry an embedded resource, so the image carries the
+          # library itself and unpacks it at startup: nothing on disk until it runs.
+          publish_and_run "a NativeAOT publish" "$RUNNER_TEMP/out-aot" \
+            -r "$rid" -p:PublishAot=true -p:SelfContained=true
+          [ -z "$(find "$RUNNER_TEMP/out-aot" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*')" ] \
+            || { echo "::error::a NativeAOT publish left the library on disk"; exit 1; }
