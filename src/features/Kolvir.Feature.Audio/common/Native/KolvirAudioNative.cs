@@ -151,11 +151,11 @@ internal static class KolvirAudioNative
         var path = Locate()
             ?? throw new InvalidOperationException(
                 $"The Rust render thread's native library is missing. Expected {FileName} beside the "
-                + $"executable ({AppContext.BaseDirectory}), under "
-                + $"runtimes/{RuntimeInformation.RuntimeIdentifier}/native/, or embedded in the "
-                + $"application assembly as {EmbeddedResourceName}. The audio feature's build assets "
-                + $"build it with cargo for the host and fold it into a NativeAOT publish; if they did "
-                + $"not run, {FileName} was never produced.");
+                + $"executable ({AppContext.BaseDirectory}), under runtimes/{RuntimeInformation.RuntimeIdentifier}"
+                + $"/native/ or runtimes/{PortableRid}/native/, or embedded in the application assembly "
+                + $"as {EmbeddedResourceName}. The audio feature's build assets build it with cargo for "
+                + $"the host and fold it into a NativeAOT publish; if they did not run, {FileName} was "
+                + $"never produced.");
 
         RegisterResolver();
 
@@ -177,17 +177,110 @@ internal static class KolvirAudioNative
             return beside;
         }
 
-        var published = Path.Combine(
-            AppContext.BaseDirectory, "runtimes", RuntimeInformation.RuntimeIdentifier, "native", FileName);
-
-        if (File.Exists(published))
+        // The RID the runtime reports is not always the one the package's folders are named with: on a
+        // distro it can name the distro (`ubuntu.24.04-x64`) where the package carries the portable
+        // RID (`linux-x64`), so both are tried. The exact one first, because a package that did carry
+        // a distro RID is more specific than the portable one.
+        foreach (var rid in CandidateRids(RuntimeInformation.RuntimeIdentifier, PortableRid))
         {
-            return published;
+            var published = Path.Combine(AppContext.BaseDirectory, "runtimes", rid, "native", FileName);
+
+            if (File.Exists(published))
+            {
+                return published;
+            }
         }
 
         // Remembered, because the resolver below is called per import and an archive that is not there
         // should not be asked for on every one of them.
         return _extracted ??= ExtractEmbedded(Assembly.GetEntryAssembly());
+    }
+
+    /// <summary>The RID folders to try under <c>runtimes/</c>, most specific first.</summary>
+    /// <param name="reported">What the runtime says it is running as, which may be distro-qualified.</param>
+    /// <param name="portable">The portable RID for this machine, such as <c>linux-x64</c>.</param>
+    /// <returns>The names to try, without repeats.</returns>
+    /// <remarks>
+    /// Split out from the search so the pairing can be asserted without a package on disk: the rule is
+    /// only that the reported name is asked for first and the portable one is asked for as well.
+    /// </remarks>
+    internal static IEnumerable<string> CandidateRids(string reported, string portable)
+    {
+        if (!string.IsNullOrEmpty(reported))
+        {
+            yield return reported;
+        }
+
+        if (!string.IsNullOrEmpty(portable) && !string.Equals(portable, reported, StringComparison.Ordinal))
+        {
+            yield return portable;
+        }
+    }
+
+    /// <summary>The portable RID for this machine, which is the one a package's folders are named with.</summary>
+    /// <remarks>
+    /// Computed from the platform and the architecture rather than trimmed off the reported RID, because
+    /// `ubuntu.24.04-x64` to `linux-x64` is not a rename: the distro prefix has no relationship to the
+    /// family name. musl is the one distinction that is not derivable from the architecture, so it is
+    /// asked of the runtime's own RID first and of the filesystem second.
+    /// </remarks>
+    private static string PortableRid
+    {
+        get
+        {
+            var architecture = RuntimeInformation.ProcessArchitecture switch
+            {
+                Architecture.X64 => "x64",
+                Architecture.Arm64 => "arm64",
+                Architecture.X86 => "x86",
+                Architecture.Arm => "arm",
+                _ => RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant(),
+            };
+
+            if (OperatingSystem.IsWindows())
+            {
+                return $"win-{architecture}";
+            }
+
+            if (OperatingSystem.IsMacOS())
+            {
+                return $"osx-{architecture}";
+            }
+
+            return IsMusl ? $"linux-musl-{architecture}" : $"linux-{architecture}";
+        }
+    }
+
+    /// <summary>Whether this process is running on musl, which is a different artifact for the same CPU.</summary>
+    /// <remarks>
+    /// A glibc library does not load on musl and the failure reads like a corrupt file, so the folder
+    /// it is looked for in has to be the right one. The runtime reports it in the RID when it knows;
+    /// the musl loader's own file is the check that does not depend on the RID graph having an entry.
+    ///
+    /// Asked once and kept: the answer cannot change inside a process, and this sits under a lookup
+    /// the import resolver goes through per import.
+    /// </remarks>
+    private static bool IsMusl => Musl;
+
+    private static readonly bool Musl = DetectMusl();
+
+    private static bool DetectMusl()
+    {
+        if (RuntimeInformation.RuntimeIdentifier.Contains("musl", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        try
+        {
+            return Directory.Exists("/lib")
+                && Directory.GetFiles("/lib", "ld-musl-*.so.1").Length > 0;
+        }
+        catch (Exception)
+        {
+            // A filesystem that will not answer the question is not a claim that this is musl.
+            return false;
+        }
     }
 
     /// <summary>

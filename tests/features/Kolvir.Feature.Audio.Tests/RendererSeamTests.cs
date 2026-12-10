@@ -176,6 +176,24 @@ public sealed class RendererSeamTests
     }
 
     [TestMethod]
+    public void TheLibraryIsSoughtUnderBothTheReportedRidAndThePortableOne()
+    {
+        // What this is for: on a distribution the runtime can report a RID that names the distro
+        // (ubuntu.24.04-x64) while a package's folders are named with the portable one (linux-x64),
+        // and the folder it looked in would never exist. Both names are tried, the exact one first
+        // because a package that does carry a distro RID is the more specific answer.
+        CollectionAssert.AreEqual(
+            new[] { "ubuntu.24.04-x64", "linux-x64" },
+            KolvirAudioNative.CandidateRids("ubuntu.24.04-x64", "linux-x64").ToArray(),
+            "the reported RID is asked for first, and the portable one after it");
+
+        CollectionAssert.AreEqual(
+            new[] { "win-x64" },
+            KolvirAudioNative.CandidateRids("win-x64", "win-x64").ToArray(),
+            "a host whose reported RID is already the portable one is asked about once");
+    }
+
+    [TestMethod]
     public void TheLibraryIsThereWhereverThisSuiteRuns()
     {
         // Every case above and in the rest of this suite that reaches the native renderer depends on
