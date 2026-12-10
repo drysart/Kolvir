@@ -63,6 +63,8 @@ public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotif
             ChannelCountMode.Max,
             channelCount: 1,
             native: new OscillatorNodeSpec((uint)Type) { Kind = KolvirAudioAbi.NodeOscillator });
+
+        _core.EndedNotifier = this;
     }
 
     /// <summary>The frequency in Hz, a-rate, 440 by default.</summary>

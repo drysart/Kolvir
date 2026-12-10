@@ -183,6 +183,8 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             // clip: a stereo stream is a stereo output port, so its two planes reach the destination
             // as two channels instead of one plane spread across both speakers.
             fixedOutputChannels: [Math.Max(1, _channels)]);
+
+        _core.EndedNotifier = this;
     }
 
     /// <summary>Raised on the render thread when the decoder reaches the end of its input.</summary>

@@ -163,6 +163,17 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     internal int NativeIndex { get; }
 
     /// <summary>
+    /// Who to tell when a native graph notices this node ended, or null for a node that cannot.
+    /// </summary>
+    /// <remarks>
+    /// The managed walk raises the event from the processor, which has the node in hand. A native graph
+    /// has only slots, so the note is left on the slot for the renderer to collect after the quantum -
+    /// and this is what turns a slot back into the object an application is listening to. A source
+    /// assigns it once, when it is built; nothing else has an end to report.
+    /// </remarks>
+    internal IEndedNotifier? EndedNotifier { get; set; }
+
+    /// <summary>
     /// Starts this source in a native graph as well, when it has one.
     /// </summary>
     /// <param name="when">When it starts, in context seconds.</param>

@@ -1331,6 +1331,12 @@ pub struct Node {
     /// An analyser's ring and spectrum, which are the control half's: the ring is 128 KB and the
     /// spectrum is a transform, and a reader needs both.
     analyser: *const AnalyserData,
+    /// Whether this node has said it ended and nobody has taken the note yet.
+    ///
+    /// The managed node raises an event from its processor, which is application code running inside the
+    /// walk; a native graph has nowhere to run it, so the note is left here for a caller at a boundary.
+    /// [`Graph::take_ended`] is what consumes it, and it may be consumed once.
+    ended: bool,
 }
 
 /// How a node decides how wide its input is, as `ChannelCountMode`.
@@ -1401,6 +1407,7 @@ impl Node {
             k_rate: [false; MAX_PARAMS_PER_NODE],
             convolver_scratch: vec![0.0; 4 * CONVOLVER_SIZE],
             analyser: std::ptr::null(),
+            ended: false,
         }
     }
 
@@ -1448,6 +1455,8 @@ impl Node {
         self.stream = StreamState::NONE;
         self.param_count = kind.param_count(config);
         self.k_rate = [false; MAX_PARAMS_PER_NODE];
+        // A new node has not ended, whatever the slot's previous occupant said about itself.
+        self.ended = false;
 
         for sample in self.convolver_scratch.iter_mut() {
             *sample = 0.0;
@@ -3415,6 +3424,18 @@ impl Graph {
         self.ended
     }
 
+    /// Takes the note that a node ended, if it left one, and returns whether it had.
+    ///
+    /// The count [`Self::ended`] answers is the tally; this answers *which* node, which is what an
+    /// application needs, because the note is what its `Ended` event is raised from. A second call for
+    /// the same end returns false: the note is taken rather than read.
+    pub fn take_ended(&mut self, node: usize) -> bool {
+        match self.nodes.get_mut(node) {
+            Some(entry) => std::mem::take(&mut entry.ended),
+            None => false,
+        }
+    }
+
     /// Claims a slot and returns its index, which is what edges and parameters are named by.
     ///
     /// This is the single-threaded form: it materializes the node here. [`Self::reserve_node`] is the
@@ -5352,7 +5373,9 @@ impl Graph {
 
                         if ended_naturally {
                             // Marked rather than raised: a handler is application code and the walk
-                            // is the one place it must not run. The graph counts them instead.
+                            // is the one place it must not run. The note is left on the node, and the
+                            // graph counts them, for a caller at the next boundary to take.
+                            node.ended = true;
                             self.ended += 1;
                         }
                     }
@@ -5394,6 +5417,7 @@ impl Graph {
 
                     if data.faulted() {
                         data.set_finished(true);
+                        node.ended = true;
                         self.ended += 1;
                         continue;
                     }
@@ -5494,7 +5518,9 @@ impl Graph {
 
                         if ended_naturally {
                             // Marked rather than raised: a handler is application code and the walk is
-                            // the one place it must not run. The graph counts them instead.
+                            // the one place it must not run. The note is left on the node, and the graph
+                            // counts them, for a caller at the next boundary to take.
+                            node.ended = true;
                             self.ended += 1;
                         }
                     }
@@ -5579,6 +5605,7 @@ impl Graph {
                         // Unlike a buffer source, an oscillator says it has ended when it is told to
                         // stop: it has no end of its own to run into.
                         node.oscill.finished = true;
+                        node.ended = true;
                         self.ended += 1;
                     }
                 }
@@ -7266,6 +7293,22 @@ mod tests {
         assert_eq!(0.0, graph.block()[0], "the buffer's first sample");
         assert_eq!(1.0 / 256.0, graph.block()[1], "and the one after it");
         assert_eq!(127.0 / 256.0, graph.block()[FRAMES_PER_QUANTUM - 1], "the last of the quantum");
+    }
+
+    #[test]
+    fn an_end_is_a_note_a_caller_takes_once() {
+        // The note is what an application's `Ended` event is raised from, so it has to say which node
+        // and it has to be consumed: a handler that ran twice would free a voice twice.
+        let (mut graph, source) = graph_with_source(64, 1);
+
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        assert!(!graph.take_ended(source), "nothing has ended yet");
+
+        graph.render_quantum();
+
+        assert_eq!(1, graph.ended(), "the buffer ran out inside the quantum");
+        assert!(graph.take_ended(source), "and the note says which node");
+        assert!(!graph.take_ended(source), "which is a note, not a flag");
     }
 
     #[test]

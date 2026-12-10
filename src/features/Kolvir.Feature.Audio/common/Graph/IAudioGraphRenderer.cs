@@ -100,4 +100,38 @@ internal interface IAudioGraphRenderer
     /// <param name="node">The shaper.</param>
     /// <param name="curve">The new curve, from an input of -1 to an input of +1.</param>
     void SetCurve(AudioNodeCore node, ReadOnlySpan<float> curve);
+
+    /// <summary>Tells the renderer a convolver now convolves with a different response.</summary>
+    /// <param name="node">The convolver.</param>
+    /// <param name="channels">How many planes the response has.</param>
+    /// <param name="frames">How many samples are in each plane.</param>
+    /// <param name="sampleRate">The rate the response was recorded at.</param>
+    /// <param name="samples">The first sample of the first plane, which is unmanaged memory.</param>
+    /// <param name="normalize">Whether each channel is scaled to unit energy.</param>
+    /// <remarks>
+    /// A pointer rather than a span because a response is megabytes and lives in memory the buffer owns:
+    /// a span here would be a copy of the whole thing to hand it to something that copies it again.
+    /// </remarks>
+    void SetImpulse(
+        AudioNodeCore node,
+        int channels,
+        int frames,
+        int sampleRate,
+        IntPtr samples,
+        bool normalize);
+
+    /// <summary>Tells the renderer a convolver gives up its response and passes its input through again.</summary>
+    /// <param name="node">The convolver.</param>
+    void ClearImpulse(AudioNodeCore node);
+
+    /// <summary>Tells the renderer a source now repeats, or no longer does.</summary>
+    /// <param name="node">The source.</param>
+    /// <param name="enabled">Whether it repeats.</param>
+    void SetLoop(AudioNodeCore node, bool enabled);
+
+    /// <summary>Tells the renderer a source's loop region changed.</summary>
+    /// <param name="node">The source.</param>
+    /// <param name="start">Where the region begins, in seconds into the buffer.</param>
+    /// <param name="end">Where it ends, in seconds; zero means the end of the buffer.</param>
+    void SetLoopPoints(AudioNodeCore node, double start, double end);
 }

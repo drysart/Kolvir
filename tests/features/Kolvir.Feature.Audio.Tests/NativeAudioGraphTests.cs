@@ -324,6 +324,8 @@ public sealed class NativeAudioGraphTests
             new IIRFilterNode(context, [0.5, 0.5], [1.0]),
             new OscillatorNode(context),
             new AnalyserNode(context),
+            new AudioBufferSourceNode(context, new AudioBuffer(1, 256, Rate)),
+            new ConvolverNode(context),
         ];
 
         var slots = new HashSet<int>();
@@ -395,6 +397,127 @@ public sealed class NativeAudioGraphTests
 
         Assert.IsTrue(all.Skip(heard).All(sample => sample == 0f), "a disposed node stops playing");
         Assert.IsNull(context.Renderer.LastFault, "and letting it go was not a fault");
+    }
+
+    [TestMethod]
+    public void ABufferSourceBuiltFromItsDescriptionRendersTheSame()
+    {
+        var walked = RenderBufferSource(native: false);
+        var rendered = RenderBufferSource(native: true);
+
+        CollectionAssert.AreEqual(walked, rendered, "a buffer source, walked and native");
+        Assert.IsTrue(walked.Any(sample => sample != 0f), "the buffer's samples arrived");
+    }
+
+    [TestMethod]
+    public void AConvolverGivenItsResponseAfterConstructionRendersTheSame()
+    {
+        var walked = RenderConvolver(native: false);
+        var rendered = RenderConvolver(native: true);
+
+        CollectionAssert.AreEqual(walked, rendered, "a convolver, walked and native");
+        Assert.IsTrue(walked.Any(sample => sample != 0f), "the response arrived");
+    }
+
+    [TestMethod]
+    public void ANativeSourceRaisesItsEndedEvent()
+    {
+        // The one seam member that needed something back from the crate: the walk leaves a note on the
+        // slot instead of calling application code inside the render region, and the renderer collects it
+        // after the quantum. A voice frees itself from that event, so raising it twice would free it twice.
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+        int ends = 0;
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount));
+
+        using var samples = new AudioBuffer(1, 64, Rate);
+
+        for (int i = 0; i < samples.Length; i++)
+        {
+            samples.GetChannelData(0)[i] = 0.25f;
+        }
+
+        var source = new AudioBufferSourceNode(context, samples);
+
+        source.Ended += () => ends++;
+        source.Connect(context.Destination);
+        source.Start();
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, 2);
+
+        Assert.AreEqual(1, ends, "the buffer ran out, and the note was raised once");
+    }
+
+    /// <summary>Renders one buffer source through either renderer.</summary>
+    /// <param name="native">Whether to build it in the crate instead of walking it.</param>
+    /// <returns>The interleaved output, as the sink received it.</returns>
+    private static float[] RenderBufferSource(bool native)
+    {
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            native
+                ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
+
+        using var samples = new AudioBuffer(1, 512, Rate);
+
+        for (int i = 0; i < samples.Length; i++)
+        {
+            samples.GetChannelData(0)[i] = (float)i / samples.Length;
+        }
+
+        var source = new AudioBufferSourceNode(context, samples);
+
+        source.Connect(context.Destination);
+        source.Start();
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, 2);
+
+        return sink.Floats();
+    }
+
+    /// <summary>Renders a constant through a convolver whose response arrives after it is built.</summary>
+    /// <param name="native">Whether to build the nodes in the crate instead of walking them.</param>
+    /// <returns>The interleaved output, as the sink received it.</returns>
+    private static float[] RenderConvolver(bool native)
+    {
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            native
+                ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
+
+        using var response = new AudioBuffer(1, 128, Rate);
+
+        for (int i = 0; i < response.Length; i++)
+        {
+            response.GetChannelData(0)[i] = 1f / (i + 1);
+        }
+
+        var source = new ConstantSourceNode(context);
+        var convolver = new ConvolverNode(context);
+
+        source.Offset.Value = 0.5f;
+        convolver.Buffer = response;
+
+        source.Connect(convolver).Connect(context.Destination);
+        source.Start();
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, 4);
+
+        return sink.Floats();
     }
 
     /// <summary>A processor that writes nothing, for the node that exists to be refused.</summary>

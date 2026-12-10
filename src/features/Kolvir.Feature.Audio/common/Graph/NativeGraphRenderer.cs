@@ -171,7 +171,28 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
         Interlocked.Exchange(ref _framesRendered, _framesRendered + frames);
         _quantaRendered++;
 
+        CollectEnded();
         FlushEnded();
+    }
+
+    /// <summary>
+    /// Asks the crate which of this graph's nodes ended during the quantum, and remembers each one.
+    /// </summary>
+    /// <remarks>
+    /// The walk leaves the note on the slot rather than calling into application code, so this is the
+    /// other half of that bargain: a bounded scan of the nodes this renderer built, at a point where the
+    /// quantum is over and a handler is allowed. The note is taken, so a handler that frees a voice
+    /// cannot be run twice for one end.
+    /// </remarks>
+    private void CollectEnded()
+    {
+        foreach (var pair in _slots)
+        {
+            if (pair.Key.EndedNotifier is { } notifier && _graph.TakeEnded(pair.Value))
+            {
+                MarkEnded(notifier);
+            }
+        }
     }
 
     /// <summary>Remembers a node that finished, to be told after the quantum.</summary>
@@ -245,6 +266,53 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
         if (HasSlot(node) && !_graph.SetCurve(node.NativeIndex, curve.ToArray()))
         {
             ReportFault("A wave shaper's curve could not be queued.");
+        }
+    }
+
+    /// <summary>Tells the crate a convolver now convolves with a different response.</summary>
+    public void SetImpulse(
+        AudioNodeCore node,
+        int channels,
+        int frames,
+        int sampleRate,
+        IntPtr samples,
+        bool normalize)
+    {
+        if (!HasSlot(node))
+        {
+            return;
+        }
+
+        if (!_graph.SetImpulse(node.NativeIndex, channels, frames, sampleRate, samples, normalize))
+        {
+            ReportFault("A convolver's response could not be queued.");
+        }
+    }
+
+    /// <summary>Tells the crate a convolver gives up its response.</summary>
+    public void ClearImpulse(AudioNodeCore node)
+    {
+        if (HasSlot(node) && !_graph.ClearImpulse(node.NativeIndex))
+        {
+            ReportFault("A convolver's response could not be cleared.");
+        }
+    }
+
+    /// <summary>Tells the crate a source now repeats, or no longer does.</summary>
+    public void SetLoop(AudioNodeCore node, bool enabled)
+    {
+        if (HasSlot(node) && !_graph.SetLoop(node.NativeIndex, enabled))
+        {
+            ReportFault("A source's loop could not be queued.");
+        }
+    }
+
+    /// <summary>Tells the crate a source's loop region changed.</summary>
+    public void SetLoopPoints(AudioNodeCore node, double start, double end)
+    {
+        if (HasSlot(node) && !_graph.SetLoopPoints(node.NativeIndex, start, end))
+        {
+            ReportFault("A source's loop points could not be queued.");
         }
     }
 

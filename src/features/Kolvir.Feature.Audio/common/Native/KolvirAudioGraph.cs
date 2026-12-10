@@ -452,6 +452,11 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     /// <summary>How many buffer sources have played to the end of their buffer by themselves.</summary>
     internal ulong Ended => KolvirAudioAbi.Ended(_handle);
 
+    /// <summary>Takes the note that one node ended, if it left one.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <returns>True when a note was waiting, which is what raises the node's own event.</returns>
+    internal bool TakeEnded(int node) => KolvirAudioAbi.TakeEnded(_handle, node) != 0;
+
     /// <summary>Adds a node that hosts the application's own processing, and returns its slot.</summary>
     /// <param name="processor">The processor, which the graph takes ownership of.</param>
     /// <param name="inputPorts">How many input ports it reads.</param>

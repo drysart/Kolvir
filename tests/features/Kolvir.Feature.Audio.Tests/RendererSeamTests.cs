@@ -68,6 +68,22 @@ public sealed class RendererSeamTests
         public void SetFilterType(AudioNodeCore node, uint filterType) => Inner.SetFilterType(node, filterType);
 
         public void SetCurve(AudioNodeCore node, ReadOnlySpan<float> curve) => Inner.SetCurve(node, curve);
+
+        public void SetImpulse(
+            AudioNodeCore node,
+            int channels,
+            int frames,
+            int sampleRate,
+            IntPtr samples,
+            bool normalize) =>
+            Inner.SetImpulse(node, channels, frames, sampleRate, samples, normalize);
+
+        public void ClearImpulse(AudioNodeCore node) => Inner.ClearImpulse(node);
+
+        public void SetLoop(AudioNodeCore node, bool enabled) => Inner.SetLoop(node, enabled);
+
+        public void SetLoopPoints(AudioNodeCore node, double start, double end) =>
+            Inner.SetLoopPoints(node, start, end);
     }
 
     [TestMethod]

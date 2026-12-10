@@ -81,7 +81,9 @@ internal sealed class NativeAudioGraph : IDisposable
         IirNodeSpec iir => _graph.AddIir(iir.Feedforward, iir.Feedback),
         BufferNodeSpec buffer => AddBuffer(buffer),
         OscillatorNodeSpec oscillator => _graph.AddOscillator(oscillator.Waveform),
-        ConvolverNodeSpec convolver => AddConvolver(convolver),
+        ConvolverNodeSpec convolver => convolver.Samples == IntPtr.Zero
+            ? _graph.AddNode(convolver.Kind)
+            : AddConvolver(convolver),
         AnalyserNodeSpec analyser => _graph.AddAnalyser(analyser.Size),
         StreamNodeSpec stream => _graph.AddStreamSource(
             stream.Channels,
@@ -144,10 +146,57 @@ internal sealed class NativeAudioGraph : IDisposable
     /// <returns>True when the change was queued.</returns>
     public bool SetCurve(int node, float[] curve) => _graph.SetCurve(node, curve);
 
+    /// <summary>Tells the crate a convolver now convolves with a different response.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="channels">How many planes the response has.</param>
+    /// <param name="frames">How many samples are in each plane.</param>
+    /// <param name="sampleRate">The rate the response was recorded at.</param>
+    /// <param name="samples">The first sample of the first plane, which is unmanaged memory.</param>
+    /// <param name="normalize">Whether each channel is scaled to unit energy.</param>
+    /// <returns>True when the change was queued.</returns>
+    public unsafe bool SetImpulse(
+        int node,
+        int channels,
+        int frames,
+        int sampleRate,
+        IntPtr samples,
+        bool normalize) =>
+        _graph.SetImpulse(
+            node,
+            channels,
+            frames,
+            sampleRate,
+            new ReadOnlySpan<float>((void*)samples, channels * frames).ToArray(),
+            normalize);
+
+    /// <summary>Tells the crate a convolver gives up its response.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <returns>True when the change was queued.</returns>
+    public bool ClearImpulse(int node) => _graph.ClearImpulse(node);
+
     /// <summary>Gives a node up in the native graph, so its slot is the next one built.</summary>
     /// <param name="node">Its slot.</param>
     /// <returns>True when the retirement was queued.</returns>
     public bool RetireNode(int node) => _graph.RetireNode(node);
+
+    /// <summary>Tells the crate a source repeats, or stops repeating.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="enabled">Whether it repeats.</param>
+    /// <returns>True when the change was queued.</returns>
+    public bool SetLoop(int node, bool enabled) => _graph.SetLoop(node, enabled);
+
+    /// <summary>Tells the crate a source's loop region changed.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="start">Where the region begins, in seconds into the buffer.</param>
+    /// <param name="end">Where it ends, in seconds; zero means the end of the buffer.</param>
+    /// <returns>True when the change was queued.</returns>
+    public bool SetLoopPoints(int node, double start, double end) =>
+        _graph.SetLoopPoints(node, start, end);
+
+    /// <summary>Takes the note that one node ended, if it left one.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <returns>True when a note was waiting.</returns>
+    public bool TakeEnded(int node) => _graph.TakeEnded(node);
 
     /// <summary>Starts a source in the native graph, which an unstarted source otherwise never does.</summary>
     /// <param name="node">Its slot.</param>

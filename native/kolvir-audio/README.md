@@ -320,9 +320,9 @@ What that harness has taught so far, each of which would have been a wrong numbe
 ## The renderer seam
 
 An application does not talk to a graph; it talks to a context, and a context talks to a renderer. That
-is the whole of the seam: `IAudioGraphRenderer` is seventeen members, and everything a graph asks of the
+is the whole of the seam: `IAudioGraphRenderer` is twenty-one members, and everything a graph asks of the
 thing that turns it into sound is one of them - a block to fill, a queue to drain, the configuration of
-a node, the two transports a source has, the four settings that have no timeline, and the note that
+a node, the two transports a source has, the settings that have no timeline, and the note that
 something ended.
 
 Two implementations satisfy it. `GraphRenderer` walks the managed processors, which is what the
@@ -360,15 +360,23 @@ while the managed side is still there to be the reference.
   as many nodes as it had slots and then stop, which is the kind of leak that no amount of correct
   arithmetic hides. The edges are removed by the scan that has to happen anyway, because the ones that
   leave a node live on the nodes they arrive at rather than on the node itself.
-- **Twelve of the seventeen nodes can be built natively**, which is every kind whose construction is
-  not a block of samples: the sources, the filters, the routing nodes, the shaper, the compressor and
-  the analyser. What is left is the buffer source, the convolver and the stream source, whose
-  descriptions carry a pointer into memory the node owns, and the worklet, which has no native node at
-  all. A test builds all twelve into one graph and gives each a slot, so the list is an inventory
-  rather than a claim.
-- **One member is an honest placeholder.** `MarkEnded` is unwired: the crate counts an end but cannot
-  attribute it to a node, so there is nothing to raise, and an application that waits for a source's
-  `Ended` event hears nothing from a native graph until that is answered.
+- **Fourteen of the seventeen nodes can be built natively.** The sources, the filters, the routing
+  nodes, the shaper, the compressor, the analyser, the buffer source and the convolver - every kind
+  whose construction is not a ring its caller fills. The stream source is the one left, and it is left
+  because it is not a description problem: its feeder in C# writes into its own ring, and moving that
+  feeder onto this crate's ring is a port of its own. The worklet has no native node at all. A context
+  with a native renderer therefore *refuses* an undescribed node at construction rather than rendering
+  it as silence, which is the behaviour the switchover has to keep - a muted voice is the one failure
+  nobody reports.
+- **An end is a note the slot holds.** The managed source raises its `Ended` event from its processor,
+  which is application code running inside the walk; a native graph has nowhere to run it, so the walk
+  leaves a flag on the node and the renderer collects it after the quantum, once, and raises the event
+  outside the render region. That closes the last member of the seam: `MarkEnded` is what the renderer
+  says, and `kolvir_node_take_ended` is what it asks.
+- **The switch is still a switch, and that is now the only thing left.** What keeps the default where it
+  is is the stream source: every clip an application plays goes through it, so a context that rendered
+  natively by default would refuse to build a voice. Flipping it is one line in `CreateRenderer` and the
+  line is deliberately still there.
 
 ## The wavetable bank
 
@@ -746,5 +754,9 @@ This is an exploration branch. Deliberately absent:
   `AudioProcessor` / `AudioWorkletNode` shape over it yet, and nothing in the graph selects it.
   `KolvirAudioEngine`, `KolvirAudioGraph` and the worklet path are reached by the tests and by
   `csharp/Probe`.
+- **The graph's own seam** has landed since this was written: `NativeGraphRenderer` is a second
+  `IAudioGraphRenderer`, chosen by `Kolvir.Feature.Audio.NativeRenderer` or `KOLVIR_AUDIO_NATIVE=1`, and
+  everything except the stream source's feeder renders through it sample for sample. See "The renderer
+  seam" above for what is left and why the default has not moved.
 
 Decide whether to move forward before any of the above is written.

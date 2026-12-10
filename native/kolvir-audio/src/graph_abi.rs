@@ -544,6 +544,27 @@ pub unsafe extern "C" fn kolvir_graph_ended(graph: *mut Graph) -> u64 {
     }
 }
 
+/// Takes the note that one node ended, and returns whether it had one.
+///
+/// [`kolvir_graph_ended`] is the tally; this is which node, which is what an application needs,
+/// because the note is what its `Ended` event is raised from. The note is taken rather than read, so a
+/// second call for the same end returns zero unless the node ended again.
+///
+/// # Safety
+/// `graph` must be a live graph pointer, or null.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_take_ended(graph: *mut Graph, node: u32) -> i32 {
+    if graph.is_null() {
+        return 0;
+    }
+
+    if unsafe { (*graph).take_ended(node as usize) } {
+        1
+    } else {
+        0
+    }
+}
+
 /// Adds an oscillator playing one of the standard waveforms, and returns its slot.
 ///
 /// The waveform is the managed `OscillatorType`'s own value for it, and `Custom` is not one of them:

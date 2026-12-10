@@ -709,6 +709,19 @@ int32_t kolvir_node_set_loop_points(struct Control *control,
 uint64_t kolvir_graph_ended(struct Graph *graph);
 
 /**
+ * Takes the note that one node ended, and returns whether it had one.
+ *
+ * [`kolvir_graph_ended`] is the tally; this is which node, which is what an application needs,
+ * because the note is what its `Ended` event is raised from. The note is taken rather than read, so a
+ * second call for the same end returns zero unless the node ended again.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer, or null.
+ */
+int32_t kolvir_node_take_ended(struct Graph *graph,
+                               uint32_t node);
+
+/**
  * Adds an oscillator playing one of the standard waveforms, and returns its slot.
  *
  * The waveform is the managed `OscillatorType`'s own value for it, and `Custom` is not one of them:

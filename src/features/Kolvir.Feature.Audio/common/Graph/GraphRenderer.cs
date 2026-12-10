@@ -420,6 +420,32 @@ internal sealed unsafe class GraphRenderer : IAudioGraphRenderer
     {
     }
 
+    /// <inheritdoc/>
+    public void SetImpulse(
+        AudioNodeCore node,
+        int channels,
+        int frames,
+        int sampleRate,
+        IntPtr samples,
+        bool normalize)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void ClearImpulse(AudioNodeCore node)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetLoop(AudioNodeCore node, bool enabled)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetLoopPoints(AudioNodeCore node, double start, double end)
+    {
+    }
+
     /// <summary>Applies what the UI thread asked for, before the quantum renders.</summary>
     private void ApplyCommands()
     {

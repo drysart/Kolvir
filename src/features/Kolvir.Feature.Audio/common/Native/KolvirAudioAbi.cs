@@ -474,6 +474,9 @@ internal static class KolvirAudioAbi
     [DllImport(Library, EntryPoint = "kolvir_graph_ended", ExactSpelling = true)]
     internal static extern ulong Ended(IntPtr graph);
 
+    [DllImport(Library, EntryPoint = "kolvir_node_take_ended", ExactSpelling = true)]
+    internal static extern int TakeEnded(IntPtr graph, int node);
+
     [DllImport(Library, EntryPoint = "kolvir_wavetable_table_size", ExactSpelling = true)]
     internal static extern uint WaveTableSize();
 

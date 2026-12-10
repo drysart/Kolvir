@@ -100,6 +100,14 @@ public sealed class AudioBuffer : IDisposable
     internal unsafe float* GetChannelPointer(int channel) =>
         _planes + ((long)channel * _length);
 
+    /// <summary>The first sample of the first channel, which is where the planes begin.</summary>
+    /// <remarks>
+    /// Planar and contiguous: one channel's frames follow the previous channel's, so this one address is
+    /// the whole buffer to anything that wants to copy it - a native graph building a source from it, for
+    /// one. It is unmanaged memory the buffer owns, so the address does not move.
+    /// </remarks>
+    internal unsafe IntPtr Planes => (IntPtr)_planes;
+
     /// <summary>Releases the buffer's memory.</summary>
     public void Dispose()
     {

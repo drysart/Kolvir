@@ -35,6 +35,8 @@ public sealed class ConstantSourceNode : IAudioNode, IAudioNodeInternal, IEndedN
             ChannelCountMode.Max,
             channelCount: 1,
             native: new SimpleNodeSpec { Kind = KolvirAudioAbi.NodeConstant });
+
+        _core.EndedNotifier = this;
     }
 
     /// <summary>The value emitted, a-rate.</summary>
