@@ -1,0 +1,17 @@
+# The toolchain the render thread is built with.
+
+# rustup reads this file whenever cargo runs inside this directory, and the build assets run it here -
+# kolvir-audio.targets sets the working directory to this crate - so a machine that has run rustup
+# once gets the pinned version without being told about it, and a machine that has a different one
+# downloads this instead of building with whatever it had. The test workflow reads the channel below
+# rather than restating it, which is what keeps a version that moves to one edit; the packaging plan
+# makes it a deliberate change rather than a default, because the library this builds is half of an
+# ABI whose other half ships as managed code.
+
+[toolchain]
+channel = "1.100.1"
+
+# The minimal profile is what the build needs: rustc, cargo and the standard library. Not rustfmt or
+# clippy - neither is run over this crate, and installing them on three runners to not run them is
+# the kind of default this file exists to avoid.
+profile = "minimal"

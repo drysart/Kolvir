@@ -55,7 +55,17 @@ public sealed class AudioBufferSourceNode : IAudioNode, IAudioNodeInternal, IEnd
             // port is mono (a source node has no input to take a width from), the processor writes
             // only the left plane, and the destination spreads that plane across both speakers - so
             // every stereo file plays mono.
-            fixedOutputChannels: [Math.Max(1, buffer.NumberOfChannels)]);
+            fixedOutputChannels: [Math.Max(1, buffer.NumberOfChannels)],
+            native: new BufferNodeSpec(
+                Math.Max(1, buffer.NumberOfChannels),
+                buffer.Length,
+                buffer.SampleRate,
+                buffer.Planes)
+            {
+                Kind = KolvirAudioAbi.NodeBufferSource,
+            });
+
+        _core.EndedNotifier = this;
     }
 
     /// <summary>The buffer being played.</summary>
@@ -65,14 +75,22 @@ public sealed class AudioBufferSourceNode : IAudioNode, IAudioNodeInternal, IEnd
     public bool Loop
     {
         get => _processor.Loop;
-        set => _processor.Loop = value;
+        set
+        {
+            _processor.Loop = value;
+            Context.Renderer.SetLoop(_core, value);
+        }
     }
 
     /// <summary>Where the loop begins, in seconds into the buffer. Zero means the beginning.</summary>
     public double LoopStart
     {
         get => _processor.LoopStart;
-        set => _processor.LoopStart = value;
+        set
+        {
+            _processor.LoopStart = value;
+            Context.Renderer.SetLoopPoints(_core, _processor.LoopStart, _processor.LoopEnd);
+        }
     }
 
     /// <summary>
@@ -81,7 +99,11 @@ public sealed class AudioBufferSourceNode : IAudioNode, IAudioNodeInternal, IEnd
     public double LoopEnd
     {
         get => _processor.LoopEnd;
-        set => _processor.LoopEnd = value;
+        set
+        {
+            _processor.LoopEnd = value;
+            Context.Renderer.SetLoopPoints(_core, _processor.LoopStart, _processor.LoopEnd);
+        }
     }
 
     /// <summary>The rate multiplier, one for the buffer's own rate. k-rate.</summary>
@@ -146,14 +168,21 @@ public sealed class AudioBufferSourceNode : IAudioNode, IAudioNodeInternal, IEnd
     public void Start(double when = 0, double offset = 0, double duration = 0)
     {
         Context.ThrowIfDisposed();
-        _processor.Begin(when <= 0 ? Context.CurrentTime : when, offset, duration);
+
+        double at = when <= 0 ? Context.CurrentTime : when;
+
+        _processor.Begin(at, offset, duration);
+        _core.StartNatively(at, offset, duration);
     }
 
     /// <summary>Stops playback at a time, without raising <see cref="Ended"/>.</summary>
     /// <param name="when">When to stop, in context seconds; zero means as soon as possible.</param>
     public void Stop(double when = 0)
     {
-        _processor.Halt(when <= 0 ? Context.CurrentTime : when);
+        double at = when <= 0 ? Context.CurrentTime : when;
+
+        _processor.Halt(at);
+        _core.StopNatively(at);
     }
 
     /// <inheritdoc/>

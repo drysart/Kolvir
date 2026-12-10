@@ -45,7 +45,8 @@ public sealed class ChannelMergerNode : IAudioNode, IAudioNodeInternal
             ChannelCountMode.Explicit,
             channelCount: 1,
             fixedInputChannels: ones,
-            fixedOutputChannels: [numberOfInputs]);
+            fixedOutputChannels: [numberOfInputs],
+            native: new SimpleNodeSpec(numberOfInputs) { Kind = KolvirAudioAbi.NodeMerger });
     }
 
     /// <inheritdoc/>

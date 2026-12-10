@@ -210,10 +210,11 @@ than a flake to retry:
   `HeadlessScene`-based tests install `TestClock` - a clock in `tests/shared/Kolvir.TestSupport` that
   only moves when the test calls `Advance`. A control that measures a gap - the spinner and the
   marquee bar behind their frame floors - takes a `TimeProvider` too, which a test replaces so the
-  gap is the one it chose. There is no `Thread.Sleep` anywhere under `tests/`, no `Task.Delay`, and
-  no assertion that depends on wall-clock time - and `Conventions/TestTimeRuleTests` in the core
-  suite fails if one comes back, naming the file and line. The rule, its escape hatch for the few
-  measurements that cannot be deterministic, and what the scan cannot see are in
+  gap is the one it chose. Nothing under `tests/` waits on the clock or measures it except the four
+  lines that say why they have to - the audio suite's native render thread is paced by the C ABI, so
+  no test-side clock can drive it - and `Conventions/TestTimeRuleTests` in the core suite fails on
+  either, naming the file and line. The rule, its escape hatch for the few measurements that cannot
+  be deterministic, and what the scan cannot see are in
   [TESTING-RUNBOOK.md](TESTING-RUNBOOK.md#deterministic-tests).
 - **The font is pinned.** `TestFont` loads the demo application's embedded IBM Plex Sans from
   `../src/demo/Kolvir.Demo.App/Fonts`, so a measured width, a wrap point or a caret position is the same
@@ -260,6 +261,12 @@ dotnet test tests/features/Kolvir.Feature.Automation.Tests/Kolvir.Feature.Automa
 ```
 
 All nine portable suites are what the `Tests` workflow dispatches, on all three platforms.
+
+`Kolvir.Feature.Audio.Tests` renders the way the rest of the matrix does - its realtime driver produces a
+block only when the test asks for one - with one part that cannot: its native half starts the Rust render
+thread on the null device, which no test-side clock can pace, so four of its lines wait and say why with a
+`wall-clock-exempt:` reason. Nothing there needs a sound card, and the same folder holds the crate's ABI
+tests, which fail on a struct layout the two languages disagree about.
 
 `Kolvir.Feature.Automation.Tests` is the exception to "no test needs a desktop", and it is a
 deliberate one: everything it runs by default is headless - the protocol as bytes and JSON, the
@@ -8531,6 +8538,59 @@ the decoder and the mixer. 8-, 16-, 24- and 32-bit integers, 32-bit floats and t
 header it cannot read, on every machine, whether or not there is anything to hear it through; a file
 that is corrupt further in surfaces at playback as a faulted voice rather than as silence. There is no
 whole-file decode and no decoded-size limit: WAV and raw PCM stream like the compressed formats.
+
+**The Rust render thread is a third native library, and it reaches an application two ways.**
+`native/kolvir-audio.targets` builds it with cargo for the host when the crate is in the tree, which
+is every project in this repository that references the feature and can be executed - that is the
+build you are running when `dotnet test` or the demo needs it, and it needs a Rust toolchain. A NuGet
+consumer needs no toolchain at all: the package carries a prebuilt library per RID under
+`runtimes/<rid>/native/`, and `KolvirAudioNative.Locate` finds it beside the executable or in that
+tree, whichever shape the SDK produced for the build being run
+([NATIVE-PACKAGING-PLAN.md](NATIVE-PACKAGING-PLAN.md) D4 has the measurements).
+
+For a publish, the same file's later targets fold the library into the output. When `PublishAot` is on
+and the project being published is an application, they pick **one** file for the RID being published -
+never the package's whole set - gzip it, embed it as `Kolvir.Feature.Audio.Native.kolvir_audio.dll.gz`,
+and keep the loose copies out. Two copies would be embedded under one name, so the build fails the
+publish if it ever finds more than one, and CI checks the demo's own image: no `kolvir_audio.*` beside
+it, no `runtimes/` tree, one archive, and that archive decompressing to the host's artifact byte for
+byte. `KolvirAudioNative` extracts it on first use to
+`%LOCALAPPDATA%\Kolvir\native\audio\<version>-<size>\kolvir_audio.dll` (`~/.local/share/Kolvir` on
+Linux, `~/Library/Application Support/Kolvir` on macOS) and redirects the imports at it. Nothing has
+to call it: `NativeAudioGraph.Create` loads the library before it makes a graph, which is the same
+"no line in `Main`" rule the backend's Skia load follows. Measured on the demo: **the executable is
+about 30.6 MB and the publish folder contains no `kolvir_audio.dll`** - the archive is 180,355 bytes,
+the extracted library 377,856, and the archive's contents are the win-x64 artifact rather than one of
+the package's other seven - and a NativeAOT publish of an application that only creates a native
+context starts, extracts, and reports `RendererKind.Native`. Set `EmbedAudioNative` to `false` for the
+old shape, and the publish is the executable plus a loose `kolvir_audio.*` again.
+
+Three things about that are worth knowing rather than discovering. The audio artifact used to reach
+`bin/` and stop there: a target that copies a file into `$(OutDir)` is not something `dotnet publish`
+knows about, so a RID-specific publish *without* AOT produced a folder that could not find the
+library either. The same targets now add it to the publish list in that case, which is why
+`dotnet publish -r win-x64` carries what `dotnet build` already had, and why a portable single-file
+publish ends up with one loose `kolvir_audio.*` beside the executable rather than an extraction the
+loader cannot see. And macOS is excluded from the embed for the reason the HarfBuzz native is: a
+`net10.0-macos` publish is an `.app` bundle that already carries its natives as loose files.
+
+Packing the feature locally - `dotnet pack src/features/Kolvir.Feature.Audio` - needs the per-RID
+artifacts staged under `native/runtimes/<rid>/native/` first, and the pack says so rather than
+producing a package with no library in it. They are built by
+`.github/workflows/audio-natives.yml`, which reads `native/runtimes.txt`; by hand, it is
+`cargo build --release --locked --target <triple>` once per line of that file. CI sets
+`KolvirAudioRequireNatives` and nothing else does, which is the whole of the difference between a
+package that ships and one a developer is inspecting.
+
+**A context renders natively, and falls back only where it has to.** `AudioContext.RendererKind` says
+which arithmetic made the sound and `AudioContext.CurrentRendererKind` answers the same question for a
+context that does not exist yet; both are public, and the demo's Audio page shows one of them. The
+default is the native graph. Where the library cannot be loaded - a RID the package carries no artifact
+for, or a publish that folded in none - the context walks the graph in managed code instead of failing
+to start, and `AudioContext.NativeRendererUnavailableReason` carries the loader's own sentence saying
+what it looked for; the demo prints that on the same label. Two callers say which one they want out
+loud: the audio suite, which runs its whole set through both with `KOLVIR_AUDIO_NATIVE=0` and `=1`, and
+a developer comparing them by hand with the same variable. Nothing about the API differs between them.
 
 ### The processing graph
 

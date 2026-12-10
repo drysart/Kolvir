@@ -44,7 +44,9 @@ concurrency:
 
 env:
   # The suite is deterministic by construction - a hand-driven clock, one embedded font, no network -
-  # so a rerun should not change the result, and a flaky run is a bug to fix rather than a retry.
+  # so a rerun should not change the result, and a flaky run is a bug to fix rather than a retry. The
+  # one exception to the construction is the audio suite's native worklet tests, which wait on a
+  # render thread paced by the C ABI; those lines say why, where they wait.
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
@@ -68,12 +70,70 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # The audio feature compiles the Rust render thread with its own build assets, so every leg
+      # needs a toolchain: the audio feature's own suite runs here and loads the crate it builds, and
+      # the asset-loading decoder's suite references the feature, so the crate is in that build graph
+      # either way. The version is not written here: native/kolvir-audio/rust-toolchain.toml is what
+      # rustup reads when cargo runs inside the crate, so this step reads the channel out of that file
+      # and installs the toolchain it names. Installing the matching channel up front is what keeps
+      # rustup from resolving it lazily at the first cargo call - which it still does, with a
+      # deprecation warning and a download in the middle of a build step.
+      #
+      # No GITHUB_PATH line: the feature's build assets look for cargo in the rustup profile before
+      # falling back to the PATH, which is the same lookup a developer's machine needs because rustup
+      # does not touch an already-running shell either.
+      - name: Install Rust
+        shell: bash
+        run: |
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)"$/\1/p' native/kolvir-audio/rust-toolchain.toml)
+          echo "Installing the pinned toolchain: $CHANNEL"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$CHANNEL"
+
+      # cpal's Linux backend links ALSA and its build script finds it through pkg-config, which the
+      # Ubuntu image does not guarantee.
+      - name: Install ALSA headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
       # The feature packages build for the platform the job is on, so the macOS leg compiles the
       # net10.0-macos inner builds and the AppKit backend behind them, and that needs the macOS
       # workload. The packaging job installs the same one for the same reason.
       - name: Install the macOS workload
         if: runner.os == 'macOS'
         run: dotnet workload install macos
+
+      # The crate's own suite, which the managed tests cannot reach: it pins every boundary struct's
+      # size and field offsets by hand, and that pinned set is what the C# side is written against. A
+      # layout that drifted there would show up in a worklet as a wrong number, months later, on one
+      # platform - which is why every leg runs this rather than one of them: the promise is about a
+      # struct's size on that leg's pointer width.
+      #
+      # PATH is set here rather than by the install step, for the reason the comment above gives: a
+      # rustup install does not touch an already-running shell, and a workflow step is one. The run is
+      # from the crate directory rather than with --manifest-path, because that is where rustup looks
+      # for the toolchain file.
+      - name: Test the audio crate
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd native/kolvir-audio
+          cargo test --release --locked
+
+      # kolvir_audio.h is generated from src/lib.rs and checked in, and the managed side is written
+      # against the checked-in copy: a function whose signature changed without the header following
+      # is a mismatch that no compiler on either side reports, because each half is valid on its own.
+      # One leg regenerates it and diffs, so drift fails the build. Line endings are normalised
+      # because the header is stored with LF and checked out with CRLF on a Windows machine, which
+      # has to be able to run the same check.
+      - name: Check the C header is current
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo install cbindgen --locked --version 0.29.4
+          cd native/kolvir-audio
+          cbindgen --crate kolvir-audio --config cbindgen.toml --output "$RUNNER_TEMP/kolvir_audio.h"
+          diff -u <(tr -d '\r' < kolvir_audio.h) <(tr -d '\r' < "$RUNNER_TEMP/kolvir_audio.h")
 
       # Restoring the test projects restores the library, the headless backend and the feature with
       # them. It is a separate step so a restore failure is distinguishable from a test failure in
@@ -96,6 +156,7 @@ jobs:
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Tests/Kolvir.Feature.AssetLoading.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Http.Tests/Kolvir.Feature.AssetLoading.Http.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Audio.Tests/Kolvir.Feature.AssetLoading.Audio.Tests.csproj --nologo
+          dotnet restore tests/features/Kolvir.Feature.Audio.Tests/Kolvir.Feature.Audio.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.Automation.Tests/Kolvir.Feature.Automation.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.Badges.Tests/Kolvir.Feature.Badges.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.WoffFonts.Tests/Kolvir.Feature.WoffFonts.Tests.csproj --nologo
@@ -195,6 +256,44 @@ jobs:
           dotnet test tests/features/Kolvir.Feature.AssetLoading.Audio.Tests/Kolvir.Feature.AssetLoading.Audio.Tests.csproj --no-restore --nologo \
             --filter "TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
             --logger "trx;LogFileName=assetloading.audio.trx" \
+            --results-directory "$RUNNER_TEMP/test-results" \
+            --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+
+      # The audio feature's own suite: the graph, its nodes, the engine seam, and - since the render
+      # thread was prototyped in Rust - the worklet that thread calls back into. The graph half is
+      # hand-driven like every other leg: the realtime driver renders only when a test pumps it, so a
+      # block is rendered rather than waited for. The native half is this file's one stated exception.
+      # It starts a render thread the C ABI paces on the null device, which needs no sound card on a
+      # runner and has no clock this side can inject, so those lines wait - each one marked
+      # `wall-clock-exempt:` with its reason, which is how dev-docs/TESTING-RUNBOOK.md asks for a wait
+      # rather than a paragraph claiming there are none.
+      - name: Test the audio feature
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test tests/features/Kolvir.Feature.Audio.Tests/Kolvir.Feature.Audio.Tests.csproj --no-restore --nologo \
+            --filter "TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
+            --logger "trx;LogFileName=audio.trx" \
+            --results-directory "$RUNNER_TEMP/test-results" \
+            --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+
+      # The same suite through the other renderer. A context renders natively by default now, and the
+      # managed walk is what a machine this package carries no library for falls back to - so it is
+      # the code path nobody would exercise by accident, and the one that would rot silently. Forced
+      # rather than hoped for: KOLVIR_AUDIO_NATIVE=0 is the same switch a developer uses to compare
+      # the two by hand.
+      #
+      # The step before this one is what proves the native one: it runs the whole suite with nothing
+      # set, on all three operating systems, which is the default an application gets.
+      - name: Test the audio feature through the managed renderer
+        shell: bash
+        env:
+          KOLVIR_AUDIO_NATIVE: '0'
+        run: |
+          set -o pipefail
+          dotnet test tests/features/Kolvir.Feature.Audio.Tests/Kolvir.Feature.Audio.Tests.csproj --no-restore --nologo \
+            --filter "TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
+            --logger "trx;LogFileName=audio-managed.trx" \
             --results-directory "$RUNNER_TEMP/test-results" \
             --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
 
@@ -510,6 +609,49 @@ jobs:
             exit /b 1
           )
           echo KolvirDemoApp.exe is %EXE_BYTES% bytes of native code.
+
+          rem The audio feature's Rust library is the third native folded into this image, by the same
+          rem kind of build assets Skia and HarfBuzz use. The assertion is the absence of a loose copy:
+          rem a publish that leaves kolvir_audio.dll beside the executable is one that would fail at
+          rem the first sound on a machine that has only the executable, and the image carrying the
+          rem resource is what KolvirAudioNative extracts from.
+          if exist "src\demo\Kolvir.Demo.App\bin\Release\net10.0-windows\win-x64\publish\kolvir_audio.dll" (
+            echo The audio library was left beside the executable instead of being embedded in it.
+            exit /b 1
+          )
+
+      # The user-visible half of that: a package carries a library per RID and a publish is for one, so
+      # what ends up inside the executable has to be that one and nothing else. The step above says the
+      # library is not beside the image; this says there is exactly one of it inside, that it is this
+      # host's artifact byte for byte rather than another platform's, and that no runtimes/ tree came
+      # along for the loader to prefer over the embedded copy.
+      - name: Check the AOT image carries exactly one audio native
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          publish=src/demo/Kolvir.Demo.App/bin/Release/net10.0-windows/win-x64/publish
+          intermediate=src/demo/Kolvir.Demo.App/obj/Release/net10.0-windows/win-x64/native
+          artifact=native/kolvir-audio/target/release/kolvir_audio.dll
+
+          if [ -d "$publish/runtimes" ]; then
+            echo "::error::the publish carries a runtimes/ tree, so a copy beside the image could be loaded instead of the embedded one"
+            exit 1
+          fi
+
+          count=$(find "$intermediate" -name 'kolvir_audio.*.gz' | wc -l | tr -d ' ')
+          if [ "$count" -ne 1 ]; then
+            echo "::error::expected exactly one embedded audio archive, found $count"
+            find "$intermediate" -name '*.gz'
+            exit 1
+          fi
+
+          if ! gunzip -c "$intermediate"/kolvir_audio.*.gz | cmp -s - "$artifact"; then
+            echo "::error::the embedded library is not this host's artifact ($artifact)"
+            exit 1
+          fi
+
+          echo "one archive, $(wc -c < "$artifact") bytes of this host's library"
 
       # The virtual DOM sample's --check is the test a test project cannot be: it mounts the real
       # application, drives the real controls through the headless backend, and asserts what the nodes

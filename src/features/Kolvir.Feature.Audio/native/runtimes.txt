@@ -1,0 +1,31 @@
+# The runtime identifiers the audio feature ships a native render thread for, one per line as
+# "<dotnet RID> <rust target triple>". Lines starting with # and blank lines are ignored.
+#
+# One list rather than three, because three places need the same answer and a disagreement between
+# them is silent: the workflow that builds the artifacts, the package that carries them under
+# runtimes/<rid>/native/, and the check that opens the built package and compares its folders with
+# this file. A RID added here and to no other list fails that check; a RID built and listed nowhere
+# ships weight nobody asked for.
+#
+# The artifact names are not listed because they cannot vary: cargo names a cdylib after the
+# platform - kolvir_audio.dll on Windows, libkolvir_audio.dylib on macOS, libkolvir_audio.so
+# everywhere else - and kolvir-audio.targets and KolvirAudioNative both derive it from the RID.
+#
+# glibc and musl are separate RIDs with no relationship in the RID graph (linux-musl-x64 is a
+# sibling of linux-x64, not a child of it), so a musl consumer is never handed a glibc library. That
+# is deliberate: the two libcs do not load each other's objects, so the alternative would be a load
+# failure that reads like a corrupt file. The musl artifacts are built on Alpine for the same reason
+# - a Rust musl cdylib built on a glibc host links its libc statically, which is not what an Alpine
+# application expects of a shared object.
+#
+# Not listed, and why: RIDs for platforms Kolvir has no backend for. Adding one is a line here plus a
+# workflow leg if it is not one of the three operating systems the matrix runs on, and nothing else.
+
+win-x64 x86_64-pc-windows-msvc
+win-arm64 aarch64-pc-windows-msvc
+linux-x64 x86_64-unknown-linux-gnu
+linux-arm64 aarch64-unknown-linux-gnu
+linux-musl-x64 x86_64-unknown-linux-musl
+linux-musl-arm64 aarch64-unknown-linux-musl
+osx-x64 x86_64-apple-darwin
+osx-arm64 aarch64-apple-darwin

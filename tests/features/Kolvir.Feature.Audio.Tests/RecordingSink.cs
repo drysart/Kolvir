@@ -115,6 +115,27 @@ internal sealed class AllocatingProcessor : AudioProcessor
     public override void Process(in AudioQuantum quantum) => _ = new object();
 }
 
+/// <summary>One processor that allocates exactly once, on the first quantum the guard measures.</summary>
+/// <remarks>
+/// The guard tolerates a single quantum's allocation and fails the second in a row, because the
+/// runtime makes one-off ones of its own. This is the processor that proves the tolerated half: the
+/// third quantum is the first one measured, so its allocation has to be held rather than reported.
+/// </remarks>
+internal sealed class AllocatingOnceProcessor : AudioProcessor
+{
+    private int _quanta;
+
+    public override TimeSpan TailTime => TimeSpan.Zero;
+
+    public override void Process(in AudioQuantum quantum)
+    {
+        if (++_quanta == 3)
+        {
+            _ = new object();
+        }
+    }
+}
+
 /// <summary>One processor that throws, which the renderer is supposed to contain.</summary>
 internal sealed class ThrowingProcessor : AudioProcessor
 {
@@ -130,12 +151,22 @@ internal static class TestGraph
     /// <summary>A realtime context whose driver only renders when the test asks it to.</summary>
     /// <param name="sampleRate">The rate to render at.</param>
     /// <param name="channels">How many channels the output has.</param>
-    public static (AudioContext Context, RecordingSink Sink) Realtime(int sampleRate = 48_000, int channels = 1)
+    /// <param name="managed">
+    /// True to render through the walk whatever the default names. A test that builds a bare core, or that
+    /// compares a graph it built itself against the walk, is a test about the walk and has to say so.
+    /// </param>
+    public static (AudioContext Context, RecordingSink Sink) Realtime(
+        int sampleRate = 48_000,
+        int channels = 1,
+        bool managed = false)
     {
         var sink = new RecordingSink { Rate = sampleRate, Channels = channels };
         var context = new AudioContext(
             new AudioContextOptions { SampleRate = sampleRate, ChannelCount = channels },
-            created => new RealtimeDriver(created, manual: true, () => sink));
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            managed
+                ? created => new GraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
 
         return (context, sink);
     }

@@ -52,7 +52,8 @@ public sealed class DynamicsCompressorNode : IAudioNode, IAudioNodeInternal
             _processor,
             [Threshold, Knee, Ratio, Attack, Release],
             ChannelCountMode.Max,
-            channelCount: 2);
+            channelCount: 2,
+            native: new SimpleNodeSpec { Kind = KolvirAudioAbi.NodeCompressor });
     }
 
     /// <summary>The level above which it compresses, in decibels.</summary>
@@ -71,7 +72,17 @@ public sealed class DynamicsCompressorNode : IAudioNode, IAudioNodeInternal
     public AudioParam Release { get; }
 
     /// <summary>The gain reduction being applied, in decibels - zero or negative, and updated per quantum.</summary>
-    public float Reduction => _processor.Reduction;
+    public float Reduction => Native is { } native ? native.Reduction(_core) : _processor.Reduction;
+
+    /// <summary>
+    /// What a native graph offers this compressor's reading, or null when the managed walk renders it.
+    /// </summary>
+    /// <remarks>
+    /// The reduction is the one thing about a compressor an application shows rather than hears, so a
+    /// native graph that compressed the signal and left the managed processor's number alone would draw a
+    /// meter that never moved while the compression worked perfectly.
+    /// </remarks>
+    private INativeMeterSink? Native => _core.NativeIndex >= 0 ? _core.MeterSink : null;
 
     /// <inheritdoc/>
     public AudioContext Context => _core.Context;

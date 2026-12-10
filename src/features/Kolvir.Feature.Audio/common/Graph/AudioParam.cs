@@ -20,7 +20,11 @@ namespace Kolvir.Feature.Audio;
 /// </remarks>
 public sealed class AudioParam
 {
-    private readonly AudioContext _context;
+    /// <summary>
+    /// The context whose clock the timeline is measured against, or null for a parameter on the native
+    /// graph - where the value in force is resolved by the render thread rather than here.
+    /// </summary>
+    private readonly AudioContext? _context;
     private readonly AudioParamTimeline _timeline = new();
     private readonly float _minValue;
     private readonly float _maxValue;
@@ -28,15 +32,19 @@ public sealed class AudioParam
     private unsafe float* _values;
     private bool _constant;
     private float _constantValue;
+    private IAudioParamSink? _sink;
 
     /// <summary>Creates one parameter of one node.</summary>
-    /// <param name="context">The context whose clock the timeline is measured against.</param>
+    /// <param name="context">
+    /// The context whose clock the timeline is measured against, or null for a parameter on the native
+    /// graph, where the value in force is the render thread's to resolve.
+    /// </param>
     /// <param name="defaultValue">The value before anything is scheduled.</param>
     /// <param name="minValue">The lowest value the parameter accepts.</param>
     /// <param name="maxValue">The highest value the parameter accepts.</param>
     /// <param name="automationRate">How often the value is recomputed within a quantum.</param>
     internal AudioParam(
-        AudioContext context,
+        AudioContext? context,
         float defaultValue,
         float minValue,
         float maxValue,
@@ -54,11 +62,14 @@ public sealed class AudioParam
     /// The parameter's value now: the timeline evaluated at <see cref="AudioContext.CurrentTime"/>.
     /// </summary>
     /// <remarks>
-    /// Setting it schedules an event at the current time, which takes effect at the next quantum.
+    /// Setting it schedules an event at the current time, which takes effect at the next quantum. On the
+    /// native graph neither is available: there is no clock on this side to schedule against, and the
+    /// value in force is the one the render thread resolved, which a processor reads from
+    /// <see cref="QuantumValues"/> inside its own <c>Process</c>.
     /// </remarks>
     public float Value
     {
-        get => EvaluateAt(_context.CurrentTime);
+        get => _context is null ? throw NoClock(nameof(Value)) : EvaluateAt(_context.CurrentTime);
         set => AssignValue(value);
     }
 
@@ -107,8 +118,15 @@ public sealed class AudioParam
     /// <param name="value">The value to step to, clamped to the parameter's range.</param>
     /// <param name="when">When, in context seconds.</param>
     /// <returns>This parameter, so that scheduling can be chained.</returns>
-    public AudioParam SetValueAtTime(float value, double when) =>
-        Schedule(new ParamEvent(ParamEventType.SetValue, CheckTime(when), Clamp(value)));
+    public AudioParam SetValueAtTime(float value, double when)
+    {
+        float clamped = Clamp(value);
+        double time = CheckTime(when);
+
+        _sink?.SetValueAtTime(clamped, time);
+
+        return Schedule(new ParamEvent(ParamEventType.SetValue, time, clamped));
+    }
 
     /// <summary>
     /// Assigns the value: an event at the current time that is allowed to land before one already
@@ -117,12 +135,19 @@ public sealed class AudioParam
     /// <param name="value">The new value.</param>
     internal AudioParam AssignValue(float value)
     {
+        if (_context is null)
+        {
+            throw NoClock(nameof(AssignValue));
+        }
+
         float clamped = Clamp(value);
 
         // The intrinsic value is what the timeline falls back to before its first event, so an
         // assignment moves it as well as adding an event at the current time. Scheduling an event
         // does not, which is why setValueAtTime for the future leaves the value now alone.
         _intrinsicValue = clamped;
+
+        _sink?.Assign(clamped);
 
         return Schedule(
             new ParamEvent(ParamEventType.SetValue, _context.CurrentTime, clamped),
@@ -136,8 +161,15 @@ public sealed class AudioParam
     /// <param name="value">The value the ramp arrives at.</param>
     /// <param name="when">When, in context seconds.</param>
     /// <returns>This parameter, so that scheduling can be chained.</returns>
-    public AudioParam LinearRampToValueAtTime(float value, double when) =>
-        Schedule(new ParamEvent(ParamEventType.LinearRamp, CheckTime(when), Clamp(value)));
+    public AudioParam LinearRampToValueAtTime(float value, double when)
+    {
+        float clamped = Clamp(value);
+        double time = CheckTime(when);
+
+        _sink?.LinearRampToValueAtTime(clamped, time);
+
+        return Schedule(new ParamEvent(ParamEventType.LinearRamp, time, clamped));
+    }
 
     /// <summary>
     /// Ramps geometrically from the previous event's value to <paramref name="value"/>, which is a
@@ -146,8 +178,15 @@ public sealed class AudioParam
     /// <param name="value">The value the ramp arrives at. Both ends must be non-zero and of one sign.</param>
     /// <param name="when">When, in context seconds.</param>
     /// <returns>This parameter, so that scheduling can be chained.</returns>
-    public AudioParam ExponentialRampToValueAtTime(float value, double when) =>
-        Schedule(new ParamEvent(ParamEventType.ExponentialRamp, CheckTime(when), Clamp(value)));
+    public AudioParam ExponentialRampToValueAtTime(float value, double when)
+    {
+        float clamped = Clamp(value);
+        double time = CheckTime(when);
+
+        _sink?.ExponentialRampToValueAtTime(clamped, time);
+
+        return Schedule(new ParamEvent(ParamEventType.ExponentialRamp, time, clamped));
+    }
 
     /// <summary>
     /// Approaches <paramref name="target"/> exponentially from the value in force, never arriving.
@@ -159,12 +198,16 @@ public sealed class AudioParam
     /// positive.
     /// </param>
     /// <returns>This parameter, so that scheduling can be chained.</returns>
-    public AudioParam SetTargetAtTime(float target, double startTime, double timeConstant) =>
-        Schedule(new ParamEvent(
-            ParamEventType.SetTarget,
-            CheckTime(startTime),
-            Clamp(target),
-            timeConstant: CheckTimeConstant(timeConstant)));
+    public AudioParam SetTargetAtTime(float target, double startTime, double timeConstant)
+    {
+        float clamped = Clamp(target);
+        double start = CheckTime(startTime);
+        double constant = CheckTimeConstant(timeConstant);
+
+        _sink?.SetTargetAtTime(clamped, start, constant);
+
+        return Schedule(new ParamEvent(ParamEventType.SetTarget, start, clamped, timeConstant: constant));
+    }
 
     /// <summary>
     /// Follows a curve over a window, then holds its last sample.
@@ -187,11 +230,16 @@ public sealed class AudioParam
             curve[i] = Clamp(values[i]);
         }
 
+        double start = CheckTime(startTime);
+        double length = CheckTime(duration);
+
+        _sink?.SetValueCurveAtTime(curve, start, length);
+
         return Schedule(new ParamEvent(
             ParamEventType.SetCurve,
-            CheckTime(startTime),
+            start,
             curve[0],
-            duration: CheckTime(duration),
+            duration: length,
             curve: curve));
     }
 
@@ -207,7 +255,11 @@ public sealed class AudioParam
     /// </remarks>
     public AudioParam CancelScheduledValues(double cancelTime)
     {
-        _timeline.CancelFrom(CheckTime(cancelTime), _intrinsicValue);
+        double time = CheckTime(cancelTime);
+
+        _sink?.CancelScheduledValues(time);
+
+        _timeline.CancelFrom(time, _intrinsicValue);
         return this;
     }
 
@@ -218,7 +270,11 @@ public sealed class AudioParam
     /// <returns>This parameter, so that scheduling can be chained.</returns>
     public AudioParam CancelAndHoldAtTime(double cancelTime)
     {
-        _timeline.CancelAndHoldFrom(CheckTime(cancelTime), _intrinsicValue);
+        double time = CheckTime(cancelTime);
+
+        _sink?.CancelAndHoldAtTime(time);
+
+        _timeline.CancelAndHoldFrom(time, _intrinsicValue);
         return this;
     }
 
@@ -271,6 +327,15 @@ public sealed class AudioParam
     /// <param name="values">A plane of at least <see cref="AudioGraphConstants.FramesPerQuantum"/> floats.</param>
     internal unsafe void AttachValues(float* values) => _values = values;
 
+    /// <summary>Points this parameter's automation at whatever renders its node.</summary>
+    /// <param name="sink">Where every scheduling verb is also posted, from now on.</param>
+    /// <remarks>
+    /// The timeline keeps every event as well, which is what lets <see cref="Value"/> answer with the
+    /// value the audio is using while both implementations exist. See
+    /// <see cref="IAudioParamSink"/> for why that duplication is temporary rather than convenient.
+    /// </remarks>
+    internal void AttachSink(IAudioParamSink sink) => _sink = sink;
+
     private AudioParam Schedule(in ParamEvent @event, bool mayBeEarlier = false)
     {
         _timeline.Insert(@event, _intrinsicValue, mayBeEarlier);
@@ -278,6 +343,13 @@ public sealed class AudioParam
     }
 
     private float Clamp(float value) => Math.Clamp(value, _minValue, _maxValue);
+
+    /// <summary>The refusal for a parameter that has no clock to evaluate or schedule against.</summary>
+    private static InvalidOperationException NoClock(string member) =>
+        new($"AudioParam.{member} needs the context this parameter was built with, and a parameter on the " +
+            "native graph has none: the render thread resolves the value, so a processor reads " +
+            "QuantumValues inside its own Process. Schedule a native node's parameters through the graph that " +
+            "owns it.");
 
     private static double CheckTime(double time) =>
         double.IsFinite(time) && time >= 0

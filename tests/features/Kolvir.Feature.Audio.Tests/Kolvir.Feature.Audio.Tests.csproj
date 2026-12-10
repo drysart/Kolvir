@@ -20,6 +20,12 @@
     <IsTestProject>true</IsTestProject>
     <IsAotCompatible>false</IsAotCompatible>
     <EnableMSTestRunner>false</EnableMSTestRunner>
+
+    <!-- The graph's planes and its output block are native memory, so a test that stands behind the
+         renderer seam has to hand a pointer through - and a test that compares a native render's block
+         with the managed one reads the same memory the walked graph wrote. Nothing in the suite
+         dereferences a pointer it did not get from the graph. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
@@ -30,6 +36,15 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
+  </ItemGroup>
+
+  <!-- That application draws through the headless backend, so the suite needs SkiaSharp's native
+       library. SkiaSharp's own package carries the Win32 and macOS ones - measured in this project's
+       output folder: `runtimes/win-x64/native` and `runtimes/osx/native` are both there - but not the
+       Linux one, which is a package of its own. Without it the class that builds an application fails
+       its setup on Linux and every test in it fails behind that. -->
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Linux'))">
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.154.0" />
   </ItemGroup>
 
   <ItemGroup>

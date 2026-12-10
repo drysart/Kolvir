@@ -182,4 +182,12 @@
   <Import Project="$(MSBuildThisFileDirectory)src\features\Kolvir.Feature.Svg\buildTransitive\Kolvir.Feature.Svg.targets" />
   <Import Project="$(MSBuildThisFileDirectory)src\features\Kolvir.Feature.VirtualDom\buildTransitive\Kolvir.Feature.VirtualDom.targets" />
 
+  <!-- And the same arrangement for the audio feature's Rust render thread, which is the one native
+	   library this repository compiles rather than consumes. The file builds the crate for the host
+	   and copies the library beside the executable, only for something that references the feature
+	   and can be executed; a NuGet consumer gets the same file out of the package's buildTransitive/
+	   folder, where its cargo target is inert (the crate is not in the package) and its copy and
+	   embed targets work from the package's own runtimes/ tree instead. -->
+  <Import Project="$(MSBuildThisFileDirectory)src\features\Kolvir.Feature.Audio\native\kolvir-audio.targets" />
+
 </Project>

@@ -51,7 +51,15 @@ public class AudioContext : IDisposable, IAsyncDisposable
     /// <summary>Creates a context with the driver it should render through.</summary>
     /// <param name="options">The rate and channel count.</param>
     /// <param name="driverFactory">How to obtain the driver, given the context it drives.</param>
-    internal AudioContext(AudioContextOptions options, Func<AudioContext, IAudioDriver> driverFactory)
+    /// <param name="rendererFactory">
+    /// How to obtain the renderer, or null for the managed walk. It exists for the port: a test
+    /// injects a renderer here to prove that a context renders through whatever it is handed, which
+    /// is the property a native renderer has to rest on before it can be switched on.
+    /// </param>
+    internal AudioContext(
+        AudioContextOptions options,
+        Func<AudioContext, IAudioDriver> driverFactory,
+        Func<AudioContext, IAudioGraphRenderer>? rendererFactory = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.SampleRate, 3_000);
@@ -61,7 +69,7 @@ public class AudioContext : IDisposable, IAsyncDisposable
 
         SampleRate = options.SampleRate;
         ChannelCount = options.ChannelCount;
-        Renderer = new GraphRenderer(this, SampleRate, ChannelCount);
+        Renderer = rendererFactory?.Invoke(this) ?? CreateRenderer(this);
         Destination = new AudioDestinationNode(this, ChannelCount);
         _driver = driverFactory(this);
     }
@@ -79,6 +87,113 @@ public class AudioContext : IDisposable, IAsyncDisposable
 
     /// <summary>What the context is doing.</summary>
     public AudioContextState State => (AudioContextState)Volatile.Read(ref _state);
+
+    /// <summary>
+    /// The AppContext switch that chooses this context's renderer, or opts out of the choice.
+    /// </summary>
+    /// <remarks>
+    /// <b>Internal on purpose.</b> An application announces nothing: it gets the native renderer,
+    /// which is the point of the port, and falls back to the managed walk only where the library
+    /// cannot be loaded - see <see cref="NativeRendererUnavailableReason"/>. This switch and the
+    /// environment variable of the same name exist for the two callers that need to say so out loud:
+    /// the test suite, which runs the same assertions through both renderers
+    /// (<c>KOLVIR_AUDIO_NATIVE=0</c> or <c>=1</c>), and a developer comparing them by hand. It is read
+    /// once per context, so it is a decision about a context rather than something that can change
+    /// under one.
+    /// </remarks>
+    internal const string NativeRendererSwitch = "Kolvir.Feature.Audio.NativeRenderer";
+
+    /// <summary>Which renderer this context draws its frames through.</summary>
+    /// <remarks>
+    /// Read once, when the context was built, and never changing: an application that shows this is
+    /// showing which arithmetic produced the sound rather than a mode it can be in.
+    /// </remarks>
+    public AudioRendererKind RendererKind => Renderer is NativeGraphRenderer
+        ? AudioRendererKind.Native
+        : AudioRendererKind.Managed;
+
+    /// <summary>Which renderer a context built right now would use.</summary>
+    /// <remarks>
+    /// <see cref="RendererKind"/> answers for a context that exists; this answers for one that does not
+    /// yet, which is the question an application asks before it has played anything - a settings line, or
+    /// a label on a page that has not started a voice. Both go through <see cref="RendererChoice"/>, so
+    /// they cannot disagree.
+    /// </remarks>
+    public static AudioRendererKind CurrentRendererKind => RendererChoice;
+
+    /// <summary>
+    /// Why a context built right now would walk the graph instead of rendering natively, or null.
+    /// </summary>
+    /// <remarks>
+    /// Null when the native renderer is in use, and null when the application asked for the walk,
+    /// because an answer to its own question is not a failure. What is left is the one case worth
+    /// showing: this machine has no library the package carries - a RID nobody built, or a publish
+    /// that did not fold one in - and the application is walking the graph rather than refusing to
+    /// start. The text is the loader's, so it names the file, the folders and the host it looked for.
+    /// </remarks>
+    public static string? NativeRendererUnavailableReason
+    {
+        get
+        {
+            // An application that asked for the walk is not falling back from anything.
+            if (RequestedRenderer is AudioRendererKind.Managed)
+            {
+                return null;
+            }
+
+            return KolvirAudioNative.TryLoad(out string? reason) ? null : reason;
+        }
+    }
+
+    /// <summary>Whether the switch or the environment variable asks for one renderer or the other.</summary>
+    private static AudioRendererKind? RequestedRenderer
+    {
+        get
+        {
+            // The switch wins over the variable: it is the application's own statement about itself,
+            // and the variable is how someone runs that application once to compare the two.
+            if (AppContext.TryGetSwitch(NativeRendererSwitch, out bool switched))
+            {
+                return switched ? AudioRendererKind.Native : AudioRendererKind.Managed;
+            }
+
+            return Environment.GetEnvironmentVariable("KOLVIR_AUDIO_NATIVE") switch
+            {
+                "1" or "true" => AudioRendererKind.Native,
+                "0" or "false" => AudioRendererKind.Managed,
+                _ => null,
+            };
+        }
+    }
+
+    /// <summary>The renderer a context built right now would use.</summary>
+    /// <remarks>
+    /// Nobody asking is not a question that has one answer: natively when this build can load the
+    /// library, which is every platform the package carries, and the managed walk when it cannot,
+    /// which is a machine the package has nothing for. Native is the destination of the port and the
+    /// walk is the floor under it, so an application that never knew any of this cannot end up in the
+    /// second case by accident - only on a platform where there was no other choice.
+    /// </remarks>
+    private static AudioRendererKind RendererChoice =>
+        ChooseRenderer(RequestedRenderer, KolvirAudioNative.TryLoad(out _));
+
+    /// <summary>The rule, as a function of what was asked for and whether the library loads.</summary>
+    /// <remarks>
+    /// Split out so the fallback can be asserted without arranging a machine that has no library: the
+    /// two inputs are the whole decision, and the other half - whether the library really loads - is
+    /// a test of its own.
+    /// </remarks>
+    /// <param name="requested">What the switch or the variable asked for, or null for neither.</param>
+    /// <param name="nativeLoads">Whether the native library was found and loaded.</param>
+    /// <returns>The renderer the context will use.</returns>
+    internal static AudioRendererKind ChooseRenderer(AudioRendererKind? requested, bool nativeLoads) =>
+        requested ?? (nativeLoads ? AudioRendererKind.Native : AudioRendererKind.Managed);
+
+    /// <summary>Chooses the renderer for a context that was not handed one.</summary>
+    private static IAudioGraphRenderer CreateRenderer(AudioContext context) =>
+        RendererChoice == AudioRendererKind.Native
+            ? new NativeGraphRenderer(context, context.SampleRate, context.ChannelCount)
+            : new GraphRenderer(context, context.SampleRate, context.ChannelCount);
 
     /// <summary>
     /// How long between a sample being rendered and it being heard, as far as the context can say.
@@ -111,8 +226,17 @@ public class AudioContext : IDisposable, IAsyncDisposable
     /// </remarks>
     public long DroppedCommands => Renderer.DroppedCommands;
 
-    /// <summary>What the renderer is doing, which every node in this context renders through.</summary>
-    internal GraphRenderer Renderer { get; }
+    /// <summary>
+    /// What the context renders through: the native graph, or the managed walk where this build has
+    /// no library to render with.
+    /// </summary>
+    /// <remarks>
+    /// Every node reaches this through <see cref="IAudioGraphRenderer"/> - to post a command, to read
+    /// the frame count, to write the destination's block - so which side does the arithmetic is not a
+    /// question any node asks. A context never changes its renderer, which is why it needs no lock
+    /// here and why a caller cannot be handed two halves of a graph.
+    /// </remarks>
+    internal IAudioGraphRenderer Renderer { get; }
 
     /// <summary>How many nodes the renderer still walks, which is how a test sees a voice release its own.</summary>
     internal int ActiveNodes => Renderer.NodeCount;

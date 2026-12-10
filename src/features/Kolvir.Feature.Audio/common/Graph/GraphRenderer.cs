@@ -26,6 +26,11 @@ internal sealed class NodeEntry(AudioNodeCore node)
 
     /// <summary>True once a processor threw, which keeps it out of the following quanta.</summary>
     public bool Failed { get; set; }
+
+#if DEBUG
+    /// <summary>What the last guarded quantum allocated, which the next one is compared against.</summary>
+    public long LastQuantumAllocatedBytes { get; set; }
+#endif
 }
 
 /// <summary>A node whose processing can finish, and whose handler must run after the render walk.</summary>
@@ -54,8 +59,14 @@ internal interface IEndedNotifier
 /// quantum boundaries, and the walk itself is loops over native memory - which is what makes the
 /// debug allocation guard able to demand zero.
 /// </para>
+/// <para>
+/// It is the managed implementation of <see cref="IAudioGraphRenderer"/>, which is the seam a native
+/// one plugs into: the context holds one renderer for its life and every node reaches it through that
+/// interface, so the day the walk moves to Rust is a day this class stops being constructed rather
+/// than a day anything an application calls changes shape.
+/// </para>
 /// </remarks>
-internal sealed unsafe class GraphRenderer
+internal sealed unsafe class GraphRenderer : IAudioGraphRenderer
 {
     /// <summary>How many quanta a node renders before the debug guard starts measuring it.</summary>
     private const int GuardWarmupQuanta = 2;
@@ -281,14 +292,26 @@ internal sealed unsafe class GraphRenderer
         if (guarded && !entry.Failed)
         {
             long allocatedAfter = GC.GetAllocatedBytesForCurrentThread();
+            long allocated = allocatedAfter - allocatedBefore;
 
-            if (allocatedAfter != allocatedBefore)
+            // Two quanta running, not one. A node that allocates while rendering does it every
+            // quantum, so the second one is still the first opportunity to notice a regression -
+            // but a single quantum can allocate for the runtime's own reasons, and has: the first
+            // quanta of a graph were measured at 368 bytes for binary-type resolution before the
+            // warm-up was introduced, and CI has since produced a 1224-byte one on a stream
+            // source that renders from a ring and calls nothing that allocates. Holding one
+            // quantum costs a quantum of latency and turns a debug guard that fails a build once
+            // in a while into one that names the node and the amounts.
+            if (allocated != 0 && entry.LastQuantumAllocatedBytes != 0)
             {
                 throw new InvalidOperationException(
-                    $"The {node.Name} allocated {allocatedAfter - allocatedBefore} byte(s) while rendering a quantum. " +
-                    "A node renders from memory the graph owns: an allocation here is a click on a loaded machine and " +
-                    "an invisible one on a quiet one.");
+                    $"The {node.Name} allocated {allocated} byte(s) while rendering a quantum, after " +
+                    $"{entry.LastQuantumAllocatedBytes} in the one before it. A node renders from memory " +
+                    "the graph owns: an allocation here is a click on a loaded machine and an invisible " +
+                    "one on a quiet one.");
             }
+
+            entry.LastQuantumAllocatedBytes = allocated;
         }
 #endif
     }
@@ -386,6 +409,68 @@ internal sealed unsafe class GraphRenderer
         {
             // The notification path is the last thing between a bad node and a stopped render.
         }
+    }
+
+    /// <summary>A setting a node changed after it was built, which the managed walk already obeys.</summary>
+    /// <remarks>
+    /// Four no-ops, and they are the point rather than an omission: the node handed its own processor
+    /// the new waveform, response or curve, and this walk reads the processor. The call exists so that
+    /// a renderer which does <em>not</em> read the processor has something to do with it - see
+    /// <see cref="NativeGraphRenderer"/>, where each of these becomes a command.
+    /// </remarks>
+    public void SetOscillatorWaveform(AudioNodeCore node, uint waveform)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag, bool normalize)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetFilterType(AudioNodeCore node, uint filterType)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetCurve(AudioNodeCore node, ReadOnlySpan<float> curve)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetImpulse(
+        AudioNodeCore node,
+        int channels,
+        int frames,
+        int sampleRate,
+        IntPtr samples,
+        bool normalize)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void ClearImpulse(AudioNodeCore node)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetLoop(AudioNodeCore node, bool enabled)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetLoopPoints(AudioNodeCore node, double start, double end)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetChannelCount(AudioNodeCore node, ChannelCountMode mode, int count)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetInterpretation(AudioNodeCore node, ChannelInterpretation interpretation)
+    {
     }
 
     /// <summary>Applies what the UI thread asked for, before the quantum renders.</summary>

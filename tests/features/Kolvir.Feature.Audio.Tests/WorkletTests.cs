@@ -105,21 +105,37 @@ public sealed class WorkletTests
     }
 
     [TestMethod]
-    public async Task TheProcessorNeverRunsOnTheCallersThread()
+    public void TheProcessorRunsOnTheThreadThatAsksForABlock()
     {
-        var caller = Environment.CurrentManagedThreadId;
-        var context = new OfflineAudioContext(1, 512, Rate);
-        var node = new AudioWorkletNode<ThreadRecordingProcessor>(
-            context,
-            static () => new ThreadRecordingProcessor(),
-            numberOfInputs: 0);
+        // "Not the caller's thread" is not the contract, and could never hold: a context has no engine
+        // thread of its own. What a graph promises is that a block is rendered *inside* the sink's
+        // callback, on the thread the device asks from - WASAPI's, ALSA's or CoreAudio's, or cpal's
+        // when the native engine renders - with no hop and no queue in between. Offline the asking
+        // thread is whichever one Task.Run picked, which is why an offline context cannot state this.
+        var (context, _) = TestGraph.Realtime();
 
-        node.Connect(context.Destination);
+        try
+        {
+            var node = new AudioWorkletNode<ThreadRecordingProcessor>(
+                context,
+                static () => new ThreadRecordingProcessor(),
+                numberOfInputs: 0);
 
-        using var rendered = await context.StartRenderingAsync();
+            node.Connect(context.Destination);
 
-        Assert.AreNotEqual(0, ThreadRecordingProcessor.LastThread, "the processor ran");
-        Assert.AreNotEqual(caller, ThreadRecordingProcessor.LastThread, "and not on the thread that built the graph");
+            ThreadRecordingProcessor.LastThread = 0;
+            var asking = Environment.CurrentManagedThreadId;
+
+            context.ResumeAsync().GetAwaiter().GetResult();
+            TestGraph.Pump(context, blocks: 1);
+
+            Assert.AreNotEqual(0, ThreadRecordingProcessor.LastThread, "the processor ran");
+            Assert.AreEqual(asking, ThreadRecordingProcessor.LastThread, "on the thread that asked for the block");
+        }
+        finally
+        {
+            context.Dispose();
+        }
     }
 
 #if DEBUG
@@ -136,6 +152,9 @@ public sealed class WorkletTests
             () => ((OfflineDriver)context.Driver).RenderToBuffer());
 
         Assert.IsTrue(error.Message.Contains("allocated"), "the guard says what it saw");
+        Assert.IsTrue(
+            error.Message.Contains(nameof(AllocatingProcessor)),
+            "and names the processor that did it, which is the node whose code is the application's own");
     }
 #endif
 

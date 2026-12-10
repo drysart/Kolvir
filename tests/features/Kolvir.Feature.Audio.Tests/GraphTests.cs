@@ -262,7 +262,10 @@ public sealed class GraphTests
     [TestMethod]
     public void ANodesAllocationIsCaughtByTheDebugGuard()
     {
-        var (context, _) = TestGraph.Realtime();
+        // The walk's guard, and the walk's message: a bare core has no description, so it cannot be
+        // built natively at all. The same promise under the native renderer is a different assertion -
+        // see TheAllocationGuardCoversTheApplicationsOwnCode.
+        var (context, _) = TestGraph.Realtime(managed: true);
 
         try
         {
@@ -287,12 +290,52 @@ public sealed class GraphTests
             context.Dispose();
         }
     }
+
+    [TestMethod]
+    public void OneQuantumThatAllocatedIsNotAFaultUntilTheNextOne()
+    {
+        // The other half of the guard's rule. A node that allocates while rendering does it every
+        // quantum, so the second one is still the first chance to catch a regression - but a single
+        // quantum can allocate for reasons that are the runtime's rather than the node's, and has:
+        // the first quanta of a graph were measured at 368 bytes of binary-type resolution, and CI
+        // has produced a 1224-byte one on a stream source that renders from a ring and calls
+        // nothing that allocates. This processor allocates in the third quantum, which is the first
+        // one the guard measures, and in none after it.
+        var (context, _) = TestGraph.Realtime(managed: true);
+
+        try
+        {
+            var destination = ((IAudioNodeInternal)context.Destination).Core;
+            var node = new AudioNodeCore(
+                context,
+                "OnceAllocatingNode",
+                1,
+                1,
+                new AllocatingOnceProcessor(),
+                [],
+                ChannelCountMode.Max,
+                1);
+
+            node.Connect(destination, 0, 0);
+
+            // Two blocks is four quanta, and the guard starts at the third, so this covers the
+            // allocation and the quantum after it. A third block says it stays quiet.
+            TestGraph.Pump(context, blocks: 2);
+            TestGraph.Pump(context, blocks: 1);
+        }
+        finally
+        {
+            context.Dispose();
+        }
+    }
 #endif
 
     [TestMethod]
     public void AThrowingProcessorIsSilencedAndTakenOutOfTheGraph()
     {
-        var (context, sink) = TestGraph.Realtime();
+        // "Taken out of the graph" is the walk's answer: it drops the node from the order and stops
+        // calling it. A core built with no description only exists on the walk, so this says so.
+        var (context, sink) = TestGraph.Realtime(managed: true);
 
         try
         {

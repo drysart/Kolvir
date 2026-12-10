@@ -49,7 +49,13 @@ public sealed class ConvolverNode : IAudioNode, IAudioNodeInternal
             _processor,
             [],
             ChannelCountMode.Max,
-            channelCount: 2);
+            channelCount: 2,
+            // A convolver is built without a response, because the node is: `Buffer` is set afterwards,
+            // and a response travels in a box rather than through a constructor.
+            native: new ConvolverNodeSpec(0, 0, 0, IntPtr.Zero, Normalize)
+            {
+                Kind = KolvirAudioAbi.NodeConvolver,
+            });
     }
 
     /// <summary>The impulse response, or null to pass the input through.</summary>
@@ -77,6 +83,21 @@ public sealed class ConvolverNode : IAudioNode, IAudioNodeInternal
             }
 
             _processor.SetImpulse(value, Normalize);
+
+            if (value is { } response)
+            {
+                Context.Renderer.SetImpulse(
+                    _core,
+                    response.NumberOfChannels,
+                    response.Length,
+                    response.SampleRate,
+                    response.Planes,
+                    Normalize);
+            }
+            else
+            {
+                Context.Renderer.ClearImpulse(_core);
+            }
         }
     }
 

@@ -54,7 +54,8 @@ public sealed class DelayNode : IAudioNode, IAudioNodeInternal
             new DelayProcessor(context, DelayTime, maxDelayTime),
             [DelayTime],
             ChannelCountMode.Max,
-            channelCount: 2);
+            channelCount: 2,
+            native: new SimpleNodeSpec(MaxDelay: (float)maxDelayTime) { Kind = KolvirAudioAbi.NodeDelay });
     }
 
     /// <summary>The longest delay this line can produce, in seconds.</summary>

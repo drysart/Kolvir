@@ -47,7 +47,8 @@ public sealed class ChannelSplitterNode : IAudioNode, IAudioNodeInternal
             ChannelCountMode.Explicit,
             channelCount: numberOfOutputs,
             fixedInputChannels: [numberOfOutputs],
-            fixedOutputChannels: ones);
+            fixedOutputChannels: ones,
+            native: new SimpleNodeSpec(numberOfOutputs) { Kind = KolvirAudioAbi.NodeSplitter });
     }
 
     /// <inheritdoc/>

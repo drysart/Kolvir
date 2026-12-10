@@ -19,6 +19,15 @@ internal sealed class AudioPage : DemoPage
     /// <summary>The page's readout: the device list, what is playing and how far in it is.</summary>
     private Label? _audioReadout;
 
+    /// <summary>
+    /// The caption that says which renderer is producing the sound.
+    /// </summary>
+    /// <remarks>
+    /// A context is rendered one way for its whole life, so this only ever changes from "what a context
+    /// built now would use" to "what this context does" - once, when the first voice opens a context.
+    /// </remarks>
+    private Label? _audioRenderer;
+
     /// <summary>The Audio page's device picker, whose selected index reads into <see cref="_audioDeviceList"/>.</summary>
     private ComboBox? _audioDevices;
 
@@ -115,6 +124,12 @@ internal sealed class AudioPage : DemoPage
     {
         var card = Card();
         card.Controls.Add(Heading("Audio"));
+
+        // Which arithmetic is producing the sound. It is the one thing about the port a listener cannot
+        // hear, and the reason this is a caption rather than a line in the readout: it is a fact about the
+        // context, not about what happens to be playing.
+        _audioRenderer = Caption(AudioRendererText());
+        card.Controls.Add(_audioRenderer);
 
         card.Controls.Add(Caption("Output device"));
         card.Controls.Add(CreateAudioDevicePicker());
@@ -251,6 +266,52 @@ internal sealed class AudioPage : DemoPage
         return picker;
     }
 
+    /// <summary>Says which renderer is producing the sound, from the context when there is one.</summary>
+    /// <remarks>
+    /// Before anything has played there is no context, so the answer is what a context built now would
+    /// use - which is the same switch, read the same way, so the caption cannot claim one thing and the
+    /// engine do another.
+    /// </remarks>
+    private void UpdateAudioRendererLabel()
+    {
+        if (_audioRenderer is not { } label)
+        {
+            return;
+        }
+
+        string text = AudioRendererText();
+
+        if (label.Text != text)
+        {
+            label.Text = text;
+        }
+    }
+
+    /// <summary>What the renderer caption says.</summary>
+    /// <returns>The sentence the caption shows.</returns>
+    private string AudioRendererText()
+    {
+        AudioRendererKind kind = AudioContext.CurrentRendererKind;
+
+        if (Shell.AudioEngine is { } engine && engine.HasContext())
+        {
+            kind = engine.GetContext().RendererKind;
+        }
+
+        if (kind == AudioRendererKind.Native)
+        {
+            return "Rendering: native (Rust), behind the same C# API";
+        }
+
+        // The walk is either the answer to a question the application asked - KOLVIR_AUDIO_NATIVE=0,
+        // which is how the two are compared by hand - or the floor under a machine this build has no
+        // library for. The second is worth saying out loud, with the loader's own sentence, rather
+        // than presenting a fallback as a choice.
+        return AudioContext.NativeRendererUnavailableReason is { } reason
+            ? $"Rendering: managed (C#), the walk over the graph's processors - the native library could not be loaded: {reason}"
+            : "Rendering: managed (C#), the walk over the graph's processors";
+    }
+
     /// <summary>Re-reads the device list, which is what a plug-in or a changed system default needs.</summary>
     private void RefreshAudioDevices()
     {
@@ -284,6 +345,7 @@ internal sealed class AudioPage : DemoPage
             _audioDevices.SelectedIndex = index;
         }
 
+        UpdateAudioRendererLabel();
         RefreshAudioReadout();
     }
 
@@ -734,6 +796,8 @@ internal sealed class AudioPage : DemoPage
             $"{(engine.DefaultDevice.IsNull && engine.DefaultDevice.Reason is { Length: > 0 } reason ? $" - {reason}" : string.Empty)}\n" +
             $"Voice: {state}";
 
+        // The caption follows the context once one exists, which happens the first time something plays.
+        UpdateAudioRendererLabel();
         UpdateScrubber(voice);
 
         static string Seconds(TimeSpan value) =>

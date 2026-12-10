@@ -1,0 +1,24 @@
+[package]
+name = "kolvir-audio"
+version = "0.0.1"
+edition = "2021"
+description = "Prototype of the realtime audio render thread, in Rust, behind a versioned C ABI"
+publish = false
+
+[lib]
+name = "kolvir_audio"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cpal = { version = "0.15", optional = true }
+
+[features]
+# A device sink is the point of the exercise; the null sink exists so the pipeline can be run on a
+# machine with no audio hardware, which is what a CI runner is.
+default = ["device"]
+device = ["cpal"]
+
+[profile.release]
+# Nothing may unwind across the C boundary. A panic on the render thread is a bug, but it has to
+# stop that thread rather than tear through the caller's frame.
+panic = "abort"
