@@ -199,14 +199,22 @@ jobs:
 
           artifact="native/kolvir-audio/target/$TARGET/release/$name"
           if [ ! -f "$artifact" ]; then
-            # Cargo writes straight to target/release when the target it was given is the machine it
-            # is running on, which is every container leg: the container *is* the target.
+            # Cargo does not always use a folder named after the target: it writes straight to
+            # target/release when the triple it was given is the machine it is running on, which is
+            # every container leg - the container *is* the target. Both are tried, and then the
+            # whole workspace, because which one a cargo version picks is not something a build
+            # script should be pinning.
             artifact="native/kolvir-audio/target/release/$name"
           fi
 
           if [ ! -f "$artifact" ]; then
-            echo "::error::cargo reported success but neither target/$TARGET/release/$name nor target/release/$name exists"
-            find native/kolvir-audio/target -maxdepth 4 -name "$name" || true
+            artifact=$(find "$GITHUB_WORKSPACE" -name "$name" -type f -print -quit)
+            echo "staged by search: ${artifact:-nothing found}"
+          fi
+
+          if [ ! -f "$artifact" ]; then
+            echo "::error::cargo reported success but no $name was found under $GITHUB_WORKSPACE"
+            find native/kolvir-audio -maxdepth 2 -type d || true
             exit 1
           fi
 
