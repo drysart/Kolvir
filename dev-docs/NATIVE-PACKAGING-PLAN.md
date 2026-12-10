@@ -25,7 +25,12 @@ runtimes/osx-arm64/native/libkolvir_audio.dylib
 
 Nothing in `runtimes/` is a dependency group: a native asset is not part of one, which is why a
 package with a hole in this tree would install, compile and start on the platform that is missing
-and then have no arithmetic to play a sound with. That silence is what D2 and D8 exist to break.
+and then have no arithmetic to play a sound with. That silence is what D2 and D9 exist to break.
+
+The item group that packs the tree is spelled with forward slashes, and that is not cosmetic: a glob
+written with backslashes matched nothing when `dotnet pack` ran on the macOS runner, so the first
+attempt at this shipped four RIDs of six and the arm64 macOS consumers would have had no sound. The
+check in D3 caught it on the pull request, which is the whole argument for having it.
 
 ## D1: `runtimes/<rid>/native/`, six RIDs, six artifacts
 
@@ -161,6 +166,12 @@ which is the only thing that can catch a RID that was staged and then dropped.
 - A console application consuming the **packed** feature, on a cold NuGet cache: builds, resolves the
   library, reports `RendererKind.Native`; its portable single-file publish (D5) and its NativeAOT
   single-file publish (D7) both run and both report `Native`.
+- The same again against a package the **CI** built rather than a local one (`pr.501`): the `.nupkg`
+  holds all six artifacts, 348,160 to 808,480 bytes each, and an application that restores only from
+  that file builds, runs and reports `Native`, and its NativeAOT publish extracts
+  `...\Kolvir\native\audio\1.0.0.0-2c0de\kolvir_audio.dll` and runs. That is the check that the
+  workflow's legs and the project's item group agree, which is the thing that was wrong the first
+  time.
 - In this repository: 287 audio tests in both renderer modes, the whole solution builds with no
   warnings, and the demo's NativeAOT publish folds the crate in (D7).
 - Every RID in the list is built by `audio-natives.yml` on the platform it is for, and the pack job
