@@ -109,35 +109,41 @@ jobs:
           sudo dpkg --add-architecture arm64
           # Ubuntu's archive carries arm64 in the ports mirror only, and the images' source file does
           # not name an architecture at all, so apt would look for an arm64 index in the amd64 archive
-          # and fail. Narrowing the existing source to amd64 and adding ports for arm64 is what lets
-          # an arm64 -dev package install beside the host's own. The images are moving from one-line
-          # sources to deb822 stanzas, so both shapes are handled rather than assuming one.
+          # and fail. Narrowing the existing source to amd64 and adding ports for arm64 is what makes
+          # an arm64 package name resolve at all. The images are moving from one-line sources to
+          # deb822 stanzas, so both shapes are handled rather than assuming one.
           if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
             sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
           elif [ -f /etc/apt/sources.list ]; then
             sudo sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list
           fi
           . /etc/os-release
-          # The same suites the host archive offers, not just the base one: apt will not install an
-          # arm64 -dev package beside the host's own when the two came from different pockets of the
-          # archive, because the newer amd64 data package declares a Breaks on the older arm64 one.
           printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports/\nSuites: %s %s-updates %s-security\nComponents: main universe\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
             "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" \
             | sudo tee /etc/apt/sources.list.d/ubuntu-ports.sources > /dev/null
           sudo apt-get update
-          # The linker for the target, and the arm64 ALSA the crate's device backend links against.
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libasound2-dev:arm64
 
-      # pkg-config looks for the host's .pc files unless it is told the build is a cross build, and
-      # it has to search the arm64 tree rather than the host's for the -dev package just installed.
-      - name: Point cargo and pkg-config at the arm64 sysroot
-        if: runner.os == 'Linux' && endsWith(matrix.rid, 'arm64')
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig" >> "$GITHUB_ENV"
+          # Only the cross compiler is installed. The arm64 ALSA is not: multiarch wants to downgrade
+          # libasound2-data to the version ports carries, and the host's archive has a newer one, so
+          # apt refuses and forcing it would mean downgrading a package the runner is using. A linker
+          # needs files, not an installed package, so the arm64 tree is unpacked into a sysroot and
+          # pkg-config is pointed at it.
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+          sysroot="$RUNNER_TEMP/arm64-sysroot"
+          mkdir -p "$sysroot" "$RUNNER_TEMP/arm64-debs"
+          cd "$RUNNER_TEMP/arm64-debs"
+          apt-get download libasound2-dev:arm64 libasound2t64:arm64 libasound2-data
+          for deb in *.deb; do dpkg -x "$deb" "$sysroot"; done
+
+          # The linker for the target; pkg-config told that this is a cross build, that every path it
+          # emits belongs under the sysroot, and where the sysroot keeps its .pc files.
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+            echo "PKG_CONFIG_ALLOW_CROSS=1"
+            echo "PKG_CONFIG_SYSROOT_DIR=$sysroot"
+            echo "PKG_CONFIG_LIBDIR=$sysroot/usr/lib/aarch64-linux-gnu/pkgconfig:$sysroot/usr/share/pkgconfig"
+          } >> "$GITHUB_ENV"
 
       # --target, not a plain host build: the artifact has to be for the RID in the project file's
       # runtimes/ tree, and a leg's own architecture is only sometimes that RID.
