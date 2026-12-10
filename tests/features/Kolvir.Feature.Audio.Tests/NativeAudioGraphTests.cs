@@ -143,6 +143,34 @@ public sealed class NativeAudioGraphTests
     private static AudioNodeCore Core(IAudioNode node) => ((IAudioNodeInternal)node).Core;
 
     [TestMethod]
+    public void AContextReportsTheRendererItIsActuallyUsing()
+    {
+        // The caption on the demo's Audio page reads this, so it has to answer for the renderer the
+        // context got rather than for what was asked for. A context handed the walk must not claim
+        // the native one even when the switch is on, which is the case the environment runs in.
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var walked = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            created => new GraphRenderer(created, created.SampleRate, created.ChannelCount));
+
+        using var rendered = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount));
+
+        Assert.AreEqual(AudioRendererKind.Managed, walked.RendererKind, "the walked context");
+        Assert.AreEqual(AudioRendererKind.Native, rendered.RendererKind, "the native context");
+
+        // And a context that chose for itself agrees with the answer the page shows before one exists,
+        // which is what keeps the caption from changing the moment the first voice opens a context.
+        using var chosen = new AudioContext(new AudioContextOptions { SampleRate = Rate, ChannelCount = 2 });
+
+        Assert.AreEqual(AudioContext.CurrentRendererKind, chosen.RendererKind, "the choice a context makes");
+    }
+
+    [TestMethod]
     public void AContextWithANativeRendererPlaysTheSameSound()
     {
         // The whole seam, end to end: the same public API, the same scheduling calls, one context

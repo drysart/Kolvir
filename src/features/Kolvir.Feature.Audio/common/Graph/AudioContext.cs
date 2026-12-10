@@ -101,16 +101,34 @@ public class AudioContext : IDisposable, IAsyncDisposable
     /// </remarks>
     internal const string NativeRendererSwitch = "Kolvir.Feature.Audio.NativeRenderer";
 
-    /// <summary>Chooses the renderer for a context that was not handed one.</summary>
-    private static IAudioGraphRenderer CreateRenderer(AudioContext context)
-    {
-        bool native = AppContext.TryGetSwitch(NativeRendererSwitch, out bool switched) && switched ||
-            Environment.GetEnvironmentVariable("KOLVIR_AUDIO_NATIVE") is "1" or "true";
+    /// <summary>Which renderer this context draws its frames through.</summary>
+    /// <remarks>
+    /// Read once, when the context was built, and never changing: an application that shows this is
+    /// showing which arithmetic produced the sound rather than a mode it can be in.
+    /// </remarks>
+    public AudioRendererKind RendererKind => Renderer is NativeGraphRenderer
+        ? AudioRendererKind.Native
+        : AudioRendererKind.Managed;
 
-        return native
+    /// <summary>Which renderer a context built right now would use.</summary>
+    /// <remarks>
+    /// <see cref="RendererKind"/> answers for a context that exists; this answers for one that does not yet,
+    /// which is the question an application asks before it has played anything - a settings line, or a
+    /// label on a page that has not started a voice. Both read the same switch, so they cannot disagree.
+    /// </remarks>
+    public static AudioRendererKind CurrentRendererKind =>
+        NativeRequested ? AudioRendererKind.Native : AudioRendererKind.Managed;
+
+    /// <summary>Whether the switch or the environment variable asks for the native renderer.</summary>
+    private static bool NativeRequested =>
+        AppContext.TryGetSwitch(NativeRendererSwitch, out bool switched) && switched ||
+        Environment.GetEnvironmentVariable("KOLVIR_AUDIO_NATIVE") is "1" or "true";
+
+    /// <summary>Chooses the renderer for a context that was not handed one.</summary>
+    private static IAudioGraphRenderer CreateRenderer(AudioContext context) =>
+        NativeRequested
             ? new NativeGraphRenderer(context, context.SampleRate, context.ChannelCount)
             : new GraphRenderer(context, context.SampleRate, context.ChannelCount);
-    }
 
     /// <summary>
     /// How long between a sample being rendered and it being heard, as far as the context can say.
