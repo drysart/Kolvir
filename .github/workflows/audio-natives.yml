@@ -62,8 +62,10 @@ jobs:
         uses: actions/checkout@v4
 
       # The channel comes out of rust-toolchain.toml rather than being restated, so cargo and the
-      # pinned channel cannot disagree - the same rule the test workflow follows.
+      # pinned channel cannot disagree - the same rule the test workflow follows. The musl legs get
+      # their toolchain inside the container, from the same file, so this is skipped for them.
       - name: Install Rust
+        if: ${{ !contains(matrix.rid, 'musl') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -96,13 +98,14 @@ jobs:
 
       # cpal's Linux backend links ALSA and its build script finds it with pkg-config. The x64 leg
       # links the host's copy; the arm64 leg links an arm64 one, which needs the architecture added
-      # to apt's view of the archive and the toolchain named to cargo.
+      # to apt's view of the archive and the toolchain named to cargo. The musl legs have neither:
+      # they build inside Alpine, where the compiler already targets musl and alsa-lib is an apk.
       - name: Install ALSA headers
-        if: runner.os == 'Linux' && !endsWith(matrix.rid, 'arm64')
+        if: runner.os == 'Linux' && !contains(matrix.rid, 'musl') && !endsWith(matrix.rid, 'arm64')
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
 
       - name: Install the arm64 Linux toolchain and headers
-        if: runner.os == 'Linux' && endsWith(matrix.rid, 'arm64')
+        if: runner.os == 'Linux' && !contains(matrix.rid, 'musl') && endsWith(matrix.rid, 'arm64')
         shell: bash
         run: |
           set -euo pipefail
@@ -166,6 +169,7 @@ jobs:
       # --target, not a plain host build: the artifact has to be for the RID in the project file's
       # runtimes/ tree, and a leg's own architecture is only sometimes that RID.
       - name: Build the crate
+        if: ${{ !contains(matrix.rid, 'musl') }}
         shell: bash
         env:
           RID: ${{ matrix.rid }}
@@ -176,10 +180,58 @@ jobs:
           cd native/kolvir-audio
           cargo build --release --locked --target "$TARGET"
 
+      # The musl legs build inside Alpine, which is the only place a musl toolchain and a musl ALSA
+      # are both ordinary: `apk add alsa-lib-dev` gives the library alsa-sys links, and the container's
+      # own gcc targets musl, so nothing is cross-compiled. A Rust musl cdylib built on a glibc host
+      # would link its libc statically instead, which is not what an Alpine application expects of a
+      # shared object.
+      #
+      # arm64 needs QEMU: the runner is x86_64, and the container then believes it is arm64, so its
+      # compiler and its alsa-lib are arm64 and the build is native in every sense that matters but
+      # speed. Emulated rather than cross-compiled because a musl cross toolchain plus an arm64 musl
+      # alsa is two more things to get wrong for one artifact per release.
+      - name: Install QEMU
+        if: contains(matrix.rid, 'musl') && endsWith(matrix.rid, 'arm64')
+        uses: docker/setup-qemu-action@v3
+
+      - name: Build the crate in Alpine
+        if: contains(matrix.rid, 'musl')
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)"$/\1/p' native/kolvir-audio/rust-toolchain.toml)
+          platform=linux/amd64
+          case "$TARGET" in aarch64-*) platform=linux/arm64 ;; esac
+          echo "building $RID as $platform on $CHANNEL"
+
+          docker run --rm --platform "$platform" \
+            -v "$PWD:/work" -w /work/native/kolvir-audio \
+            -e TARGET="$TARGET" -e CHANNEL="$CHANNEL" \
+            alpine:3.21 sh -eu -c '
+              apk add --no-cache bash curl build-base alsa-lib-dev pkgconf >/dev/null
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain "$CHANNEL" >/dev/null
+              export PATH="$HOME/.cargo/bin:$PATH"
+              cargo --version
+              cargo build --release --locked --target "$TARGET"
+            '
+
+      # The container wrote them; the runner only reads them, which is why the ownership does not
+      # matter here and does matter to anything that would try to delete them as this user.
+      - name: Hand the musl artifact back to the runner
+        if: contains(matrix.rid, 'musl')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: sudo chown -R "$(id -u):$(id -g)" native/kolvir-audio/target
+
       # The artifact, staged in the shape the package packs: <rid>/native/<file>. It is staged
       # outside the checkout because this is how it travels: the upload's archive root is this
-      # directory, so each leg's artifact holds its own RID folder and the pack job merges the six
-      # into runtimes/<rid>/native/ without six names to keep straight.
+      # directory, so each leg's artifact holds its own RID folder and the pack job merges them all
+      # into runtimes/<rid>/native/ without a list of names to keep straight.
       #
       # The name is cargo's, derived from the platform the same way kolvir-audio.targets derives it,
       # and a file that is not there is a leg that built nothing rather than a package with a hole.

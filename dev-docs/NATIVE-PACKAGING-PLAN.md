@@ -19,6 +19,8 @@ runtimes/win-x64/native/kolvir_audio.dll
 runtimes/win-arm64/native/kolvir_audio.dll
 runtimes/linux-x64/native/libkolvir_audio.so
 runtimes/linux-arm64/native/libkolvir_audio.so
+runtimes/linux-musl-x64/native/libkolvir_audio.so
+runtimes/linux-musl-arm64/native/libkolvir_audio.so
 runtimes/osx-x64/native/libkolvir_audio.dylib
 runtimes/osx-arm64/native/libkolvir_audio.dylib
 ```
@@ -29,20 +31,26 @@ and then have no arithmetic to play a sound with. That silence is what D2 and D9
 
 The item group that packs the tree is spelled with forward slashes, and that is not cosmetic: a glob
 written with backslashes matched nothing when `dotnet pack` ran on the macOS runner, so the first
-attempt at this shipped four RIDs of six and the arm64 macOS consumers would have had no sound. The
+attempt at this shipped four of them and the arm64 macOS consumers would have had no sound. The
 check in D3 caught it on the pull request, which is the whole argument for having it.
 
-## D1: `runtimes/<rid>/native/`, six RIDs, six artifacts
+## D1: `runtimes/<rid>/native/`, one artifact per RID
 
 The NuGet convention for a runtime-specific asset, so a RID-specific build and a RID-specific publish
 get the right one by the SDK's own resolution rather than by a target of ours. The alternative - one
 library beside the assembly, chosen at build time - cannot work: the assembly is portable and the
 library is not, so one package would carry one platform's sound for all three.
 
-The six are the platforms Kolvir has a backend for, times the two architectures a desktop ships on.
-Not listed, and deliberately: the musl RIDs, which are a different Rust target and nothing here builds
-one, so a musl consumer has no sound; and any platform a backend does not exist for, where a UI
-toolkit is not going to run anyway. Adding one is D7.
+The list is the platforms Kolvir has a backend for, times the two architectures a desktop ships on, and
+for Linux it is two lists rather than one: glibc and musl are separate RIDs with no relationship in the
+RID graph, so a musl consumer is never handed a glibc library. That is worth the extra artifacts
+rather than the alternative, because a glibc object on musl fails to load with a message that reads
+like a corrupt file. The musl artifacts are built on Alpine, where the compiler already targets musl
+and alsa-lib is an `apk` - a Rust musl cdylib built on a glibc host links its libc statically instead,
+which is not what an Alpine application expects of a shared object.
+
+Not listed, and deliberately: any platform a backend does not exist for, where a UI toolkit is not
+going to run anyway. Adding one is D8.
 
 ## D2: the build asset is one file, for both routes
 
@@ -151,12 +159,12 @@ inside a bundle breaks code signing for no gain.
 
 ## D8: adding a RID
 
-One line in `native/runtimes.txt`, and the matching leg in `audio-natives.yml` if the platform is not
-one of the three operating systems the matrix runs on. Nothing in the package project or the build
-assets changes: the artifact's file name comes from the RID's prefix and its package path comes from
-the folder it was staged in, so `runtimes/<rid>/native/<file>` is the whole contract. The pack check
-then refuses a package that does not have all of them, which is how a half-added RID fails a pull
-request rather than a consumer.
+One line in `native/runtimes.txt`, and a leg in `audio-natives.yml` if the platform is not one of the
+three operating systems the matrix runs on, or not an architecture and libc the runner can host or
+emulate. Nothing in the package project or the build assets changes: the artifact's file name comes
+from the RID's prefix and its package path comes from the folder it was staged in, so
+`runtimes/<rid>/native/<file>` is the whole contract. The pack check then refuses a package that does
+not have all of them, which is how a half-added RID fails a pull request rather than a consumer.
 
 ## D9: the pack refuses a package with no library in it
 
@@ -169,7 +177,7 @@ which is the only thing that can catch a RID that was staged and then dropped.
 
 ## D10: the default renderer is native, with the walk as the floor
 
-The point of packaging all six RIDs was to make this possible: a context renders natively unless
+The point of packaging an artifact per RID was to make this possible: a context renders natively unless
 something says otherwise, and `KolvirAudioNative.TryLoad` is the question that decides it.
 
 - **Nobody asked:** native when the library loads, the managed walk when it does not. The second case
@@ -203,7 +211,7 @@ time with it set, on all three operating systems.
   library, reports `RendererKind.Native`; its portable single-file publish (D5) and its NativeAOT
   single-file publish (D7) both run and both report `Native`.
 - The same again against a package the **CI** built rather than a local one (`pr.501`): the `.nupkg`
-  holds all six artifacts, 348,160 to 808,480 bytes each, and an application that restores only from
+  holds every artifact in the list, and, and an application that restores only from
   that file builds, runs and reports `Native`, and its NativeAOT publish extracts
   `...\Kolvir\native\audio\1.0.0.0-2c0de\kolvir_audio.dll` and runs. That is the check that the
   workflow's legs and the project's item group agree, which is the thing that was wrong the first
@@ -211,15 +219,15 @@ time with it set, on all three operating systems.
 - In this repository: 287 audio tests in both renderer modes, the whole solution builds with no
   warnings, and the demo's NativeAOT publish folds the crate in (D7).
 - Every RID in the list is built by `audio-natives.yml` on the platform it is for, and the pack job
-  refuses to pack until all six artifacts are present.
+  refuses to pack until every artifact in the list is present.
 
 ## Not done
 
 - **The `cpal` device sink has not been exercised against hardware.** The default feature set builds
-  it on all six RIDs, and every managed test drives the graph through the null sink, so the artifact
+  it on every RID the package carries, and every managed test drives the graph through the null sink, so the artifact
   links and loads - but a release that claims device output on arm64 Linux is claiming something
   nobody has listened to.
-- **The artifacts are not cached in CI.** Six legs build the crate from nothing on every pull
+- **The artifacts are not cached in CI.** Every leg builds the crate from nothing on every pull
   request; a `Swatinem/rust-cache` step keyed on the crate directory and the target would take most of
   that away, and was left out until the matrix is known to be green on all three operating systems.
 - **The managed walk has not been deleted.** It is D10's floor and the reference the parity cases

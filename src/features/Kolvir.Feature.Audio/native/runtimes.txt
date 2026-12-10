@@ -11,14 +11,21 @@
 # platform - kolvir_audio.dll on Windows, libkolvir_audio.dylib on macOS, libkolvir_audio.so
 # everywhere else - and kolvir-audio.targets and KolvirAudioNative both derive it from the RID.
 #
-# Not listed, and why: musl RIDs (a linux-musl-x64 build of this library is a different Rust target
-# and nothing here builds one, so a musl consumer gets no native and therefore no sound), and RIDs
-# for platforms Kolvir has no backend for. Both are additions to this file plus a workflow leg, not
-# a change to anything else.
+# glibc and musl are separate RIDs with no relationship in the RID graph (linux-musl-x64 is a
+# sibling of linux-x64, not a child of it), so a musl consumer is never handed a glibc library. That
+# is deliberate: the two libcs do not load each other's objects, so the alternative would be a load
+# failure that reads like a corrupt file. The musl artifacts are built on Alpine for the same reason
+# - a Rust musl cdylib built on a glibc host links its libc statically, which is not what an Alpine
+# application expects of a shared object.
+#
+# Not listed, and why: RIDs for platforms Kolvir has no backend for. Adding one is a line here plus a
+# workflow leg if it is not one of the three operating systems the matrix runs on, and nothing else.
 
 win-x64 x86_64-pc-windows-msvc
 win-arm64 aarch64-pc-windows-msvc
 linux-x64 x86_64-unknown-linux-gnu
 linux-arm64 aarch64-unknown-linux-gnu
+linux-musl-x64 x86_64-unknown-linux-musl
+linux-musl-arm64 aarch64-unknown-linux-musl
 osx-x64 x86_64-apple-darwin
 osx-arm64 aarch64-apple-darwin

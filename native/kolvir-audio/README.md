@@ -748,7 +748,7 @@ renders, and every frame is still a number a gain in [0, 1] could produce.
 
 This is an exploration branch. What is genuinely outstanding:
 
-- **The `cpal` device sink has not been exercised against hardware.** It links on all six RIDs the
+- **The `cpal` device sink has not been exercised against hardware.** It links on every RID the
   package ships, so this is about latency reporting and callback sizing rather than about whether the
   artifact builds. Everything else in this library is driven by the managed tests through the null
   sink.
