@@ -123,7 +123,9 @@ jobs:
       #     and nothing is cross-compiled. The runner is x86_64, so that container runs under QEMU.
       #   * musl is Alpine, where the compiler already targets musl and alsa-lib-dev is the library
       #     alsa-sys links. A Rust musl cdylib built on a glibc host links its libc statically
-      #     instead, which is not what an Alpine application expects of a shared object.
+      #     instead, which is not what an Alpine application expects of a shared object. The crate
+      #     also turns crt-static off for musl in .cargo/config.toml, without which rustc drops the
+      #     cdylib crate type on a static target and builds only an rlib.
       #
       # This replaced a multiarch apt setup for arm64 that failed twice on archive skew: the cross
       # toolchain wanted an arm64 libc the host archive and the ports mirror disagreed about, and the
@@ -195,6 +197,19 @@ jobs:
                 exit 1
               fi
               echo "staged $NAME, $(wc -c < "$staged/$NAME") bytes"
+
+              # A musl target that defaulted to static linking would have dropped the cdylib
+              # outright, but check the result is linked against the host libc as intended rather
+              # than trust the flag: a self-contained libc here would mean two of them in the
+              # process that loads this.
+              case "$TARGET" in *-musl)
+                if ! readelf -d "$staged/$NAME" | grep -q 'NEEDED.*libc'; then
+                  echo "::error::$NAME does not link against the host's musl libc"
+                  readelf -d "$staged/$NAME"
+                  exit 1
+                fi
+                ;;
+              esac
             '
 
       # The container wrote them as root; the runner reads them and the next step copies one out.
