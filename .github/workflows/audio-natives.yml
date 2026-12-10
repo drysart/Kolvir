@@ -56,7 +56,13 @@ jobs:
         include: ${{ fromJSON(needs.list.outputs.rids) }}
     # Derived from the RID rather than listed beside it, so the two cannot disagree. A RID's prefix
     # is what its platform is, which is the same rule the artifact's file name follows.
-    runs-on: ${{ startsWith(matrix.rid, 'win-') && 'windows-latest' || startsWith(matrix.rid, 'osx-') && 'macos-latest' || 'ubuntu-latest' }}
+    #
+    # The macOS legs run on the repository's own runner rather than macos-latest. The hosted pool
+    # left this job queued for fifteen minutes and then cancelled it, three attempts in a row on one
+    # release, with no runner ever assigned - and a leg that never starts publishes nothing, because
+    # the pack job needs every RID. The toolchain is installed from rustup inside the step below, so
+    # the runner needs nothing prepared beyond git, curl and a compiler.
+    runs-on: ${{ startsWith(matrix.rid, 'win-') && 'windows-latest' || startsWith(matrix.rid, 'osx-') && 'self-hosted' || 'ubuntu-latest' }}
     steps:
       - name: Check out
         uses: actions/checkout@v4
