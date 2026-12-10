@@ -90,7 +90,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          rid=$(dotnet --info | awk -F': ' '/^ RID:/ {print $2}')
+          rid=$(dotnet --info | sed -n 's/^[[:space:]]*RID:[[:space:]]*//p' | head -n 1)
           echo "runner RID: $rid"
 
           app="$RUNNER_TEMP/app"

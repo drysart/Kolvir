@@ -125,6 +125,16 @@ package-consuming console application produced `Consumer.exe` (75,989,167 bytes)
 
 A NativeAOT publish is the other half and needs no loose file at all: D6.
 
+That copy is not added blindly. A `RuntimeIdentifier`-specific publish already has the library at the
+top of the publish folder - the same place, from the SDK's own resolution - so adding it again is not a
+harmless second copy but `NETSDK1152: Found multiple publish output files with the same relative path`,
+which fails the publish outright. `_KolvirAudioIncludeNativeInPublish` therefore drops its copy when
+`ResolvedFileToPublish` already holds an entry at the relative path it would use, which is true for
+exactly that shape and false for the two above. Found by consuming the package rather than by any
+build in this repository, because a project reference never presents the library as a `runtimes/`
+asset in the first place; `packages.yml`'s `consume` job publishes all four shapes from the packed
+package so the distinction is covered.
+
 ## D6: the macOS artifact is linked to be shippable
 
 Two flags in `native/kolvir-audio/.cargo/config.toml`, both from measurements on the macOS host and
