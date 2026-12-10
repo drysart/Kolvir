@@ -29,7 +29,8 @@ public sealed class GainNode : IAudioNode, IAudioNodeInternal
             new GainProcessor(Gain),
             [Gain],
             ChannelCountMode.Max,
-            channelCount: 2);
+            channelCount: 2,
+            native: new SimpleNodeSpec { Kind = KolvirAudioAbi.NodeGain });
     }
 
     /// <summary>The multiplier, a-rate, in the range of a float.</summary>

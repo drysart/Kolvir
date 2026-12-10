@@ -50,7 +50,8 @@ public sealed class AnalyserNode : IAudioNode, IAudioNodeInternal
             _processor,
             [],
             ChannelCountMode.Max,
-            channelCount: 2);
+            channelCount: 2,
+            native: new AnalyserNodeSpec(_fftSize) { Kind = KolvirAudioAbi.NodeAnalyser });
     }
 
     private Fft _transform;

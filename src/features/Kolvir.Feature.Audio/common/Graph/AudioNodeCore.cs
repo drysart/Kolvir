@@ -75,6 +75,11 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     /// <param name="channelCount">The channel count it asks for, within the port cap.</param>
     /// <param name="fixedInputChannels">Per-port input counts the node insists on, or null.</param>
     /// <param name="fixedOutputChannels">Per-port output counts the node insists on, or null.</param>
+    /// <param name="native">
+    /// What this node is in the terms a native graph builds it with, or null for a node that cannot
+    /// be built outside the managed walk yet. The walk never reads it; a native renderer reads
+    /// nothing else.
+    /// </param>
     public AudioNodeCore(
         AudioContext context,
         string name,
@@ -85,7 +90,8 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         ChannelCountMode channelCountMode,
         int channelCount,
         int[]? fixedInputChannels = null,
-        int[]? fixedOutputChannels = null)
+        int[]? fixedOutputChannels = null,
+        NativeNodeSpec? native = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(inputCount, 0);
         ArgumentOutOfRangeException.ThrowIfLessThan(outputCount, 0);
@@ -102,6 +108,7 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         _channelCount = channelCount;
         FixedInputChannels = fixedInputChannels;
         FixedOutputChannels = fixedOutputChannels;
+        Native = native;
 
         const int Frames = AudioGraphConstants.FramesPerQuantum;
         const int Max = AudioGraphConstants.MaxChannelsPerPort;
@@ -171,6 +178,17 @@ internal sealed unsafe class AudioNodeCore : IDisposable
 
     /// <summary>Per-port output channel counts the node insists on, or null for the usual rule.</summary>
     public int[]? FixedOutputChannels { get; }
+
+    /// <summary>
+    /// What this node is in the terms a native graph builds it with, or null for a node that has not
+    /// been described yet.
+    /// </summary>
+    /// <remarks>
+    /// The managed walk ignores it: it was handed the processor that does the work, and a description
+    /// would be a second opinion about a node the renderer already has. It exists for the other side
+    /// of the seam, which has to construct the node from numbers and cannot be handed a processor.
+    /// </remarks>
+    public NativeNodeSpec? Native { get; }
 
     /// <summary>How the node decides how many channels its input has.</summary>
     public ChannelCountMode ChannelCountMode { get; set; }

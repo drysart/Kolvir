@@ -54,7 +54,8 @@ public sealed class BiquadFilterNode : IAudioNode, IAudioNodeInternal
             _processor,
             [Frequency, Detune, Q, Gain],
             ChannelCountMode.Max,
-            channelCount: 2);
+            channelCount: 2,
+            native: new SimpleNodeSpec { Kind = KolvirAudioAbi.NodeBiquad });
     }
 
     /// <summary>The cutoff or centre frequency in Hz, a-rate.</summary>
