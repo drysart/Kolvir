@@ -100,9 +100,22 @@ jobs:
 
           rid=$(dotnet --info | sed -n 's/^[[:space:]]*RID:[[:space:]]*//p' | head -n 1)
           echo "runner RID: $rid"
+          echo "SDK: $(dotnet --version)"
 
           app="$RUNNER_TEMP/app"
           mkdir -p "$app"
+
+          # The runner image keeps its own SDK in ~/.dotnet and points DOTNET_INSTALL_DIR at it, so
+          # setup-dotnet adds 10.0 beside 11.0 instead of replacing it, and the muxer picks the
+          # highest. Naming the SDK is what actually chooses it.
+          cat > "$app/global.json" <<'SDK'
+          {
+            "sdk": {
+              "version": "10.0.100",
+              "rollForward": "latestFeature"
+            }
+          }
+          SDK
 
           cat > "$app/nuget.config" <<CONFIG
           <?xml version="1.0" encoding="utf-8"?>
