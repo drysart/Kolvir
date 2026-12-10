@@ -76,6 +76,14 @@ jobs:
     needs: [pack]
     runs-on: xcode-27
     steps:
+      # The same SDK the rest of CI builds with. The runner's own is newer, and a net10.0 project
+      # published for a RID by it stopped at NETSDK1112 - no runtime pack for osx-arm64 - which is a
+      # property of the SDK the consumer happens to have rather than of the package.
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
       - name: Download the packages
         uses: actions/download-artifact@v4
         with:
