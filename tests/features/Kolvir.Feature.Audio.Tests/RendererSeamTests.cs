@@ -137,18 +137,23 @@ public sealed class RendererSeamTests
     }
 
     [TestMethod]
-    public void AContextWithNoRendererOfItsOwnWalksTheGraphItself()
+    public void AContextWithNoRendererOfItsOwnTakesTheOneTheSwitchNames()
     {
-        // Until every node has a native implementation the default has to stay the managed walk, and
-        // a context made the ordinary way has to be indistinguishable from one made before the seam
-        // existed. That is what makes the seam safe to land on its own.
+        // The rule that survived the port: a context made the ordinary way gets the renderer the
+        // switch names, and nothing inside the graph can tell which one it got. Asserting the walk
+        // specifically would pin the default, which is the one thing here that is allowed to change.
         using var context = new AudioContext(new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 });
 
-        Assert.IsInstanceOfType<GraphRenderer>(context.Renderer, "the managed walk is the default");
+        Assert.AreEqual(
+            AudioContext.CurrentRendererKind,
+            context.RendererKind,
+            "a context with no renderer of its own agrees with the switch");
+
         Assert.AreEqual(Rate, context.SampleRate);
 
         // The block is what a sink is handed, so its length is the contract the drivers rest on: two
-        // quanta, interleaved, one float a sample.
+        // quanta, interleaved, one float a sample. Both renderers answer it the same way, which is why
+        // the drivers never had to know which one they had.
         int floats = AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum;
 
         Assert.AreEqual(

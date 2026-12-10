@@ -15,15 +15,37 @@ pub enum EventKind {
     ExponentialRamp,
     /// Approaches a value and never arrives.
     SetTarget,
+    /// Follows a curve over a window, then holds its last sample.
+    SetCurve,
 }
 
 /// One scheduled change.
+///
+/// `curve` is null for every kind but [`EventKind::SetCurve`], whose samples live in a [`Curve`] the
+/// control thread keeps. It is the one thing here that does not fit the record: an event is a fixed
+/// size and a curve is as long as the application made it, so the record carries a pointer to memory
+/// the other side owns rather than the samples themselves.
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
     pub kind: EventKind,
     pub time: f64,
     pub value: f32,
     pub time_constant: f64,
+    pub curve: *const Curve,
+}
+
+/// A value curve: the samples, and how long they span.
+///
+/// Boxed and owned by the control thread, which keeps every one it has ever handed to the render
+/// thread: an event's curve is read for as long as the event is in force, and after the window the
+/// *last sample* is still the value in force, so there is no point at which the render thread can be
+/// told a curve is done with. That is why they live as long as the graph.
+#[derive(Debug)]
+pub struct Curve {
+    /// How long the samples span, in seconds - always positive.
+    pub duration: f64,
+    /// The samples, at least two of them.
+    pub samples: Box<[f32]>,
 }
 
 /// The most events one parameter carries.
@@ -59,6 +81,7 @@ impl Timeline {
                 time: 0.0,
                 value: 0.0,
                 time_constant: 0.0,
+                curve: std::ptr::null(),
             }; EVENT_CAPACITY],
             len: 0,
             intrinsic,
@@ -110,6 +133,7 @@ impl Timeline {
             time,
             value,
             time_constant: 0.0,
+            curve: std::ptr::null(),
         });
     }
 
@@ -120,6 +144,7 @@ impl Timeline {
             time,
             value,
             time_constant: 0.0,
+            curve: std::ptr::null(),
         });
     }
 
@@ -130,7 +155,58 @@ impl Timeline {
             time: start,
             value: target,
             time_constant,
+            curve: std::ptr::null(),
         });
+    }
+
+    /// Follows a curve from `time` for the curve's own duration, then holds its last sample.
+    ///
+    /// # Returns
+    /// False when the change is one the specification leaves undefined, in which case nothing is
+    /// scheduled and the refusal is counted: no curve, fewer than two samples, a duration that is not
+    /// positive, or a window that would contain another event. A curve owns its window, so an
+    /// application may not schedule one over something it has already scheduled.
+    ///
+    /// The managed side throws at the call for every one of those; this is the backstop underneath a
+    /// caller that already checked.
+    pub fn set_value_curve_at_time(&mut self, curve: *const Curve, time: f64) -> bool {
+        if curve.is_null() {
+            self.refused += 1;
+            return false;
+        }
+
+        // SAFETY: the pointer names a box the control half made and keeps for as long as the graph
+        // lives, so it is readable here and everywhere the event is later evaluated.
+        let duration = unsafe { (*curve).duration };
+        let samples = unsafe { (&(*curve).samples).len() };
+
+        if samples < 2 || !(duration > 0.0) {
+            self.refused += 1;
+            return false;
+        }
+
+        let end = time + duration;
+
+        // A curve owns its window, whichever of the two events arrives second.
+        for existing in self.events() {
+            let inside_existing = existing.kind == EventKind::SetCurve
+                && !existing.curve.is_null()
+                && time >= existing.time
+                && time < existing.time + unsafe { (*existing.curve).duration };
+
+            if inside_existing || (existing.time >= time && existing.time < end) {
+                self.refused += 1;
+                return false;
+            }
+        }
+
+        self.insert(Event {
+            kind: EventKind::SetCurve,
+            time,
+            value: 0.0,
+            time_constant: 0.0,
+            curve,
+        })
     }
 
     /// Ramps geometrically from where the value would otherwise be to `value` at `time`.
@@ -153,6 +229,7 @@ impl Timeline {
             time,
             value,
             time_constant: 0.0,
+            curve: std::ptr::null(),
         })
     }
 
@@ -203,6 +280,7 @@ impl Timeline {
             time,
             value,
             time_constant: 0.0,
+            curve: std::ptr::null(),
         });
     }
 
@@ -320,6 +398,23 @@ pub fn evaluate(events: &[Event], intrinsic: f32, time: f64) -> f32 {
                 );
                 cursor = event.time;
             }
+
+            // Follows its samples, then holds the last of them. The next ramp starts at the end of
+            // the window rather than at the curve's own time, which is what the managed side does.
+            EventKind::SetCurve if !event.curve.is_null() => {
+                // SAFETY: see `set_value_curve_at_time`: the curve is a box the control half keeps
+                // for as long as the graph lives.
+                let curve = unsafe { &*event.curve };
+
+                current = curve_value(curve, event.time, time);
+                base_value = curve.samples[curve.samples.len() - 1];
+                cursor = event.time + curve.duration;
+            }
+
+            // A curve event whose control-side box was never set cannot happen through the API; the
+            // arm exists so the match is total, and holding the value in force is the least wrong
+            // answer.
+            EventKind::SetCurve => {}
         }
 
         index += 1;
@@ -361,6 +456,34 @@ fn target_value(from: f32, target: f32, elapsed: f64, time_constant: f64) -> f32
     }
 
     (target as f64 + (((from - target) as f64) * (-elapsed / time_constant).exp())) as f32
+}
+
+/// A curve's value at one time: linear between its samples, held at both ends.
+///
+/// The same expression the managed `CurveValue` is: the position through the window scaled to the
+/// gaps between samples, the whole part picking the pair and the fraction blending them.
+fn curve_value(curve: &Curve, start: f64, time: f64) -> f32 {
+    let position = (time - start) / curve.duration;
+    let samples = &curve.samples;
+
+    if position <= 0.0 {
+        return samples[0];
+    }
+
+    if position >= 1.0 {
+        return samples[samples.len() - 1];
+    }
+
+    let scaled = position * ((samples.len() - 1) as f64);
+    let lower = scaled as usize;
+    let upper = if lower + 1 < samples.len() {
+        lower + 1
+    } else {
+        lower
+    };
+    let fraction = scaled - (lower as f64);
+
+    (samples[lower] as f64 + (((samples[upper] - samples[lower]) as f64) * fraction)) as f32
 }
 
 /// A ramp's value at one fractional position through it.
@@ -546,5 +669,94 @@ mod tests {
             timeline.len(),
             "and a hold with nothing to cancel adds nothing"
         );
+    }
+
+    /// A curve boxed the way the control half boxes one, which is what an event names.
+    fn curve(duration: f64, samples: &[f32]) -> Box<Curve> {
+        Box::new(Curve {
+            duration,
+            samples: samples.into(),
+        })
+    }
+
+    #[test]
+    fn a_value_curve_interpolates_across_its_window_and_holds_its_last_sample() {
+        let mut timeline = Timeline::new(0.0);
+        let curve = curve(1.0, &[0.0, 1.0]);
+
+        timeline.set_value_at_time(0.0, 0.0);
+
+        assert!(timeline.set_value_curve_at_time(&*curve as *const Curve, 1.0));
+
+        assert_eq!(0.0, timeline.evaluate(1.0), "the curve starts at its first sample");
+        assert!((timeline.evaluate(1.5) - 0.5).abs() < 1e-6, "half way across");
+        assert_eq!(1.0, timeline.evaluate(2.0), "and arrives at its last");
+        assert_eq!(1.0, timeline.evaluate(9.0), "then holds it");
+    }
+
+    #[test]
+    fn a_curve_with_more_samples_interpolates_between_the_pair_it_is_between() {
+        // Three entries, so the middle one lands exactly half way and the segments either side of it
+        // are each worth a quarter of the window.
+        let mut timeline = Timeline::new(0.0);
+        let curve = curve(1.0, &[-1.0, 0.0, 1.0]);
+
+        assert!(timeline.set_value_curve_at_time(&*curve as *const Curve, 0.0));
+
+        assert_eq!(-1.0, timeline.evaluate(0.0));
+        assert!((timeline.evaluate(0.25) + 0.5).abs() < 1e-6, "between the first pair");
+        assert_eq!(0.0, timeline.evaluate(0.5), "the middle sample");
+        assert!((timeline.evaluate(0.75) - 0.5).abs() < 1e-6, "between the second pair");
+        assert_eq!(1.0, timeline.evaluate(1.0));
+    }
+
+    #[test]
+    fn a_curve_owns_its_window() {
+        // An event inside a curve's window is the one thing the specification leaves undefined, so it
+        // is refused and counted rather than quietly changing what the curve means.
+        let mut timeline = Timeline::new(0.0);
+        let curve = curve(1.0, &[0.0, 1.0]);
+
+        assert!(timeline.set_value_curve_at_time(&*curve as *const Curve, 1.0));
+
+        assert!(
+            !timeline.set_value_curve_at_time(&*curve as *const Curve, 1.5),
+            "a second curve starting inside the first is refused"
+        );
+
+        assert_eq!(1, timeline.refused(), "and counted");
+
+        // The other order: an event already inside where the curve would go.
+        let mut inside = Timeline::new(0.0);
+        inside.set_value_at_time(0.5, 1.5);
+
+        assert!(
+            !inside.set_value_curve_at_time(&*curve as *const Curve, 1.0),
+            "a curve over an existing event is refused"
+        );
+        assert_eq!(1, inside.refused());
+    }
+
+    #[test]
+    fn a_curve_needs_samples_and_a_window() {
+        let mut timeline = Timeline::new(0.0);
+        let one = curve(1.0, &[0.5]);
+        let no_window = curve(0.0, &[0.0, 1.0]);
+
+        assert!(
+            !timeline.set_value_curve_at_time(&*one as *const Curve, 0.0),
+            "one sample is not a curve"
+        );
+        assert!(
+            !timeline.set_value_curve_at_time(&*no_window as *const Curve, 0.0),
+            "a window of nothing is not a window"
+        );
+        assert!(
+            !timeline.set_value_curve_at_time(std::ptr::null(), 0.0),
+            "and no curve at all is not one either"
+        );
+
+        assert_eq!(3, timeline.refused(), "all three were counted");
+        assert!(timeline.is_empty(), "and none of them was scheduled");
     }
 }

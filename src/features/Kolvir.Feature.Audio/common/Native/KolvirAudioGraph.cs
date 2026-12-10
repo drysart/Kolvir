@@ -460,6 +460,16 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     /// <returns>True when a note was waiting, which is what raises the node's own event.</returns>
     internal bool TakeEnded(int node) => KolvirAudioAbi.TakeEnded(_handle, node) != 0;
 
+    /// <summary>The gain reduction one node's compressor is applying, in decibels.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <returns>Zero or negative; zero for a node that does not compress, or is not reducing.</returns>
+    internal float Reduction(int node) => KolvirAudioAbi.Reduction(_handle, node);
+
+    /// <summary>Whether one node's recursive filter has diverged and been silenced.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <returns>True once the filter has produced a non-finite sample, and from then on.</returns>
+    internal bool IirFaulted(int node) => KolvirAudioAbi.IirFaulted(_handle, node) != 0;
+
     /// <summary>Adds a node that hosts the application's own processing, and returns its slot.</summary>
     /// <param name="processor">The processor, which the graph takes ownership of.</param>
     /// <param name="inputPorts">How many input ports it reads.</param>
@@ -574,6 +584,26 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
         Enqueue(
             KolvirAudioAbi.ParamSetTargetAtTime(_control, node, param, value, time, timeConstant),
             "target");
+
+    /// <summary>Follows a value curve over a window, then holds its last sample.</summary>
+    /// <returns>False when the queue was full, or the curve or its window was refused.</returns>
+    /// <remarks>
+    /// The samples are copied once, here, into memory the crate keeps: a graph command carries an
+    /// address rather than a length, which is what lets a curve be any length at all.
+    /// </remarks>
+    internal bool SetValueCurveAtTime(int node, uint param, ReadOnlySpan<float> samples, double time, double duration)
+    {
+        unsafe
+        {
+            fixed (float* values = samples)
+            {
+                return Enqueue(
+                    KolvirAudioAbi.ParamSetValueCurve(
+                        _control, node, param, values, (uint)samples.Length, time, duration),
+                    "value curve");
+            }
+        }
+    }
 
     /// <summary>Ramps a parameter geometrically, which is a constant number of decibels per second.</summary>
     /// <returns>False when the queue was full, or the change is undefined and was refused.</returns>

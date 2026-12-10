@@ -56,6 +56,10 @@ pub enum CommandKind {
     /// A wave shaper takes a new curve, which travels in a box rather than in the command.
     SetCurve,
 
+    /// A parameter follows a curve over a window, whose box the control half keeps for the graph's
+    /// whole life.
+    SetValueCurve,
+
     /// A buffer source begins playing at a time, from an offset, for a duration.
     StartSource,
 
@@ -143,6 +147,14 @@ pub struct Command {
     /// slot is this ordinal modulo the queue's capacity, and a box can be reused once a later command
     /// carrying this ordinal has been consumed.
     pub ordinal: u64,
+
+    /// The curve a `SetValueCurve` names.
+    ///
+    /// Unlike the wave shaper's, this one is not a mailbox slot: a parameter's curve is read for as
+    /// long as the event is in force rather than taken once, so the command carries the address of a
+    /// box the control half keeps instead of an index into a ring it can reuse. Null in every other
+    /// kind.
+    pub curve: *const crate::graph::automation::Curve,
 }
 
 impl Command {
@@ -168,6 +180,7 @@ impl Command {
             loop_start: 0.0,
             loop_end: 0.0,
             ordinal: 0,
+            curve: std::ptr::null(),
         }
     }
 
@@ -395,6 +408,27 @@ impl Command {
             value,
             time,
             time_constant,
+            ..Self::empty()
+        }
+    }
+
+    /// Asks for a parameter to follow the curve at `curve` from `time` for the curve's own duration.
+    ///
+    /// # Safety
+    /// `curve` must name a box that outlives the graph, which is what the control half guarantees: it
+    /// boxes a curve and keeps it rather than handing ownership over.
+    pub const fn set_value_curve(
+        node: usize,
+        param: usize,
+        curve: *const crate::graph::automation::Curve,
+        time: f64,
+    ) -> Self {
+        Self {
+            kind: CommandKind::SetValueCurve,
+            node: node as u32,
+            detail: param as u32,
+            time,
+            curve,
             ..Self::empty()
         }
     }

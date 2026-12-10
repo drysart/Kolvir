@@ -336,6 +336,21 @@ internal sealed class NativeAudioGraph : IDisposable
     /// <returns>True when a note was waiting.</returns>
     public bool TakeEnded(int node) => _graph.TakeEnded(node);
 
+    /// <summary>The gain reduction one node's compressor is applying, in decibels.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <returns>Zero or negative; zero for a node that does not compress, or is not reducing.</returns>
+    public float Reduction(int node) => _graph.Reduction(node);
+
+    /// <summary>Whether one node's recursive filter has diverged and been silenced.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <returns>True once the filter has produced a non-finite sample, and from then on.</returns>
+    public bool IirFaulted(int node) => _graph.IirFaulted(node);
+
+    /// <summary>The exception a worklet's processor threw, or null when it has not thrown one.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <returns>The exception, which stops the processor being called again.</returns>
+    public Exception? WorkletFault(int node) => _graph.WorkletFault(node);
+
     /// <summary>Starts a source in the native graph, which an unstarted source otherwise never does.</summary>
     /// <param name="node">Its slot.</param>
     /// <param name="when">When it starts, in context seconds.</param>
@@ -398,10 +413,17 @@ internal sealed class NativeAudioGraph : IDisposable
             graph.SetTargetAtTime(node, param, target, startTime, timeConstant);
 
         /// <inheritdoc/>
-        public void SetValueCurveAtTime(ReadOnlySpan<float> values, double startTime, double duration) =>
-            throw new NotSupportedException(
-                "A value curve is not implemented on the native graph yet: an event there is a fixed " +
-                "record and a curve is not. Use scheduled steps or a ramp until it is.");
+        public void SetValueCurveAtTime(ReadOnlySpan<float> values, double startTime, double duration)
+        {
+            if (!graph.SetValueCurveAtTime(node, param, values, startTime, duration))
+            {
+                // The crate refuses an unusable curve or a queue with no room. The managed timeline has
+                // already rejected the first case at the call, so this is the queue - and a curve that
+                // does not reach the render thread would be automation that silently never happened.
+                throw new InvalidOperationException(
+                    "The value curve could not be queued: the graph's command ring has no room for it.");
+            }
+        }
 
         /// <inheritdoc/>
         public void CancelScheduledValues(double cancelTime) =>

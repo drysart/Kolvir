@@ -483,6 +483,12 @@ internal static class KolvirAudioAbi
     [DllImport(Library, EntryPoint = "kolvir_node_take_ended", ExactSpelling = true)]
     internal static extern int TakeEnded(IntPtr graph, int node);
 
+    [DllImport(Library, EntryPoint = "kolvir_node_reduction", ExactSpelling = true)]
+    internal static extern float Reduction(IntPtr graph, int node);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_iir_faulted", ExactSpelling = true)]
+    internal static extern uint IirFaulted(IntPtr graph, int node);
+
     [DllImport(Library, EntryPoint = "kolvir_wavetable_table_size", ExactSpelling = true)]
     internal static extern uint WaveTableSize();
 
@@ -575,6 +581,16 @@ internal static class KolvirAudioAbi
 
     [DllImport(Library, EntryPoint = "kolvir_node_cancel_and_hold", ExactSpelling = true)]
     internal static extern int CancelParamAndHold(IntPtr control, int node, uint param, double time);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_set_value_curve", ExactSpelling = true)]
+    internal static extern unsafe int ParamSetValueCurve(
+        IntPtr control,
+        int node,
+        uint param,
+        float* samples,
+        uint count,
+        double time,
+        double duration);
 
     [DllImport(Library, EntryPoint = "kolvir_graph_render", ExactSpelling = true)]
     internal static extern unsafe int RenderGraph(IntPtr graph, float* output, uint frames);

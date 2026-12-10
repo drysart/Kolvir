@@ -1722,6 +1722,16 @@ impl Node {
         self.reduction
     }
 
+    /// Whether a filter node has diverged and been silenced, which is a note it makes once.
+    ///
+    /// A runaway recursive filter multiplies itself into a non-finite sample and would take everything
+    /// downstream with it, so the walk stops it and clears its histories. That is a contained failure
+    /// rather than a parameter, and it is reported once because the note is sticky: a filter that
+    /// diverged once keeps answering yes until it is reconfigured.
+    pub fn iir_faulted(&self) -> bool {
+        self.iir_faulted
+    }
+
     /// One channel of one input port, channel-major.
     pub fn input(&self, port: usize, channel: usize) -> &[f32] {
         self.plane(self.inputs[port].plane as usize + channel)
@@ -2151,6 +2161,9 @@ pub struct Control {
     iir: UnsafeCell<Vec<Option<IirCoefficients>>>,
     /// Curves in flight, and the boxes they travel in.
     curves: UnsafeCell<CurveMailbox>,
+    /// Every parameter value curve this control half has handed to the render thread, kept for the
+    /// graph's life because the last sample of a curve is the value in force after its window.
+    curves_owned: UnsafeCell<Vec<Box<crate::graph::automation::Curve>>>,
     /// One buffer per slot, for a source node. Like a delay's line it is far too large to reserve for
     /// every slot, and like the coefficients it arrives before the registration and never changes.
     buffers: UnsafeCell<Vec<Option<AudioBufferData>>>,
@@ -2268,6 +2281,7 @@ impl Control {
             delay_lines: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             iir: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             curves: UnsafeCell::new(CurveMailbox::new()),
+            curves_owned: UnsafeCell::new(Vec::new()),
             buffers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             convolvers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             impulses: UnsafeCell::new(Mailbox::new()),
@@ -3287,6 +3301,44 @@ impl Control {
         time_constant: f64,
     ) -> bool {
         self.push(Command::set_target(node, param, value, time, time_constant))
+    }
+
+    /// Asks for a parameter to follow a curve from a time, for the curve's own duration.
+    ///
+    /// The samples are copied into a box that this half keeps for as long as the graph lives, and the
+    /// command carries its address. That is the one lifetime that works: an event is a fixed record and
+    /// a curve is as long as the application made it, and the value in force after the window is the
+    /// curve's last sample - so there is no moment at which the render thread could be told the box is
+    /// no longer needed.
+    ///
+    /// # Returns
+    /// False when the curve is unusable - fewer than two samples, or a duration that is not positive -
+    /// or when the queue is full. Nothing is boxed in that case.
+    pub fn set_value_curve(
+        &self,
+        node: usize,
+        param: usize,
+        samples: &[f32],
+        time: f64,
+        duration: f64,
+    ) -> bool {
+        if samples.len() < 2 || !(duration > 0.0) {
+            return false;
+        }
+
+        let curve = Box::new(crate::graph::automation::Curve {
+            duration,
+            samples: samples.into(),
+        });
+
+        // The address of the box's contents, which does not move: the box is kept in a `Vec` of boxes.
+        let pointer = &*curve as *const crate::graph::automation::Curve;
+
+        // SAFETY: written here and only here, on the thread that owns the control half; the render
+        // thread only ever appends through this same call.
+        unsafe { &mut *self.curves_owned.get() }.push(curve);
+
+        self.push(Command::set_value_curve(node, param, pointer, time))
     }
 
     /// Asks for a filter's response to change.
@@ -4678,6 +4730,28 @@ impl Graph {
                 match self.param_mut_and_clamp(node, command.detail as usize, command.value) {
                     Some((timeline, value)) => {
                         timeline.set_target_at_time(value, command.time, command.time_constant);
+                    }
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::SetValueCurve => {
+                // The curve travels by address, so there is nothing to take here: the box is the
+                // control half's and lives as long as the graph does. The event it schedules is what
+                // the parameter evaluates from.
+                let timeline = if node >= self.slots {
+                    None
+                } else {
+                    self.nodes[node].param_mut(command.detail as usize)
+                };
+
+                match timeline {
+                    // SAFETY: the address names a box the control half keeps for the graph's life,
+                    // and it was published before this command was enqueued.
+                    Some(timeline) => {
+                        if !timeline.set_value_curve_at_time(command.curve, command.time) {
+                            self.refused += 1;
+                        }
                     }
                     None => self.refused += 1,
                 }
@@ -6883,6 +6957,8 @@ mod tests {
 
         let mut quanta = 0;
 
+        assert!(!graph.node(2).unwrap().iir_faulted(), "nothing has broken yet");
+
         while graph.iir_faults() == 0 {
             graph.render_quantum();
             quanta += 1;
@@ -6891,6 +6967,10 @@ mod tests {
         }
 
         assert_eq!(1, graph.iir_faults(), "reported once, not once per frame");
+
+        // The tally says how many; this says which, which is what an application's message needs.
+        assert!(graph.node(2).unwrap().iir_faulted(), "the filter is the one that broke");
+        assert!(!graph.node(1).unwrap().iir_faulted(), "and the source it read is not");
         assert_eq!(0.0, graph.block()[FRAMES_PER_QUANTUM - 1], "the rest of the block is silence");
 
         // It keeps running from a cleared history rather than staying dead, which is what the managed

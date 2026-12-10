@@ -59,9 +59,14 @@ public sealed class NativeAudioGraphTests
         // order a renderer builds in - attach the sinks, then let the application automate.
         var sink = new RecordingSink { Rate = Rate, Channels = 1 };
 
+        // The context walks its own graph here rather than using whatever the default names: the
+        // comparison is between a native graph built by hand and the walk, so the context must not
+        // build the nodes natively as well - two native graphs would answer for one node's parameters
+        // and the native side of this would be reading automation that went somewhere else.
         using var context = new AudioContext(
             new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
-            created => new RealtimeDriver(created, manual: true, () => sink));
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            created => new GraphRenderer(created, created.SampleRate, created.ChannelCount));
 
         var source = new ConstantSourceNode(context);
         var gain = new GainNode(context);
@@ -237,6 +242,52 @@ public sealed class NativeAudioGraphTests
         TestGraph.Pump(context, 2);
 
         return sink.Floats();
+    }
+
+    /// <summary>Renders a constant through a gain following a value curve, on either side.</summary>
+    private static float[] RenderThroughAValueCurve(bool native)
+    {
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            native
+                ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
+
+        var source = new ConstantSourceNode(context);
+        var gain = new GainNode(context);
+
+        source.Offset.Value = 0.5f;
+
+        // A curve with a segment either side of its middle, so a port that interpolated the whole window
+        // as one straight line would disagree in the second half rather than only at the ends.
+        gain.Gain.SetValueCurveAtTime([0f, 1f, 0.25f], 0.0, 128.0 / Rate);
+
+        source.Connect(gain).Connect(context.Destination);
+        source.Start();
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, 2);
+
+        return sink.Floats();
+    }
+
+    [TestMethod]
+    public void AValueCurveRendersTheSameOnBothSides()
+    {
+        // A curve is the one automation event whose payload is a variable-length array, so it travels
+        // differently from every other one: by address, into memory the control half keeps. That is
+        // exactly the kind of difference a sample-exact comparison has to hold.
+        var walked = RenderThroughAValueCurve(native: false);
+        var rendered = RenderThroughAValueCurve(native: true);
+
+        CollectionAssert.AreEqual(walked, rendered, "a value curve applied natively and by the walk");
+
+        Assert.AreEqual(0f, rendered[0], 0f, "and it is not two silences agreeing");
+        Assert.IsTrue(rendered[64] > rendered[0], "the curve rises");
+        Assert.IsTrue(rendered[^1] < rendered[100], "and comes back down");
     }
 
     [TestMethod]

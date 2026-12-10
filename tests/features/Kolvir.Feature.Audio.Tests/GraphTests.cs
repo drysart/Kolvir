@@ -262,7 +262,10 @@ public sealed class GraphTests
     [TestMethod]
     public void ANodesAllocationIsCaughtByTheDebugGuard()
     {
-        var (context, _) = TestGraph.Realtime();
+        // The walk's guard, and the walk's message: a bare core has no description, so it cannot be
+        // built natively at all. The same promise under the native renderer is a different assertion -
+        // see TheAllocationGuardCoversTheApplicationsOwnCode.
+        var (context, _) = TestGraph.Realtime(managed: true);
 
         try
         {
@@ -292,7 +295,9 @@ public sealed class GraphTests
     [TestMethod]
     public void AThrowingProcessorIsSilencedAndTakenOutOfTheGraph()
     {
-        var (context, sink) = TestGraph.Realtime();
+        // "Taken out of the graph" is the walk's answer: it drops the node from the order and stops
+        // calling it. A core built with no description only exists on the walk, so this says so.
+        var (context, sink) = TestGraph.Realtime(managed: true);
 
         try
         {

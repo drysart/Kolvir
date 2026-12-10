@@ -55,7 +55,7 @@ internal interface INativeNodeBuilder
 /// <c>Ended</c> events cannot be raised from here until the crate can name the node that finished.
 /// </para>
 /// </remarks>
-internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeNodeBuilder, INativeStreamSink, INativeAnalyserSink
+internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeNodeBuilder, INativeStreamSink, INativeAnalyserSink, INativeMeterSink
 {
     private readonly AudioContext _context;
     private readonly NativeAudioGraph _graph;
@@ -64,6 +64,13 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     private float* _block;
     private readonly NativeBlockMemoryManager _blockMemory;
     private readonly Dictionary<AudioNodeCore, int> _slots = [];
+
+    /// <summary>The nodes whose arithmetic has failed, so a sticky note is reported once.</summary>
+    private readonly HashSet<AudioNodeCore> _faulted = [];
+
+    /// <summary>How many quanta a context renders before the debug guard starts measuring it.</summary>
+    private const int GuardWarmupQuanta = 2;
+
     private readonly IEndedNotifier?[] _ended = new IEndedNotifier?[64];
     private long _framesRendered;
     private int _quantaRendered;
@@ -184,13 +191,76 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
         int frames = AudioGraphConstants.FramesPerQuantum;
         int offset = BlockOffsetFrames * _channels;
 
+#if DEBUG
+        // The crate counts the allocations its own render thread makes; this counts the managed ones,
+        // which is where an application's processor lives. Without it the guard would measure every
+        // built-in node and none of the one kind of code that is most likely to allocate.
+        //
+        // The warm-up is the walk's, for the walk's reason: the first quanta of a context pay one-time
+        // costs that are nobody's per-quantum allocation, and measuring them would make the guard fire
+        // on every healthy graph.
+        bool guarded = _quantaRendered >= GuardWarmupQuanta;
+        long allocatedBefore = guarded ? GC.GetAllocatedBytesForCurrentThread() : 0;
+#endif
         _graph.Render(new Span<float>(_block + offset, frames * _channels));
+#if DEBUG
+        if (guarded)
+        {
+            long allocatedAfter = GC.GetAllocatedBytesForCurrentThread();
+
+            if (allocatedAfter != allocatedBefore)
+            {
+                throw new InvalidOperationException(
+                    $"The graph allocated {allocatedAfter - allocatedBefore} byte(s) while rendering a quantum. " +
+                    "A node renders from memory the graph owns: an allocation here is a click on a loaded machine " +
+                    "and an invisible one on a quiet one.");
+            }
+        }
+#endif
 
         Interlocked.Exchange(ref _framesRendered, _framesRendered + frames);
         _quantaRendered++;
 
         CollectEnded();
+        CollectFaults();
         FlushEnded();
+    }
+
+    /// <summary>
+    /// Reports the nodes whose arithmetic failed, which the crate notes rather than throws.
+    /// </summary>
+    /// <remarks>
+    /// Two kinds of failure reach this, and both are contained rather than thrown because the render
+    /// thread has nobody to throw at. A runaway filter is stopped inside the crate: it clears its history,
+    /// the rest of the block is silence, and the note it leaves is sticky. An application's processor is
+    /// caught in the trampoline that calls it, which latches the exception and stops calling it - the
+    /// node then writes nothing, which is silence. Either way this reports it once per node, which is
+    /// what the walk produces for one throw.
+    /// </remarks>
+    private void CollectFaults()
+    {
+        foreach (var pair in _slots)
+        {
+            if (_faulted.Contains(pair.Key))
+            {
+                continue;
+            }
+
+            if (pair.Key.Native?.Kind == KolvirAudioAbi.NodeIir && _graph.IirFaulted(pair.Value))
+            {
+                _faulted.Add(pair.Key);
+                ReportFault(
+                    $"{pair.Key.Name} diverged while rendering and has been silenced, so nothing "
+                    + "non-finite reaches the output.");
+            }
+            else if (pair.Key.Native?.Kind == KolvirAudioAbi.NodeWorklet
+                && _graph.WorkletFault(pair.Value) is { } fault)
+            {
+                _faulted.Add(pair.Key);
+                ReportFault(
+                    $"{pair.Key.Name} threw while rendering and is no longer called: {fault.Message}");
+            }
+        }
     }
 
     /// <summary>
@@ -518,6 +588,12 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
         _graph.ReadAnalyserByteFrequencyData(node.NativeIndex, buffer);
         buffer.CopyTo(destination);
     }
+
+    /// <summary>Reads the gain reduction one node's compressor is applying, in decibels.</summary>
+    /// <param name="node">The compressor's core.</param>
+    /// <returns>Zero when the node was never built, which is what a silent compressor reports.</returns>
+    public float Reduction(AudioNodeCore node) =>
+        HasSlot(node) ? _graph.Reduction(node.NativeIndex) : 0f;
 
     /// <summary>Applies what the ring carried in, up to the same bound the managed walk applies.</summary>
     private void ApplyCommands()

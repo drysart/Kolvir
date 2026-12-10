@@ -709,6 +709,31 @@ int32_t kolvir_node_set_loop_points(struct Control *control,
 uint64_t kolvir_graph_ended(struct Graph *graph);
 
 /**
+ * The gain reduction one node's compressor is applying, in decibels - zero or negative.
+ *
+ * A reading rather than a parameter, and the one thing about a compressor an application shows: the
+ * number under a meter. It is zero for a node that does not compress, which is the same answer a
+ * compressor that is not reducing gives.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer, or null.
+ */
+float kolvir_node_reduction(struct Graph *graph, uint32_t node);
+
+/**
+ * Whether one node's recursive filter has diverged and been silenced.
+ *
+ * The note is sticky: it is set the first time the filter produces a non-finite sample, and it stays
+ * set, so an application that polls this reads one fault rather than one per quantum. A filter that
+ * is reconfigured does not clear it - the node it was is the node that broke.
+ *
+ * # Safety
+ * `graph` must be a live graph pointer, or null.
+ */
+uint32_t kolvir_node_iir_faulted(struct Graph *graph,
+                                 uint32_t node);
+
+/**
  * Takes the note that one node ended, and returns whether it had one.
  *
  * [`kolvir_graph_ended`] is the tally; this is which node, which is what an application needs,
@@ -1206,6 +1231,24 @@ int32_t kolvir_node_set_target_at_time(struct Control *control,
                                        float value,
                                        double time,
                                        double time_constant);
+
+/**
+ * Follows a value curve over a window, then holds its last sample.
+ *
+ * The samples are copied into a box the control half keeps for the graph's whole life, because the
+ * curve is read for as long as its event is in force and the value after the window is still its last
+ * sample. An event is a fixed record; this is how a variable-length one travels.
+ *
+ * # Safety
+ * `control` must be a live control pointer, and `samples` must name `count` readable `f32`s.
+ */
+int32_t kolvir_node_set_value_curve(struct Control *control,
+                                    int32_t node,
+                                    uint32_t param,
+                                    const float *samples,
+                                    uint32_t count,
+                                    double time,
+                                    double duration);
 
 /**
  * Ramps a parameter geometrically to a value at a time, from where the value would otherwise be.

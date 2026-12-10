@@ -544,6 +544,46 @@ pub unsafe extern "C" fn kolvir_graph_ended(graph: *mut Graph) -> u64 {
     }
 }
 
+/// The gain reduction one node's compressor is applying, in decibels - zero or negative.
+///
+/// A reading rather than a parameter, and the one thing about a compressor an application shows: the
+/// number under a meter. It is zero for a node that does not compress, which is the same answer a
+/// compressor that is not reducing gives.
+///
+/// # Safety
+/// `graph` must be a live graph pointer, or null.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_reduction(graph: *mut Graph, node: u32) -> f32 {
+    if graph.is_null() {
+        return 0.0;
+    }
+
+    match unsafe { (*graph).node(node as usize) } {
+        Some(found) => found.reduction(),
+        None => 0.0,
+    }
+}
+
+/// Whether one node's recursive filter has diverged and been silenced.
+///
+/// The note is sticky: it is set the first time the filter produces a non-finite sample, and it stays
+/// set, so an application that polls this reads one fault rather than one per quantum. A filter that
+/// is reconfigured does not clear it - the node it was is the node that broke.
+///
+/// # Safety
+/// `graph` must be a live graph pointer, or null.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_iir_faulted(graph: *mut Graph, node: u32) -> u32 {
+    if graph.is_null() {
+        return 0;
+    }
+
+    match unsafe { (*graph).node(node as usize) } {
+        Some(found) if found.iir_faulted() => 1,
+        _ => 0,
+    }
+}
+
 /// Takes the note that one node ended, and returns whether it had one.
 ///
 /// [`kolvir_graph_ended`] is the tally; this is which node, which is what an application needs,
@@ -1627,6 +1667,45 @@ pub unsafe extern "C" fn kolvir_node_set_target_at_time(
     }
 
     if control.set_target(node as usize, param as usize, value, time, time_constant) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Follows a value curve over a window, then holds its last sample.
+///
+/// The samples are copied into a box the control half keeps for the graph's whole life, because the
+/// curve is read for as long as its event is in force and the value after the window is still its last
+/// sample. An event is a fixed record; this is how a variable-length one travels.
+///
+/// # Safety
+/// `control` must be a live control pointer, and `samples` must name `count` readable `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_set_value_curve(
+    control: *mut Control,
+    node: i32,
+    param: u32,
+    samples: *const f32,
+    count: u32,
+    time: f64,
+    duration: f64,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 || samples.is_null() {
+        return INVALID_ARGUMENT;
+    }
+
+    if count < 2 {
+        return REFUSED;
+    }
+
+    let values = unsafe { slice::from_raw_parts(samples, count as usize) };
+
+    if control.set_value_curve(node as usize, param as usize, values, time, duration) {
         OK
     } else {
         REFUSED

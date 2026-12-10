@@ -162,6 +162,7 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         _nativeIndex = context.Renderer is INativeNodeBuilder builder ? builder.Add(this) : NoNativeNode;
         StreamSink = context.Renderer as INativeStreamSink;
         AnalyserSink = context.Renderer as INativeAnalyserSink;
+        MeterSink = context.Renderer as INativeMeterSink;
 
         // Now that the slot is known, the mode the node was built with reaches the crate: a native node
         // is materialized with the engine's defaults, and a splitter built `Explicit` would have mixed
@@ -214,6 +215,17 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     /// flat while the sound was perfect. This is the way to the ring the walk actually writes.
     /// </remarks>
     internal INativeAnalyserSink? AnalyserSink { get; }
+
+    /// <summary>
+    /// What a native graph offers a node that reports a reading, or null under a renderer that walks the
+    /// managed ones.
+    /// </summary>
+    /// <remarks>
+    /// A compressor's gain reduction is a number an application draws rather than hears, so it is the
+    /// same kind of correctness an analyser's readings are: the native graph computes it, and this is
+    /// the way to the number it computed.
+    /// </remarks>
+    internal INativeMeterSink? MeterSink { get; }
 
     /// <summary>
     /// Starts this source in a native graph as well, when it has one.

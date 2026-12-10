@@ -130,12 +130,22 @@ internal static class TestGraph
     /// <summary>A realtime context whose driver only renders when the test asks it to.</summary>
     /// <param name="sampleRate">The rate to render at.</param>
     /// <param name="channels">How many channels the output has.</param>
-    public static (AudioContext Context, RecordingSink Sink) Realtime(int sampleRate = 48_000, int channels = 1)
+    /// <param name="managed">
+    /// True to render through the walk whatever the default names. A test that builds a bare core, or that
+    /// compares a graph it built itself against the walk, is a test about the walk and has to say so.
+    /// </param>
+    public static (AudioContext Context, RecordingSink Sink) Realtime(
+        int sampleRate = 48_000,
+        int channels = 1,
+        bool managed = false)
     {
         var sink = new RecordingSink { Rate = sampleRate, Channels = channels };
         var context = new AudioContext(
             new AudioContextOptions { SampleRate = sampleRate, ChannelCount = channels },
-            created => new RealtimeDriver(created, manual: true, () => sink));
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            managed
+                ? created => new GraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
 
         return (context, sink);
     }
