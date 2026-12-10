@@ -587,6 +587,20 @@ int32_t kolvir_graph_add_node(struct Control *control,
                               float max_delay);
 
 /**
+ * Gives up a node and returns the slot it held for the next registration.
+ *
+ * The node stops rendering at the next quantum boundary, every edge to or from it goes with it, and
+ * the slot comes back to the next `add` - which is what a voice needs, because it makes one stream
+ * source per playback. Retiring a slot twice is not an error; retiring one the graph never had is.
+ *
+ * # Safety
+ * `control` must be a pointer [`kolvir_graph_control`] returned, and the graph it belongs to must be
+ * live.
+ */
+int32_t kolvir_graph_retire_node(struct Control *control,
+                                 uint32_t node);
+
+/**
  * Adds an `IIRFilterNode` whose coefficients arrive with it, and returns its slot.
  *
  * The coefficients are copied here, on the calling thread, and normalized by `a0` - the managed

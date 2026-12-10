@@ -13,6 +13,9 @@ pub enum CommandKind {
     /// A slot exists and holds a node of the given kind: nothing may render it yet.
     Register,
 
+    /// A slot's node is gone: its edges go with it and the slot is free for the next registration.
+    Retire,
+
     /// Make one edge between two node ports.
     Connect,
 
@@ -261,6 +264,15 @@ impl Command {
             outputs: config.outputs as u32,
             params: config.params as u32,
             max_delay: config.max_delay,
+            ..Self::empty()
+        }
+    }
+
+    /// Asks for a slot's node to be given up, edges and all, so the slot can be used again.
+    pub const fn retire(node: usize) -> Self {
+        Self {
+            kind: CommandKind::Retire,
+            node: node as u32,
             ..Self::empty()
         }
     }

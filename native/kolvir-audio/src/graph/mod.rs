@@ -1434,10 +1434,13 @@ impl Node {
         // beginning, unstarted, which is what a freshly built node is.
         self.source = SourceState::NONE;
         self.oscill = OscState::NONE;
-        // A slot is registered once and never again - the registration above refuses any slot but the
-        // next free one - so this cannot be dropping a response the walk still holds. It is here for
-        // the promise a placeholder makes rather than for a case that happens.
+        // A slot is registered once per node, and may be registered again after the node that held it
+        // was retired - so the pieces a node owns are put down here before its successor's are handed
+        // over. A response is the largest of them, and a curve is the one with no mailbox to travel
+        // back in: a slot that held a shaper keeps no transfer function for whatever is registered
+        // next.
         self.convolver = None;
+        self.curve = None;
         self.analyser = std::ptr::null();
         // A worklet's callback is the registration's, and `attach_worklet` hands it over. Until then
         // there is nothing to call, which the walk renders as silence.
@@ -2166,6 +2169,15 @@ pub struct Control {
     /// One ring per slot, for a stream source. Its depth is half a second of the source's rate, which
     /// is far too much to reserve for every slot - and it arrives before the registration that names it.
     streams: UnsafeCell<Vec<Option<Box<StreamData>>>>,
+    /// Slots the render thread has given up, waiting for the application thread to claim them.
+    ///
+    /// The one queue in the graph that runs the other way: the render thread is its producer and the
+    /// application thread its consumer, which is why it is a separate ring rather than a field - the
+    /// push and the pop still happen on one thread each, and that is all a ring needs. A node is a
+    /// claim on a slot for as long as it renders, so without this a graph that makes and breaks nodes -
+    /// which is one stream source per playback for a voice - would run out of slots no matter how
+    /// briefly each node lived.
+    released: Ring<u32>,
     /// How many commands have been pushed, and how many consumed. The pair is what tells the control
     /// half when a box it handed over has come back.
     pushed: AtomicU64,
@@ -2255,6 +2267,7 @@ impl Control {
             osc_waves: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             worklets: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             streams: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
+            released: Ring::with_capacity(|| 0, RING_CAPACITY),
             pushed: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
         }
@@ -2942,6 +2955,15 @@ impl Control {
         self.push(Command::start_source(node, when, offset, duration))
     }
 
+    /// Asks for a slot's node to be given up, along with every edge to and from it.
+    ///
+    /// The slot comes back through [`Control::claim`] once the render thread has applied this, so a
+    /// graph that retires a node may make a new one in the same slot - which is what a voice does, one
+    /// stream source per playback.
+    pub fn retire_node(&self, node: usize) -> bool {
+        self.push(Command::retire(node))
+    }
+
     /// Asks for a buffer source to stop at `when`.
     pub fn stop_source(&self, node: usize, when: f64) -> bool {
         self.push(Command::stop_source(node, when))
@@ -3042,8 +3064,20 @@ impl Control {
         Some(slot)
     }
 
+    /// How many slots the graph has in all, which is the range a node may be named in.
+    pub fn node_capacity(&self) -> usize {
+        self.node_capacity
+    }
+
     /// The next slot, or None when the graph has no room left for one.
+    ///
+    /// A slot the render thread gave up comes first: it is already inside `node_capacity`, and reusing
+    /// it is what keeps a graph that churns nodes from exhausting the capacity it has.
     fn claim(&self) -> Option<usize> {
+        if let Some(released) = self.released.pop() {
+            return Some(released as usize);
+        }
+
         let slot = self.next_slot.fetch_add(1, Ordering::AcqRel);
 
         if slot >= self.node_capacity {
@@ -3052,6 +3086,17 @@ impl Control {
         }
 
         Some(slot)
+    }
+
+    /// Gives a slot back, from the render thread, once its node has been retired.
+    ///
+    /// # Returns
+    /// False when the queue of released slots is full, in which case the slot is not reused - it is
+    /// spent, which is the one thing this may do rather than grow.
+    fn release_slot(&self, slot: usize) -> bool {
+        debug_assert!(slot < self.node_capacity, "a slot the graph never had");
+
+        self.released.push(slot as u32)
     }
 
     /// Queues one command, stamped with its ordinal. Returns false when the queue was full.
@@ -4004,6 +4049,14 @@ impl Graph {
         self.control().stop_source(node, when)
     }
 
+    /// Asks for a node to be given up, with every edge to and from it, from an application thread.
+    ///
+    /// The slot it held is the next one claimed, so a graph that makes and breaks nodes - a voice, one
+    /// stream source per playback - does not grow past the capacity it had.
+    pub fn retire_node(&self, node: usize) -> bool {
+        self.control().retire_node(node)
+    }
+
     /// Asks for a buffer source to repeat, or to stop repeating.
     pub fn set_loop(&self, node: usize, enabled: bool) -> bool {
         self.control().set_loop(node, enabled)
@@ -4131,12 +4184,20 @@ impl Graph {
                     return;
                 };
 
-                // Slots are claimed in order by one producer, so the next registration is the next
-                // slot. Anything else means a command was lost or reordered, which is worth a count
-                // rather than a guess.
-                if node != self.slots || node >= self.nodes.len() {
+                // Slots are claimed in order by one producer, so the next registration is either the
+                // next slot or one a retirement handed back. Anything else means a command was lost,
+                // reordered, or named a node that is still there - which is worth a count rather than a
+                // guess.
+                if node >= self.nodes.len()
+                    || node > self.slots
+                    || (node < self.slots && self.nodes[node].kind.is_some())
+                {
                     self.refused += 1;
                     return;
+                }
+
+                if node == self.slots {
+                    self.slots += 1;
                 }
 
                 let config = Config {
@@ -4268,7 +4329,6 @@ impl Graph {
                     None => {}
                 }
 
-                self.slots += 1;
                 self.order_dirty = true;
             }
 
@@ -4306,6 +4366,39 @@ impl Graph {
                     target_port: target_port as u8,
                 });
                 self.order_dirty = true;
+            }
+
+            CommandKind::Retire => {
+                if node >= self.slots {
+                    self.refused += 1;
+                    return;
+                }
+
+                // A node disposed twice is the same request twice rather than a fault, and a slot that
+                // is already dead has nothing left to give up.
+                if self.nodes[node].kind.is_none() {
+                    return;
+                }
+
+                // The edges that leave it live on the nodes they arrive at, so the node cannot see them
+                // itself - which is why this is a scan rather than a walk of its own lists.
+                for other in 0..self.slots {
+                    self.nodes[other].incoming.retain(|edge| edge.source != node);
+                }
+
+                // What makes it stop rendering is that nothing names it any more: the walk is built
+                // from the destination backwards, so a slot with no edges is not in the order at all.
+                // Its own state is left as it is, because nothing will read it - and clearing its
+                // planes would be a write into memory a re-registration is about to write anyway.
+                self.nodes[node].kind = None;
+                self.nodes[node].incoming.clear();
+                self.order_dirty = true;
+
+                // The application thread is the one that hands slots out, so it has to be told: a node
+                // that was retired is a slot that can be claimed again.
+                if !self.control().release_slot(node) {
+                    self.refused += 1;
+                }
             }
 
             CommandKind::Disconnect => {
@@ -6137,6 +6230,64 @@ mod tests {
         for sample in graph.block() {
             assert_eq!(*sample, 0.25);
         }
+    }
+
+    #[test]
+    fn a_retired_node_gives_its_slot_back() {
+        // A voice makes one stream source per playback, so a graph that never reused a slot would run
+        // out of capacity after as many playbacks as it had slots - which is minutes of a song.
+        let mut graph = Graph::new(RATE, 1);
+
+        let source = graph.reserve_node(NodeKind::Constant).expect("a slot");
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        assert!(graph.enqueue_connect(source, DESTINATION));
+        assert!(graph.enqueue_set_value(source, 0, 0.5));
+        graph.render_quantum();
+
+        assert_eq!(0.5, graph.block()[0]);
+        assert_eq!(2, graph.node_count(), "the destination and the constant");
+
+        assert!(graph.retire_node(source));
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "a retired node is not in the walk");
+
+        let replacement = graph.reserve_node(NodeKind::Gain).expect("a slot");
+        graph.render_quantum();
+
+        assert_eq!(source, replacement, "the retired slot is the one handed out next");
+        assert_eq!(2, graph.node_count(), "and the graph did not grow to hold it");
+    }
+
+    #[test]
+    fn a_retired_nodes_edges_go_with_it() {
+        // The edges into a node live on the node, so retiring one is the only way to be sure a chain
+        // that is half gone stops rendering: a gain left in the walk with its input cut is silence, and
+        // a gain whose input is still patched in is a node nobody asked to keep.
+        let mut graph = Graph::new(RATE, 1);
+
+        let source = graph.add_node(NodeKind::Constant);
+        assert!(graph.start_source(source, 0.0, 0.0, 0.0));
+        let gain = graph.add_node(NodeKind::Gain);
+        graph.connect(source, gain).expect("connects");
+        graph.connect(gain, DESTINATION).expect("connects");
+        assert!(graph.enqueue_set_value(source, 0, 1.0));
+        assert!(graph.enqueue_set_value(gain, 0, 0.5));
+        graph.render_quantum();
+
+        assert_eq!(0.5, graph.block()[0]);
+
+        assert!(graph.retire_node(gain));
+        graph.render_quantum();
+
+        assert_eq!(0.0, graph.block()[0], "the edge to the destination went with it");
+        assert_eq!(0, graph.refused_commands(), "and nothing about it was a refusal");
+
+        // A second retirement is the same request twice rather than a fault, which matters because a
+        // dispose that runs twice is not something a caller can be asked not to do.
+        assert!(graph.retire_node(gain));
+        graph.render_quantum();
+        assert_eq!(0, graph.refused_commands());
     }
 
     #[test]

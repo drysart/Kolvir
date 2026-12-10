@@ -337,6 +337,66 @@ public sealed class NativeAudioGraphTests
         }
     }
 
+    [TestMethod]
+    public void ANativeSlotComesBackWhenItsNodeIsRetired()
+    {
+        // Four slots is smaller than this test is long on purpose: without reuse the fifth add would be
+        // refused, and that is exactly the leak a voice would have - one stream source per playback.
+        using var native = NativeAudioGraph.Create(Rate, 1, nodeCapacity: 4);
+
+        var slots = new List<int>();
+
+        for (int i = 0; i < 12; i++)
+        {
+            int slot = native.Add(new SimpleNodeSpec { Kind = KolvirAudioAbi.NodeGain });
+
+            Assert.IsTrue(slot > 0, $"the gain of pass {i} was built");
+            slots.Add(slot);
+
+            Assert.IsTrue(native.RetireNode(slot), "and given up again");
+
+            // The retirement is a command like any other, so it takes a quantum to arrive.
+            native.Render(new float[128]);
+        }
+
+        Assert.IsTrue(slots.Distinct().Count() < slots.Count, "some slots were handed out twice");
+    }
+
+    [TestMethod]
+    public void ADisposedNodeStopsPlayingThroughTheNativeRenderer()
+    {
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount));
+
+        var source = new ConstantSourceNode(context);
+        var gain = new GainNode(context);
+
+        source.Offset.Value = 0.5f;
+        gain.Gain.Value = 0.5f;
+
+        source.Connect(gain).Connect(context.Destination);
+        source.Start();
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, 2);
+
+        int heard = sink.Floats().Length;
+
+        Assert.IsTrue(sink.Floats().Any(sample => sample != 0f), "the chain played while it was whole");
+
+        gain.Dispose();
+        TestGraph.Pump(context, 2);
+
+        var all = sink.Floats();
+
+        Assert.IsTrue(all.Skip(heard).All(sample => sample == 0f), "a disposed node stops playing");
+        Assert.IsNull(context.Renderer.LastFault, "and letting it go was not a fault");
+    }
+
     /// <summary>A processor that writes nothing, for the node that exists to be refused.</summary>
     private sealed class NoopProcessor : AudioProcessor
     {

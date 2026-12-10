@@ -144,6 +144,11 @@ internal sealed class NativeAudioGraph : IDisposable
     /// <returns>True when the change was queued.</returns>
     public bool SetCurve(int node, float[] curve) => _graph.SetCurve(node, curve);
 
+    /// <summary>Gives a node up in the native graph, so its slot is the next one built.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <returns>True when the retirement was queued.</returns>
+    public bool RetireNode(int node) => _graph.RetireNode(node);
+
     /// <summary>Starts a source in the native graph, which an unstarted source otherwise never does.</summary>
     /// <param name="node">Its slot.</param>
     /// <param name="when">When it starts, in context seconds.</param>

@@ -429,6 +429,10 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
         _ => throw new InvalidOperationException($"the graph refused the {what}: no such node, or not a stream"),
     };
 
+    /// <summary>Gives a node up, with every edge to and from it, so its slot can be handed out again.</summary>
+    internal bool RetireNode(int node) =>
+        Enqueue(KolvirAudioAbi.RetireNode(_control, node), "retire");
+
     /// <summary>Starts a buffer source at <paramref name="when"/>, from an offset, for a duration.</summary>
     internal bool StartSource(int node, double when, double offset = 0, double duration = 0) =>
         Enqueue(KolvirAudioAbi.StartSource(_control, node, when, offset, duration), "start");

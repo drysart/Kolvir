@@ -320,9 +320,10 @@ What that harness has taught so far, each of which would have been a wrong numbe
 ## The renderer seam
 
 An application does not talk to a graph; it talks to a context, and a context talks to a renderer. That
-is the whole of the seam: `IAudioGraphRenderer` is thirteen members, and everything a graph asks of the
+is the whole of the seam: `IAudioGraphRenderer` is seventeen members, and everything a graph asks of the
 thing that turns it into sound is one of them - a block to fill, a queue to drain, the configuration of
-a node, the two transports a source has, and the note that something ended.
+a node, the two transports a source has, the four settings that have no timeline, and the note that
+something ended.
 
 Two implementations satisfy it. `GraphRenderer` walks the managed processors, which is what the
 library has always done, and `NativeGraphRenderer` builds the same nodes in this crate and renders one
@@ -352,17 +353,22 @@ while the managed side is still there to be the reference.
   a feedback loop through a quarter-second delay, comes out sample for sample the same on both sides
   over a block long enough for the echo to come back - which is the first thing in this port that was
   measured on a graph somebody would actually build rather than a pair of nodes.
+- **A slot goes back when its node does.** A node is a claim on a slot for as long as it renders, so
+  the crate has a retirement: the node leaves the walk, every edge to or from it goes with it, and the
+  slot is the next one a registration gets. That is what makes a voice possible in a native graph at
+  all - one stream source per playback - and without it a graph would work correctly until it had made
+  as many nodes as it had slots and then stop, which is the kind of leak that no amount of correct
+  arithmetic hides. The edges are removed by the scan that has to happen anyway, because the ones that
+  leave a node live on the nodes they arrive at rather than on the node itself.
 - **Twelve of the seventeen nodes can be built natively**, which is every kind whose construction is
   not a block of samples: the sources, the filters, the routing nodes, the shaper, the compressor and
   the analyser. What is left is the buffer source, the convolver and the stream source, whose
   descriptions carry a pointer into memory the node owns, and the worklet, which has no native node at
   all. A test builds all twelve into one graph and gives each a slot, so the list is an inventory
   rather than a claim.
-- **Two members are honest placeholders.** `Retire` removes the node's edges and nothing else, because
-  the crate has no `kolvir_graph_retire_node`; a graph that creates and destroys without bound will
-  exhaust its node capacity, which is what the managed `Voice` does - one stream per playback - so that
-  call is the next thing this needs. And `MarkEnded` is unwired: the crate counts an end but cannot
-  attribute it to a node, so there is nothing to raise.
+- **One member is an honest placeholder.** `MarkEnded` is unwired: the crate counts an end but cannot
+  attribute it to a node, so there is nothing to raise, and an application that waits for a source's
+  `Ended` event hears nothing from a native graph until that is answered.
 
 ## The wavetable bank
 

@@ -271,6 +271,32 @@ pub unsafe extern "C" fn kolvir_graph_add_node(
     }
 }
 
+/// Gives up a node and returns the slot it held for the next registration.
+///
+/// The node stops rendering at the next quantum boundary, every edge to or from it goes with it, and
+/// the slot comes back to the next `add` - which is what a voice needs, because it makes one stream
+/// source per playback. Retiring a slot twice is not an error; retiring one the graph never had is.
+///
+/// # Safety
+/// `control` must be a pointer [`kolvir_graph_control`] returned, and the graph it belongs to must be
+/// live.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_graph_retire_node(control: *mut Control, node: u32) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node as usize >= control.node_capacity() {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.retire_node(node as usize) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
 /// Adds an `IIRFilterNode` whose coefficients arrive with it, and returns its slot.
 ///
 /// The coefficients are copied here, on the calling thread, and normalized by `a0` - the managed

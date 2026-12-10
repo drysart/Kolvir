@@ -317,12 +317,14 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     }
 
     /// <summary>
-    /// Lets a node go: every edge it was feeding is removed, so nothing plays it again.
+    /// Lets a node go: its edges go with it and its slot is the next one a native node is built in.
     /// </summary>
     /// <remarks>
-    /// The slot itself stays allocated, because the crate has no retire and a fixed slot is what keeps
-    /// the render thread from allocating. A graph that creates and destroys nodes without bound will
-    /// exhaust its capacity until that exists, which is a gap worth naming rather than hiding.
+    /// The crate removes the edges on both sides, because the ones that leave a node live on the nodes
+    /// they arrive at - so the loop this used to run over the node's own edges is gone with the gap it
+    /// was a workaround for. What the slot going back buys is the case this exists for: a voice makes one
+    /// stream source per playback, and without reuse a graph would run out of slots after as many
+    /// playbacks as it had.
     /// </remarks>
     private void Retire(AudioNodeCore core)
     {
@@ -331,12 +333,9 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
             return;
         }
 
-        foreach (var edge in core.Outgoing)
+        if (!_graph.RetireNode(slot))
         {
-            if (_slots.TryGetValue(edge.Destination, out int destination))
-            {
-                _graph.Disconnect(slot, edge.Output, destination, edge.Input);
-            }
+            ReportFault($"A {core.Name} could not be retired.");
         }
     }
 

@@ -456,6 +456,9 @@ internal static class KolvirAudioAbi
     [DllImport(Library, EntryPoint = "kolvir_node_stream_buffering", ExactSpelling = true)]
     internal static extern int StreamBuffering(IntPtr graph, int node);
 
+    [DllImport(Library, EntryPoint = "kolvir_graph_retire_node", ExactSpelling = true)]
+    internal static extern int RetireNode(IntPtr control, int node);
+
     [DllImport(Library, EntryPoint = "kolvir_node_start_source", ExactSpelling = true)]
     internal static extern int StartSource(IntPtr control, int node, double when, double offset, double duration);
 
