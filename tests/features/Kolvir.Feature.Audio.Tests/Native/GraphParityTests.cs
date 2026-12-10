@@ -2681,7 +2681,7 @@ public sealed class GraphParityTests
 
         KolvirAudioNative.EnsureLoaded();
 
-        using var graph = KolvirAudioGraph.Create(SampleRate, 1);
+        using var graph = KolvirAudioGraph.Create(SampleRate, 1)!;
         var nativeFirst = graph.AddNode(KolvirAudioAbi.NodeGain);
         var nativeSecond = graph.AddNode(KolvirAudioAbi.NodeGain);
 
