@@ -1,9 +1,9 @@
-name: Audio natives
+﻿name: Audio natives
 
 # Builds the Rust render thread for every RID the audio feature ships, which is what makes
 # Kolvir.Feature.Audio a package a consumer can use without a Rust toolchain: the artifacts land
-# under runtimes/<rid>/native/ in the .nupkg and the feature's build assets copy or embed the right
-# one.
+# under runtimes/<rid>/native/ in the .nupkg, and the feature's build assets embed the one that
+# matches the RID being published.
 #
 # A reusable workflow rather than a job in each caller, because both Packages and Release need it and
 # neither should be able to build a package that differs from the other's.
@@ -49,8 +49,8 @@ jobs:
     name: Build ${{ matrix.rid }}
     needs: list
     strategy:
-      # One RID failing must not hide the other five: which platforms this library builds for is
-      # exactly the question a matrix answers, and a cancelled leg answers nothing.
+      # One RID failing must not hide the others: which platforms this library builds for is exactly
+      # the question a matrix answers, and a cancelled leg answers nothing.
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.list.outputs.rids) }}
@@ -61,11 +61,14 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
+      # The legs that build on the runner itself are the two Windows ones, the two macOS ones, and
+      # Linux x64: the only Linux RID a hosted runner is. Everything else builds in a container of
+      # its own architecture, below, and gets its toolchain there.
+
       # The channel comes out of rust-toolchain.toml rather than being restated, so cargo and the
-      # pinned channel cannot disagree - the same rule the test workflow follows. The musl legs get
-      # their toolchain inside the container, from the same file, so this is skipped for them.
+      # pinned channel cannot disagree - the same rule the test workflow follows.
       - name: Install Rust
-        if: ${{ !contains(matrix.rid, 'musl') }}
+        if: runner.os != 'Linux' || contains(matrix.target, 'x86_64-unknown-linux-gnu')
         shell: bash
         run: |
           set -euo pipefail
@@ -96,83 +99,16 @@ jobs:
           echo LIB=%LIB%>> %GITHUB_ENV%
           echo INCLUDE=%INCLUDE%>> %GITHUB_ENV%
 
-      # cpal's Linux backend links ALSA and its build script finds it with pkg-config. The x64 leg
-      # links the host's copy; the arm64 leg links an arm64 one, which needs the architecture added
-      # to apt's view of the archive and the toolchain named to cargo. The musl legs have neither:
-      # they build inside Alpine, where the compiler already targets musl and alsa-lib is an apk.
+      # cpal's Linux backend links ALSA and its build script finds it with pkg-config. This is the
+      # one leg that builds on the runner, so it is the one leg that installs it here.
       - name: Install ALSA headers
-        if: runner.os == 'Linux' && !contains(matrix.rid, 'musl') && !endsWith(matrix.rid, 'arm64')
+        if: runner.os == 'Linux' && contains(matrix.target, 'x86_64-unknown-linux-gnu')
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
 
-      - name: Install the arm64 Linux toolchain and headers
-        if: runner.os == 'Linux' && !contains(matrix.rid, 'musl') && endsWith(matrix.rid, 'arm64')
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo dpkg --add-architecture arm64
-          # Ubuntu's archive carries arm64 in the ports mirror only, and the images' source file does
-          # not name an architecture at all, so apt would look for an arm64 index in the amd64 archive
-          # and fail. Narrowing the existing source to amd64 and adding ports for arm64 is what makes
-          # an arm64 package name resolve at all. The images are moving from one-line sources to
-          # deb822 stanzas, so both shapes are handled rather than assuming one.
-          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
-          elif [ -f /etc/apt/sources.list ]; then
-            sudo sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list
-          fi
-          . /etc/os-release
-          printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports/\nSuites: %s %s-updates %s-security\nComponents: main universe\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
-            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" \
-            | sudo tee /etc/apt/sources.list.d/ubuntu-ports.sources > /dev/null
-          sudo apt-get update
-
-          # Only the cross compiler is installed. The arm64 ALSA is not: multiarch wants to downgrade
-          # libasound2-data to the version ports carries, and the host's archive has a newer one. A
-          # linker needs files, not an installed package, so the arm64 tree is unpacked into a sysroot
-          # and pkg-config is pointed at it - which leaves the runner's audio packages alone.
-          #
-          # --allow-downgrades is for the C toolchain the cross compiler's dependencies drag in: the
-          # image carries newer gcc and binutils than the base pocket the cross packages come from,
-          # and apt resolves one coherent set from one pocket. Nothing in this job compiles C for the
-          # host except the build scripts cargo runs, which any version builds.
-          #
-          # libc6-dev-arm64-cross is named rather than left to a dependency: it is what carries
-          # crti.o, and a link without it fails at the last step after the whole crate has compiled.
-          sudo apt-get install -y --no-install-recommends --allow-downgrades \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-
-          # Wherever the cross crt files landed, the linker is told, rather than assuming the layout
-          # the toolchain's default search uses on this image.
-          crtdir=$(dirname "$(dpkg -L libc6-dev-arm64-cross | grep -m1 '/crti\.o$')")
-          echo "cross crt files: $crtdir" >> "$GITHUB_STEP_SUMMARY"
-
-          sysroot="$RUNNER_TEMP/arm64-sysroot"
-          mkdir -p "$sysroot" "$RUNNER_TEMP/arm64-debs"
-          cd "$RUNNER_TEMP/arm64-debs"
-          apt-get download libasound2-dev:arm64 libasound2t64:arm64 libasound2-data
-          for deb in *.deb; do dpkg -x "$deb" "$sysroot"; done
-
-          # The linker for the target; pkg-config told that this is a cross build, that every path it
-          # emits belongs under the sysroot, and where the sysroot keeps its .pc files.
-          {
-            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
-            echo "PKG_CONFIG_ALLOW_CROSS=1"
-            echo "PKG_CONFIG_SYSROOT_DIR=$sysroot"
-            echo "PKG_CONFIG_LIBDIR=$sysroot/usr/lib/aarch64-linux-gnu/pkgconfig:$sysroot/usr/share/pkgconfig"
-            if [ -n "$crtdir" ] && [ "$crtdir" != "/usr/aarch64-linux-gnu/lib" ]; then
-              # -B is where gcc looks for its crt files, and it is only worth setting when the
-              # toolchain's own default is not that directory.
-              echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-B$crtdir"
-            fi
-          } >> "$GITHUB_ENV"
-
-      # --target, not a plain host build: the artifact has to be for the RID in the project file's
-      # runtimes/ tree, and a leg's own architecture is only sometimes that RID.
       - name: Build the crate
-        if: ${{ !contains(matrix.rid, 'musl') }}
+        if: runner.os != 'Linux' || contains(matrix.target, 'x86_64-unknown-linux-gnu')
         shell: bash
         env:
-          RID: ${{ matrix.rid }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
@@ -180,22 +116,25 @@ jobs:
           cd native/kolvir-audio
           cargo build --release --locked --target "$TARGET"
 
-      # The musl legs build inside Alpine, which is the only place a musl toolchain and a musl ALSA
-      # are both ordinary: `apk add alsa-lib-dev` gives the library alsa-sys links, and the container's
-      # own gcc targets musl, so nothing is cross-compiled. A Rust musl cdylib built on a glibc host
-      # would link its libc statically instead, which is not what an Alpine application expects of a
-      # shared object.
+      # Everything else builds in a container of its own architecture, which is the one place where
+      # the target's compiler and the target's ALSA are ordinary rather than something to arrange:
       #
-      # arm64 needs QEMU: the runner is x86_64, and the container then believes it is arm64, so its
-      # compiler and its alsa-lib are arm64 and the build is native in every sense that matters but
-      # speed. Emulated rather than cross-compiled because a musl cross toolchain plus an arm64 musl
-      # alsa is two more things to get wrong for one artifact per release.
+      #   * arm64 Linux is the architecture the container is, so its gcc and its libasound2 are arm64
+      #     and nothing is cross-compiled. The runner is x86_64, so that container runs under QEMU.
+      #   * musl is Alpine, where the compiler already targets musl and alsa-lib-dev is the library
+      #     alsa-sys links. A Rust musl cdylib built on a glibc host links its libc statically
+      #     instead, which is not what an Alpine application expects of a shared object.
+      #
+      # This replaced a multiarch apt setup for arm64 that failed twice on archive skew: the cross
+      # toolchain wanted an arm64 libc the host archive and the ports mirror disagreed about, and the
+      # same disagreement wanted to downgrade the runner's libasound2-data. A container of the target
+      # architecture has neither question.
       - name: Install QEMU
-        if: contains(matrix.rid, 'musl') && endsWith(matrix.rid, 'arm64')
+        if: runner.os == 'Linux' && contains(matrix.target, 'aarch64-unknown-linux')
         uses: docker/setup-qemu-action@v3
 
-      - name: Build the crate in Alpine
-        if: contains(matrix.rid, 'musl')
+      - name: Build the crate in a container of the target architecture
+        if: runner.os == 'Linux' && !contains(matrix.target, 'x86_64-unknown-linux-gnu')
         shell: bash
         env:
           RID: ${{ matrix.rid }}
@@ -203,15 +142,29 @@ jobs:
         run: |
           set -euo pipefail
           CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)"$/\1/p' native/kolvir-audio/rust-toolchain.toml)
+
           platform=linux/amd64
           case "$TARGET" in aarch64-*) platform=linux/arm64 ;; esac
-          echo "building $RID as $platform on $CHANNEL"
 
+          case "$TARGET" in
+            *-musl)
+              image=alpine:3.21
+              install='apk add --no-cache bash curl build-base alsa-lib-dev pkgconf'
+              ;;
+            *)
+              image=ubuntu:24.04
+              install='apt-get update && apt-get install -y --no-install-recommends curl build-essential pkg-config libasound2-dev ca-certificates'
+              ;;
+          esac
+
+          echo "building $RID as $platform in $image on $CHANNEL"
+          # sh rather than bash, because Alpine does not have bash until the install below runs - and
+          # nothing in these three commands needs it.
           docker run --rm --platform "$platform" \
             -v "$PWD:/work" -w /work/native/kolvir-audio \
-            -e TARGET="$TARGET" -e CHANNEL="$CHANNEL" \
-            alpine:3.21 sh -eu -c '
-              apk add --no-cache bash curl build-base alsa-lib-dev pkgconf >/dev/null
+            -e TARGET="$TARGET" -e CHANNEL="$CHANNEL" -e INSTALL="$install" \
+            "$image" sh -eu -c '
+              eval "$INSTALL" >/dev/null
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
                 | sh -s -- -y --profile minimal --default-toolchain "$CHANNEL" >/dev/null
               export PATH="$HOME/.cargo/bin:$PATH"
@@ -219,13 +172,10 @@ jobs:
               cargo build --release --locked --target "$TARGET"
             '
 
-      # The container wrote them; the runner only reads them, which is why the ownership does not
-      # matter here and does matter to anything that would try to delete them as this user.
-      - name: Hand the musl artifact back to the runner
-        if: contains(matrix.rid, 'musl')
+      # The container wrote them as root; the runner reads them and the next step copies one out.
+      - name: Hand the artifacts back to the runner
+        if: runner.os == 'Linux' && !contains(matrix.target, 'x86_64-unknown-linux-gnu')
         shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
         run: sudo chown -R "$(id -u):$(id -g)" native/kolvir-audio/target
 
       # The artifact, staged in the shape the package packs: <rid>/native/<file>. It is staged
@@ -233,8 +183,7 @@ jobs:
       # directory, so each leg's artifact holds its own RID folder and the pack job merges them all
       # into runtimes/<rid>/native/ without a list of names to keep straight.
       #
-      # The name is cargo's, derived from the platform the same way kolvir-audio.targets derives it,
-      # and a file that is not there is a leg that built nothing rather than a package with a hole.
+      # The name is cargo's, derived from the platform the same way kolvir-audio.targets derives it.
       - name: Stage the artifact
         shell: bash
         env:
@@ -247,11 +196,20 @@ jobs:
             osx-*) name=libkolvir_audio.dylib ;;
             *)     name=libkolvir_audio.so ;;
           esac
+
           artifact="native/kolvir-audio/target/$TARGET/release/$name"
           if [ ! -f "$artifact" ]; then
-            echo "::error::cargo reported success but $artifact is missing"
+            # Cargo writes straight to target/release when the target it was given is the machine it
+            # is running on, which is every container leg: the container *is* the target.
+            artifact="native/kolvir-audio/target/release/$name"
+          fi
+
+          if [ ! -f "$artifact" ]; then
+            echo "::error::cargo reported success but neither target/$TARGET/release/$name nor target/release/$name exists"
+            find native/kolvir-audio/target -maxdepth 4 -name "$name" || true
             exit 1
           fi
+
           # A file that is empty or a few bytes is a build that produced a stub; the smallest real
           # artifact of this crate is measured in hundreds of kilobytes.
           size=$(wc -c < "$artifact")
@@ -259,6 +217,7 @@ jobs:
             echo "::error::$artifact is only $size bytes, which is not a library"
             exit 1
           fi
+
           mkdir -p "$RUNNER_TEMP/runtimes/$RID/native"
           cp "$artifact" "$RUNNER_TEMP/runtimes/$RID/native/$name"
           echo "$RID: $name, $size bytes" >> "$GITHUB_STEP_SUMMARY"
