@@ -132,7 +132,16 @@ jobs:
           # image carries newer gcc and binutils than the base pocket the cross packages come from,
           # and apt resolves one coherent set from one pocket. Nothing in this job compiles C for the
           # host except the build scripts cargo runs, which any version builds.
-          sudo apt-get install -y --no-install-recommends --allow-downgrades gcc-aarch64-linux-gnu
+          #
+          # libc6-dev-arm64-cross is named rather than left to a dependency: it is what carries
+          # crti.o, and a link without it fails at the last step after the whole crate has compiled.
+          sudo apt-get install -y --no-install-recommends --allow-downgrades \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+          # Wherever the cross crt files landed, the linker is told, rather than assuming the layout
+          # the toolchain's default search uses on this image.
+          crtdir=$(dirname "$(dpkg -L libc6-dev-arm64-cross | grep -m1 '/crti\.o$')")
+          echo "cross crt files: $crtdir" >> "$GITHUB_STEP_SUMMARY"
 
           sysroot="$RUNNER_TEMP/arm64-sysroot"
           mkdir -p "$sysroot" "$RUNNER_TEMP/arm64-debs"
@@ -147,6 +156,11 @@ jobs:
             echo "PKG_CONFIG_ALLOW_CROSS=1"
             echo "PKG_CONFIG_SYSROOT_DIR=$sysroot"
             echo "PKG_CONFIG_LIBDIR=$sysroot/usr/lib/aarch64-linux-gnu/pkgconfig:$sysroot/usr/share/pkgconfig"
+            if [ -n "$crtdir" ] && [ "$crtdir" != "/usr/aarch64-linux-gnu/lib" ]; then
+              # -B is where gcc looks for its crt files, and it is only worth setting when the
+              # toolchain's own default is not that directory.
+              echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-B$crtdir"
+            fi
           } >> "$GITHUB_ENV"
 
       # --target, not a plain host build: the artifact has to be for the RID in the project file's
