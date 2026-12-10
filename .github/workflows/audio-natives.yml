@@ -124,11 +124,15 @@ jobs:
           sudo apt-get update
 
           # Only the cross compiler is installed. The arm64 ALSA is not: multiarch wants to downgrade
-          # libasound2-data to the version ports carries, and the host's archive has a newer one, so
-          # apt refuses and forcing it would mean downgrading a package the runner is using. A linker
-          # needs files, not an installed package, so the arm64 tree is unpacked into a sysroot and
-          # pkg-config is pointed at it.
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          # libasound2-data to the version ports carries, and the host's archive has a newer one. A
+          # linker needs files, not an installed package, so the arm64 tree is unpacked into a sysroot
+          # and pkg-config is pointed at it - which leaves the runner's audio packages alone.
+          #
+          # --allow-downgrades is for the C toolchain the cross compiler's dependencies drag in: the
+          # image carries newer gcc and binutils than the base pocket the cross packages come from,
+          # and apt resolves one coherent set from one pocket. Nothing in this job compiles C for the
+          # host except the build scripts cargo runs, which any version builds.
+          sudo apt-get install -y --no-install-recommends --allow-downgrades gcc-aarch64-linux-gnu
 
           sysroot="$RUNNER_TEMP/arm64-sysroot"
           mkdir -p "$sysroot" "$RUNNER_TEMP/arm64-debs"
