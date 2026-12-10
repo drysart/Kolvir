@@ -208,13 +208,16 @@ jobs:
           fi
 
           if [ ! -f "$artifact" ]; then
-            artifact=$(find "$GITHUB_WORKSPACE" -name "$name" -type f -print -quit)
+            artifact=$(find "$GITHUB_WORKSPACE" -name "$name" -print -quit)
             echo "staged by search: ${artifact:-nothing found}"
           fi
 
           if [ ! -f "$artifact" ]; then
             echo "::error::cargo reported success but no $name was found under $GITHUB_WORKSPACE"
-            find native/kolvir-audio -maxdepth 2 -type d || true
+            find native/kolvir-audio/target -maxdepth 4 -type d || true
+            find native/kolvir-audio/target -name '*.so*' -o -name '*.dylib*' -o -name '*.dll' | head -n 20 || true
+            ls -la "native/kolvir-audio/target/$TARGET/release" 2>/dev/null | head -n 20 || true
+            ls -la native/kolvir-audio/target/release 2>/dev/null | head -n 20 || true
             exit 1
           fi
 
