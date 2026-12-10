@@ -170,8 +170,9 @@ jobs:
 
             # Restore with the runtime identifier first, which is what NETSDK1112 asks for when the
             # pack for it turns out not to be in the assets file: publish's own restore is quieter
-            # about it and reports the missing pack instead of why it is missing.
-            dotnet restore app.csproj -r "$rid" -v m "$@"
+            # about it and reports the missing pack instead of why it is missing. The identifier is
+            # already among the arguments this was called with.
+            dotnet restore app.csproj -v m "$@"
             dotnet publish app.csproj -c Release -o "$out" -v q --nologo --no-restore "$@"
 
             natives=$(find "$out" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*' | wc -l | tr -d ' ')
