@@ -100,12 +100,13 @@
   <ItemGroup>
     <!-- The glob's own subfolders are what supply the RID: packing this tree under runtimes/ keeps
          the <rid>/native/ path each artifact was staged with, so PackagePath is the root and the
-         item's relative directory does the rest. -->
-    <None Include="native\runtimes\*\native\*"
+         item's relative directory does the rest. Forward slashes throughout, because this file is
+         evaluated on three operating systems and one of them does not read a backslash as one. -->
+    <None Include="native/runtimes/*/native/*"
           Pack="true"
-          PackagePath="runtimes\"
+          PackagePath="runtimes/"
           Visible="false"
-          Condition="Exists('native\runtimes')" />
+          Condition="Exists('native/runtimes')" />
   </ItemGroup>
 
   <Target Name="KolvirAudioRequireNativesToPack"

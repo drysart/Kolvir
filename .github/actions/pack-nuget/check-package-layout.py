@@ -96,13 +96,13 @@ def inspect(path, rid_map=None):
 	try:
 		package = zipfile.ZipFile(path)
 	except (OSError, zipfile.BadZipFile) as error:
-		return [f'cannot be read as a package: {error}'], [], [], []
+		return [f'cannot be read as a package: {error}'], [], [], [], []
 
 	with package:
 		names = package.namelist()
 		nuspec = next((name for name in names if name.lower().endswith('.nuspec')), None)
 		if nuspec is None:
-			return ['no .nuspec in the package'], [], [], []
+			return ['no .nuspec in the package'], [], [], [], []
 		root = ET.fromstring(package.read(nuspec))
 		package_id = root.find('./{*}metadata/{*}id')
 
@@ -113,6 +113,11 @@ def inspect(path, rid_map=None):
 	# and asking them for one would be inventing a rule.
 	if rids and package_id is not None and package_id.text == 'Kolvir.Feature.Audio':
 		problems.extend(check_natives(path, names, rids, rid_map))
+
+	# What the package actually holds, printed whether or not it is right: a missing RID is either a
+	# tree that never reached the project or a path that packed differently from how it is spelled
+	# here, and those two are told apart by looking rather than by another CI run.
+	natives = sorted(name for name in names if 'kolvir_audio' in name or 'runtimes/' in name)
 
 	folders = sorted({name.split('/')[1] for name in names
 					  if name.startswith('lib/') and name.count('/') >= 2})
@@ -142,7 +147,7 @@ def inspect(path, rid_map=None):
 
 	documented = sorted({name.split('/')[1] for name in names
 						 if name.startswith('lib/') and name.lower().endswith('.xml')})
-	return problems, folders, groups, documented
+	return problems, folders, groups, documented, natives
 
 
 def main(paths, rid_map=None):
@@ -152,7 +157,7 @@ def main(paths, rid_map=None):
 
 	status = 0
 	for path in paths:
-		problems, folders, groups, documented = inspect(path, rid_map)
+		problems, folders, groups, documented, natives = inspect(path, rid_map)
 		print(f'### {path}')
 		print()
 		print('| platform | lib/ folder | dependency group | documentation |')
@@ -164,6 +169,12 @@ def main(paths, rid_map=None):
 			if group not in folders:
 				print(f'| {group} | **missing** | yes | n/a |')
 		print()
+		if natives:
+			print('| native | path |')
+			print('| --- | --- |')
+			for name in natives:
+				print(f'| {name.split("/")[1]} | `{name}` |')
+			print()
 		for problem in problems:
 			print(f'error: {path}: {problem}')
 		status |= 1 if problems else 0
