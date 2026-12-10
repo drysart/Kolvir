@@ -40,7 +40,8 @@ public sealed class StereoPannerNode : IAudioNode, IAudioNodeInternal
             [Pan],
             ChannelCountMode.Max,
             channelCount: 2,
-            fixedOutputChannels: [2]);
+            fixedOutputChannels: [2],
+            native: new SimpleNodeSpec { Kind = KolvirAudioAbi.NodePanner });
     }
 
     /// <summary>The position, a-rate, from -1 (hard left) through 0 (centre) to 1 (hard right).</summary>

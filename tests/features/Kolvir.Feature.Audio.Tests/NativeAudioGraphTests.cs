@@ -300,6 +300,43 @@ public sealed class NativeAudioGraphTests
         return sink.Floats();
     }
 
+    [TestMethod]
+    public void EveryNodeWithANativeDescriptionBuildsOne()
+    {
+        // The list a renderer needs before it can be the default: a node with no description is a node a
+        // native context cannot build, so this row is the inventory of what a native graph can hold today.
+        // The arithmetic is already pinned by the parity cases; what this says is that the description
+        // reaches the crate and takes a slot of its own.
+        using var context = new AudioContext(new AudioContextOptions { SampleRate = Rate, ChannelCount = 2 });
+        using var native = NativeAudioGraph.Create(Rate, 2);
+
+        IAudioNode[] nodes =
+        [
+            new GainNode(context),
+            new ConstantSourceNode(context),
+            new BiquadFilterNode(context),
+            new StereoPannerNode(context),
+            new ChannelSplitterNode(context, 2),
+            new ChannelMergerNode(context, 2),
+            new DelayNode(context, 1),
+            new DynamicsCompressorNode(context),
+            new WaveShaperNode(context),
+            new IIRFilterNode(context, [0.5, 0.5], [1.0]),
+            new OscillatorNode(context),
+            new AnalyserNode(context),
+        ];
+
+        var slots = new HashSet<int>();
+
+        foreach (var node in nodes)
+        {
+            int slot = native.Build(Core(node));
+
+            Assert.IsTrue(slot > 0, $"{node.GetType().Name} was built natively");
+            Assert.IsTrue(slots.Add(slot), $"{node.GetType().Name} took a slot of its own");
+        }
+    }
+
     /// <summary>A processor that writes nothing, for the node that exists to be refused.</summary>
     private sealed class NoopProcessor : AudioProcessor
     {

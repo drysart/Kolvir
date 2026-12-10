@@ -352,6 +352,12 @@ while the managed side is still there to be the reference.
   a feedback loop through a quarter-second delay, comes out sample for sample the same on both sides
   over a block long enough for the echo to come back - which is the first thing in this port that was
   measured on a graph somebody would actually build rather than a pair of nodes.
+- **Twelve of the seventeen nodes can be built natively**, which is every kind whose construction is
+  not a block of samples: the sources, the filters, the routing nodes, the shaper, the compressor and
+  the analyser. What is left is the buffer source, the convolver and the stream source, whose
+  descriptions carry a pointer into memory the node owns, and the worklet, which has no native node at
+  all. A test builds all twelve into one graph and gives each a slot, so the list is an inventory
+  rather than a claim.
 - **Two members are honest placeholders.** `Retire` removes the node's edges and nothing else, because
   the crate has no `kolvir_graph_retire_node`; a graph that creates and destroys without bound will
   exhaust its node capacity, which is what the managed `Voice` does - one stream per playback - so that

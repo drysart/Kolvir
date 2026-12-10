@@ -73,7 +73,8 @@ public sealed class IIRFilterNode : IAudioNode, IAudioNodeInternal
             new IirProcessor(context, numerator, denominator),
             [],
             ChannelCountMode.Max,
-            channelCount: 2);
+            channelCount: 2,
+            native: new IirNodeSpec(numerator, denominator) { Kind = KolvirAudioAbi.NodeIir });
     }
 
     /// <inheritdoc/>

@@ -52,7 +52,8 @@ public sealed class DynamicsCompressorNode : IAudioNode, IAudioNodeInternal
             _processor,
             [Threshold, Knee, Ratio, Attack, Release],
             ChannelCountMode.Max,
-            channelCount: 2);
+            channelCount: 2,
+            native: new SimpleNodeSpec { Kind = KolvirAudioAbi.NodeCompressor });
     }
 
     /// <summary>The level above which it compresses, in decibels.</summary>
