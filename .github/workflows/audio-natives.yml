@@ -118,12 +118,15 @@ jobs:
             sudo sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list
           fi
           . /etc/os-release
-          printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports/\nSuites: %s\nComponents: main universe\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
-            "$VERSION_CODENAME" \
+          # The same suites the host archive offers, not just the base one: apt will not install an
+          # arm64 -dev package beside the host's own when the two came from different pockets of the
+          # archive, because the newer amd64 data package declares a Breaks on the older arm64 one.
+          printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports/\nSuites: %s %s-updates %s-security\nComponents: main universe\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
+            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" \
             | sudo tee /etc/apt/sources.list.d/ubuntu-ports.sources > /dev/null
           sudo apt-get update
           # The linker for the target, and the arm64 ALSA the crate's device backend links against.
-          sudo apt-get install -y gcc-aarch64-linux-gnu libasound2-dev:arm64
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libasound2-dev:arm64
 
       # pkg-config looks for the host's .pc files unless it is told the build is a cross build, and
       # it has to search the arm64 tree rather than the host's for the -dev package just installed.
