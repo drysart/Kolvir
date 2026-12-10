@@ -1,15 +1,28 @@
 <Project>
 
-  <!-- Builds the Rust render thread for the host and puts the library beside whatever consumed it.
+  <!-- The Rust render thread, put where a consuming application can load it.
 
-       Imported by Directory.Build.targets, because this repository's projects reference the feature
-       by project and a ProjectReference imports nothing. A NuGet consumer gets the packaged
-       equivalent instead, and this file does nothing there: the crate directory does not exist in a
-       package, which is the first condition on the target.
+       This file has two lives, and every target in it is conditioned on which one it is in:
 
-       It runs only for something that can be executed - an application or a test host - that
-       references the feature. A library that references it has nothing to load a native from, and
-       running cargo once per referencing project would be four invocations for one artifact. -->
+        * In this repository the library is not a package asset - it is compiled here, by cargo, from
+          native/kolvir-audio. Directory.Build.targets imports this file for every project, and the
+          target below builds the crate for the host and copies the artifact beside the executable.
+        * In a package the library arrives under runtimes/&lt;rid&gt;/native/, built for each RID by the
+          packaging workflow and packed by Kolvir.Feature.Audio.csproj. The crate directory does not
+          exist, so nothing is compiled, and the targets below copy the host's copy beside the
+          executable and fold it into an AOT publish.
+
+       One file rather than two that have to agree: it is packed as
+       buildTransitive/Kolvir.Feature.Audio.targets and imported here by path, the arrangement
+       src/core/Kolvir/buildTransitive/Kolvir.targets already uses for Skia.
+
+       native/runtimes.txt is the list of RIDs a package carries. This file derives a RID's artifact
+       name and folder from the RID alone, so the two cannot disagree about anything but which RIDs
+       exist - and that is what the pack check compares.
+
+       Everything here runs only for something that can be executed - an application or a test host -
+       that references the feature. A library has nothing to load a native from, and running cargo
+       once per referencing project would be four invocations for one artifact. -->
 
   <PropertyGroup>
     <!-- Overridable, so a machine that keeps its toolchain somewhere else can say so. -->
@@ -28,22 +41,39 @@
     <!-- The artifact is chosen by the host rather than by the target framework: the engine runs
          wherever the test host or the application runs, so a net10.0 test project on Windows still
          needs the Windows library. NETCoreSdkRuntimeIdentifier is the SDK's own name for the host
-         and is defined by the time this file is imported; RuntimeIdentifier is not, because it is
-         empty for the portable builds this repository uses for tests and for the demo.
+         and is defined by the time this file is imported; RuntimeIdentifier is empty for the
+         portable builds this repository uses for tests and for the demo, and is the answer when it
+         is set - a RID-specific build is for that RID whatever it was built on.
 
-         cargo names the artifact per platform, and the package and the loader keep that name:
-         kolvir_audio.dll on Windows, libkolvir_audio.dylib and libkolvir_audio.so elsewhere. -->
+         This is also the folder name the package uses under runtimes/, so one property picks both
+         the cargo artifact and the packed copy. -->
+    <_KolvirAudioHostRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_KolvirAudioHostRid>
     <_KolvirAudioHostRid Condition="'$(_KolvirAudioHostRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_KolvirAudioHostRid>
+
+    <!-- cargo names the artifact per platform, and the package and the loader keep that name:
+         kolvir_audio.dll on Windows, libkolvir_audio.dylib and libkolvir_audio.so elsewhere. -->
     <_KolvirAudioArtifactFileName Condition="$([System.String]::Copy('$(_KolvirAudioHostRid)').StartsWith('win-'))">kolvir_audio.dll</_KolvirAudioArtifactFileName>
     <_KolvirAudioArtifactFileName Condition="$([System.String]::Copy('$(_KolvirAudioHostRid)').StartsWith('osx-'))">libkolvir_audio.dylib</_KolvirAudioArtifactFileName>
     <_KolvirAudioArtifactFileName Condition="'$(_KolvirAudioArtifactFileName)' == ''">libkolvir_audio.so</_KolvirAudioArtifactFileName>
     <_KolvirAudioArtifact>$(KolvirAudioCrateDirectory)target/release/$(_KolvirAudioArtifactFileName)</_KolvirAudioArtifact>
+
+    <!-- Where a package keeps its other platforms' copies. In this repository the folder does not
+         exist and every target that reads it stays inert; in a package it is the package's own
+         runtimes/ tree, because this file sits one folder below it. -->
+    <_KolvirAudioPackagedRuntimes Condition="'$(_KolvirAudioPackagedRuntimes)' == ''">$(MSBuildThisFileDirectory)../runtimes/</_KolvirAudioPackagedRuntimes>
+    <_KolvirAudioPackagedNative>$(_KolvirAudioPackagedRuntimes)$(_KolvirAudioHostRid)/native/$(_KolvirAudioArtifactFileName)</_KolvirAudioPackagedNative>
+  </PropertyGroup>
+
+  <!-- The two kinds of project that have somewhere to put a library and something that could load
+       it. A class library has neither. -->
+  <PropertyGroup>
+    <_KolvirAudioRunnable Condition="'$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe' or '$(IsTestProject)' == 'true'">true</_KolvirAudioRunnable>
   </PropertyGroup>
 
   <Target Name="_KolvirBuildAudioNative"
           Condition="Exists('$(KolvirAudioCrateDirectory)Cargo.toml')
-                     and '@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true'
-                     and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe' or '$(IsTestProject)' == 'true')"
+                     and '$(_KolvirAudioRunnable)' == 'true'
+                     and '@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true'"
           BeforeTargets="Build">
 
     <!-- No Inputs/Outputs on this target: cargo already decides whether anything changed, and a
@@ -62,22 +92,28 @@
     <Copy SourceFiles="$(_KolvirAudioArtifact)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
 
+  <!-- The packaged half needs no build-time copy here, and that is worth writing down because it
+       looks like a gap: the SDK resolves a package's runtime-specific assets for the host RID even in
+       a portable build and puts them under runtimes/&lt;rid&gt;/native/ in the output, and
+       KolvirAudioNative looks there by path because the loader's own probing does not. Measured, and
+       the second location in KolvirAudioNative.Locate is what acts on it. -->
+
   <!-- ============================================================================
        Folding the library into the executable
 
        A NativeAOT publish emits one native executable, and a single-file publish bundles the
-       assemblies, so in either case the library cargo wrote cannot simply sit next to the result: it
-       is either dropped on the floor or left behind as the one file a "single file" publish is not.
-       These targets compress the same artifact and embed it in the consuming application, which
-       KolvirAudioNative extracts to a per-user cache and loads from before the first sound. Set
-       $(EmbedAudioNative) to false to leave it as a loose file beside the executable instead.
+       assemblies, so in either case the library cannot simply sit next to the result: it is either
+       dropped on the floor or left behind as the one file a "single file" publish is not. These
+       targets compress it and embed it in the consuming application, which KolvirAudioNative extracts
+       to a per-user cache and loads from before the first sound. Set $(EmbedAudioNative) to false to
+       leave it as a loose file beside the executable instead.
 
        This mirrors src/core/Kolvir/buildTransitive/Kolvir.targets (Skia) and
        src/features/Kolvir.Feature.Svg/buildTransitive/Kolvir.Feature.Svg.targets (HarfBuzz). The one
        difference is where the library comes from: those two are package assets the build resolved,
-       while this one is an artifact the target above made, so it is located here rather than read out
-       of the package graph. The packaged name is still accepted as a fallback, so a consumer of a
-       feature package that carries one is covered by the same code. -->
+       while this one is either an artifact a target above made in this repository or a copy the
+       package carries for the host's RID - so it is located from either place rather than read out of
+       one package graph. -->
 
   <PropertyGroup>
     <!-- Decided once, so every target below shares one condition. The shape of the test is the same
@@ -120,6 +156,11 @@
        the compile rather than before it: without the dependency a clean build would look for the
        artifact before anything had made it.
 
+       Three sources, in the order that costs least to be wrong about: the artifact cargo just built
+       (this repository), the copy this package carries for the host's RID (a package reference), and
+       whatever the SDK resolved as a native asset for this RID (a package that ships the library
+       another way).
+
        A missing library is an error, unlike in the SVG feature's equivalent. There the native is
        optional per platform; here it is the whole feature, and the failure it would otherwise cause
        is a drop message at the first sound rather than one at the publish. -->
@@ -132,19 +173,23 @@
     <ItemGroup>
       <_KolvirAudioBuiltNative Include="$(_KolvirAudioArtifact)"
                                Condition="Exists('$(_KolvirAudioArtifact)')" />
-      <!-- The packaged name, for a consumer of a feature package that ships the library: cargo's
-           file names, minus the symbol files the same drop can contain. -->
-      <_KolvirAudioPackagedNative Include="@(NativeCopyLocalItems)"
-                                  Condition="('%(_KolvirAudioPackagedNative.Filename)' == 'kolvir_audio' or '%(_KolvirAudioPackagedNative.Filename)' == 'libkolvir_audio')
-                                             and ('%(_KolvirAudioPackagedNative.Extension)' == '.dll' or '%(_KolvirAudioPackagedNative.Extension)' == '.so' or '%(_KolvirAudioPackagedNative.Extension)' == '.dylib')" />
+      <_KolvirAudioPackagedHostNative Include="$(_KolvirAudioPackagedNative)"
+                                      Condition="Exists('$(_KolvirAudioPackagedNative)')" />
+      <!-- The SDK's own resolution, for a RID-specific build of a consumer: cargo's file names, less
+           the symbol files the same drop can contain. -->
+      <_KolvirAudioResolvedNative Include="@(NativeCopyLocalItems)"
+                                  Condition="('%(_KolvirAudioResolvedNative.Filename)' == 'kolvir_audio' or '%(_KolvirAudioResolvedNative.Filename)' == 'libkolvir_audio')
+                                             and ('%(_KolvirAudioResolvedNative.Extension)' == '.dll' or '%(_KolvirAudioResolvedNative.Extension)' == '.so' or '%(_KolvirAudioResolvedNative.Extension)' == '.dylib')" />
       <_KolvirAudioNativeAsset Include="@(_KolvirAudioBuiltNative)"
                                Condition="'@(_KolvirAudioBuiltNative)' != ''" />
-      <_KolvirAudioNativeAsset Include="@(_KolvirAudioPackagedNative)"
-                               Condition="'@(_KolvirAudioBuiltNative)' == ''" />
+      <_KolvirAudioNativeAsset Include="@(_KolvirAudioPackagedHostNative)"
+                               Condition="'@(_KolvirAudioNativeAsset)' == '' and '@(_KolvirAudioPackagedHostNative)' != ''" />
+      <_KolvirAudioNativeAsset Include="@(_KolvirAudioResolvedNative)"
+                               Condition="'@(_KolvirAudioNativeAsset)' == '' and '@(_KolvirAudioResolvedNative)' != ''" />
     </ItemGroup>
 
     <Error Condition="'@(_KolvirAudioNativeAsset)' == ''"
-           Text="Could not find $(_KolvirAudioArtifactFileName) to embed in the executable, so a publish would produce a build that cannot play a sound. Set EmbedAudioNative to false to publish it as a loose file beside the executable instead, or run cargo build --release in $(KolvirAudioCrateDirectory)." />
+           Text="Could not find $(_KolvirAudioArtifactFileName) to embed in the executable, so a publish would produce a build that cannot play a sound. Set EmbedAudioNative to false to publish it as a loose file beside the executable instead. Looked for it at $(_KolvirAudioArtifact), at $(_KolvirAudioPackagedNative), and among the resolved native assets for $(_KolvirAudioHostRid)." />
 
     <PropertyGroup>
       <!-- IntermediateOutputPath is only known at execution time, so the archive path is computed
@@ -192,21 +237,30 @@
        dropped into $(OutDir) is not one of those, so a runtime-specific publish without AOT would
        leave the library behind in bin/ and publish an executable that cannot find it. Adding it to
        the publish list here is what makes `dotnet publish -r <rid>` carry the library that
-       `dotnet build` already put beside the executable. -->
+       `dotnet build` already put beside the executable.
+
+       A package reference needs it for the same reason - the copy the target above made is not in the
+       SDK's list either - so the source is whichever of the two locations has one. -->
   <Target Name="_KolvirAudioIncludeNativeInPublish"
           Condition="'$(_KolvirAudioEmbedNative)' != 'true'
-                     and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe')
+                     and '$(_KolvirAudioRunnable)' == 'true'
                      and ('@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true'
-                          or '@(PackageReference->AnyHaveMetadataValue(&quot;Identity&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true')
-                     and Exists('$(_KolvirAudioArtifact)')"
+                          or '@(PackageReference->AnyHaveMetadataValue(&quot;Identity&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true')"
           DependsOnTargets="_KolvirBuildAudioNative"
           AfterTargets="ComputeFilesToPublish">
     <ItemGroup>
-      <ResolvedFileToPublish Include="$(_KolvirAudioArtifact)">
-        <RelativePath>$(_KolvirAudioArtifactFileName)</RelativePath>
+      <_KolvirAudioPublishNative Include="$(_KolvirAudioArtifact)"
+                                 Condition="Exists('$(_KolvirAudioArtifact)')" />
+      <_KolvirAudioPublishNative Include="$(_KolvirAudioPackagedNative)"
+                                 Condition="'@(_KolvirAudioPublishNative)' == '' and Exists('$(_KolvirAudioPackagedNative)')" />
+    </ItemGroup>
+
+    <ItemGroup>
+      <!-- A self-extracting single-file publish unpacks this at startup, which is what a plain
+           single-file publish of a non-AOT application needs. -->
+      <ResolvedFileToPublish Include="@(_KolvirAudioPublishNative)">
+        <RelativePath>@(_KolvirAudioPublishNative->'%(Filename)%(Extension)')</RelativePath>
         <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-        <!-- A self-extracting single-file publish unpacks this at startup, which is what a plain
-             single-file publish of a non-AOT application needs. -->
         <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
       </ResolvedFileToPublish>
     </ItemGroup>

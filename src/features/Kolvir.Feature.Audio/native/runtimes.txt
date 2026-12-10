@@ -1,0 +1,24 @@
+# The runtime identifiers the audio feature ships a native render thread for, one per line as
+# "<dotnet RID> <rust target triple>". Lines starting with # and blank lines are ignored.
+#
+# One list rather than three, because three places need the same answer and a disagreement between
+# them is silent: the workflow that builds the artifacts, the package that carries them under
+# runtimes/<rid>/native/, and the check that opens the built package and compares its folders with
+# this file. A RID added here and to no other list fails that check; a RID built and listed nowhere
+# ships weight nobody asked for.
+#
+# The artifact names are not listed because they cannot vary: cargo names a cdylib after the
+# platform - kolvir_audio.dll on Windows, libkolvir_audio.dylib on macOS, libkolvir_audio.so
+# everywhere else - and kolvir-audio.targets and KolvirAudioNative both derive it from the RID.
+#
+# Not listed, and why: musl RIDs (a linux-musl-x64 build of this library is a different Rust target
+# and nothing here builds one, so a musl consumer gets no native and therefore no sound), and RIDs
+# for platforms Kolvir has no backend for. Both are additions to this file plus a workflow leg, not
+# a change to anything else.
+
+win-x64 x86_64-pc-windows-msvc
+win-arm64 aarch64-pc-windows-msvc
+linux-x64 x86_64-unknown-linux-gnu
+linux-arm64 aarch64-unknown-linux-gnu
+osx-x64 x86_64-apple-darwin
+osx-arm64 aarch64-apple-darwin

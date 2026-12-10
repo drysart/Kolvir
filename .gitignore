@@ -376,3 +376,8 @@ FodyWeavers.xsd
 docs/_site/
 docs/toc.yml
 docs/reference/controls/
+
+# The per-RID audio artifacts the packaging workflow builds. They are package inputs, not source:
+# `native/runtimes.txt` is the list of them and `.github/workflows/audio-natives.yml` is what makes
+# them, and a checked-in binary would be one nobody can rebuild from a commit.
+src/features/Kolvir.Feature.Audio/native/runtimes/

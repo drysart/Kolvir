@@ -17,11 +17,12 @@ namespace Kolvir.Feature.Audio;
 /// looking for.
 /// </para>
 /// <para>
-/// Two locations on disk, in order, because two kinds of build produce them. A build or a test run
-/// copies the library next to the executable, and that is the only location a portable build's default
-/// probing searches. A RID-specific publish keeps the asset tree under <c>runtimes/&lt;rid&gt;/native/</c>,
-/// which the SDK copies but never puts on the search path - measured, and recorded as D4 of
-/// <c>dev-docs/NATIVE-PACKAGING-PLAN.md</c> - so it is found by path here and not by name.
+/// Two locations on disk, in order, because two shapes of build produce them. A RID-specific build
+/// flattens the library next to the executable, and the build assets copy it there in this
+/// repository as well. A portable build of a package reference keeps the asset tree under
+/// <c>runtimes/&lt;rid&gt;/native/</c> instead, which the runtime never probes, so it is found by path
+/// here and not by name - both shapes measured, and recorded as D4 of
+/// <c>dev-docs/NATIVE-PACKAGING-PLAN.md</c>.
 /// </para>
 /// <para>
 /// A third location exists for the build that has no directory of its own to search. A NativeAOT

@@ -10,10 +10,10 @@ namespace Kolvir.Feature.Audio;
 /// <para>
 /// This is the C# half of the worklet contract, and it exists to be measured rather than recommended:
 /// a worklet written in C# puts the CLR back on the thread that holds the device's deadline, which is
-/// the whole thing the Rust thread was moved out of the CLR to avoid.
-/// dev-docs/NATIVE-PACKAGING-PLAN.md and the prototype's own probe record what that costs, and a
-/// native worklet - <see cref="KolvirAudioAbi.SetWorklet"/> with a function of the application's own
-/// - is the path to prefer.
+/// the whole thing the Rust thread was moved out of the CLR to avoid. native/kolvir-audio/README.md
+/// and the prototype's own probe record what that costs, and a native worklet -
+/// <see cref="KolvirAudioAbi.SetWorklet"/> with a function of the application's own - is the path to
+/// prefer.
 /// </para>
 /// <para>
 /// The containment here is the part that cannot be optional. An exception escaping an

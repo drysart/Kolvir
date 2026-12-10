@@ -1,0 +1,182 @@
+# The native packaging plan
+
+Status: **built.** `Kolvir.Feature.Audio` ships a Rust render thread as a native library, and this
+document is the record of how it reaches a consumer's machine. It is written after the fact for the
+parts that exist and it is explicit about the parts that do not, because the decisions below are the
+kind that are cheap to read and expensive to rediscover: three of them (D4, D6, D7) were measurements,
+not choices.
+
+Paths are relative to the repository root unless they say otherwise.
+
+## What ships
+
+`Kolvir.Feature.Audio.csproj` packs one package, and beside its three `lib/` folders it carries:
+
+```
+buildTransitive/Kolvir.Feature.Audio.targets     the copy, embed and publish targets
+native/runtimes.txt                              the RID list this package was built against
+runtimes/win-x64/native/kolvir_audio.dll
+runtimes/win-arm64/native/kolvir_audio.dll
+runtimes/linux-x64/native/libkolvir_audio.so
+runtimes/linux-arm64/native/libkolvir_audio.so
+runtimes/osx-x64/native/libkolvir_audio.dylib
+runtimes/osx-arm64/native/libkolvir_audio.dylib
+```
+
+Nothing in `runtimes/` is a dependency group: a native asset is not part of one, which is why a
+package with a hole in this tree would install, compile and start on the platform that is missing
+and then have no arithmetic to play a sound with. That silence is what D2 and D8 exist to break.
+
+## D1: `runtimes/<rid>/native/`, six RIDs, six artifacts
+
+The NuGet convention for a runtime-specific asset, so a RID-specific build and a RID-specific publish
+get the right one by the SDK's own resolution rather than by a target of ours. The alternative - one
+library beside the assembly, chosen at build time - cannot work: the assembly is portable and the
+library is not, so one package would carry one platform's sound for all three.
+
+The six are the platforms Kolvir has a backend for, times the two architectures a desktop ships on.
+Not listed, and deliberately: the musl RIDs, which are a different Rust target and nothing here builds
+one, so a musl consumer has no sound; and any platform a backend does not exist for, where a UI
+toolkit is not going to run anyway. Adding one is D7.
+
+## D2: the build asset is one file, for both routes
+
+`src/features/Kolvir.Feature.Audio/native/kolvir-audio.targets` is imported by `Directory.Build.targets`
+for every project in this repository **and** packed as `buildTransitive/Kolvir.Feature.Audio.targets`.
+Every target in it is conditioned on which route it is on:
+
+- In this repository, the crate is here, so `_KolvirBuildAudioNative` runs cargo for the host and
+  copies `native/kolvir-audio/target/release/<file>` into `$(OutDir)`.
+- In a package, `$(KolvirAudioCrateDirectory)Cargo.toml` does not exist, so nothing is compiled, and
+  the copy/embed targets work from the package's own `runtimes/` tree, one folder up from
+  `buildTransitive/`.
+
+One file rather than two that have to agree. The alternative was a second copy of the embed and
+publish targets under `buildTransitive/`, which is the arrangement most packages use and which fails
+the way duplicated MSBuild always fails: one side learns a fix and the other keeps the bug, and the
+difference only shows up on the platform nobody is testing. `src/core/Kolvir/buildTransitive/
+Kolvir.targets` already has this shape for Skia, and this file follows it.
+
+## D3: one RID list, three readers
+
+`native/runtimes.txt` is `<dotnet RID> <rust triple>` per line, and it is read by:
+
+- `.github/workflows/audio-natives.yml`, which builds one artifact per line,
+- `Kolvir.Feature.Audio.csproj`, which packs whatever was staged under `native/runtimes/`, and
+- `.github/actions/pack-nuget/check-package-layout.py --rids <file>`, which opens the built package
+  and fails it if a RID in the list has no `runtimes/<rid>/native/<file>`, or if the package carries
+  a RID the list does not name.
+
+The third reader is the one that matters: the first two agreeing is what makes a package, and the
+third is what proves they did. A workflow leg that quietly stopped producing an artifact leaves the
+package one platform short, and nothing else in the build notices.
+
+## D4: two output shapes, and the loader searches both
+Measured, because the SDK's behaviour is not obvious from any document and the loader has to match it:
+
+| build | where `kolvir_audio.dll` ends up |
+|---|---|
+| a package reference, portable build | beside the executable **and** under `runtimes/win-x64/native/` |
+| a package reference, `RuntimeIdentifier=win-x64` | beside the executable only, flattened |
+| in this repository, cargo builds it | beside the executable (`$(OutDir)`) |
+
+Neither location is on the default DllImport search path when it is the `runtimes/` one: the runtime
+probes the application's directory and the system's, not a per-RID tree inside the output.
+`KolvirAudioNative.Locate` therefore resolves the library by path, in order: beside the executable,
+then `runtimes/<RuntimeInformation.RuntimeIdentifier>/native/`, and only then an embedded archive. Both
+shapes are covered, which is why a consumer needs no build-time copy target for the portable case -
+the SDK has already put the file where the second location looks.
+
+The portable shape is also the one `dotnet test` runs in, which is why the ABI rows in
+`tests/features/Kolvir.Feature.Audio.Tests/Native/KolvirAudioAbiTests.cs` are the first ones that
+would catch a broken delivery: they import from the crate, so the library has to be findable beside
+the test host for any of them to pass, and that is a property of the build rather than of the test.
+
+## D5: a single-file publish needs the loose copy
+
+A portable `PublishSingleFile` publish bundles managed assemblies into one file and extracts native
+ones to a temporary folder at startup, which is not where `Locate` looks. The publish list therefore
+carries the library as its own file with `ExcludeFromSingleFile=true`, so a single-file publish is the
+executable plus one loose `kolvir_audio.*` - measured: a portable single-file publish of a
+package-consuming console application produced `Consumer.exe` (75,989,167 bytes) and
+`kolvir_audio.dll` (377,856 bytes) beside it, and ran.
+
+A NativeAOT publish is the other half and needs no loose file at all: D6.
+
+## D6: the macOS artifact is linked to be shippable
+
+Two flags in `native/kolvir-audio/.cargo/config.toml`, both from measurements on the macOS host and
+neither visible from the crate's source:
+
+- cargo's default install name is an absolute path into the build machine's `target/release`, so a
+  library shipped as built carries `/Users/<builder>/...` with it. A package must not ship that, hence
+  `-Wl,-install_name,@rpath/libkolvir_audio.dylib`.
+- a macOS `.app` bundle re-identifies every dylib it publishes with `install_name_tool`, and that
+  fails with "larger updated load commands do not fit" unless the library was linked with header pad.
+  An application that merely references the feature then cannot publish at all, hence
+  `-Wl,-headerpad_max_install_names`.
+
+## D7: a NativeAOT publish carries the library inside the executable
+
+The same arrangement Skia and HarfBuzz use, and for the same reason: one executable is the premise of
+the publish, so a library cannot sit beside it. The build gzips the artifact, embeds it as
+`Kolvir.Feature.Audio.Native.<file>.gz`, and keeps the loose copy out of the publish output;
+`KolvirAudioNative` extracts it to `%LOCALAPPDATA%\Kolvir\native\audio\<version>-<size>\` (and the
+equivalents on Linux and macOS) and redirects the imports at it.
+
+Measured end to end from a package, cold cache: the publish folder held `Consumer.exe` and
+`Consumer.pdb` and nothing else, and running it produced
+`%LOCALAPPDATA%\Kolvir\native\audio\1.0.0.0-2c083\kolvir_audio.dll` and `renderer=Native`. Measured in
+this repository: the demo publishes to a 30,578,176-byte executable with no loose `kolvir_audio.dll`
+in `publish/`, which is what the `Tests` workflow asserts on every pull request.
+
+macOS is excluded from the embed, as it is for HarfBuzz: a `net10.0-macos` publish is an `.app`
+bundle that already carries its natives as loose files, and folding a library into an executable
+inside a bundle breaks code signing for no gain.
+
+## D8: adding a RID
+
+One line in `native/runtimes.txt`, and the matching leg in `audio-natives.yml` if the platform is not
+one of the three operating systems the matrix runs on. Nothing in the package project or the build
+assets changes: the artifact's file name comes from the RID's prefix and its package path comes from
+the folder it was staged in, so `runtimes/<rid>/native/<file>` is the whole contract. The pack check
+then refuses a package that does not have all of them, which is how a half-added RID fails a pull
+request rather than a consumer.
+
+## D9: the pack refuses a package with no library in it
+
+`dotnet pack` produces a plausible package without any `runtimes/` folder, so the project fails at
+`GenerateNuspec` when `$(KolvirAudioRequireNatives)` is set - which the pack action sets, and nothing
+else does. A developer packing locally without staging the artifacts gets the message that names the
+workflow and the cargo command, rather than a package that plays a sound on their machine and
+nowhere else. The check in D3 is the second gate: it looks at the package that was actually built,
+which is the only thing that can catch a RID that was staged and then dropped.
+
+## What is verified, and how
+
+- `dotnet pack` of the feature with one staged RID produces exactly
+  `runtimes/win-x64/native/kolvir_audio.dll`, `buildTransitive/Kolvir.Feature.Audio.targets` and
+  `native/runtimes.txt`.
+- With the staged tree removed, the pack fails with the D9 message.
+- A console application consuming the **packed** feature, on a cold NuGet cache: builds, resolves the
+  library, reports `RendererKind.Native`; its portable single-file publish (D5) and its NativeAOT
+  single-file publish (D7) both run and both report `Native`.
+- In this repository: 287 audio tests in both renderer modes, the whole solution builds with no
+  warnings, and the demo's NativeAOT publish folds the crate in (D7).
+- Every RID in the list is built by `audio-natives.yml` on the platform it is for, and the pack job
+  refuses to pack until all six artifacts are present.
+
+## Not done
+
+- **The default renderer has not moved.** A context still walks the graph in managed code unless
+  `KOLVIR_AUDIO_NATIVE=1` or the `Kolvir.Feature.Audio.NativeRenderer` switch asks for the native one.
+  The remaining step is a fallback that reports rather than throws: a machine whose RID is not in the
+  package's list - musl, above all - has no library to load, and `CreateRenderer` needs to say that
+  and carry on rather than fail the first sound.
+- **The `cpal` device sink has not been exercised against hardware.** The default feature set builds
+  it on all six RIDs, and every managed test drives the graph through the null sink, so the artifact
+  links and loads - but a release that claims device output on arm64 Linux is claiming something
+  nobody has listened to.
+- **The artifacts are not cached in CI.** Six legs build the crate from nothing on every pull
+  request; a `Swatinem/rust-cache` step keyed on the crate directory and the target would take most of
+  that away, and was left out until the matrix is known to be green on all three operating systems.

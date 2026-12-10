@@ -35,6 +35,47 @@ runs:
       shell: bash
       run: dotnet workload install macos
 
+    # The audio feature's native library, one artifact per RID, built by audio-natives.yml. They are
+    # merged into the tree the project packs from, so the package's runtimes/<rid>/native/ folders are
+    # built on the platform each RID is for rather than on this runner.
+    #
+    # This job cannot build them itself: they need a Rust toolchain on three operating systems, and
+    # the package is packed on one. A caller that forgets to build them fails here rather than
+    # producing a package with no library in it, which is why the count is asserted below.
+    - name: Download the audio natives
+      uses: actions/download-artifact@v4
+      with:
+        pattern: audio-native-*
+        merge-multiple: true
+        path: src/features/Kolvir.Feature.Audio/native/runtimes
+
+    - name: Check the audio natives are there
+      shell: bash
+      run: |
+        set -euo pipefail
+        map=src/features/Kolvir.Feature.Audio/native/runtimes.txt
+        staged=src/features/Kolvir.Feature.Audio/native/runtimes
+        missing=0
+        while read -r rid _; do
+          case "$rid" in ''|'#'*) continue ;; esac
+          case "$rid" in
+            win-*) name=kolvir_audio.dll ;;
+            osx-*) name=libkolvir_audio.dylib ;;
+            *)     name=libkolvir_audio.so ;;
+          esac
+          file="$staged/$rid/native/$name"
+          if [ ! -f "$file" ]; then
+            echo "::error::$file is missing, so the package would have no native library for $rid"
+            missing=1
+          else
+            echo "$rid: $(wc -c < "$file") bytes"
+          fi
+        done < "$map"
+        if [ "$missing" -ne 0 ]; then
+          echo "::error::the audio-natives workflow did not produce every RID in $map"
+          exit 1
+        fi
+
     - name: Pack
       id: pack
       shell: bash
@@ -90,6 +131,7 @@ runs:
             --nologo \
             -p:EnableWindowsTargeting=true \
             -p:KolvirAllPlatforms=true \
+            -p:KolvirAudioRequireNatives=true \
             -p:PackageVersion="$PACKAGE_VERSION" \
             -p:PackageOutputPath="$out" \
             2>&1 | tee "$RUNNER_TEMP/pack-$name.log"
@@ -126,6 +168,7 @@ runs:
         # nothing anywhere reports it. The check opens each package and compares the two lists.
         # See dev-docs/FEATURE-COST-POLICY.md section 4.
         python3 "${{ github.action_path }}/check-package-layout.py" "${packages[@]}" \
+          --rids src/features/Kolvir.Feature.Audio/native/runtimes.txt \
           | tee -a "$GITHUB_STEP_SUMMARY"
 
     - name: Summarise pack errors

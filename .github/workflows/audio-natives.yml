@@ -1,0 +1,193 @@
+name: Audio natives
+
+# Builds the Rust render thread for every RID the audio feature ships, which is what makes
+# Kolvir.Feature.Audio a package a consumer can use without a Rust toolchain: the artifacts land
+# under runtimes/<rid>/native/ in the .nupkg and the feature's build assets copy or embed the right
+# one.
+#
+# A reusable workflow rather than a job in each caller, because both Packages and Release need it and
+# neither should be able to build a package that differs from the other's.
+#
+# The RID list is read from src/features/Kolvir.Feature.Audio/native/runtimes.txt rather than
+# repeated here, so a RID is added in one place. These are the RIDs a package carries; the check in
+# the pack action compares the built package's folders with the same file, so a leg that silently
+# stops producing an artifact fails there instead of shipping a package with a hole in it.
+
+on:
+  workflow_call:
+
+jobs:
+  list:
+    name: Read the RID list
+    runs-on: ubuntu-latest
+    outputs:
+      rids: ${{ steps.read.outputs.rids }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Read the RIDs
+        id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          map=src/features/Kolvir.Feature.Audio/native/runtimes.txt
+          # "<rid> <triple>" per line, comments and blanks dropped. Parsed with awk rather than a
+          # heredoc'd script so the file's own format is the only thing that has to be understood.
+          rids=$(awk '
+            /^[[:space:]]*(#|$)/ { next }
+            { printf "%s{\"rid\":\"%s\",\"target\":\"%s\"}", (n++ ? "," : ""), $1, $2 }
+          ' "$map")
+          if [ -z "$rids" ]; then
+            echo "::error::$map lists no RIDs, so the package would carry no native library"
+            exit 1
+          fi
+          echo "rids=[$rids]" >> "$GITHUB_OUTPUT"
+          echo "### RIDs: $rids" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.rid }}
+    needs: list
+    strategy:
+      # One RID failing must not hide the other five: which platforms this library builds for is
+      # exactly the question a matrix answers, and a cancelled leg answers nothing.
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.list.outputs.rids) }}
+    # Derived from the RID rather than listed beside it, so the two cannot disagree. A RID's prefix
+    # is what its platform is, which is the same rule the artifact's file name follows.
+    runs-on: ${{ startsWith(matrix.rid, 'win-') && 'windows-latest' || startsWith(matrix.rid, 'osx-') && 'macos-latest' || 'ubuntu-latest' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # The channel comes out of rust-toolchain.toml rather than being restated, so cargo and the
+      # pinned channel cannot disagree - the same rule the test workflow follows.
+      - name: Install Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)"$/\1/p' native/kolvir-audio/rust-toolchain.toml)
+          echo "Installing the pinned toolchain: $CHANNEL"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$CHANNEL"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add "${{ matrix.target }}"
+
+      # The ARM64 MSVC tools, because a Rust MSVC target links with the arch's own linker and library
+      # set. vcvarsall is what exports them - PATH, LIB and INCLUDE together - and the environment it
+      # produces is passed to the later steps through GITHUB_ENV. Discovering Visual Studio first
+      # makes a runner image without the ARM64 component fail here, naming what is missing, rather
+      # than in a link error that reads like a problem with the crate.
+      - name: Prepare the ARM64 toolchain
+        if: runner.os == 'Windows' && endsWith(matrix.rid, 'arm64')
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath`) do set "VSPATH=%%i"
+          if not defined VSPATH (
+            echo Could not find a Visual Studio with the ARM64 C++ toolset, which is what links an arm64 artifact.
+            exit /b 1
+          )
+          call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x64_arm64 >nul
+          if errorlevel 1 exit /b 1
+          echo PATH=%PATH%>> %GITHUB_ENV%
+          echo LIB=%LIB%>> %GITHUB_ENV%
+          echo INCLUDE=%INCLUDE%>> %GITHUB_ENV%
+
+      # cpal's Linux backend links ALSA and its build script finds it with pkg-config. The x64 leg
+      # links the host's copy; the arm64 leg links an arm64 one, which needs the architecture added
+      # to apt's view of the archive and the toolchain named to cargo.
+      - name: Install ALSA headers
+        if: runner.os == 'Linux' && !endsWith(matrix.rid, 'arm64')
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
+      - name: Install the arm64 Linux toolchain and headers
+        if: runner.os == 'Linux' && endsWith(matrix.rid, 'arm64')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture arm64
+          # Ubuntu's archive carries arm64 in the ports mirror only, and the images' source file does
+          # not name an architecture at all, so apt would look for an arm64 index in the amd64 archive
+          # and fail. Narrowing the existing source to amd64 and adding ports for arm64 is what lets
+          # an arm64 -dev package install beside the host's own. The images are moving from one-line
+          # sources to deb822 stanzas, so both shapes are handled rather than assuming one.
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          elif [ -f /etc/apt/sources.list ]; then
+            sudo sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list
+          fi
+          . /etc/os-release
+          printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports/\nSuites: %s\nComponents: main universe\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
+            "$VERSION_CODENAME" \
+            | sudo tee /etc/apt/sources.list.d/ubuntu-ports.sources > /dev/null
+          sudo apt-get update
+          # The linker for the target, and the arm64 ALSA the crate's device backend links against.
+          sudo apt-get install -y gcc-aarch64-linux-gnu libasound2-dev:arm64
+
+      # pkg-config looks for the host's .pc files unless it is told the build is a cross build, and
+      # it has to search the arm64 tree rather than the host's for the -dev package just installed.
+      - name: Point cargo and pkg-config at the arm64 sysroot
+        if: runner.os == 'Linux' && endsWith(matrix.rid, 'arm64')
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig" >> "$GITHUB_ENV"
+
+      # --target, not a plain host build: the artifact has to be for the RID in the project file's
+      # runtimes/ tree, and a leg's own architecture is only sometimes that RID.
+      - name: Build the crate
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd native/kolvir-audio
+          cargo build --release --locked --target "$TARGET"
+
+      # The artifact, staged in the shape the package packs: <rid>/native/<file>. It is staged
+      # outside the checkout because this is how it travels: the upload's archive root is this
+      # directory, so each leg's artifact holds its own RID folder and the pack job merges the six
+      # into runtimes/<rid>/native/ without six names to keep straight.
+      #
+      # The name is cargo's, derived from the platform the same way kolvir-audio.targets derives it,
+      # and a file that is not there is a leg that built nothing rather than a package with a hole.
+      - name: Stage the artifact
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          case "$RID" in
+            win-*) name=kolvir_audio.dll ;;
+            osx-*) name=libkolvir_audio.dylib ;;
+            *)     name=libkolvir_audio.so ;;
+          esac
+          artifact="native/kolvir-audio/target/$TARGET/release/$name"
+          if [ ! -f "$artifact" ]; then
+            echo "::error::cargo reported success but $artifact is missing"
+            exit 1
+          fi
+          # A file that is empty or a few bytes is a build that produced a stub; the smallest real
+          # artifact of this crate is measured in hundreds of kilobytes.
+          size=$(wc -c < "$artifact")
+          if [ "$size" -lt 65536 ]; then
+            echo "::error::$artifact is only $size bytes, which is not a library"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/runtimes/$RID/native"
+          cp "$artifact" "$RUNNER_TEMP/runtimes/$RID/native/$name"
+          echo "$RID: $name, $size bytes" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the artifact
+        uses: actions/upload-artifact@v4
+        with:
+          # One artifact per RID, holding <rid>/native/<file>; the pack action merges them.
+          name: audio-native-${{ matrix.rid }}
+          path: ${{ runner.temp }}/runtimes
+          if-no-files-found: error

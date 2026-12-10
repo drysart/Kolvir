@@ -23,8 +23,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The audio feature's native library per RID, on the platform each RID is for; the pack job below
+  # folds them into the feature package. Release has to build them the same way Packages does, or a
+  # released package could differ from the one the pull request validated.
+  natives:
+    name: Build the audio natives
+    uses: ./.github/workflows/audio-natives.yml
+
   publish:
     name: Build ${{ github.ref_name }} and publish it
+    needs: [natives]
     # macOS, for the same reason the packages workflow uses it: the packages include a
     # net10.0-macos assembly and only macOS has that workload.
     runs-on: xcode-27

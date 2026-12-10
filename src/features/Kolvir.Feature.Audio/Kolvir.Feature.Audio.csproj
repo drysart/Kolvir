@@ -75,4 +75,51 @@
     <Compile Include="linux\**\*.cs" />
   </ItemGroup>
 
+  <!-- The native render thread, as a package carries it.
+
+       `native/kolvir-audio.targets` is the build asset, and it is the same file this repository
+       imports by path: in a package the crate directory does not exist, so its cargo target is
+       inert and its copy, embed and publish targets work from the runtimes/ tree below instead. -->
+
+  <ItemGroup>
+    <None Include="native\kolvir-audio.targets" Pack="true" PackagePath="buildTransitive\Kolvir.Feature.Audio.targets" />
+    <!-- The canonical RID list, shipped so that a consumer, a bug report and the pack check all read
+         the same file rather than three copies of a six-line table. -->
+    <None Include="native\runtimes.txt" Pack="true" PackagePath="native\runtimes.txt" />
+  </ItemGroup>
+
+  <!-- The per-RID artifacts. The packaging workflow builds one per RID from native/runtimes.txt and
+       stages them here as native/runtimes/<rid>/native/<file>; %(RecursiveDir) is what turns that
+       tree into the package's own runtimes/<rid>/native/ folders, so adding a RID to the list and a
+       leg to the workflow needs nothing here.
+
+       The folder is a build output and is not in the source tree, so a plain `dotnet pack` produces a
+       package without them - which is why the pack action sets KolvirAudioRequireNatives and this
+       project refuses to pack without them when it does. A developer packing locally gets the error
+       message rather than a package that cannot play a sound on any platform but their own. -->
+  <ItemGroup>
+    <!-- The glob's own subfolders are what supply the RID: packing this tree under runtimes/ keeps
+         the <rid>/native/ path each artifact was staged with, so PackagePath is the root and the
+         item's relative directory does the rest. -->
+    <None Include="native\runtimes\*\native\*"
+          Pack="true"
+          PackagePath="runtimes\"
+          Visible="false"
+          Condition="Exists('native\runtimes')" />
+  </ItemGroup>
+
+  <Target Name="KolvirAudioRequireNativesToPack"
+          BeforeTargets="GenerateNuspec"
+          Condition="'$(KolvirAudioRequireNatives)' == 'true'">
+    <ItemGroup>
+      <_KolvirAudioPackedRuntimes Include="native\runtimes\*\native\*" />
+    </ItemGroup>
+
+    <Error Condition="'@(_KolvirAudioPackedRuntimes)' == ''"
+           Text="No native artifacts were staged under native\runtimes, so this package would be one that cannot play a sound on any platform. Build them with the workflow (.github/workflows/audio-natives.yml) or by hand with `cargo build --release --locked --target &lt;triple&gt;` for each RID in native\runtimes.txt, staged as native\runtimes\&lt;rid&gt;\native\&lt;artifact&gt;." />
+
+    <Error Condition="!Exists('native\runtimes.txt')"
+           Text="native\runtimes.txt is the list of RIDs this package carries and is packed with it; it is missing, so the package would not say what it holds." />
+  </Target>
+
 </Project>

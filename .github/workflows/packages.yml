@@ -15,10 +15,12 @@ on:
     branches: [develop]
     paths:
       - '.github/workflows/packages.yml'
+      - '.github/workflows/audio-natives.yml'
       - '.github/actions/pack-nuget/**'
       - 'Directory.Build.props'
       - 'Directory.Build.targets'
       - 'Kolvir.slnx'
+      - 'native/**'
       - 'src/core/**'
       - 'src/backends/**'
       - 'src/backends-diagnostics/**'
@@ -34,8 +36,17 @@ permissions:
   contents: read
 
 jobs:
+  # The audio feature's native library, built for one RID per artifact on the platform that RID is
+  # for. The pack job downloads them into the tree the feature packs from, so a package carries a
+  # runtimes/<rid>/native/ folder for every RID rather than only for the one this runner happens to
+  # be.
+  natives:
+    name: Build the audio natives
+    uses: ./.github/workflows/audio-natives.yml
+
   pack:
     name: Pack every package
+    needs: [natives]
     # The packages include a net10.0-macos assembly and only macOS supplies that workload.
     # EnableWindowsTargeting, which the action sets, brings the Windows reference pack to the same
     # runner so one job produces every package.

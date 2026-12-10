@@ -8539,12 +8539,19 @@ header it cannot read, on every machine, whether or not there is anything to hea
 that is corrupt further in surfaces at playback as a faulted voice rather than as silence. There is no
 whole-file decode and no decoded-size limit: WAV and raw PCM stream like the compressed formats.
 
-**The Rust render thread is a third native library, and it folds into an AOT publish the same way.**
-`native/kolvir-audio.targets` builds it with cargo, and it is the one native here the build *makes*
-rather than resolves from a package, so it needs its own arrangement: when `PublishAot` is on and the
-project being published is an application, the same file's later targets gzip the artifact, embed it
-as `Kolvir.Feature.Audio.Native.kolvir_audio.dll.gz`, and keep the loose copy out of the publish
-output. `KolvirAudioNative` extracts it on first use to
+**The Rust render thread is a third native library, and it reaches an application two ways.**
+`native/kolvir-audio.targets` builds it with cargo for the host when the crate is in the tree, which
+is every project in this repository that references the feature and can be executed - that is the
+build you are running when `dotnet test` or the demo needs it, and it needs a Rust toolchain. A NuGet
+consumer needs no toolchain at all: the package carries a prebuilt library per RID under
+`runtimes/<rid>/native/`, and `KolvirAudioNative.Locate` finds it beside the executable or in that
+tree, whichever shape the SDK produced for the build being run
+([NATIVE-PACKAGING-PLAN.md](NATIVE-PACKAGING-PLAN.md) D4 has the measurements).
+
+For a publish, the same file's later targets fold the library into the output. When `PublishAot` is on
+and the project being published is an application, they gzip the artifact, embed it as
+`Kolvir.Feature.Audio.Native.kolvir_audio.dll.gz`, and keep the loose copy out of the publish output.
+`KolvirAudioNative` extracts it on first use to
 `%LOCALAPPDATA%\Kolvir\native\audio\<version>-<size>\kolvir_audio.dll` (`~/.local/share/Kolvir` on
 Linux, `~/Library/Application Support/Kolvir` on macOS) and redirects the imports at it. Nothing has
 to call it: `NativeAudioGraph.Create` loads the library before it makes a graph, which is the same
@@ -8554,13 +8561,22 @@ bytes and the extracted library 375,296 - and a NativeAOT publish of an applicat
 a native context starts, extracts, and reports `RendererKind.Native`. Set `EmbedAudioNative` to
 `false` for the old shape, and the publish is the executable plus a loose `kolvir_audio.*` again.
 
-Two things about that are worth knowing rather than discovering. The audio artifact used to reach
+Three things about that are worth knowing rather than discovering. The audio artifact used to reach
 `bin/` and stop there: a target that copies a file into `$(OutDir)` is not something `dotnet publish`
 knows about, so a RID-specific publish *without* AOT produced a folder that could not find the
 library either. The same targets now add it to the publish list in that case, which is why
-`dotnet publish -r win-x64` carries what `dotnet build` already had. And macOS is excluded for the
-reason the HarfBuzz native is: a `net10.0-macos` publish is an `.app` bundle that already carries its
-natives as loose files.
+`dotnet publish -r win-x64` carries what `dotnet build` already had, and why a portable single-file
+publish ends up with one loose `kolvir_audio.*` beside the executable rather than an extraction the
+loader cannot see. And macOS is excluded from the embed for the reason the HarfBuzz native is: a
+`net10.0-macos` publish is an `.app` bundle that already carries its natives as loose files.
+
+Packing the feature locally - `dotnet pack src/features/Kolvir.Feature.Audio` - needs the per-RID
+artifacts staged under `native/runtimes/<rid>/native/` first, and the pack says so rather than
+producing a package with no library in it. They are built by
+`.github/workflows/audio-natives.yml`, which reads `native/runtimes.txt`; by hand, it is
+`cargo build --release --locked --target <triple>` once per line of that file. CI sets
+`KolvirAudioRequireNatives` and nothing else does, which is the whole of the difference between a
+package that ships and one a developer is inspecting.
 
 ### The processing graph
 

@@ -745,18 +745,20 @@ renders, and every frame is still a number a gain in [0, 1] could produce.
 
 ## Not done
 
-This is an exploration branch. Deliberately absent:
+This is an exploration branch. What is genuinely outstanding:
 
-- Per-RID artifact builds, and the packages `dev-docs/NATIVE-PACKAGING-PLAN.md` describes.
-- The `cpal` device sink has not been exercised against hardware, so latency reporting and callback
-  sizing are unverified.
-- The managed binding is a prototype's API surface, not the one this would ship behind: there is no
-  `AudioProcessor` / `AudioWorkletNode` shape over it yet, and nothing in the graph selects it.
-  `KolvirAudioEngine`, `KolvirAudioGraph` and the worklet path are reached by the tests and by
-  `csharp/Probe`.
-- **The graph's own seam** has landed since this was written: `NativeGraphRenderer` is a second
-  `IAudioGraphRenderer`, chosen by `Kolvir.Feature.Audio.NativeRenderer` or `KOLVIR_AUDIO_NATIVE=1`, and
-  everything except the stream source's feeder renders through it sample for sample. See "The renderer
-  seam" above for what is left and why the default has not moved.
-
-Decide whether to move forward before any of the above is written.
+- **The `cpal` device sink has not been exercised against hardware.** It links on all six RIDs the
+  package ships, so this is about latency reporting and callback sizing rather than about whether the
+  artifact builds. Everything else in this library is driven by the managed tests through the null
+  sink.
+- **The default renderer has not moved to this one.** `NativeGraphRenderer` is a second
+  `IAudioGraphRenderer` that renders every node the graph has, chosen by
+  `Kolvir.Feature.Audio.NativeRenderer` or `KOLVIR_AUDIO_NATIVE=1`; an application that asks for
+  neither still walks the graph in managed code. See "The renderer seam" above for what is left, and
+  `dev-docs/NATIVE-PACKAGING-PLAN.md` for the delivery that has to be in place before the default can
+  move: a RID the package does not carry has no library to load, and that has to degrade rather than
+  fail.
+- **The managed binding's shape is a prototype's.** `KolvirAudioEngine`, `KolvirAudioGraph` and the
+  worklet path were the first C# over this ABI; the shipped seam is `NativeGraphRenderer` and the
+  managed `AudioProcessor` / `AudioWorkletNode` surface over it, which is what the tests and the demo
+  drive.
