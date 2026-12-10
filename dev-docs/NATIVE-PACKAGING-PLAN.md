@@ -49,6 +49,15 @@ like a corrupt file. The musl artifacts are built on Alpine, where the compiler 
 and alsa-lib is an `apk` - a Rust musl cdylib built on a glibc host links its libc statically instead,
 which is not what an Alpine application expects of a shared object.
 
+Alpine alone was not enough, and the way it failed is worth recording because nothing anywhere said so:
+musl targets link `crt-static` by default, and a static target has no shared objects, so rustc does
+not fail. It warns `dropping unsupported crate type `cdylib` for target `x86_64-unknown-linux-musl``,
+builds the rlib, and reports the profile finished. Cargo calls that success and the package is left
+with no library to carry. `.cargo/config.toml` turns crt-static off for both musl triples, which makes
+the library link against the host's musl dynamically - also the only kind an Alpine process can load,
+since one carrying its own libc would put a second allocator in the process that `dlopen`s it. The
+build checks the resulting `NEEDED` entry rather than trusting the flag.
+
 Not listed, and deliberately: any platform a backend does not exist for, where a UI toolkit is not
 going to run anyway. Adding one is D8.
 

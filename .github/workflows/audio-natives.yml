@@ -204,7 +204,7 @@ jobs:
               # process that loads this.
               case "$TARGET" in *-musl)
                 if ! readelf -d "$staged/$NAME" | grep -q 'NEEDED.*libc'; then
-                  echo "::error::$NAME does not link against the host's musl libc"
+                  echo "::error::$NAME does not link against the musl libc of the system"
                   readelf -d "$staged/$NAME"
                   exit 1
                 fi
