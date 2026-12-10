@@ -89,7 +89,11 @@ internal interface IAudioGraphRenderer
     /// <param name="node">The oscillator.</param>
     /// <param name="real">The cosine coefficients.</param>
     /// <param name="imag">The sine coefficients.</param>
-    void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag);
+    /// <param name="normalize">
+    /// Whether the table is scaled to unit energy, which is the wave's own flag rather than a choice here:
+    /// a wave built with normalization disabled sounds at the level its coefficients named.
+    /// </param>
+    void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag, bool normalize);
 
     /// <summary>Tells the renderer a filter's response changed after it was built.</summary>
     /// <param name="node">The filter.</param>

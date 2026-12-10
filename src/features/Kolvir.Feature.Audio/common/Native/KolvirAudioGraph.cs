@@ -184,8 +184,10 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
     /// <param name="node">The oscillator's slot.</param>
     /// <param name="real">The cosine coefficients; index 0 is the ignored DC term.</param>
     /// <param name="imag">The sine coefficients, the same length.</param>
-    internal bool SetPeriodicWave(int node, float[] real, float[] imag) =>
-        Enqueue(KolvirAudioAbi.SetPeriodicWave(_control, node, real, imag, (uint)real.Length), "wave");
+    internal bool SetPeriodicWave(int node, float[] real, float[] imag, bool normalize = true) =>
+        Enqueue(
+            KolvirAudioAbi.SetPeriodicWave(_control, node, real, imag, (uint)real.Length, normalize ? 1u : 0u),
+            "wave");
 
     /// <summary>Gives a convolver a new impulse response, or takes its old one away.</summary>
     /// <param name="node">The convolver's slot.</param>

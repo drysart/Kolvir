@@ -690,6 +690,64 @@ public sealed class NativeAudioGraphTests
         return (spectrum, analyser.FrequencyBinCount);
     }
 
+    [TestMethod]
+    public void ADescribedWorkletRunsOnBothSides()
+    {
+        // A worklet is the one node whose work stays in C# - it is application code - so the crate calls
+        // back into the processor rather than reproducing it. What is new here is that a node built the
+        // ordinary way is built natively at all and gets the same samples through that callback.
+        var walked = RenderWorkletNode(native: false);
+        var rendered = RenderWorkletNode(native: true);
+
+        CollectionAssert.AreEqual(walked, rendered, "a worklet, walked and native");
+        Assert.IsTrue(walked.Any(sample => sample != 0f), "the worklet ran");
+    }
+
+    /// <summary>Renders a constant through a doubling worklet, both ways.</summary>
+    /// <param name="native">Whether to build the nodes in the crate instead of walking them.</param>
+    /// <returns>The interleaved output, as the sink received it.</returns>
+    private static float[] RenderWorkletNode(bool native)
+    {
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            native
+                ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
+
+        var source = new ConstantSourceNode(context);
+        var worklet = new AudioWorkletNode<DoublingProcessor>(context, () => new DoublingProcessor());
+
+        source.Offset.Value = 0.25f;
+
+        source.Connect(worklet).Connect(context.Destination);
+        source.Start();
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, 2);
+
+        return sink.Floats();
+    }
+
+    /// <summary>The smallest worklet that can be told apart from a passthrough.</summary>
+    private sealed class DoublingProcessor : AudioProcessor
+    {
+        public override TimeSpan TailTime => TimeSpan.Zero;
+
+        public override unsafe void Process(in AudioQuantum quantum)
+        {
+            var input = quantum.GetInput(0, 0);
+            var output = quantum.GetOutput(0, 0);
+
+            for (int frame = 0; frame < quantum.Frames; frame++)
+            {
+                output[frame] = input[frame] * 2f;
+            }
+        }
+    }
+
     /// <summary>A processor that writes nothing, for the node that exists to be refused.</summary>
     private sealed class NoopProcessor : AudioProcessor
     {

@@ -406,7 +406,7 @@ internal sealed unsafe class GraphRenderer : IAudioGraphRenderer
     }
 
     /// <inheritdoc/>
-    public void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag)
+    public void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag, bool normalize)
     {
     }
 

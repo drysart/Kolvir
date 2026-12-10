@@ -110,7 +110,14 @@ public sealed class AudioWorkletNode<TProcessor> : IAudioNode, IAudioNodeInterna
             _processor,
             _parameters,
             ChannelCountMode.Max,
-            channelCount: 2);
+            channelCount: 2,
+            // A worklet is the one node whose work stays in C#: it is application code, so the crate
+            // calls back into this processor rather than reproducing it. Everything else about the
+            // node - its ports, its parameters, its edges - is the graph's.
+            native: new WorkletNodeSpec(numberOfInputs, numberOfOutputs)
+            {
+                Kind = KolvirAudioAbi.NodeWorklet,
+            });
     }
 
     /// <summary>The parameters the processor declared, in the order it declared them.</summary>

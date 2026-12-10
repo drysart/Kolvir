@@ -757,6 +757,10 @@ int32_t kolvir_node_set_oscillator_wave(struct Control *control, int32_t node, u
  * first harmonic at least, because a wave with none has no shape at all. They are copied, and the
  * tables are built here rather than on the render thread.
  *
+ * `normalize` is the flag the wave was built with. A wave scaled to unit energy sounds at the level its
+ * peak allows; one that is not sounds at the level its coefficients named, which is what a caller summing
+ * oscillators asked for.
+ *
  * # Safety
  * `control` must be a live control pointer, and each pointer must name at least `length` readable
  * `f32`s.
@@ -765,7 +769,8 @@ int32_t kolvir_node_set_periodic_wave(struct Control *control,
                                       int32_t node,
                                       const float *real,
                                       const float *imag,
-                                      uint32_t length);
+                                      uint32_t length,
+                                      uint32_t normalize);
 
 /**
  * Adds a convolver playing `samples` as its impulse response, and returns its slot.

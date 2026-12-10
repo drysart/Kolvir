@@ -632,6 +632,10 @@ pub unsafe extern "C" fn kolvir_node_set_oscillator_wave(
 /// first harmonic at least, because a wave with none has no shape at all. They are copied, and the
 /// tables are built here rather than on the render thread.
 ///
+/// `normalize` is the flag the wave was built with. A wave scaled to unit energy sounds at the level its
+/// peak allows; one that is not sounds at the level its coefficients named, which is what a caller summing
+/// oscillators asked for.
+///
 /// # Safety
 /// `control` must be a live control pointer, and each pointer must name at least `length` readable
 /// `f32`s.
@@ -642,6 +646,7 @@ pub unsafe extern "C" fn kolvir_node_set_periodic_wave(
     real: *const f32,
     imag: *const f32,
     length: u32,
+    normalize: u32,
 ) -> i32 {
     let Some(control) = demand(control) else {
         return INVALID_ARGUMENT;
@@ -658,7 +663,7 @@ pub unsafe extern "C" fn kolvir_node_set_periodic_wave(
     let real = unsafe { slice::from_raw_parts(real, length) };
     let imag = unsafe { slice::from_raw_parts(imag, length) };
 
-    if control.set_periodic_wave(node as usize, real, imag) {
+    if control.set_periodic_wave(node as usize, real, imag, normalize != 0) {
         OK
     } else {
         REFUSED

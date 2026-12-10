@@ -90,6 +90,15 @@ internal sealed record AnalyserNodeSpec(int Size) : NativeNodeSpec;
 internal sealed record StreamNodeSpec(int Channels, int SourceRate, long LoopFrames, bool Looping)
     : NativeNodeSpec;
 
+/// <summary>A worklet: application code the graph calls, with the ports it was built with.</summary>
+/// <param name="Inputs">How many input ports it reads.</param>
+/// <param name="Outputs">How many output ports it writes.</param>
+/// <remarks>
+/// The one description that carries no payload, because what a worklet does arrives with the node: its
+/// processor is the callback, and the parameters are the descriptors it declared.
+/// </remarks>
+internal sealed record WorkletNodeSpec(int Inputs, int Outputs) : NativeNodeSpec;
+
 /// <summary>
 /// A context's output, which every graph has from construction and no caller builds.
 /// </summary>

@@ -62,8 +62,8 @@ public sealed class RendererSeamTests
         public void SetOscillatorWaveform(AudioNodeCore node, uint waveform) =>
             Inner.SetOscillatorWaveform(node, waveform);
 
-        public void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag) =>
-            Inner.SetPeriodicWave(node, real, imag);
+        public void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag, bool normalize) =>
+            Inner.SetPeriodicWave(node, real, imag, normalize);
 
         public void SetFilterType(AudioNodeCore node, uint filterType) => Inner.SetFilterType(node, filterType);
 

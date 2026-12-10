@@ -2890,7 +2890,7 @@ impl Control {
     /// # Returns
     /// The slot, or None when the coefficients cannot make a table, the graph is full or the queue is.
     pub fn reserve_oscillator_of_wave(&self, real: &[f32], imag: &[f32]) -> Option<usize> {
-        let bank = self.install_periodic_wave(real, imag)?;
+        let bank = self.install_periodic_wave(real, imag, true)?;
         let slot = self.claim()?;
 
         if !self.install_wave(slot, bank)
@@ -2908,12 +2908,12 @@ impl Control {
     /// The coefficients are the specification's: a cosine and a sine amplitude per harmonic, index zero
     /// the DC term, which is ignored. A table needs at least the first harmonic and no more than it can
     /// express, so a list outside that is refused rather than truncated.
-    fn install_periodic_wave(&self, real: &[f32], imag: &[f32]) -> Option<usize> {
+    fn install_periodic_wave(&self, real: &[f32], imag: &[f32], normalize: bool) -> Option<usize> {
         if real.len() != imag.len() || real.len() < 2 || real.len() > MAX_PARTIALS + 1 {
             return None;
         }
 
-        let index = self.push_wave(|rate| WaveTableBank::create(rate, real, imag, true));
+        let index = self.push_wave(|rate| WaveTableBank::create(rate, real, imag, normalize));
 
         Some(index)
     }
@@ -2927,10 +2927,14 @@ impl Control {
 
     /// Asks an oscillator to play a waveform given as Fourier coefficients.
     ///
+    /// `normalize` is the flag the wave was built with: a wave the caller asked to keep its own
+    /// amplitudes must not be scaled to unit energy here, which is the difference between a harmonic at
+    /// the level the coefficient named and one at the level the table's peak forced it to.
+    ///
     /// # Returns
     /// False when the coefficients cannot make a table, or when the queue is full.
-    pub fn set_periodic_wave(&self, node: usize, real: &[f32], imag: &[f32]) -> bool {
-        match self.install_periodic_wave(real, imag) {
+    pub fn set_periodic_wave(&self, node: usize, real: &[f32], imag: &[f32], normalize: bool) -> bool {
+        match self.install_periodic_wave(real, imag, normalize) {
             Some(bank) => self.install_wave(node, bank) && self.push(Command::set_wave(node, bank)),
             None => false,
         }
@@ -4056,8 +4060,8 @@ impl Graph {
         self.control().clear_impulse(node)
     }
     /// Asks an oscillator to play Fourier coefficients at the next quantum boundary.
-    pub fn set_periodic_wave(&self, node: usize, real: &[f32], imag: &[f32]) -> bool {
-        self.control().set_periodic_wave(node, real, imag)
+    pub fn set_periodic_wave(&self, node: usize, real: &[f32], imag: &[f32], normalize: bool) -> bool {
+        self.control().set_periodic_wave(node, real, imag, normalize)
     }
 
     /// Asks a buffer source to begin at `when`.
@@ -7711,8 +7715,8 @@ mod tests {
     fn a_periodic_wave_needs_one_coefficient_per_harmonic() {
         let graph = Graph::new(RATE, 1);
 
-        assert!(!graph.set_periodic_wave(0, &[0.0, 0.0], &[0.0, 1.0, 2.0]), "two and three");
-        assert!(!graph.set_periodic_wave(0, &[0.0], &[1.0]), "no harmonic at all");
+        assert!(!graph.set_periodic_wave(0, &[0.0, 0.0], &[0.0, 1.0, 2.0], true), "two and three");
+        assert!(!graph.set_periodic_wave(0, &[0.0], &[1.0], true), "no harmonic at all");
     }
 
     #[test]

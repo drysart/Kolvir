@@ -61,7 +61,16 @@ public sealed class PeriodicWave
         Bank = WaveTableBank.Create(context.SampleRate, copyReal, copyImag, normalize: !disableNormalization);
         Real = copyReal;
         Imag = copyImag;
+        Normalized = !disableNormalization;
     }
+
+    /// <summary>Whether the tables are scaled to unit energy.</summary>
+    /// <remarks>
+    /// A native graph builds its own tables and has to be told: a wave the caller asked to keep its own
+    /// amplitudes sounds at the level its coefficients named, and one scaled to unit energy sounds at the
+    /// level its peak allows. They are not the same wave.
+    /// </remarks>
+    internal bool Normalized { get; }
 
     /// <summary>The cosine coefficients it was built from.</summary>
     internal float[] Real { get; }

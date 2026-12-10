@@ -261,9 +261,9 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     }
 
     /// <summary>Tells the crate an oscillator now plays a waveform given as Fourier coefficients.</summary>
-    public void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag)
+    public void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag, bool normalize)
     {
-        if (HasSlot(node) && !_graph.SetPeriodicWave(node.NativeIndex, real.ToArray(), imag.ToArray()))
+        if (HasSlot(node) && !_graph.SetPeriodicWave(node.NativeIndex, real.ToArray(), imag.ToArray(), normalize))
         {
             ReportFault("A periodic wave could not be queued.");
         }

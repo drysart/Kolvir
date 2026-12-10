@@ -61,7 +61,12 @@ internal sealed class NativeAudioGraph : IDisposable
             $"A {core.Name} has no native description yet, so a native renderer cannot build it. " +
             "Every node in a context has to be described before that context can render natively.");
 
-        int node = Add(spec);
+        // A worklet is the one description whose payload arrives with the node rather than in the
+        // description: its processor is the callback the crate calls, and its parameters are the
+        // descriptors that processor declared.
+        int node = spec is WorkletNodeSpec worklet
+            ? _graph.AddWorklet(core.Processor, worklet.Inputs, worklet.Outputs)
+            : Add(spec);
 
         for (int i = 0; i < core.Parameters.Length; i++)
         {
@@ -130,9 +135,10 @@ internal sealed class NativeAudioGraph : IDisposable
     /// <param name="node">Its slot.</param>
     /// <param name="real">The cosine coefficients.</param>
     /// <param name="imag">The sine coefficients.</param>
+    /// <param name="normalize">Whether the table is scaled to unit energy.</param>
     /// <returns>True when the change was queued.</returns>
-    public bool SetPeriodicWave(int node, float[] real, float[] imag) =>
-        _graph.SetPeriodicWave(node, real, imag);
+    public bool SetPeriodicWave(int node, float[] real, float[] imag, bool normalize = true) =>
+        _graph.SetPeriodicWave(node, real, imag, normalize);
 
     /// <summary>Tells the crate a filter now computes a different response.</summary>
     /// <param name="node">Its slot.</param>

@@ -355,7 +355,13 @@ internal static class KolvirAudioAbi
     internal static extern int SetOscillatorWave(IntPtr control, int node, uint waveform);
 
     [DllImport(Library, EntryPoint = "kolvir_node_set_periodic_wave", ExactSpelling = true)]
-    internal static extern int SetPeriodicWave(IntPtr control, int node, float[] real, float[] imag, uint length);
+    internal static extern int SetPeriodicWave(
+        IntPtr control,
+        int node,
+        float[] real,
+        float[] imag,
+        uint length,
+        uint normalize);
 
     [DllImport(Library, EntryPoint = "kolvir_graph_add_analyser", ExactSpelling = true)]
     internal static extern int AddAnalyser(IntPtr control, uint size);
