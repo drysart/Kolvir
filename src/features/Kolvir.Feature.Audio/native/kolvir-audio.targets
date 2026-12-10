@@ -124,7 +124,9 @@
        optional per platform; here it is the whole feature, and the failure it would otherwise cause
        is a drop message at the first sound rather than one at the publish. -->
   <Target Name="_KolvirAudioLocateNative"
-          Condition="'$(_KolvirAudioEmbedNative)' == 'true'"
+          Condition="'$(_KolvirAudioEmbedNative)' == 'true'
+                     and ('@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true'
+                          or '@(PackageReference->AnyHaveMetadataValue(&quot;Identity&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true')"
           DependsOnTargets="_KolvirBuildAudioNative;ResolvePackageAssets"
           BeforeTargets="CreateManifestResourceNames">
     <ItemGroup>
@@ -164,7 +166,7 @@
   </Target>
 
   <Target Name="_KolvirAudioCompressNative"
-          Condition="'$(_KolvirAudioEmbedNative)' == 'true'"
+          Condition="'$(_KolvirAudioEmbedNative)' == 'true' and '@(_KolvirAudioNativeAsset)' != ''"
           DependsOnTargets="_KolvirAudioLocateNative"
           BeforeTargets="CreateManifestResourceNames"
           Inputs="@(_KolvirAudioNativeAsset->'%(FullPath)')"
@@ -194,6 +196,8 @@
   <Target Name="_KolvirAudioIncludeNativeInPublish"
           Condition="'$(_KolvirAudioEmbedNative)' != 'true'
                      and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe')
+                     and ('@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true'
+                          or '@(PackageReference->AnyHaveMetadataValue(&quot;Identity&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true')
                      and Exists('$(_KolvirAudioArtifact)')"
           DependsOnTargets="_KolvirBuildAudioNative"
           AfterTargets="ComputeFilesToPublish">
