@@ -195,6 +195,111 @@ public sealed class NativeAudioGraphTests
         return sink.Floats();
     }
 
+    [TestMethod]
+    public void TheDemosChainRendersTheSameThroughTheNativeRenderer()
+    {
+        // The graph the demo's page builds, with its delay switched on: a sawtooth through a lowpass and
+        // a gain into an analyser and the output, and a feedback loop through a quarter-second delay.
+        // Enough quanta to hear that loop come back - a delay that never returns agrees with itself.
+        const int quanta = 96;
+
+        var walked = RenderDemoChain(native: false, quanta);
+        var rendered = RenderDemoChain(native: true, quanta);
+
+        CollectionAssert.AreEqual(walked, rendered, "the demo's chain, walked and native");
+
+        // And it is not two silences agreeing: the second pass through the delay is in this block.
+        Assert.IsTrue(walked.Any(sample => sample != 0f), "the chain is audible");
+    }
+
+    /// <summary>Renders the demo's chain, through the walked renderer or the native one.</summary>
+    /// <param name="native">Whether to build the nodes in the crate instead of walking them.</param>
+    /// <param name="quanta">How many blocks of 128 frames to render.</param>
+    /// <returns>The interleaved output, as the sink received it.</returns>
+    private static float[] RenderDemoChain(bool native, int quanta)
+    {
+        var sink = new RecordingSink { Rate = Rate, Channels = 2 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 2 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            native
+                ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
+
+        var oscillator = new OscillatorNode(context) { Type = OscillatorType.Sawtooth };
+        var filter = new BiquadFilterNode(context) { Type = BiquadFilterType.Lowpass };
+        var gain = new GainNode(context);
+        var analyser = new AnalyserNode(context);
+        var delay = new DelayNode(context, 2);
+        var feedback = new GainNode(context);
+
+        oscillator.Frequency.Value = 220f;
+        filter.Frequency.Value = 1200f;
+        gain.Gain.Value = 0.15f;
+        delay.DelayTime.Value = 0.25f;
+        feedback.Gain.Value = 0.4f;
+
+        oscillator.Connect(filter).Connect(gain).Connect(analyser).Connect(context.Destination);        gain.Connect(delay);
+        delay.Connect(feedback).Connect(delay);
+        delay.Connect(analyser);
+
+        oscillator.Start();
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, quanta);
+
+        return sink.Floats();
+    }
+
+    [TestMethod]
+    public void ASettingChangedAfterConstructionReachesTheCrate()
+    {
+        // A curve and a custom waveform are the two settings with no timeline at all, so neither can ride
+        // the parameter sink: a native graph that missed one would play the previous shape, and nothing
+        // but a comparison of the samples would notice.
+        var walked = RenderShaperAndWave(native: false);
+        var rendered = RenderShaperAndWave(native: true);
+
+        CollectionAssert.AreEqual(walked, rendered, "a curve and a custom waveform, both ways");
+        Assert.IsTrue(walked.Any(sample => sample != 0f), "the chain is audible");
+    }
+
+    /// <summary>Renders a custom waveform through a shaper whose curve was set after it was built.</summary>
+    /// <param name="native">Whether to build the nodes in the crate instead of walking them.</param>
+    /// <returns>The interleaved output, as the sink received it.</returns>
+    private static float[] RenderShaperAndWave(bool native)
+    {
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            native
+                ? created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)
+                : null);
+
+        var oscillator = new OscillatorNode(context);
+        var shaper = new WaveShaperNode(context);
+        var gain = new GainNode(context);
+
+        oscillator.Frequency.Value = 220f;
+        gain.Gain.Value = 0.5f;
+
+        // Both of these change a node that already exists, which is the case a constructor argument
+        // cannot express and the reason the seam has these four members at all.
+        shaper.Curve = [-1f, -0.5f, 0f, 0.25f, 1f];
+        oscillator.SetPeriodicWave(new PeriodicWave(context, [0f, 0f, 0f], [0f, 1f, 0.5f]));
+
+        oscillator.Connect(shaper).Connect(gain).Connect(context.Destination);
+        oscillator.Start();
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, 4);
+
+        return sink.Floats();
+    }
+
     /// <summary>A processor that writes nothing, for the node that exists to be refused.</summary>
     private sealed class NoopProcessor : AudioProcessor
     {

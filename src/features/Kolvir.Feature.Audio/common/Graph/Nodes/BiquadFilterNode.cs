@@ -74,7 +74,11 @@ public sealed class BiquadFilterNode : IAudioNode, IAudioNodeInternal
     public BiquadFilterType Type
     {
         get => _processor.Type;
-        set => _processor.Type = value;
+        set
+        {
+            _processor.Type = value;
+            Context.Renderer.SetFilterType(_core, (uint)value);
+        }
     }
 
     /// <summary>The filter's response to one frequency, as a magnitude and a phase in radians.</summary>

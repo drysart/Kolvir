@@ -71,4 +71,33 @@ internal interface IAudioGraphRenderer
     /// <summary>Records a node's failure, which is contained rather than thrown at a caller.</summary>
     /// <param name="message">What went wrong, for <see cref="LastFault"/>.</param>
     void ReportFault(string message);
+
+    /// <summary>Tells the renderer an oscillator's standard waveform changed after it was built.</summary>
+    /// <param name="node">The oscillator, whose slot the renderer already knows.</param>
+    /// <param name="waveform">Which waveform it now plays.</param>
+    /// <remarks>
+    /// A node's <em>parameters</em> reach a renderer through <see cref="IAudioParamSink"/>, because
+    /// automation is scheduled and clamped and has eight verbs. Everything else a node can be told
+    /// after it was built - its waveform, its response, its curve - has no timeline at all, so there is
+    /// nothing to schedule and it arrives here instead. The managed walk answers these by doing
+    /// nothing: its processor was handed the change directly, and this is the same change said to the
+    /// renderer so that a native graph can hear it too.
+    /// </remarks>
+    void SetOscillatorWaveform(AudioNodeCore node, uint waveform);
+
+    /// <summary>Tells the renderer an oscillator now plays a waveform given as Fourier coefficients.</summary>
+    /// <param name="node">The oscillator.</param>
+    /// <param name="real">The cosine coefficients.</param>
+    /// <param name="imag">The sine coefficients.</param>
+    void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag);
+
+    /// <summary>Tells the renderer a filter's response changed after it was built.</summary>
+    /// <param name="node">The filter.</param>
+    /// <param name="filterType">Which response it now computes.</param>
+    void SetFilterType(AudioNodeCore node, uint filterType);
+
+    /// <summary>Tells the renderer a wave shaper's transfer curve changed after it was built.</summary>
+    /// <param name="node">The shaper.</param>
+    /// <param name="curve">The new curve, from an input of -1 to an input of +1.</param>
+    void SetCurve(AudioNodeCore node, ReadOnlySpan<float> curve);
 }

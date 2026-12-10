@@ -38,7 +38,8 @@ public sealed class WaveShaperNode : IAudioNode, IAudioNodeInternal
             new ShaperProcessor(this),
             [],
             ChannelCountMode.Max,
-            channelCount: 2);
+            channelCount: 2,
+            native: new SimpleNodeSpec { Kind = KolvirAudioAbi.NodeWaveShaper });
     }
 
     /// <summary>The transfer curve, whose first entry is the value for -1 and last for +1.</summary>
@@ -60,6 +61,11 @@ public sealed class WaveShaperNode : IAudioNode, IAudioNodeInternal
             }
 
             _curve = value?.ToArray();
+
+            if (_curve is { } curve)
+            {
+                Context.Renderer.SetCurve(_core, curve);
+            }
         }
     }
 

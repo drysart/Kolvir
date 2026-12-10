@@ -394,6 +394,32 @@ internal sealed unsafe class GraphRenderer : IAudioGraphRenderer
         }
     }
 
+    /// <summary>A setting a node changed after it was built, which the managed walk already obeys.</summary>
+    /// <remarks>
+    /// Four no-ops, and they are the point rather than an omission: the node handed its own processor
+    /// the new waveform, response or curve, and this walk reads the processor. The call exists so that
+    /// a renderer which does <em>not</em> read the processor has something to do with it - see
+    /// <see cref="NativeGraphRenderer"/>, where each of these becomes a command.
+    /// </remarks>
+    public void SetOscillatorWaveform(AudioNodeCore node, uint waveform)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetFilterType(AudioNodeCore node, uint filterType)
+    {
+    }
+
+    /// <inheritdoc/>
+    public void SetCurve(AudioNodeCore node, ReadOnlySpan<float> curve)
+    {
+    }
+
     /// <summary>Applies what the UI thread asked for, before the quantum renders.</summary>
     private void ApplyCommands()
     {

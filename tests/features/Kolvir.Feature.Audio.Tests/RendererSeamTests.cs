@@ -58,6 +58,16 @@ public sealed class RendererSeamTests
         public void Release() => Inner.Release();
 
         public void ReportFault(string message) => Inner.ReportFault(message);
+
+        public void SetOscillatorWaveform(AudioNodeCore node, uint waveform) =>
+            Inner.SetOscillatorWaveform(node, waveform);
+
+        public void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag) =>
+            Inner.SetPeriodicWave(node, real, imag);
+
+        public void SetFilterType(AudioNodeCore node, uint filterType) => Inner.SetFilterType(node, filterType);
+
+        public void SetCurve(AudioNodeCore node, ReadOnlySpan<float> curve) => Inner.SetCurve(node, curve);
     }
 
     [TestMethod]

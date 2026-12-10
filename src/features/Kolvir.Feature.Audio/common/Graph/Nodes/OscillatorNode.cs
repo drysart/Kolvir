@@ -93,6 +93,7 @@ public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotif
             if (value != OscillatorType.Custom)
             {
                 _processor.Bank = WaveTableBank.ForBuiltIn(Context.SampleRate, value);
+                Context.Renderer.SetOscillatorWaveform(_core, (uint)value);
             }
         }
     }
@@ -147,6 +148,7 @@ public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotif
         _hasWave = true;
         _type = OscillatorType.Custom;
         _processor.Bank = wave.Bank;
+        Context.Renderer.SetPeriodicWave(_core, wave.Real, wave.Imag);
     }
 
     /// <summary>Starts the oscillator, now or at a time on the context's clock.</summary>

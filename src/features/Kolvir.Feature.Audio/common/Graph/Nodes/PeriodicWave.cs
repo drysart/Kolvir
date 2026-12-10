@@ -59,7 +59,15 @@ public sealed class PeriodicWave
         var copyImag = imag.ToArray();
 
         Bank = WaveTableBank.Create(context.SampleRate, copyReal, copyImag, normalize: !disableNormalization);
+        Real = copyReal;
+        Imag = copyImag;
     }
+
+    /// <summary>The cosine coefficients it was built from.</summary>
+    internal float[] Real { get; }
+
+    /// <summary>The sine coefficients it was built from.</summary>
+    internal float[] Imag { get; }
 
     /// <summary>The tabulated waveform the oscillator reads.</summary>
     internal WaveTableBank Bank { get; }

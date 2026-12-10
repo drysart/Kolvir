@@ -340,6 +340,18 @@ while the managed side is still there to be the reference.
   values to a sink bound to its slot and index when the node is built - so an application that
   scheduled automation before the node existed would be scheduling on the managed side only, which is
   why the sink is attached at construction and not later.
+- **What has no timeline crosses the seam instead of the sink.** An oscillator's waveform, a filter's
+  response, a shaper's curve and a waveform given as Fourier coefficients are things a node can be told
+  after it was built, and none of them is scheduled: there is nothing to ramp and no time to put on
+  them. They are four more renderer members, and the managed walk answers all four by doing nothing
+  because its processor was handed the change already. This is a real class of bug rather than a
+  formality - the demo's own chain sets its oscillator to `Sawtooth` in an object initializer, and
+  before these existed the walked graph played a sawtooth while the native one played the sine it was
+  constructed with.
+- **The demo's chain renders natively.** A sawtooth through a lowpass and a gain into an analyser, with
+  a feedback loop through a quarter-second delay, comes out sample for sample the same on both sides
+  over a block long enough for the echo to come back - which is the first thing in this port that was
+  measured on a graph somebody would actually build rather than a pair of nodes.
 - **Two members are honest placeholders.** `Retire` removes the node's edges and nothing else, because
   the crate has no `kolvir_graph_retire_node`; a graph that creates and destroys without bound will
   exhaust its node capacity, which is what the managed `Voice` does - one stream per playback - so that

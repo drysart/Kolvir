@@ -118,6 +118,32 @@ internal sealed class NativeAudioGraph : IDisposable
         _framesRendered += output.Length / Math.Max(1, _graph.Channels);
     }
 
+    /// <summary>Tells the crate an oscillator now plays a different standard waveform.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="waveform">Which waveform it plays.</param>
+    /// <returns>True when the change was queued.</returns>
+    public bool SetOscillatorWave(int node, uint waveform) => _graph.SetOscillatorWave(node, waveform);
+
+    /// <summary>Tells the crate an oscillator now plays a waveform given as Fourier coefficients.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="real">The cosine coefficients.</param>
+    /// <param name="imag">The sine coefficients.</param>
+    /// <returns>True when the change was queued.</returns>
+    public bool SetPeriodicWave(int node, float[] real, float[] imag) =>
+        _graph.SetPeriodicWave(node, real, imag);
+
+    /// <summary>Tells the crate a filter now computes a different response.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="filterType">Which response.</param>
+    /// <returns>True when the change was queued.</returns>
+    public bool SetFilterType(int node, uint filterType) => _graph.SetFilterType(node, filterType);
+
+    /// <summary>Tells the crate a wave shaper now maps its input through a different curve.</summary>
+    /// <param name="node">Its slot.</param>
+    /// <param name="curve">The curve, from an input of -1 to an input of +1.</param>
+    /// <returns>True when the change was queued.</returns>
+    public bool SetCurve(int node, float[] curve) => _graph.SetCurve(node, curve);
+
     /// <summary>Starts a source in the native graph, which an unstarted source otherwise never does.</summary>
     /// <param name="node">Its slot.</param>
     /// <param name="when">When it starts, in context seconds.</param>

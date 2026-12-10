@@ -212,6 +212,50 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
         Volatile.Write(ref _lastFault, message);
     }
 
+    /// <summary>Tells the crate an oscillator now plays a different standard waveform.</summary>
+    public void SetOscillatorWaveform(AudioNodeCore node, uint waveform)
+    {
+        if (HasSlot(node) && !_graph.SetOscillatorWave(node.NativeIndex, waveform))
+        {
+            ReportFault("An oscillator's waveform could not be queued.");
+        }
+    }
+
+    /// <summary>Tells the crate an oscillator now plays a waveform given as Fourier coefficients.</summary>
+    public void SetPeriodicWave(AudioNodeCore node, ReadOnlySpan<float> real, ReadOnlySpan<float> imag)
+    {
+        if (HasSlot(node) && !_graph.SetPeriodicWave(node.NativeIndex, real.ToArray(), imag.ToArray()))
+        {
+            ReportFault("A periodic wave could not be queued.");
+        }
+    }
+
+    /// <summary>Tells the crate a filter now computes a different response.</summary>
+    public void SetFilterType(AudioNodeCore node, uint filterType)
+    {
+        if (HasSlot(node) && !_graph.SetFilterType(node.NativeIndex, filterType))
+        {
+            ReportFault("A filter's response could not be queued.");
+        }
+    }
+
+    /// <summary>Tells the crate a wave shaper now maps its input through a different curve.</summary>
+    public void SetCurve(AudioNodeCore node, ReadOnlySpan<float> curve)
+    {
+        if (HasSlot(node) && !_graph.SetCurve(node.NativeIndex, curve.ToArray()))
+        {
+            ReportFault("A wave shaper's curve could not be queued.");
+        }
+    }
+
+    /// <summary>Whether the native graph has a slot for a node, which a setting needs to have one to reach.</summary>
+    /// <remarks>
+    /// A node with no slot was never built natively, and there is nothing to send a setting to. That is
+    /// not a fault: the node's own processor still holds the change, so a graph the other renderer walks
+    /// is unaffected either way.
+    /// </remarks>
+    private static bool HasSlot(AudioNodeCore node) => node.NativeIndex >= 0;
+
     /// <summary>Applies what the ring carried in, up to the same bound the managed walk applies.</summary>
     private void ApplyCommands()
     {
