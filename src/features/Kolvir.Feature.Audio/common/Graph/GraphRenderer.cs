@@ -54,8 +54,14 @@ internal interface IEndedNotifier
 /// quantum boundaries, and the walk itself is loops over native memory - which is what makes the
 /// debug allocation guard able to demand zero.
 /// </para>
+/// <para>
+/// It is the managed implementation of <see cref="IAudioGraphRenderer"/>, which is the seam a native
+/// one plugs into: the context holds one renderer for its life and every node reaches it through that
+/// interface, so the day the walk moves to Rust is a day this class stops being constructed rather
+/// than a day anything an application calls changes shape.
+/// </para>
 /// </remarks>
-internal sealed unsafe class GraphRenderer
+internal sealed unsafe class GraphRenderer : IAudioGraphRenderer
 {
     /// <summary>How many quanta a node renders before the debug guard starts measuring it.</summary>
     private const int GuardWarmupQuanta = 2;

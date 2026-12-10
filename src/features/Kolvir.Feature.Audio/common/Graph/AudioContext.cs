@@ -51,7 +51,15 @@ public class AudioContext : IDisposable, IAsyncDisposable
     /// <summary>Creates a context with the driver it should render through.</summary>
     /// <param name="options">The rate and channel count.</param>
     /// <param name="driverFactory">How to obtain the driver, given the context it drives.</param>
-    internal AudioContext(AudioContextOptions options, Func<AudioContext, IAudioDriver> driverFactory)
+    /// <param name="rendererFactory">
+    /// How to obtain the renderer, or null for the managed walk. It exists for the port: a test
+    /// injects a renderer here to prove that a context renders through whatever it is handed, which
+    /// is the property a native renderer has to rest on before it can be switched on.
+    /// </param>
+    internal AudioContext(
+        AudioContextOptions options,
+        Func<AudioContext, IAudioDriver> driverFactory,
+        Func<AudioContext, IAudioGraphRenderer>? rendererFactory = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.SampleRate, 3_000);
@@ -61,7 +69,7 @@ public class AudioContext : IDisposable, IAsyncDisposable
 
         SampleRate = options.SampleRate;
         ChannelCount = options.ChannelCount;
-        Renderer = new GraphRenderer(this, SampleRate, ChannelCount);
+        Renderer = rendererFactory?.Invoke(this) ?? new GraphRenderer(this, SampleRate, ChannelCount);
         Destination = new AudioDestinationNode(this, ChannelCount);
         _driver = driverFactory(this);
     }
@@ -111,8 +119,17 @@ public class AudioContext : IDisposable, IAsyncDisposable
     /// </remarks>
     public long DroppedCommands => Renderer.DroppedCommands;
 
-    /// <summary>What the renderer is doing, which every node in this context renders through.</summary>
-    internal GraphRenderer Renderer { get; }
+    /// <summary>
+    /// What the context renders through, which is the managed walk until a native one can render every
+    /// node.
+    /// </summary>
+    /// <remarks>
+    /// Every node reaches this through <see cref="IAudioGraphRenderer"/> - to post a command, to read
+    /// the frame count, to write the destination's block - so which side does the arithmetic is not a
+    /// question any node asks. A context never changes its renderer, which is why it needs no lock
+    /// here and why a caller cannot be handed two halves of a graph.
+    /// </remarks>
+    internal IAudioGraphRenderer Renderer { get; }
 
     /// <summary>How many nodes the renderer still walks, which is how a test sees a voice release its own.</summary>
     internal int ActiveNodes => Renderer.NodeCount;

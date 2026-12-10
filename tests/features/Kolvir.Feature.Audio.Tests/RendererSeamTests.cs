@@ -1,0 +1,129 @@
+namespace Kolvir.Feature.Audio.Tests;
+
+/// <summary>
+/// The seam between a context and whatever renders its graph, which is what the port turns on.
+/// </summary>
+/// <remarks>
+/// These are the rows that have to pass before a native renderer can be given to a context at all:
+/// that a context renders through the renderer it was handed rather than through one it made for
+/// itself, and that the walk is still the default. Nothing here asserts anything about sound - the
+/// suite's other 179 cases do that - because the point of a seam is that nothing about the sound
+/// changes when you move what is on the other side of it.
+/// </remarks>
+[TestClass]
+public sealed class RendererSeamTests
+{
+    private const int Rate = 48_000;
+
+    /// <summary>A renderer that forwards every member and counts the quanta asked of it.</summary>
+    /// <remarks>
+    /// Forwarding rather than faking is the point: a fake would prove only that the driver can call a
+    /// method, and this proves that the graph the driver drives - the destination's block, the command
+    /// ring, the ended notifications - is reached through the interface too.
+    /// </remarks>
+    private sealed unsafe class CountingRenderer(IAudioGraphRenderer inner) : IAudioGraphRenderer
+    {
+        public IAudioGraphRenderer Inner { get; } = inner;
+
+        public int Quanta { get; private set; }
+
+        public CommandRing Commands => Inner.Commands;
+
+        public int NodeCount => Inner.NodeCount;
+
+        public long DroppedCommands => Inner.DroppedCommands;
+
+        public long FaultCount => Inner.FaultCount;
+
+        public string? LastFault => Inner.LastFault;
+
+        public long FramesRendered => Inner.FramesRendered;
+
+        public ReadOnlyMemory<byte> OutputBlock => Inner.OutputBlock;
+
+        public float* BlockStart => Inner.BlockStart;
+
+        public int BlockOffsetFrames => Inner.BlockOffsetFrames;
+
+        public int Channels => Inner.Channels;
+
+        public void RenderQuantum()
+        {
+            Quanta++;
+            Inner.RenderQuantum();
+        }
+
+        public void MarkEnded(IEndedNotifier node) => Inner.MarkEnded(node);
+
+        public void Release() => Inner.Release();
+
+        public void ReportFault(string message) => Inner.ReportFault(message);
+    }
+
+    [TestMethod]
+    public void AContextRendersThroughTheRendererItIsHanded()
+    {
+        // The property a native renderer rests on: the driver asks the context's renderer for a
+        // quantum, whatever that renderer is, and the graph a node built is the one that renders.
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+        CountingRenderer? handed = null;
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            created => handed = new CountingRenderer(
+                new GraphRenderer(created, created.SampleRate, created.ChannelCount)));
+
+        Assert.IsNotNull(handed, "the factory ran");
+        Assert.AreSame(handed, context.Renderer, "and the context kept the one it was handed");
+
+        var source = new ConstantSourceNode(context);
+
+        source.Offset.Value = 0.5f;
+        source.Connect(context.Destination);
+        source.Start();
+
+        context.ResumeAsync().GetAwaiter().GetResult();
+        TestGraph.Pump(context, 2);
+
+        int quanta = AudioGraphConstants.QuantaPerBlock * 2;
+
+        Assert.AreEqual(quanta, handed.Quanta, "every quantum was asked of it");
+        Assert.AreEqual(
+            quanta * AudioGraphConstants.FramesPerQuantum,
+            handed.FramesRendered,
+            "and the clock is the one it reports");
+
+        var played = sink.Floats();
+
+        Assert.AreEqual(quanta * AudioGraphConstants.FramesPerQuantum, played.Length, "two blocks were written");
+
+        for (int frame = 0; frame < played.Length; frame++)
+        {
+            Assert.AreEqual(0.5f, played[frame], 0f, $"frame {frame} came through the seam");
+        }
+    }
+
+    [TestMethod]
+    public void AContextWithNoRendererOfItsOwnWalksTheGraphItself()
+    {
+        // Until every node has a native implementation the default has to stay the managed walk, and
+        // a context made the ordinary way has to be indistinguishable from one made before the seam
+        // existed. That is what makes the seam safe to land on its own.
+        using var context = new AudioContext(new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 });
+
+        Assert.IsInstanceOfType<GraphRenderer>(context.Renderer, "the managed walk is the default");
+        Assert.AreEqual(Rate, context.SampleRate);
+
+        // The block is what a sink is handed, so its length is the contract the drivers rest on: two
+        // quanta, interleaved, one float a sample.
+        int floats = AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum;
+
+        Assert.AreEqual(
+            floats * context.Renderer.Channels * sizeof(float),
+            context.Renderer.OutputBlock.Length,
+            "the block is two quanta of the context's channels");
+
+        Assert.AreEqual(0L, context.Renderer.FramesRendered, "and nothing has rendered yet");
+    }
+}

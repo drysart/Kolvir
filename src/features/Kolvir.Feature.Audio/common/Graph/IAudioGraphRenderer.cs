@@ -1,0 +1,74 @@
+namespace Kolvir.Feature.Audio;
+
+/// <summary>What a context renders through: the managed walk, or a native one.</summary>
+/// <remarks>
+/// <para>
+/// The seam the port turns on. Everything an application touches stays where it is - the public node
+/// classes, <see cref="AudioParam"/>'s scheduling verbs, the topology check that throws when two
+/// nodes make an illegal cycle - and what changes is which object walks the graph and whose
+/// arithmetic produces a quantum. A context holds one for its whole life and never shows it, so
+/// nothing an application calls says which side is rendering.
+/// </para>
+/// <para>
+/// Two things belong to this interface rather than to the walk. The command ring is one: a node posts
+/// its registration, its edges and its parameter steps into it, and a renderer that does not drain it
+/// renders a graph that does not exist. The block is the other: the destination writes interleaved
+/// frames into it through <see cref="BlockStart"/>, and every driver hands <see cref="OutputBlock"/>
+/// to a sink. Those two are the whole of the contract between a graph and the device, which is why
+/// this seam is this small.
+/// </para>
+/// <para>
+/// <b>It is internal on purpose.</b> A renderer is not something an application chooses until a
+/// second implementation can render every node and every test pins it sample for sample; until then
+/// the only way to be handed one is for a test to inject it, which is how a port proves itself before
+/// it is switched on.
+/// </para>
+/// </remarks>
+internal interface IAudioGraphRenderer
+{
+    /// <summary>The ring nodes post topology and parameter changes into.</summary>
+    CommandRing Commands { get; }
+
+    /// <summary>How many nodes the renderer still walks.</summary>
+    int NodeCount { get; }
+
+    /// <summary>How many commands were dropped because the ring was full.</summary>
+    long DroppedCommands { get; }
+
+    /// <summary>How many nodes have failed while rendering, which is counted once each.</summary>
+    long FaultCount { get; }
+
+    /// <summary>The most recent fault, or null while none has happened.</summary>
+    string? LastFault { get; }
+
+    /// <summary>How many frames have been rendered, which is the context's clock.</summary>
+    long FramesRendered { get; }
+
+    /// <summary>The block as bytes, which is what a driver hands a sink.</summary>
+    ReadOnlyMemory<byte> OutputBlock { get; }
+
+    /// <summary>The block's first sample, which is where the destination writes its frames.</summary>
+    unsafe float* BlockStart { get; }
+
+    /// <summary>How many frames of the block the next quantum writes into.</summary>
+    int BlockOffsetFrames { get; }
+
+    /// <summary>How many channels the block is interleaved by.</summary>
+    int Channels { get; }
+
+    /// <summary>
+    /// Renders one quantum into the block, applying whatever the ring carried in since the last one.
+    /// </summary>
+    void RenderQuantum();
+
+    /// <summary>Records that a source reached the end of what it had, so its owner can raise.</summary>
+    /// <param name="node">The source that finished.</param>
+    void MarkEnded(IEndedNotifier node);
+
+    /// <summary>Releases everything the renderer owns, once nothing can render again.</summary>
+    void Release();
+
+    /// <summary>Records a node's failure, which is contained rather than thrown at a caller.</summary>
+    /// <param name="message">What went wrong, for <see cref="LastFault"/>.</param>
+    void ReportFault(string message);
+}

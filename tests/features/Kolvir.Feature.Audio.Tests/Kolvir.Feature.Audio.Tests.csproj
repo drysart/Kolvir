@@ -20,6 +20,12 @@
     <IsTestProject>true</IsTestProject>
     <IsAotCompatible>false</IsAotCompatible>
     <EnableMSTestRunner>false</EnableMSTestRunner>
+
+    <!-- The graph's planes and its output block are native memory, so a test that stands behind the
+         renderer seam has to hand a pointer through - and a test that compares a native render's block
+         with the managed one reads the same memory the walked graph wrote. Nothing in the suite
+         dereferences a pointer it did not get from the graph. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
