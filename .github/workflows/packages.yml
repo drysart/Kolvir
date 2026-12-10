@@ -204,9 +204,16 @@ jobs:
           [ -n "$(find "$RUNNER_TEMP/out-single" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*')" ] \
             || { echo "::error::a single-file publish left no library beside the executable"; exit 1; }
 
-          # NativeAOT has no assembly to carry an embedded resource, so the image carries the
-          # library itself and unpacks it at startup: nothing on disk until it runs.
+          # NativeAOT has no assembly to carry an embedded resource, so on Windows and Linux the
+          # image carries the library itself and unpacks it at startup: nothing on disk until it
+          # runs, which is what tests.yml checks on the demo's own image. The feature does not embed
+          # on macOS - a publish there is an .app bundle that carries its natives beside the
+          # executable, the same choice the Skia and HarfBuzz targets make - so the same publish
+          # leaves the dylib next to it.
+          aot_natives=0
+          [ "$(uname -s)" = "Darwin" ] && aot_natives=1
           publish_and_run "a NativeAOT publish" "$RUNNER_TEMP/out-aot" \
             -r "$rid" -p:PublishAot=true -p:SelfContained=true
-          [ -z "$(find "$RUNNER_TEMP/out-aot" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*')" ] \
-            || { echo "::error::a NativeAOT publish left the library on disk"; exit 1; }
+          aot_found=$(find "$RUNNER_TEMP/out-aot" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*' | wc -l | tr -d ' ')
+          [ "$aot_found" = "$aot_natives" ] \
+            || { echo "::error::a NativeAOT publish left $aot_found libraries on disk, expected $aot_natives"; exit 1; }
