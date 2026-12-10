@@ -186,22 +186,13 @@ internal sealed class Win32GpuAccelerationService : GpuAccelerationService
                     break;
                 }
 
-                try
+                if (!GetAdapterDesc1(adapter, out var description) || !CanDrawOn(adapter))
                 {
-                    if (GetAdapterDesc1(adapter, out var description) && CanDrawOn(adapter))
-                    {
-                        found.Add((adapter, description, IsSoftware(description.Flags, Describe(description))));
-                    }
-                    else
-                    {
-                        // Nothing to keep: the handle is released with the rest of the list below.
-                    }
+                    Release(ref adapter);
+                    continue;
                 }
-                finally
-                {
-                    // Released here rather than in the branch above: the tuple keeps the handle until the
-                    // whole list has been read, and a released handle cannot be described later.
-                }
+
+                found.Add((adapter, description, IsSoftware(description.Flags, Describe(description))));
             }
 
             bool machineHasHardware = found.Any(candidate => !candidate.IsSoftware);

@@ -375,6 +375,14 @@ internal static unsafe class Vulkan
         private readonly delegate* unmanaged<IntPtr, byte*, IntPtr> _getInstanceProcAddress;
         private readonly delegate* unmanaged<IntPtr, byte*, IntPtr> _getDeviceProcAddress;
 
+        // A proc address is valid for the lifetime of its instance/device, which outlives every
+        // caller here, so the per-frame lookups in Present/record are cached by (handle, name)
+        // instead of re-marshalling the name and re-asking the driver every frame. Instance-level
+        // entries are also valid with a null instance (loader entry points like vkCreateInstance),
+        // which is what the (0, name) key covers. Lookups happen on the UI thread, so no lock.
+        private readonly Dictionary<(IntPtr Handle, string Name), IntPtr> _instanceProcs = [];
+        private readonly Dictionary<(IntPtr Handle, string Name), IntPtr> _deviceProcs = [];
+
         /// <summary>Loads <c>vulkan-1.dll</c> once; null means the machine has no Vulkan at all.</summary>
         internal static VulkanLoader? TryLoad()
         {
@@ -415,11 +423,18 @@ internal static unsafe class Vulkan
         /// <summary>Resolves an instance-level entry point, or zero when this loader has none.</summary>
         internal IntPtr InstanceProc(IntPtr instance, string name)
         {
+            if (_instanceProcs.TryGetValue((instance, name), out var cached))
+            {
+                return cached;
+            }
+
             var bytes = Marshal.StringToCoTaskMemUTF8(name);
 
             try
             {
-                return _getInstanceProcAddress(instance, (byte*)bytes);
+                var resolved = _getInstanceProcAddress(instance, (byte*)bytes);
+                _instanceProcs[(instance, name)] = resolved;
+                return resolved;
             }
             finally
             {
@@ -432,6 +447,11 @@ internal static unsafe class Vulkan
         {
             if (device != IntPtr.Zero && _getDeviceProcAddress != null)
             {
+                if (_deviceProcs.TryGetValue((device, name), out var cached))
+                {
+                    return cached;
+                }
+
                 var bytes = Marshal.StringToCoTaskMemUTF8(name);
 
                 try
@@ -440,6 +460,7 @@ internal static unsafe class Vulkan
 
                     if (fromDevice != IntPtr.Zero)
                     {
+                        _deviceProcs[(device, name)] = fromDevice;
                         return fromDevice;
                     }
                 }
