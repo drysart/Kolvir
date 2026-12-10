@@ -563,6 +563,23 @@ internal sealed unsafe class KolvirAudioGraph : IDisposable
             KolvirAudioAbi.ParamSetTargetAtTime(_control, node, param, value, time, timeConstant),
             "target");
 
+    /// <summary>Ramps a parameter geometrically, which is a constant number of decibels per second.</summary>
+    /// <returns>False when the queue was full, or the change is undefined and was refused.</returns>
+    internal bool ExponentialRampToValueAtTime(int node, uint param, float value, double time) =>
+        Enqueue(
+            KolvirAudioAbi.ExponentialRampParamToValueAtTime(_control, node, param, value, time),
+            "exponential ramp");
+
+    /// <summary>Forgets a parameter's events at or after a time.</summary>
+    /// <returns>False when the queue was full.</returns>
+    internal bool CancelScheduledValues(int node, uint param, double time) =>
+        Enqueue(KolvirAudioAbi.CancelParamValues(_control, node, param, time), "cancel");
+
+    /// <summary>Forgets a parameter's events at or after a time and freezes the value reached there.</summary>
+    /// <returns>False when the queue was full.</returns>
+    internal bool CancelAndHoldAtTime(int node, uint param, double time) =>
+        Enqueue(KolvirAudioAbi.CancelParamAndHold(_control, node, param, time), "cancel and hold");
+
     /// <summary>Chooses a biquad's response.</summary>
     /// <returns>False when the queue was full.</returns>
     internal bool SetFilterType(int node, uint filterType) =>

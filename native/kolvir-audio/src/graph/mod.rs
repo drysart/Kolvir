@@ -3204,6 +3204,21 @@ impl Control {
         self.push(Command::linear_ramp(node, param, value, time))
     }
 
+    /// Asks for a parameter to ramp geometrically to a value, arriving at a time.
+    pub fn exponential_ramp(&self, node: usize, param: usize, value: f32, time: f64) -> bool {
+        self.push(Command::exponential_ramp(node, param, value, time))
+    }
+
+    /// Asks for a parameter to forget its events at or after a time.
+    pub fn cancel_scheduled_values(&self, node: usize, param: usize, time: f64) -> bool {
+        self.push(Command::cancel_scheduled_values(node, param, time))
+    }
+
+    /// Asks for a parameter to forget its events at or after a time and hold the value reached there.
+    pub fn cancel_and_hold(&self, node: usize, param: usize, time: f64) -> bool {
+        self.push(Command::cancel_and_hold(node, param, time))
+    }
+
     /// Asks for a parameter to approach a value from a time.
     pub fn set_target(
         &self,
@@ -4501,6 +4516,41 @@ impl Graph {
                 match self.param_mut_and_clamp(node, command.detail as usize, command.value) {
                     Some((timeline, value)) => {
                         timeline.linear_ramp_to_value_at_time(value, command.time);
+                    }
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::ExponentialRamp => {
+                match self.param_mut_and_clamp(node, command.detail as usize, command.value) {
+                    Some((timeline, value)) => {
+                        if !timeline.exponential_ramp_to_value_at_time(value, command.time) {
+                            self.refused += 1;
+                        }
+                    }
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::CancelScheduledValues => {
+                match self
+                    .node_mut(node)
+                    .and_then(|entry| entry.param_mut(command.detail as usize))
+                {
+                    Some(timeline) => {
+                        timeline.cancel_from(command.time);
+                    }
+                    None => self.refused += 1,
+                }
+            }
+
+            CommandKind::CancelAndHold => {
+                match self
+                    .node_mut(node)
+                    .and_then(|entry| entry.param_mut(command.detail as usize))
+                {
+                    Some(timeline) => {
+                        timeline.cancel_and_hold_from(command.time);
                     }
                     None => self.refused += 1,
                 }

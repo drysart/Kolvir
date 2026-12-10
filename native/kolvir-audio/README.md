@@ -200,8 +200,9 @@ a *source of load*, this is the managed graph itself, ported against it as the r
 
 The point of it is `GraphParityTests` in the audio suite: the same graph built on
 `OfflineAudioContext` and on the native walk, rendered, compared **sample for sample with no
-tolerance**. Fifty-nine cases - a constant through a gain, a 128-frame ramp resolved per frame, a
-parameter approaching a target exponentially, a mono
+tolerance**. Sixty-two cases - a constant through a gain, a 128-frame ramp resolved per frame, a
+parameter approaching a target exponentially, a parameter ramping geometrically, a ramp cancelled
+half way and the same ramp held where it got to, a mono
 source in a stereo context, every one of the eight biquad responses, a biquad whose cutoff ramps
 across the render, a shelf reading both gain and Q, a splitter and merger routing both halves of
 a stereo signal, eight pan and width combinations, a pan driven outside its range, five delay lengths
@@ -224,8 +225,8 @@ ports, a parameter ramped frame by frame and the same parameter clamped to its d
 processor that throws, a mono stream at the context's rate, a 44.1 kHz stream in a 48 kHz context, a
 stereo stream whose right channel is its left's reversal, a stream that runs dry, a seek that plays
 silence and then the frame it asked for, four
-feedback loops through a delay, and a cycle that nothing can break - and all fifty-nine agree
-on Windows x64 and macOS arm64. Fifty-two of them agree *exactly*; the five oscillator cases that
+feedback loops through a delay, and a cycle that nothing can break - and all sixty-two agree
+on Windows x64 and macOS arm64. Fifty-five of them agree *exactly*; the five oscillator cases that
 produce sound are compared within the cancellation floor described below, which is the only tolerance
 this harness has ever needed and the only place the two runtimes disagree, and the two analyser
 spectrum cases are compared to within a decibel's last place for a reason the analyser's own section

@@ -29,6 +29,15 @@ pub enum CommandKind {
     /// A parameter ramps from where it would otherwise be to a value at a time.
     LinearRamp,
 
+    /// A parameter ramps geometrically, which is a constant number of decibels per second.
+    ExponentialRamp,
+
+    /// A parameter forgets every event at or after a time.
+    CancelScheduledValues,
+
+    /// A parameter forgets every event at or after a time and freezes the value reached there.
+    CancelAndHold,
+
     /// A parameter approaches a value from where it would otherwise be.
     SetTarget,
 
@@ -320,6 +329,40 @@ impl Command {
             node: node as u32,
             detail: param as u32,
             value,
+            time,
+            ..Self::empty()
+        }
+    }
+
+    /// Ramps a parameter geometrically to `value`, arriving at `time`.
+    pub const fn exponential_ramp(node: usize, param: usize, value: f32, time: f64) -> Self {
+        Self {
+            kind: CommandKind::ExponentialRamp,
+            node: node as u32,
+            detail: param as u32,
+            value,
+            time,
+            ..Self::empty()
+        }
+    }
+
+    /// Forgets a parameter's events at or after `time`, leaving the segment in force before it.
+    pub const fn cancel_scheduled_values(node: usize, param: usize, time: f64) -> Self {
+        Self {
+            kind: CommandKind::CancelScheduledValues,
+            node: node as u32,
+            detail: param as u32,
+            time,
+            ..Self::empty()
+        }
+    }
+
+    /// Forgets a parameter's events at or after `time` and freezes the value reached there.
+    pub const fn cancel_and_hold(node: usize, param: usize, time: f64) -> Self {
+        Self {
+            kind: CommandKind::CancelAndHold,
+            node: node as u32,
+            detail: param as u32,
             time,
             ..Self::empty()
         }

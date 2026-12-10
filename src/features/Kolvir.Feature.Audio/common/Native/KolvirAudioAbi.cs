@@ -550,6 +550,20 @@ internal static class KolvirAudioAbi
         double time,
         double timeConstant);
 
+    [DllImport(Library, EntryPoint = "kolvir_node_exponential_ramp_to_value_at_time", ExactSpelling = true)]
+    internal static extern int ExponentialRampParamToValueAtTime(
+        IntPtr control,
+        int node,
+        uint param,
+        float value,
+        double time);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_cancel_scheduled_values", ExactSpelling = true)]
+    internal static extern int CancelParamValues(IntPtr control, int node, uint param, double time);
+
+    [DllImport(Library, EntryPoint = "kolvir_node_cancel_and_hold", ExactSpelling = true)]
+    internal static extern int CancelParamAndHold(IntPtr control, int node, uint param, double time);
+
     [DllImport(Library, EntryPoint = "kolvir_graph_render", ExactSpelling = true)]
     internal static extern unsafe int RenderGraph(IntPtr graph, float* output, uint frames);
 

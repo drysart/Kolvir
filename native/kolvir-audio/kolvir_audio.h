@@ -1176,6 +1176,43 @@ int32_t kolvir_node_set_target_at_time(struct Control *control,
                                        double time_constant);
 
 /**
+ * Ramps a parameter geometrically to a value at a time, from where the value would otherwise be.
+ *
+ * A ramp whose value in force is zero or of the opposite sign is undefined, so it is refused rather
+ * than turned into a NaN: the render thread has nobody to throw at.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_exponential_ramp_to_value_at_time(struct Control *control,
+                                                      int32_t node,
+                                                      uint32_t param,
+                                                      float value,
+                                                      double time);
+
+/**
+ * Forgets a parameter's events at or after a time, leaving the segment in force before it.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_cancel_scheduled_values(struct Control *control,
+                                            int32_t node,
+                                            uint32_t param,
+                                            double time);
+
+/**
+ * Forgets a parameter's events at or after a time and freezes the value it had reached there.
+ *
+ * # Safety
+ * `control` must be a live control pointer.
+ */
+int32_t kolvir_node_cancel_and_hold(struct Control *control,
+                                    int32_t node,
+                                    uint32_t param,
+                                    double time);
+
+/**
  * Renders `frames` frames into `out`, interleaved, advancing the graph's clock by the same amount.
  *
  * # Safety

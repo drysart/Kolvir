@@ -11,6 +11,8 @@ pub enum EventKind {
     SetValue,
     /// Interpolates from the previous event's time and value to its own.
     LinearRamp,
+    /// Interpolates geometrically, so the change is a constant number of decibels per second.
+    ExponentialRamp,
     /// Approaches a value and never arrives.
     SetTarget,
 }
@@ -131,6 +133,79 @@ impl Timeline {
         });
     }
 
+    /// Ramps geometrically from where the value would otherwise be to `value` at `time`.
+    ///
+    /// # Returns
+    /// False when the change is undefined - the value in force at `time` is zero, or of the opposite
+    /// sign to `value` - in which case nothing is scheduled and the refusal is counted. The managed
+    /// side throws at the call instead; a render thread has nobody to throw at, so this is the
+    /// backstop underneath a caller that already checked.
+    pub fn exponential_ramp_to_value_at_time(&mut self, value: f32, time: f64) -> bool {
+        let before = self.evaluate(time);
+
+        if before == 0.0 || value == 0.0 || before.signum() != value.signum() {
+            self.refused += 1;
+            return false;
+        }
+
+        self.insert(Event {
+            kind: EventKind::ExponentialRamp,
+            time,
+            value,
+            time_constant: 0.0,
+        })
+    }
+
+    /// Forgets every event at or after `time`, leaving whatever segment was in force before it.
+    ///
+    /// # Returns
+    /// The value the timeline produced at `time` before the cancellation, which is what a hold
+    /// freezes.
+    ///
+    /// A ramp cancelled half way does not stay where it was: with the ramp event gone the value falls
+    /// back to the ramp's start, which is the specification's behaviour rather than a mistake, and is
+    /// why [`Timeline::cancel_and_hold_from`] exists.
+    pub fn cancel_from(&mut self, time: f64) -> f32 {
+        let value = self.evaluate(time);
+        let mut keep = 0;
+
+        while keep < self.len && self.events[keep].time < time {
+            keep += 1;
+        }
+
+        self.len = keep;
+
+        value
+    }
+
+    /// Forgets every event at or after `time` and freezes the value the timeline had reached there.
+    ///
+    /// A frozen value is a step at `time`, which is what makes a cancelled ramp stay where it was
+    /// instead of falling back to its start.
+    pub fn cancel_and_hold_from(&mut self, time: f64) {
+        let value = self.evaluate(time);
+        let mut keep = 0;
+
+        while keep < self.len && self.events[keep].time < time {
+            keep += 1;
+        }
+
+        if keep == self.len {
+            return;
+        }
+
+        self.len = keep;
+
+        // The hold is the event the cancellation leaves behind, so it goes in after the truncation
+        // rather than being queued like a scheduled change.
+        self.insert(Event {
+            kind: EventKind::SetValue,
+            time,
+            value,
+            time_constant: 0.0,
+        });
+    }
+
     /// The value this parameter has at one time.
     pub fn evaluate(&self, time: f64) -> f32 {
         evaluate(self.events(), self.intrinsic, time)
@@ -229,7 +304,7 @@ pub fn evaluate(events: &[Event], intrinsic: f32, time: f64) -> f32 {
 
         match event.kind {
             // A completed step or ramp holds from its time onward, and is where the next ramp starts.
-            EventKind::SetValue | EventKind::LinearRamp => {
+            EventKind::SetValue | EventKind::LinearRamp | EventKind::ExponentialRamp => {
                 base_value = event.value;
                 current = event.value;
                 cursor = event.time;
@@ -237,7 +312,12 @@ pub fn evaluate(events: &[Event], intrinsic: f32, time: f64) -> f32 {
 
             // Decays from the value in force at its own start.
             EventKind::SetTarget => {
-                current = target_value(base_value, event.value, time - event.time, event.time_constant);
+                current = target_value(
+                    base_value,
+                    event.value,
+                    time - event.time,
+                    event.time_constant,
+                );
                 cursor = event.time;
             }
         }
@@ -248,12 +328,20 @@ pub fn evaluate(events: &[Event], intrinsic: f32, time: f64) -> f32 {
     if index < events.len() {
         let next = events[index];
 
-        if next.kind == EventKind::LinearRamp {
+        if matches!(
+            next.kind,
+            EventKind::LinearRamp | EventKind::ExponentialRamp
+        ) {
             // A ramp interpolates from the segment in force to its own time.
             let span = next.time - cursor;
 
             current = if span > 0.0 {
-                ramp(base_value, next.value, ((time - cursor) / span).clamp(0.0, 1.0))
+                ramp(
+                    base_value,
+                    next.value,
+                    ((time - cursor) / span).clamp(0.0, 1.0),
+                    next.kind,
+                )
             } else {
                 next.value
             };
@@ -275,12 +363,20 @@ fn target_value(from: f32, target: f32, elapsed: f64, time_constant: f64) -> f32
     (target as f64 + (((from - target) as f64) * (-elapsed / time_constant).exp())) as f32
 }
 
-/// A linear ramp's value at one fractional position through it.
+/// A ramp's value at one fractional position through it.
 ///
-/// Only the linear case exists here: the exponential ramp is a separate slice, and folding the two
-/// together would make the linear path depend on the exponential one's guard conditions.
-fn ramp(from: f32, to: f32, fraction: f64) -> f32 {
-    (from as f64 + (((to - from) as f64) * fraction)) as f32
+/// A linear ramp is the difference times the fraction; an exponential one is a constant ratio per
+/// second, which is `from * (to / from) ^ fraction`. The two are one function here rather than two
+/// because the C# is one function: the exponential case falls back to linear when either end is zero
+/// or the signs differ, and folding them apart would let the linear path and the fallback disagree.
+fn ramp(from: f32, to: f32, fraction: f64, kind: EventKind) -> f32 {
+    if kind == EventKind::LinearRamp || from == 0.0 || to == 0.0 || (from < 0.0) != (to < 0.0) {
+        return (from as f64 + (((to - from) as f64) * fraction)) as f32;
+    }
+
+    // `from * pow(to / from, fraction)`, with the ratio and the power in `f64` and the multiply
+    // widening to `f64` before the cast, because that is the order the C# evaluates it in.
+    (from as f64 * ((to as f64) / (from as f64)).powf(fraction)) as f32
 }
 
 #[cfg(test)]
@@ -351,5 +447,104 @@ mod tests {
         let times: Vec<f64> = timeline.events().iter().map(|event| event.time).collect();
 
         assert_eq!(times, vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn an_exponential_ramp_is_geometric() {
+        // A constant ratio per second rather than a constant difference: half way through a ramp
+        // from one to four is two, which is the one number that tells the two ramps apart.
+        let mut timeline = Timeline::new(1.0);
+
+        timeline.set_value_at_time(1.0, 0.0);
+        assert!(timeline.exponential_ramp_to_value_at_time(4.0, 1.0));
+
+        assert!((timeline.evaluate(0.5) - 2.0).abs() < 1e-6, "half way is 2");
+        assert!(
+            (timeline.evaluate(1.0) - 4.0).abs() < 1e-6,
+            "and it arrives"
+        );
+        assert!((timeline.evaluate(2.0) - 4.0).abs() < 1e-6, "then holds");
+    }
+
+    #[test]
+    fn an_exponential_ramp_through_zero_is_refused() {
+        // Undefined rather than wrong: `from * (to / from) ^ fraction` has no value when an end is
+        // zero or the signs differ. The managed side throws at the call; here it is counted, because
+        // the render thread has nobody to throw at.
+        let mut timeline = Timeline::new(0.0);
+
+        timeline.set_value_at_time(0.0, 0.0);
+
+        assert!(
+            !timeline.exponential_ramp_to_value_at_time(1.0, 1.0),
+            "no ramp from zero"
+        );
+        assert_eq!(1, timeline.refused(), "and it was counted");
+        assert_eq!(1, timeline.len(), "with nothing scheduled");
+
+        assert!(
+            !timeline.exponential_ramp_to_value_at_time(-1.0, 1.0),
+            "nor across a sign"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_ramp_leaves_the_value_at_the_ramps_start() {
+        // The specification's behaviour, and the reason a hold exists: with the ramp event gone
+        // there is no segment to interpolate, so the value in force is the one the ramp started at.
+        let mut timeline = Timeline::new(0.0);
+
+        timeline.set_value_at_time(0.0, 0.0);
+        timeline.linear_ramp_to_value_at_time(1.0, 1.0);
+
+        let reached = timeline.cancel_from(0.5);
+
+        assert!(
+            (reached - 0.5).abs() < 1e-6,
+            "the value it had reached is reported"
+        );
+        assert_eq!(1, timeline.len(), "the ramp is gone");
+        assert!(
+            (timeline.evaluate(0.5) - 0.0).abs() < 1e-6,
+            "and the value falls back"
+        );
+        assert!((timeline.evaluate(0.75) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cancelling_and_holding_keeps_the_value_the_ramp_had_reached() {
+        let mut timeline = Timeline::new(0.0);
+
+        timeline.set_value_at_time(0.0, 0.0);
+        timeline.linear_ramp_to_value_at_time(1.0, 1.0);
+
+        timeline.cancel_and_hold_from(0.5);
+
+        assert!(timeline.len() >= 2, "the hold is an event of its own");
+        assert!(
+            (timeline.evaluate(0.5) - 0.5).abs() < 1e-6,
+            "frozen where it was"
+        );
+        assert!((timeline.evaluate(0.9) - 0.5).abs() < 1e-6, "and held");
+    }
+
+    #[test]
+    fn cancelling_a_time_after_the_last_event_changes_nothing() {
+        let mut timeline = Timeline::new(0.0);
+
+        timeline.set_value_at_time(1.0, 0.0);
+
+        timeline.cancel_from(5.0);
+
+        assert_eq!(1, timeline.len(), "nothing was at or after five seconds");
+        assert_eq!(1.0, timeline.evaluate(5.0));
+
+        timeline.cancel_and_hold_from(6.0);
+
+        assert_eq!(
+            1,
+            timeline.len(),
+            "and a hold with nothing to cancel adds nothing"
+        );
     }
 }

@@ -76,6 +76,94 @@ public sealed class GraphParityTests
     }
 
     [TestMethod]
+    public void AnExponentialRampIsTheSameOnBothSides()
+    {
+        // A constant ratio rather than a constant difference: one to a quarter, which halves every
+        // thirty-two frames. A linear ramp with the same ends differs on every frame but the first
+        // and the last, so this is a case about the ramp and not about its ends.
+        var rampEnd = 128.0 / SampleRate;
+
+        var managed = RenderManaged(1, Frames, (context, source, gain) =>
+        {
+            source.Offset.Value = 1.0f;
+            gain.Gain.SetValueAtTime(1.0f, 0.0);
+            gain.Gain.ExponentialRampToValueAtTime(0.25f, rampEnd);
+            source.Start();
+        });
+
+        var native = RenderNative(1, Frames, (graph, source, gain) =>
+        {
+            graph.SetValue(source, KolvirAudioAbi.NodeParam, 1.0f);
+            graph.SetValueAtTime(gain, KolvirAudioAbi.NodeParam, 1.0f, 0.0);
+            Assert.IsTrue(
+                graph.ExponentialRampToValueAtTime(gain, KolvirAudioAbi.NodeParam, 0.25f, rampEnd),
+                "the ramp was queued");
+        });
+
+        CollectionAssert.AreEqual(managed, native, "an exponential ramp");
+    }
+
+    [TestMethod]
+    public void CancellingARampIsTheSameOnBothSides()
+    {
+        // A cancelled ramp does not stay where it was: with the ramp event gone the value falls back
+        // to where the ramp started. Half way through a ramp from a half to one, that is the
+        // difference between hearing 0.75 and hearing 0.5, which is why the case asserts the whole
+        // render rather than the cancel time.
+        var rampEnd = 128.0 / SampleRate;
+
+        var managed = RenderManaged(1, Frames, (context, source, gain) =>
+        {
+            source.Offset.Value = 1.0f;
+            gain.Gain.SetValueAtTime(0.5f, 0.0);
+            gain.Gain.LinearRampToValueAtTime(1.0f, rampEnd);
+            gain.Gain.CancelScheduledValues(rampEnd / 2);
+            source.Start();
+        });
+
+        var native = RenderNative(1, Frames, (graph, source, gain) =>
+        {
+            graph.SetValue(source, KolvirAudioAbi.NodeParam, 1.0f);
+            graph.SetValueAtTime(gain, KolvirAudioAbi.NodeParam, 0.5f, 0.0);
+            graph.LinearRampToValueAtTime(gain, KolvirAudioAbi.NodeParam, 1.0f, rampEnd);
+            Assert.IsTrue(
+                graph.CancelScheduledValues(gain, KolvirAudioAbi.NodeParam, rampEnd / 2),
+                "the cancellation was queued");
+        });
+
+        CollectionAssert.AreEqual(managed, native, "a cancelled ramp");
+    }
+
+    [TestMethod]
+    public void CancellingAndHoldingIsTheSameOnBothSides()
+    {
+        // The other half of the same command: a hold freezes the value the ramp had reached, which is
+        // 0.75 here, so the two cancellations produce different audio from identical scheduling.
+        var rampEnd = 128.0 / SampleRate;
+
+        var managed = RenderManaged(1, Frames, (context, source, gain) =>
+        {
+            source.Offset.Value = 1.0f;
+            gain.Gain.SetValueAtTime(0.5f, 0.0);
+            gain.Gain.LinearRampToValueAtTime(1.0f, rampEnd);
+            gain.Gain.CancelAndHoldAtTime(rampEnd / 2);
+            source.Start();
+        });
+
+        var native = RenderNative(1, Frames, (graph, source, gain) =>
+        {
+            graph.SetValue(source, KolvirAudioAbi.NodeParam, 1.0f);
+            graph.SetValueAtTime(gain, KolvirAudioAbi.NodeParam, 0.5f, 0.0);
+            graph.LinearRampToValueAtTime(gain, KolvirAudioAbi.NodeParam, 1.0f, rampEnd);
+            Assert.IsTrue(
+                graph.CancelAndHoldAtTime(gain, KolvirAudioAbi.NodeParam, rampEnd / 2),
+                "the hold was queued");
+        });
+
+        CollectionAssert.AreEqual(managed, native, "a held cancellation");
+    }
+
+    [TestMethod]
     public void ARampIsResolvedPerFrameTheSameWayOnBothSides()
     {
         var rampEnd = 128.0 / SampleRate;

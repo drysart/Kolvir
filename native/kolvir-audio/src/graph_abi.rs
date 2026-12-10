@@ -1581,6 +1581,88 @@ pub unsafe extern "C" fn kolvir_node_set_target_at_time(
     }
 }
 
+/// Ramps a parameter geometrically to a value at a time, from where the value would otherwise be.
+///
+/// A ramp whose value in force is zero or of the opposite sign is undefined, so it is refused rather
+/// than turned into a NaN: the render thread has nobody to throw at.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_exponential_ramp_to_value_at_time(
+    control: *mut Control,
+    node: i32,
+    param: u32,
+    value: f32,
+    time: f64,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.exponential_ramp(node as usize, param as usize, value, time) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Forgets a parameter's events at or after a time, leaving the segment in force before it.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_cancel_scheduled_values(
+    control: *mut Control,
+    node: i32,
+    param: u32,
+    time: f64,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.cancel_scheduled_values(node as usize, param as usize, time) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
+/// Forgets a parameter's events at or after a time and freezes the value it had reached there.
+///
+/// # Safety
+/// `control` must be a live control pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kolvir_node_cancel_and_hold(
+    control: *mut Control,
+    node: i32,
+    param: u32,
+    time: f64,
+) -> i32 {
+    let Some(control) = demand(control) else {
+        return INVALID_ARGUMENT;
+    };
+
+    if node < 0 {
+        return INVALID_ARGUMENT;
+    }
+
+    if control.cancel_and_hold(node as usize, param as usize, time) {
+        OK
+    } else {
+        REFUSED
+    }
+}
+
 /// Renders `frames` frames into `out`, interleaved, advancing the graph's clock by the same amount.
 ///
 /// # Safety
