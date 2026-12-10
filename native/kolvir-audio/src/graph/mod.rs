@@ -2177,6 +2177,14 @@ pub struct Control {
     /// One analyser per slot: a ring the walk writes and a spectrum a reader transforms. Far too large
     /// to reserve for every slot, and it arrives before the registration that names it.
     analysers: UnsafeCell<Vec<Option<Box<AnalyserData>>>>,
+    /// One published analyser pointer per slot, for a reader.
+    ///
+    /// The node's own copy is attached by the render thread when it applies the registration, and a
+    /// meter read must not have to wait for a quantum boundary to find it - a page that builds an
+    /// analyser and reads it in the same click would otherwise be reading a graph that has not run.
+    /// This is the same pointer, published here when the analyser is built, and it is cleared as a slot
+    /// is claimed so a reader can never find the previous occupant's.
+    analyser_reads: UnsafeCell<Vec<AtomicPtr<AnalyserData>>>,
     /// The wavetables an oscillator reads, built here because a render thread may not allocate and a
     /// bank is far too large to reserve for every slot.
     ///
@@ -2286,6 +2294,11 @@ impl Control {
             convolvers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             impulses: UnsafeCell::new(Mailbox::new()),
             analysers: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
+            analyser_reads: UnsafeCell::new(
+                (0..node_capacity)
+                    .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                    .collect(),
+            ),
             waves: UnsafeCell::new(WaveBanks::new()),
             osc_waves: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
             worklets: UnsafeCell::new((0..node_capacity).map(|_| None).collect()),
@@ -2484,6 +2497,20 @@ impl Control {
         match slots.get_mut(slot) {
             Some(entry) => {
                 *entry = Some(data);
+
+                // Published after the box is in place, so a reader that gets here early either sees the
+                // node's own pointer or this one - never a half-built analyser.
+                // SAFETY: `entry` now holds a box, which does not move while the graph lives.
+                let pointer = entry
+                    .as_ref()
+                    .map(|boxed| boxed.as_ref() as *const AnalyserData as *mut AnalyserData)
+                    .unwrap_or(std::ptr::null_mut());
+
+                // SAFETY: the same thread that installs is the only one that publishes, and this is a
+                // store into an atomic this slot owns.
+                let reads = unsafe { &*self.analyser_reads.get() };
+                reads[slot].store(pointer, Ordering::Release);
+
                 true
             }
 
@@ -2509,15 +2536,17 @@ impl Control {
     /// reads, and it must not wait for a quantum boundary or the meter would be a frame behind the
     /// sound it describes.
     fn analyser_for_read(&self, node: usize) -> Option<&AnalyserData> {
-        // SAFETY: the box is the graph's for as long as the graph lives, and every part of it a read
-        // touches is behind a cell or an atomic that says it changes - so a shared reference to the
-        // whole promises only what is true of it.
-        let slots = unsafe { &*self.analysers.get() };
+        // SAFETY: the published pointer is one this thread stored from a box that lives as long as the
+        // graph, and it is read here through the atomic that says it may change.
+        let reads = unsafe { &*self.analyser_reads.get() };
+        let pointer = reads.get(node)?.load(Ordering::Acquire);
 
-        slots
-            .get(node)
-            .and_then(|data| data.as_ref())
-            .map(|data| data.as_ref())
+        if pointer.is_null() {
+            return None;
+        }
+
+        // SAFETY: the box was published by this thread and nothing frees it while the graph lives.
+        Some(unsafe { &*pointer })
     }
 
     /// Claims a slot for an analyser with a transform of `size` points.
@@ -3101,16 +3130,24 @@ impl Control {
     /// A slot the render thread gave up comes first: it is already inside `node_capacity`, and reusing
     /// it is what keeps a graph that churns nodes from exhausting the capacity it has.
     fn claim(&self) -> Option<usize> {
-        if let Some(released) = self.released.pop() {
-            return Some(released as usize);
-        }
+        let slot = if let Some(released) = self.released.pop() {
+            released as usize
+        } else {
+            let slot = self.next_slot.fetch_add(1, Ordering::AcqRel);
 
-        let slot = self.next_slot.fetch_add(1, Ordering::AcqRel);
+            if slot >= self.node_capacity {
+                self.next_slot.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
 
-        if slot >= self.node_capacity {
-            self.next_slot.fetch_sub(1, Ordering::AcqRel);
-            return None;
-        }
+            slot
+        };
+
+        // Whatever lived here is gone, so nothing may read it: a reader that gets in before this slot's
+        // new analyser is installed must not find the previous occupant's.
+        // SAFETY: this thread is the only one that changes a published read, and this is a store.
+        let reads = unsafe { &*self.analyser_reads.get() };
+        reads[slot].store(std::ptr::null_mut(), Ordering::Release);
 
         Some(slot)
     }
@@ -4036,18 +4073,26 @@ impl Graph {
 
     /// The analyser behind one slot, for a read.
     pub fn analyser(&self, index: usize) -> Option<&AnalyserData> {
-        if index >= self.slots {
-            return None;
+        if index < self.slots {
+            let data = self.nodes[index].analyser_data();
+
+            if !data.is_null() {
+                // SAFETY: the analyser is the control half's and lives as long as the graph does.
+                return Some(unsafe { &*data });
+            }
+
+            // A node that is here and has no analyser is not one, so the read is a mistake rather than
+            // an early read.
+            if self.nodes[index].kind.is_some() {
+                return None;
+            }
         }
 
-        let data = self.nodes[index].analyser_data();
-
-        if data.is_null() {
-            return None;
-        }
-
-        // SAFETY: the analyser is the control half's and lives as long as the graph does.
-        Some(unsafe { &*data })
+        // The registration that carries the analyser has not been applied yet, and a meter read must
+        // not wait for a quantum boundary to find one - a page that builds an analyser and reads it in
+        // the same click would otherwise be reading a graph that has not run. The control half built
+        // the analyser before it enqueued that registration, so this is the one the walk will attach.
+        self.control().analyser_for_read(index)
     }
 
     /// How many frames and bins a read of the analyser behind one slot returns, or none for a slot

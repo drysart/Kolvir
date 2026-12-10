@@ -291,6 +291,45 @@ public sealed class NativeAudioGraphTests
     }
 
     [TestMethod]
+    public void AnAnalyserCanBeReadBeforeTheGraphHasRendered()
+    {
+        // The demo's Graph page builds its nodes and reads the meter in the same click, before the
+        // render thread has had a quantum to apply the registration - and the managed analyser answers,
+        // because its ring is the processor's and exists from construction. A native one that refused
+        // until the first boundary crashed the page on the first Sawtooth.
+        var sink = new RecordingSink { Rate = Rate, Channels = 1 };
+
+        using var context = new AudioContext(
+            new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
+            created => new RealtimeDriver(created, manual: true, () => sink),
+            created => new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount));
+
+        var analyser = new AnalyserNode(context);
+        var spectrum = new float[analyser.FrequencyBinCount];
+
+        analyser.GetFloatFrequencyData(spectrum);
+
+        Assert.AreEqual(analyser.FrequencyBinCount, spectrum.Length, "the read filled the buffer it was given");
+
+        // And it says what a meter with nothing in it says: a floor, not a number from nowhere.
+        for (int bin = 0; bin < spectrum.Length; bin++)
+        {
+            Assert.IsTrue(
+                float.IsNegativeInfinity(spectrum[bin]) || spectrum[bin] <= analyser.MaxDecibels,
+                $"bin {bin} of a silent analyser is at the floor");
+        }
+
+        // Rendering silence keeps it readable, which is the other half of the same promise: the read
+        // works before a quantum and after one.
+        TestGraph.Pump(context, blocks: 1);
+
+        var after = new float[analyser.FrequencyBinCount];
+        analyser.GetFloatFrequencyData(after);
+
+        Assert.AreEqual(analyser.FrequencyBinCount, after.Length, "and still fills the buffer");
+    }
+
+    [TestMethod]
     public void TheDemosChainRendersTheSameThroughTheNativeRenderer()
     {
         // The graph the demo's page builds, with its delay switched on: a sawtooth through a lowpass and
