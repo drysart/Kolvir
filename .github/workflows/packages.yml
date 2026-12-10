@@ -161,12 +161,18 @@ jobs:
           # path it is given, so this has to be the directory holding it rather than the checkout.
           cd "$app"
           echo "SDK: $(dotnet --version) at $(command -v dotnet)"
+          echo "packs: $(ls -d "$(dirname "$(command -v dotnet)")"/packs/* 2>/dev/null | head -n 8 | tr '\n' ' ')"
 
           # $1 names the shape, $2 is the directory to publish into, rest are publish arguments.
           publish_and_run() {
             shape="$1"; out="$2"; shift 2
             echo "::group::$shape"
-            dotnet publish app.csproj -c Release -o "$out" -v q --nologo "$@"
+
+            # Restore with the runtime identifier first, which is what NETSDK1112 asks for when the
+            # pack for it turns out not to be in the assets file: publish's own restore is quieter
+            # about it and reports the missing pack instead of why it is missing.
+            dotnet restore app.csproj -r "$rid" -v m "$@"
+            dotnet publish app.csproj -c Release -o "$out" -v q --nologo --no-restore "$@"
 
             natives=$(find "$out" -name 'kolvir_audio.*' -o -name 'libkolvir_audio.*' | wc -l | tr -d ' ')
             tree=$(find "$out" -type d -name runtimes | wc -l | tr -d ' ')
