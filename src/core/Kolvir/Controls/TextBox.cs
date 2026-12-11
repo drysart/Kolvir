@@ -999,7 +999,9 @@ public class TextBox : Control, IScrollHost, IHasScrollbarTheme
     /// <summary>
     /// A left press on an enabled box takes the focus and the caret, starts a drag selection and
     /// captures the mouse. A double click selects the word under the pointer, a triple click the
-    /// whole value, and a single click collapses the caret to the pressed character.
+    /// whole value, and a single click collapses the caret to the pressed character - or, with
+    /// Shift held, moves the caret there while keeping the anchor, extending the selection from
+    /// the previous caret location to the press.
     /// </summary>
     protected override void OnMouseDown(MouseEventArgs e)
     {
@@ -1026,6 +1028,11 @@ public class TextBox : Control, IScrollHost, IHasScrollbarTheme
         {
             var (start, length) = WordAt(index);
             Select(start, length);
+        }
+        else if ((e.Modifiers & Modifiers.Shift) != 0)
+        {
+            // Shift-click: move the caret to the press, keep the anchor where it was.
+            MoveCaretTo(index, extendSelection: true);
         }
         else
         {

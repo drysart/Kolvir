@@ -135,6 +135,83 @@ public sealed class TextBoxTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void ShiftClickExtendsTheSelectionFromTheExistingAnchor()
+    {
+        using (TestFont.Pin())
+        {
+            using var scene = Box("hello world", out var box);
+
+            box.CaretIndex = 2;
+            scene.ClickAt(PointAtIndex(box, 8), Modifiers.Shift);
+
+            Assert.AreEqual(8, box.CaretIndex, "the caret should land where the Shift-click pressed");
+            Assert.AreEqual(2, box.SelectionStart, "the anchor should stay where the caret was");
+            Assert.AreEqual("llo wo", box.SelectedText);
+
+            // A plain click afterwards still collapses the caret at the press.
+            scene.ClickAt(PointAtIndex(box, 4));
+            Assert.AreEqual(4, box.CaretIndex);
+            Assert.IsFalse(box.HasSelection, "a plain click should collapse the selection it replaces");
+        }
+    }
+
+    [TestMethod]
+    public void ShiftClickBackwardsExtendsFromAnAnchorAtTheEnd()
+    {
+        using (TestFont.Pin())
+        {
+            using var scene = Box("hello world", out var box);
+
+            box.CaretIndex = box.Text.Length;
+            scene.ClickAt(PointAtIndex(box, 6), Modifiers.Shift);
+
+            Assert.AreEqual(6, box.CaretIndex);
+            Assert.AreEqual(6, box.SelectionStart);
+            Assert.AreEqual("world", box.SelectedText);
+        }
+    }
+
+    [TestMethod]
+    public void ShiftClickExtendsTheSelectionInAMultiLineField()
+    {
+        using (TestFont.Pin())
+        {
+            var multiline = new TextBox("one\ntwo three\nfour") { Multiline = true };
+            using var scene = Box("one\ntwo three\nfour", out var box, multiline);
+
+            box.CaretIndex = 1;
+            scene.ClickAt(PointAtIndex(box, 10), Modifiers.Shift);
+
+            Assert.AreEqual(10, box.CaretIndex);
+            Assert.AreEqual(1, box.SelectionStart);
+            Assert.AreEqual(box.Text.Substring(1, 9), box.SelectedText);
+        }
+    }
+
+    /// <summary>
+    /// The host point a click would need to land the caret on <paramref name="index"/>: scans for
+    /// the first point the field itself maps to that index, so the test asks the field where its
+    /// characters are instead of assuming a character width.
+    /// </summary>
+    private static SKPoint PointAtIndex(TextBox box, int index)
+    {
+        var origin = box.GetPositionInHost();
+        for (float y = 1f; y < box.Height; y += 1f)
+        {
+            for (float x = 0f; x < box.Width; x += 0.5f)
+            {
+                if ((int)box.GetSelectionOffset(new SKPoint(x, y)) == index)
+                {
+                    return new SKPoint(origin.X + x, origin.Y + y);
+                }
+            }
+        }
+
+        Assert.Fail($"no point in the field maps to index {index}");
+        return SKPoint.Empty;
+    }
+
+    [TestMethod]
     public void CopyAndPasteRoundTripThroughTheClipboard()
     {
         using var scene = Box("copy this", out var box);
