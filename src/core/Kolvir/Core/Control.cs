@@ -1131,7 +1131,8 @@ public class Control : IDisposable
             _heightRequest = null;
             _givenWidth = null;
             _givenHeight = null;
-            HasOwnSize = true;
+            HasOwnWidth = true;
+            HasOwnHeight = true;
             InvalidateMeasure();
             ApplyBounds(value);
         }
@@ -1169,7 +1170,8 @@ public class Control : IDisposable
             _heightRequest = null;
             _givenWidth = null;
             _givenHeight = null;
-            HasOwnSize = true;
+            HasOwnWidth = true;
+            HasOwnHeight = true;
             InvalidateMeasure();
             ApplyBounds(new SKRect(_bounds.Left, _bounds.Top, _bounds.Left + value.Width, _bounds.Top + value.Height));
         }
@@ -1244,7 +1246,33 @@ public class Control : IDisposable
     /// A container that hands a child a rectangle can tell the two cases apart with this: a child that
     /// chose a size keeps it, and one that never did is free to be fitted to the room it is given.
     /// </remarks>
-    internal bool HasOwnSize { get; private set; }
+    internal bool HasOwnSize => HasOwnWidth || HasOwnHeight;
+
+    /// <summary>
+    /// True once a caller has decided this control's width, by assigning <see cref="Bounds"/>,
+    /// <see cref="Size"/> or <see cref="Width"/>. Deciding the width says nothing about the height:
+    /// a field given only a width is still as tall as it measures, which is exactly the case
+    /// <see cref="HasOwnHeight"/> exists to tell apart.
+    /// </summary>
+    internal bool HasOwnWidth { get; private set; }
+
+    /// <summary>
+    /// True once a caller has decided this control's height, by assigning <see cref="Bounds"/>,
+    /// <see cref="Size"/> or <see cref="Height"/>. Deciding the height says nothing about the width.
+    /// </summary>
+    internal bool HasOwnHeight { get; private set; }
+
+    /// <summary>
+    /// True when a container should take this control's length along one axis from the control
+    /// itself rather than from a measurement: the control was given that length in pixels and has
+    /// not opted into auto-sizing. The other axis is a separate question - a field given only a
+    /// width still measures its height - so a container measuring one axis and placing the other
+    /// asks per axis.
+    /// </summary>
+    /// <param name="vertical">True to ask about the height, false about the width.</param>
+    internal bool SizeOwnsAxis(bool vertical) =>
+        !AutoSize
+        && (vertical ? HasOwnHeight && Height.IsAbsolute : HasOwnWidth && Width.IsAbsolute);
 
     /// <summary>
     /// Applies a rectangle somebody decided on - a layout pass, or a caller assigning
@@ -1327,7 +1355,17 @@ public class Control : IDisposable
     {
         // Asking for a size of your own - a number, a share or auto - is a decision about how this
         // control is sized, so a container that would otherwise fit it to the room it has leaves it be.
-        HasOwnSize = true;
+        // The decision is per axis: asking for a width says nothing about the height, and a container
+        // that treated the other axis as decided too would read the other axis's bounds - still
+        // whatever the control started at - as the size it was given, and never measure it.
+        if (horizontal)
+        {
+            HasOwnWidth = true;
+        }
+        else
+        {
+            HasOwnHeight = true;
+        }
 
         // What this control reports to a measure is part of what just changed.
         InvalidateMeasure();

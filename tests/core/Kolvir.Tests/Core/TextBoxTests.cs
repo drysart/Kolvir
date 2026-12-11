@@ -387,6 +387,86 @@ public sealed class TextBoxTests : HeadlessTestBase
         Assert.AreEqual("ab", box.Text);
     }
 
+    /// <summary>
+    /// A field given only a width still has to be as tall as it measures. Giving the width used to
+    /// mark the control as having a size of its own on both axes, so an autosized row read the
+    /// never-given height back as its starting bounds - zero - instead of measuring it, and the
+    /// row came up a few pixels short and clipped the field's text.
+    /// </summary>
+    [TestMethod]
+    public void AWidthOnlyFieldInAnAutosizedRowIsArrangedAtTheHeightItMeasures()
+    {
+        TestFont.Pin();
+
+        var field = new TextBox("1280") { Width = ControlLength.Absolute(80f), AutoSize = false };
+        var numeric = new NumericUpDown { Width = ControlLength.Absolute(80f), AutoSize = false, Value = 1280m };
+        var row = new StackPanel { Orientation = StackOrientation.Horizontal, AutoSize = true, Spacing = 6f };
+        row.Controls.Add(new Label("Width:"));
+        row.Controls.Add(field);
+        row.Controls.Add(numeric);
+        row.Controls.Add(new Label("H"));
+        var outer = new StackPanel { Orientation = StackOrientation.Vertical, AutoSize = true };
+        outer.Controls.Add(row);
+        outer.Controls.Add(new Label("readout"));
+
+        using var scene = HeadlessScene.Create(outer, 320f, 900f);
+        for (var i = 0; i < 5; i++) scene.Paint();
+
+        Assert.AreEqual(field.DesiredSize.Height, field.Bounds.Height, 0.01f,
+            "a width-only text field should be arranged at the height it measures, padding and border included");
+        Assert.AreEqual(numeric.DesiredSize.Height, numeric.Bounds.Height, 0.01f,
+            "a width-only numeric field should be arranged at the height it measures, padding and border included");
+        Assert.AreEqual(field.DesiredSize.Height, row.Bounds.Height, 0.01f,
+            "the autosized row should be as tall as its tallest child, not as tall as its captions");
+    }
+
+    /// <summary>
+    /// The mirror image: a field given only a height is still as wide as it measures. A width read
+    /// back from the bounds the field started at is not a width anybody gave it.
+    /// </summary>
+    [TestMethod]
+    public void AHeightOnlyFieldInARowIsArrangedAtTheWidthItMeasures()
+    {
+        TestFont.Pin();
+
+        var field = new TextBox("1280") { Height = ControlLength.Absolute(50f), AutoSize = false };
+        var row = new StackPanel { Orientation = StackOrientation.Horizontal, AutoSize = true, Spacing = 6f };
+        row.Controls.Add(new Label("H:"));
+        row.Controls.Add(field);
+        var outer = new StackPanel { Orientation = StackOrientation.Vertical, AutoSize = true };
+        outer.Controls.Add(row);
+
+        using var scene = HeadlessScene.Create(outer, 320f, 900f);
+        for (var i = 0; i < 5; i++) scene.Paint();
+
+        Assert.AreEqual(field.DesiredSize.Width, field.Bounds.Width, 0.01f,
+            "a height-only field should be arranged at the width it measures");
+        Assert.IsTrue(field.Bounds.Width > 0f, "a height-only field should not be given a zero width");
+    }
+
+    /// <summary>
+    /// A field given both axes keeps the sizes it asked for: deciding an axis on its own must not
+    /// stop the container honouring the decision when both were made.
+    /// </summary>
+    [TestMethod]
+    public void AFieldWithBothAxesGivenKeepsTheSizesItAskedFor()
+    {
+        TestFont.Pin();
+
+        var field = new NumericUpDown { Width = ControlLength.Absolute(80f), Height = ControlLength.Absolute(50f), AutoSize = false, Value = 1280m };
+        var row = new StackPanel { Orientation = StackOrientation.Horizontal, AutoSize = true, Spacing = 6f };
+        row.Controls.Add(new Label("W:"));
+        row.Controls.Add(field);
+        var outer = new StackPanel { Orientation = StackOrientation.Vertical, AutoSize = true };
+        outer.Controls.Add(row);
+
+        using var scene = HeadlessScene.Create(outer, 320f, 900f);
+        for (var i = 0; i < 5; i++) scene.Paint();
+
+        Assert.AreEqual(80f, field.Bounds.Width, 0.01f, "a field given a width should be arranged at that width");
+        Assert.AreEqual(50f, field.Bounds.Height, 0.01f, "a field given a height should be arranged at that height");
+    }
+
     [TestMethod]
     public void AMultiLineFieldSizedToItsContentMeasuresEveryWrappedLine()
     {

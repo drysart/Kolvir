@@ -799,8 +799,8 @@ public class TableLayoutPanel : Panel
             // Only a number of pixels is a size of the child's own here - auto is the request that the
             // measurement answers, and a share is resolved against the layout this pass is computing -
             // so those two contribute what the child measured at and nothing else.
-            ControlLength askedWidth = child.HasOwnSize ? child.Width : ControlLength.Auto;
-            ControlLength askedHeight = child.HasOwnSize ? child.Height : ControlLength.Auto;
+            ControlLength askedWidth = child.HasOwnWidth ? child.Width : ControlLength.Auto;
+            ControlLength askedHeight = child.HasOwnHeight ? child.Height : ControlLength.Auto;
 
             float wantedWidth = askedWidth.IsAbsolute
                 ? MathF.Max(desired.Width, askedWidth.Value)
@@ -960,9 +960,11 @@ public class TableLayoutPanel : Panel
             // that did not is fitted to the cell once the row has grown to hold it.
             float arrangedWidth = child.AutoSize
                 ? (child.WrapsToItsWidth ? width : MathF.Min(desired.Width, width))
-                : child.Bounds.Width;
+                : child.SizeOwnsAxis(vertical: false) ? child.Bounds.Width : MathF.Min(desired.Width, width);
 
-            float arrangedHeight = child.AutoSize ? desired.Height : child.Bounds.Height;
+            float arrangedHeight = child.AutoSize || !child.SizeOwnsAxis(vertical: true)
+                ? desired.Height
+                : child.Bounds.Height;
 
             if (!child.TryGetBaseline(new SKSize(arrangedWidth, arrangedHeight), out float baseline))
             {

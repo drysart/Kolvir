@@ -125,7 +125,12 @@ public class WrapPanel : Panel
                 ? new SKSize(MathF.Max(0f, availableSize.Width - margin.Horizontal), availableSize.Height)
                 : new SKSize(availableSize.Width, MathF.Max(0f, availableSize.Height - margin.Vertical));
 
-            var desired = child.AutoSize ? child.Measure(available) : child.Size;
+            var measured = child.SizeOwnsAxis(vertical: false) && child.SizeOwnsAxis(vertical: true)
+                ? child.Size
+                : child.Measure(available);
+            var desired = new SKSize(
+                child.SizeOwnsAxis(vertical: false) ? child.Size.Width : measured.Width,
+                child.SizeOwnsAxis(vertical: true) ? child.Size.Height : measured.Height);
 
             _items.Add(new FlowItem(
                 child,

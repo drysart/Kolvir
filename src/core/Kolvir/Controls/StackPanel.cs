@@ -177,8 +177,8 @@ public class StackPanel : Panel
             // Only a number of pixels is a size of the child's own. Each axis is answered on its own,
             // so a field given a width and nothing else is still as wide as it asked and as tall as it
             // measures.
-            bool ownWidth = child.HasOwnSize && !child.AutoSize && child.Width.IsAbsolute;
-            bool ownHeight = child.HasOwnSize && !child.AutoSize && child.Height.IsAbsolute;
+            bool ownWidth = child.SizeOwnsAxis(vertical: false);
+            bool ownHeight = child.SizeOwnsAxis(vertical: true);
 
             SKSize measured = default;
             if (baselines || !ownWidth || !ownHeight)
@@ -212,7 +212,7 @@ public class StackPanel : Panel
 
             if (baselines)
             {
-                bool measuresMain = child.AutoSize || child.LengthIsMeasured(vertical: false);
+                bool measuresMain = child.AutoSize || child.LengthIsMeasured(vertical: false) || !child.SizeOwnsAxis(vertical: false);
                 _rowPlans[planned++] = new RowPlan
                 {
                     Child = child,
@@ -324,20 +324,23 @@ public class StackPanel : Panel
                 ? new SKSize(crossBox, area.Height)
                 : new SKSize(area.Width, crossBox);
 
-            // Nothing across the stack has to be measured when the child fills it, and a child that
-            // keeps its own size does not have to be measured at all. A child that asked for its length
-            // along the stack does, though: the length it has was measured at the width of the last
-            // pass, and a narrower stack needs more lines, so without this the run is placed one line
-            // short and the extent the scrollbar ranges over comes up short with it.
-            bool measuresMain = child.AutoSize || child.LengthIsMeasured(vertical);
-            var desired = measuresMain || !stretch ? child.Measure(available) : default;
+            // Nothing across the stack has to be measured when the child fills it on the axis being
+            // answered and the child keeps its own size on it. Each axis is answered on its own: a
+            // child given only its height still has to be measured for its width, and reading the
+            // width it started at - zero - would arrange it into nothing. A child that asked for its
+            // length along the stack does, though: the length it has was measured at the width of the
+            // last pass, and a narrower stack needs more lines, so without this the run is placed one
+            // line short and the extent the scrollbar ranges over comes up short with it.
+            bool measuresMain = child.AutoSize || child.LengthIsMeasured(vertical) || !child.SizeOwnsAxis(vertical);
+            bool measuresCross = child.AutoSize || child.LengthIsMeasured(!vertical) || !child.SizeOwnsAxis(!vertical);
+            var desired = measuresMain || measuresCross || !stretch ? child.Measure(available) : default;
 
             float mainLength = MathF.Max(0f, measuresMain ? MainOf(desired) : MainOf(child.Size));
             float crossLength = crossBox;
 
             if (!stretch)
             {
-                var own = MathF.Max(0f, child.AutoSize || measuresMain ? CrossOf(desired) : CrossOf(child.Size));
+                var own = MathF.Max(0f, measuresCross ? CrossOf(desired) : CrossOf(child.Size));
 
                 // A child that wraps across the stack was measured against the full cross length, so
                 // that is the width it is drawn at. Anything else wraps again inside the narrower box
@@ -419,7 +422,7 @@ public class StackPanel : Panel
             // Everything is measured, including a child that would have been stretched: whether it
             // declares a baseline decides whether it is stretched at all, and only its own size can
             // answer that question.
-            bool measuresMain = child.AutoSize || child.LengthIsMeasured(vertical: false);
+            bool measuresMain = child.AutoSize || child.LengthIsMeasured(vertical: false) || !child.SizeOwnsAxis(vertical: false);
             var desired = child.Measure(available);
             float mainLength = MathF.Max(0f, measuresMain ? desired.Width : child.Size.Width);
             float ownCross = MathF.Max(0f, BaselineCrossOf(child, desired));
@@ -582,7 +585,7 @@ public class StackPanel : Panel
     /// <param name="desired">What it measured at.</param>
     /// <returns>The height its slot should have, before the run's own box caps it.</returns>
     private static float BaselineCrossOf(Control child, SKSize desired) =>
-        !child.AutoSize && child.HasOwnSize && child.Size.Height > 0f
+        !child.AutoSize && child.HasOwnHeight && child.Height.IsAbsolute && child.Size.Height > 0f
             ? child.Size.Height
             : desired.Height;
 

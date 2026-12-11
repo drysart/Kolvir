@@ -364,8 +364,8 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
             // is what the panel has to hold. Each axis is answered on its own, so a child given a
             // width and nothing else is as wide as it asked and as tall as it measures, and a child
             // that asked for auto or a share is answered by the measurement.
-            bool ownWidth = child.HasOwnSize && !child.AutoSize && child.Width.IsAbsolute;
-            bool ownHeight = child.HasOwnSize && !child.AutoSize && child.Height.IsAbsolute;
+            bool ownWidth = child.SizeOwnsAxis(vertical: false);
+            bool ownHeight = child.SizeOwnsAxis(vertical: true);
 
             var measured = ownWidth && ownHeight ? SKSize.Empty : child.Measure(childSpace);
             var childSize = new SKSize(
@@ -964,13 +964,18 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
             MathF.Max(0f, remaining.Width - margin.Horizontal),
             MathF.Max(0f, remaining.Height - margin.Vertical));
 
-        var desired = child.AutoSize ? child.Measure(available) : child.Size;
+        var measured = child.SizeOwnsAxis(vertical: false) && child.SizeOwnsAxis(vertical: true)
+            ? child.Size
+            : child.Measure(available);
+        var desired = new SKSize(
+            child.SizeOwnsAxis(vertical: false) ? child.Size.Width : measured.Width,
+            child.SizeOwnsAxis(vertical: true) ? child.Size.Height : measured.Height);
 
         switch (child.Dock)
         {
             case DockStyle.Top:
             {
-                float height = child.AutoSize ? desired.Height : MathF.Max(desired.Height, 0f);
+                float height = child.SizeOwnsAxis(vertical: true) ? desired.Height : MathF.Max(desired.Height, 0f);
                 var bounds = new SKRect(
                     remaining.Left + margin.Left,
                     remaining.Top + margin.Top,
@@ -982,7 +987,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
 
             case DockStyle.Bottom:
             {
-                float height = child.AutoSize ? desired.Height : MathF.Max(desired.Height, 0f);
+                float height = child.SizeOwnsAxis(vertical: true) ? desired.Height : MathF.Max(desired.Height, 0f);
                 var bounds = new SKRect(
                     remaining.Left + margin.Left,
                     remaining.Bottom - margin.Bottom - height,
@@ -994,7 +999,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
 
             case DockStyle.Left:
             {
-                float width = child.AutoSize ? desired.Width : MathF.Max(desired.Width, 0f);
+                float width = child.SizeOwnsAxis(vertical: false) ? desired.Width : MathF.Max(desired.Width, 0f);
                 var bounds = new SKRect(
                     remaining.Left + margin.Left,
                     remaining.Top + margin.Top,
@@ -1006,7 +1011,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
 
             case DockStyle.Right:
             {
-                float width = child.AutoSize ? desired.Width : MathF.Max(desired.Width, 0f);
+                float width = child.SizeOwnsAxis(vertical: false) ? desired.Width : MathF.Max(desired.Width, 0f);
                 var bounds = new SKRect(
                     remaining.Right - margin.Right - width,
                     remaining.Top + margin.Top,

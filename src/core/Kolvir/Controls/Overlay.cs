@@ -172,7 +172,12 @@ public class Overlay : Panel, IInputSink
             }
 
             var room = Geometry.Deflate(remaining, child.Margin);
-            var size = child.AutoSize ? child.Measure(new SKSize(room.Width, room.Height)) : child.Size;
+            var measured = child.SizeOwnsAxis(vertical: false) && child.SizeOwnsAxis(vertical: true)
+                ? child.Size
+                : child.Measure(new SKSize(room.Width, room.Height));
+            var size = new SKSize(
+                child.SizeOwnsAxis(vertical: false) ? child.Size.Width : measured.Width,
+                child.SizeOwnsAxis(vertical: true) ? child.Size.Height : measured.Height);
 
             child.SetArrangedBounds(Geometry.Align(size, room, _childAlignment));
         }
