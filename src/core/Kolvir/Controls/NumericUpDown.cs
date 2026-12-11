@@ -5,7 +5,9 @@ namespace Kolvir;
 
 /// <summary>
 /// A number field: an <see cref="TextBox"/> with a spinner pair in its right-hand edge, so the
-/// value can be typed or stepped with the arrow keys, the mouse wheel or the buttons.
+/// value can be typed or stepped with the arrow keys or the buttons. The mouse wheel is
+/// deliberately not a stepping input: a turn over the field belongs to whatever scrollable
+/// container holds it, the way a turn over any other text box does.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -290,23 +292,6 @@ public class NumericUpDown : TextBox
             StopRepeat();
             Invalidate();
         }
-    }
-
-    /// <summary>
-    /// Steps the value one <see cref="Increment"/> per wheel detent - up for a turn away from the
-    /// user - and claims the turn so it does not also scroll a panel above the field.
-    /// </summary>
-    protected override void OnMouseWheel(MouseEventArgs e)
-    {
-        base.OnMouseWheel(e);
-
-        if (e.Handled || !EffectiveEnabled || e.Delta == 0f)
-        {
-            return;
-        }
-
-        Step(e.Delta > 0f ? 1m : -1m);
-        e.Handled = true;
     }
 
     /// <summary>

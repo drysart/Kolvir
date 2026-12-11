@@ -75,7 +75,7 @@ internal sealed class NumericUpDownPage : DemoPage
         }));
 
         card.Controls.Add(new Label(
-            "Arrow keys step by Increment, Page Up/Down by ten times that, the wheel steps one detent per notch, " +
+            "Arrow keys step by Increment, Page Up/Down by ten times that, " +
             "and a held spinner button repeats after a short delay. Typing is free-form: the value follows the text, " +
             "and the text is rewritten from the value on Enter or when the focus leaves.")
         {

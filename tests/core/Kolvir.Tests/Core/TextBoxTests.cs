@@ -704,16 +704,40 @@ public sealed class TextBoxTests : HeadlessTestBase
     }
 
     [TestMethod]
-    public void TheWheelStepsTheValueUnderThePointer()
+    public void TheWheelDoesNotStepTheValueUnderThePointer()
     {
         using var scene = Box(string.Empty, out var box, new NumericUpDown { Value = 5m });
         var field = (NumericUpDown)box;
 
-        scene.WindowBackend.SimulateMouseWheel(scene.CenterOf(field), 48f);
-        Assert.AreEqual(6m, field.Value, "a turn toward the start should step up");
+        // Nothing scrollable holds the field, so the turn is nobody's: the value must
+        // not move, and the wheel must come back unclaimed.
+        bool consumed = scene.WindowBackend.SimulateMouseWheel(scene.CenterOf(field), 48f);
+        Assert.IsFalse(consumed, "the field should not claim the wheel");
+        Assert.AreEqual(5m, field.Value, "a turn toward the start should not step up");
 
         scene.WindowBackend.SimulateMouseWheel(scene.CenterOf(field), -48f);
         Assert.AreEqual(5m, field.Value);
+    }
+
+    [TestMethod]
+    public void TheWheelOverANumericFieldScrollsThePanelHoldingIt()
+    {
+        // The field sits inside a taller-than-viewport content panel (undocked, which is
+        // what gives the outer panel a scroll extent — docked children never scroll).
+        var panel = new Panel { Dock = DockStyle.Fill, VerticalScroll = ScrollStyle.Automatic };
+        var content = new Panel { Height = 400f };
+        var field = new NumericUpDown { Value = 5m, Dock = DockStyle.Top, Height = 24f };
+        content.Controls.Add(field);
+        panel.Controls.Add(content);
+
+        using var scene = HeadlessScene.Create(panel, 320f, 120f);
+        panel.PerformLayout();
+
+        bool consumed = scene.WindowBackend.SimulateMouseWheel(scene.CenterOf(field), -48f);
+
+        Assert.IsTrue(consumed, "the panel around the field should take the turn");
+        Assert.AreEqual(48f, panel.VerticalOffset, 0.5f, "one detent should scroll the panel by 48 px");
+        Assert.AreEqual(5m, field.Value, "the value under the pointer should not move");
     }
 
     [TestMethod]
