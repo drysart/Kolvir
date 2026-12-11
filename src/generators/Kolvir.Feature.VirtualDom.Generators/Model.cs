@@ -57,6 +57,11 @@ namespace Kolvir.Feature.VirtualDom.Generators;
 /// when this is not a slot.
 /// </param>
 /// <param name="Collection">Whether this is a get-only element collection the node describes.</param>
+/// <param name="ScalarCollection">
+/// Whether this is a get-only collection of plain values (<see cref="object"/> or <see cref="string"/>)
+/// the node replaces wholesale: there is no element to describe, patch or retain, so the generated
+/// apply seeds the live collection before any other property is assigned.
+/// </param>
 /// <param name="CollectionElementType">The collection's element type, fully qualified; null when this is not a collection.</param>
 /// <param name="CollectionElementMetadataName">
 /// The same element type the way a reader names it, which is the identity the element description
@@ -89,6 +94,7 @@ internal sealed record PropertyModel(
     string? SlotControlType = null,
     string? SlotControlMetadataName = null,
     bool Collection = false,
+    bool ScalarCollection = false,
     string? CollectionElementType = null,
     string? CollectionElementMetadataName = null,
     string? CollectionNodeType = null,
@@ -97,7 +103,10 @@ internal sealed record PropertyModel(
     internal bool IsEvent => AddHandler is not null;
 
     /// <summary>Whether this is a get-only element collection the node describes.</summary>
-    internal bool IsCollection => Collection;
+    internal bool IsCollection => Collection && !ScalarCollection;
+
+    /// <summary>Whether this is a get-only collection of plain values the node replaces wholesale.</summary>
+    internal bool IsScalarCollection => Collection && ScalarCollection;
 
     /// <summary>Whether a node fills a control the property already holds, rather than creating one.</summary>
     internal bool SlotBorrows => Slot && !SlotCreates;

@@ -131,7 +131,12 @@ internal static class NodeEmitter
 
             source.AppendLine();
             source.AppendLine(body + "private global::Kolvir.Feature.VirtualDom.Specified<" + property.Type + "> " + property.Field + ";");
-            WriteDocumentation(property.Slot ? SlotDocumentation(property) : property.IsCollection ? CollectionDocumentation(property) : property.Documentation, source, body);
+            WriteDocumentation(
+                property.Slot ? SlotDocumentation(property)
+                : property.IsScalarCollection ? ScalarCollectionDocumentation(property)
+                : property.IsCollection ? CollectionDocumentation(property)
+                : property.Documentation,
+                source, body);
             source.AppendLine(body + "public " + property.Type + " " + property.Name);
             source.AppendLine(body + "{");
             source.AppendLine(body + "    get => " + property.Field + ".Value;");
@@ -190,6 +195,31 @@ internal static class NodeEmitter
             "<remarks><para>On a node this is a property slot: assign a node for this control's own type to "
             + "describe what it contains, or null for nothing. Any other node class is a compile error, because "
             + "the control is the one the parent made and a node for a different control cannot describe it.</para></remarks>";
+
+        var documentation = property.Documentation;
+
+        return documentation is null || documentation.Contains("<remarks>", StringComparison.Ordinal)
+            ? documentation ?? Note
+            : documentation + "\n" + Note;
+    }
+
+    /// <summary>
+    /// Writes the documentation of a scalar collection property: what a node's value sequence means.
+    /// </summary>
+    /// <remarks>
+    /// A scalar collection holds plain values rather than described elements, so there is no identity
+    /// to retain and nothing to patch in place: the sequence replaces the live collection's contents,
+    /// before any other property of the node is assigned - which is what lets a selection bound on the
+    /// same node find its entry. Assigning null, or leaving the property out, says nothing and leaves
+    /// the live collection alone.
+    /// </remarks>
+    private static string ScalarCollectionDocumentation(PropertyModel property)
+    {
+        const string Note =
+            "<remarks><para>On a node this gives the control's get-only collection its values: the sequence "
+            + "replaces the collection's contents before any other property of the node is assigned, so a "
+            + "selection bound on the same node finds its entry. Assign null, or leave the property out, to "
+            + "say nothing about it.</para></remarks>";
 
         var documentation = property.Documentation;
 
@@ -453,9 +483,21 @@ internal static class NodeEmitter
         source.AppendLine(body + "{");
         source.AppendLine(body + "    var target = (" + control.ControlType + ")control;");
 
+        // Scalar collections are seeded first, before any other property: a selection bound on the
+        // same node is assigned against the items, and assigning it against an empty list would
+        // clamp it away. Elements are reconciled after properties - correctly, because an element's
+        // own assignment may need the control configured - but a value has no such need.
         foreach (var property in control.Properties)
         {
-            if (property.IsExtensionEvent || property.Slot || property.IsCollection)
+            if (property.IsScalarCollection)
+            {
+                WriteScalarSeed(property, source, body, applies: true);
+            }
+        }
+
+        foreach (var property in control.Properties)
+        {
+            if (property.IsExtensionEvent || property.Slot || property.IsCollection || property.IsScalarCollection)
             {
                 continue;
             }
@@ -489,15 +531,55 @@ internal static class NodeEmitter
         source.AppendLine(body + "    var old = (" + control.NodeName + ")previous;");
         source.AppendLine(body + "    var target = (" + control.ControlType + ")control;");
 
+        // Scalar collections are reseeded first, when the node says something new about them: the
+        // same reasoning as the apply, and additionally because a reseed can disturb a selection the
+        // node's other properties are about to assign. A reseed reports itself through a scratch
+        // variable, declared up front so the ordinary property loop can consult it: replacing the
+        // items clears a selection, so when the items were replaced, every specified property is
+        // re-assigned even one whose node value did not change - the node is the only thing that
+        // knows what the selection should be.
         foreach (var property in control.Properties)
         {
-            if (property.IsExtensionEvent || property.Slot || property.IsCollection)
+            if (property.IsScalarCollection)
+            {
+                source.AppendLine(body + "    var " + property.Field + "Replaced = false;");
+            }
+        }
+
+        foreach (var property in control.Properties)
+        {
+            if (property.IsScalarCollection)
+            {
+                WriteScalarSeed(property, source, body, applies: false);
+            }
+        }
+
+        foreach (var property in control.Properties)
+        {
+            if (property.IsExtensionEvent || property.Slot || property.IsCollection || property.IsScalarCollection)
             {
                 continue;
             }
 
+            // Re-assign when this node's value changed, or when a scalar collection above was
+            // replaced underneath it - the replacement may have cleared the property's effect
+            // (a list selection is the case that matters) even though the node value stands. Only
+            // a specified property is forced: an unspecified one has no node value to restore, and
+            // re-applying its pristine would clobber state the node never described (a combo's
+            // SelectedItem restoring null right after its SelectedIndex was re-applied, say).
+            // Events are never forced - a reseed cannot disturb a subscription.
+            var replacedTest = property.IsEvent
+                ? string.Empty
+                : string.Join(
+                    " || ",
+                    control.Properties
+                        .Where(candidate => candidate.IsScalarCollection)
+                        .Select(candidate => candidate.Field + "Replaced"));
+
             source.AppendLine();
-            source.AppendLine(body + "    if (!" + property.Field + ".Equals(old." + property.Field + "))");
+            source.AppendLine(replacedTest.Length == 0
+                ? body + "    if (!" + property.Field + ".Equals(old." + property.Field + "))"
+                : body + "    if (!" + property.Field + ".Equals(old." + property.Field + ") || (" + property.Field + ".IsSpecified && (" + replacedTest + ")))");
             source.AppendLine(body + "    {");
 
             if (property.IsEvent)
@@ -582,6 +664,73 @@ internal static class NodeEmitter
 
         source.AppendLine(body + "    ];");
         source.AppendLine(body + "}");
+    }
+
+    /// <summary>
+    /// Writes the seeding of one scalar collection into <paramref name="source"/> at <paramref name="body"/>'s
+    /// indentation, for an apply (<paramref name="applies"/> true) or a patch.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The live collection is compared element by element with what the node supplies and left alone
+    /// when they already agree: a binding that rebuilds its sequence on every render must not reseed
+    /// underneath the user's selection each time, and <c>Specified</c> equality compares the sequence
+    /// by reference, so it cannot be the guard. Elements are compared with
+    /// <see cref="object.Equals(object, object)"/> - the same comparison the items' own collections
+    /// use - and a replacement clears then adds, going through the collection's own mutators so the
+    /// control's notifications run.
+    /// </para>
+    /// <para>
+    /// On a patch the seed runs only when this node says something about the collection and the
+    /// previous node said something different: a render that stops describing the collection leaves
+    /// the live contents standing, exactly as an element collection does, rather than restoring a
+    /// pristine the control never declared. A null sequence is "says nothing", never "empty".
+    /// </para>
+    /// </remarks>
+    private static void WriteScalarSeed(PropertyModel property, StringBuilder source, string body, bool applies)
+    {
+        var live = "target." + property.Accessor;
+        var values = property.Field + "Value";
+        var equal = "bool " + property.Field + "Same" + values + " = " + live + ".Count == " + values + ".Count";
+
+        source.AppendLine();
+        if (applies)
+        {
+            source.AppendLine(body + "    if (" + property.Field + ".IsSpecified && " + property.Field + ".Value is { } " + property.Field + "Value)");
+        }
+        else
+        {
+            source.AppendLine(body + "    if (!" + property.Field + ".Equals(old." + property.Field + ") && " + property.Field + ".IsSpecified && " + property.Field + ".Value is { } " + property.Field + "Value)");
+        }
+
+        source.AppendLine(body + "    {");
+        source.AppendLine(body + "        " + equal + ";");
+        source.AppendLine(body + "        if (" + property.Field + "Same" + values + ")");
+        source.AppendLine(body + "        {");
+        source.AppendLine(body + "            for (int " + property.Field + "Index" + values + " = 0; " + property.Field + "Index" + values + " < " + values + ".Count; " + property.Field + "Index" + values + "++)");
+        source.AppendLine(body + "            {");
+        source.AppendLine(body + "                if (!object.Equals(" + live + "[" + property.Field + "Index" + values + "], " + values + "[" + property.Field + "Index" + values + "]))");
+        source.AppendLine(body + "                {");
+        source.AppendLine(body + "                    " + property.Field + "Same" + values + " = false;");
+        source.AppendLine(body + "                    break;");
+        source.AppendLine(body + "                }");
+        source.AppendLine(body + "            }");
+        source.AppendLine(body + "        }");
+        source.AppendLine();
+        source.AppendLine(body + "        if (!" + property.Field + "Same" + values + ")");
+        source.AppendLine(body + "        {");
+        if (!applies)
+        {
+            source.AppendLine(body + "            " + property.Field + "Replaced = true;");
+        }
+
+        source.AppendLine(body + "            " + live + ".Clear();");
+        source.AppendLine(body + "            foreach (var " + property.Field + "Item" + values + " in " + values + ")");
+        source.AppendLine(body + "            {");
+        source.AppendLine(body + "                " + live + ".Add(" + property.Field + "Item" + values + ");");
+        source.AppendLine(body + "            }");
+        source.AppendLine(body + "        }");
+        source.AppendLine(body + "    }");
     }
 
     /// <summary>Writes the method that describes this node's get-only element collections.</summary>

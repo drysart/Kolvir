@@ -17,6 +17,8 @@ namespace Kolvir.Feature.VirtualDom.Tests;
 [VirtualDom(typeof(TableLayoutPanel))]
 [VirtualDom(typeof(SplitContainer))]
 [VirtualDom(typeof(RichLabel))]
+[VirtualDom(typeof(ComboBox))]
+[VirtualDom(typeof(ListBox))]
 [VirtualDom(typeof(ContentControl))]
 [VirtualDom(typeof(NoteControl), Name = "Note")]
 [VirtualDom(typeof(SlotControl), Name = "Slot")]

@@ -299,7 +299,7 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
 
         if (collections)
         {
-            foreach (var (property, element) in CollectionProperties(control))
+            foreach (var (property, element, scalar) in CollectionProperties(control))
             {
                 if (ReservedNames.Contains(property.Name))
                 {
@@ -329,6 +329,7 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
                     DocumentationId: property.GetDocumentationCommentId(),
                     DocumentationAssembly: property.ContainingAssembly?.Name,
                     Collection: true,
+                    ScalarCollection: scalar,
                     CollectionElementType: element.ToDisplayString(Formats.Type),
                     CollectionElementMetadataName: element.ToDisplayString(Formats.Metadata),
                     CollectionMoves: HasMove(property.Type)));
@@ -679,14 +680,18 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
 
     /// <summary>
     /// The get-only collection properties a node describes: an <see cref="IList{T}"/> whose element
-    /// type is marked <c>[VirtualizableElement]</c>.
+    /// type is marked <c>[VirtualizableElement]</c>, or one of plain values (<see cref="object"/> or
+    /// <see cref="string"/>) that needs no description at all.
     /// </summary>
     /// <remarks>
     /// A property with a public setter is not one of these; the ordinary property path already
     /// assigns it and the control compares the sequence it was given. What is left is a collection the
-    /// control owns and hands out, which a node can only describe by mutating it in place.
+    /// control owns and hands out, which a node can only describe by mutating it in place. Plain-value
+    /// elements are values rather than described objects - there is nothing to patch or retain - so
+    /// they are replaced wholesale, and see <c>ScalarElementOf</c> for why they are not routed through
+    /// the element-description machinery.
     /// </remarks>
-    private static IEnumerable<(IPropertySymbol Property, INamedTypeSymbol Element)> CollectionProperties(INamedTypeSymbol control)
+    private static IEnumerable<(IPropertySymbol Property, INamedTypeSymbol Element, bool Scalar)> CollectionProperties(INamedTypeSymbol control)
     {
         for (var type = control; type is not null; type = type.BaseType)
         {
@@ -702,9 +707,13 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
                     continue;
                 }
 
-                if (CollectionElement(property.Type) is { } element)
+                if (ScalarCollectionElement(property.Type) is { } scalar)
                 {
-                    yield return (property, element);
+                    yield return (property, scalar, true);
+                }
+                else if (CollectionElement(property.Type) is { } element)
+                {
+                    yield return (property, element, false);
                 }
             }
         }
@@ -727,6 +736,56 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// The element type of a plain-value collection property, or null when it is not one.
+    /// </summary>
+    /// <remarks>
+    /// A scalar element - <see cref="object"/> or <see cref="string"/> - cannot be a described
+    /// element: a description creates its element through a parameterless constructor, and neither a
+    /// string nor an arbitrary object value can be made that way. <c>ListBox.Items</c> and, through
+    /// it, <c>ComboBox.Items</c> hold exactly those, and a virtual-DOM application had no way at all to
+    /// put anything in either. So a scalar collection is seeded by the node itself: the value sequence
+    /// replaces the live collection's contents before any other property is assigned, which is what
+    /// lets a selection bound on the same node find its index (selection against an empty list would
+    /// clamp to nothing, and collections are otherwise reconciled after properties). Any other
+    /// reference type is not scalar: <c>ListViewItem</c> and <c>ToolStripItem</c> collections stay
+    /// undescribed until their elements are marked, rather than being silently treated as values,
+    /// because their elements carry state a wholesale replace would discard.
+    /// </remarks>
+    private static INamedTypeSymbol? ScalarCollectionElement(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol named && ScalarElementOf(named) is { } own)
+        {
+            return own;
+        }
+
+        foreach (var candidate in type.AllInterfaces)
+        {
+            if (ScalarElementOf(candidate) is { } element)
+            {
+                return element;
+            }
+        }
+
+        return null;
+    }
+
+    private static INamedTypeSymbol? ScalarElementOf(INamedTypeSymbol type)
+    {
+        if (type.OriginalDefinition.MetadataName != "IList`1"
+            || !type.OriginalDefinition.ContainingNamespace.ToDisplayString().Equals("System.Collections.Generic", StringComparison.Ordinal)
+            || type.TypeArguments.Length != 1
+            || type.TypeArguments[0] is not INamedTypeSymbol element
+            || IsControl(element))
+        {
+            return null;
+        }
+
+        return element.SpecialType is SpecialType.System_Object or SpecialType.System_String
+            ? element
+            : null;
     }
 
     private static INamedTypeSymbol? ElementOf(INamedTypeSymbol type)
@@ -1294,7 +1353,8 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
         // The collection property is typed by the element description class. An element type whose
         // class never materialised is left off the node for the same reason an unresolved borrowed
         // slot is: a property typed by something that does not exist would be worse than an absent
-        // property.
+        // property. A scalar collection's element needs no class - it is a plain value - so its
+        // property is typed by the value type itself and always survives.
         for (int index = 0; index < perManifestControls.Length; index++)
         {
             var list = perManifestControls[index];
@@ -1303,7 +1363,7 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
             {
                 var control = list[entry];
 
-                if (!control.Properties.Any(property => property.IsCollection))
+                if (!control.Properties.Any(property => property.IsCollection || property.IsScalarCollection))
                 {
                     continue;
                 }
@@ -1312,9 +1372,17 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
 
                 foreach (var property in control.Properties)
                 {
-                    if (!property.IsCollection)
+                    if (!property.IsCollection && !property.IsScalarCollection)
                     {
                         properties.Add(property);
+                    }
+                    else if (property.IsScalarCollection)
+                    {
+                        properties.Add(property with
+                        {
+                            Type = "global::System.Collections.Generic.IReadOnlyList<"
+                                + property.CollectionElementType + ">?",
+                        });
                     }
                     else if (property.CollectionElementMetadataName is { } metadata
                         && elementNodeClass.TryGetValue(metadata, out var elementType))

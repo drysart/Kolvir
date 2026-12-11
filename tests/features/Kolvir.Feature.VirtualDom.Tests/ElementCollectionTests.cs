@@ -374,6 +374,122 @@ public sealed class ElementCollectionTests
     }
 
     [TestMethod]
+    public void AComboBoxItemListSeedsBeforeItsSelectionOnMount()
+    {
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+
+        using var mount = VirtualDomRuntime.Mount(host, new VComboBox
+        {
+            Items = ["auto", "transparent", "opaque"],
+            SelectedIndex = 1,
+        });
+
+        var combo = (ComboBox)mount.Root!;
+        Assert.AreEqual(3, combo.Items.Count);
+        Assert.AreEqual("transparent", combo.Items[1]);
+        Assert.AreEqual(1, combo.SelectedIndex);
+        Assert.AreEqual("transparent", combo.SelectedText);
+    }
+
+    [TestMethod]
+    public void AListBoxItemListSeedsWithoutThrowingAgainstAnEmptyList()
+    {
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+
+        using var mount = VirtualDomRuntime.Mount(host, new VListBox
+        {
+            Items = ["one", "two"],
+            SelectedIndex = 1,
+        });
+
+        var list = (ListBox)mount.Root!;
+        Assert.AreEqual(2, list.Items.Count);
+        Assert.AreEqual(1, list.SelectedIndex);
+        Assert.AreEqual("two", list.SelectedItem);
+    }
+
+    [TestMethod]
+    public void AChangedItemListReplacesAndReselects()
+    {
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+
+        using var mount = VirtualDomRuntime.Mount(host, new VComboBox
+        {
+            Items = ["auto", "transparent"],
+            SelectedIndex = 0,
+        });
+
+        var combo = (ComboBox)mount.Root!;
+        mount.Update(new VComboBox
+        {
+            Items = ["opaque"],
+            SelectedIndex = 0,
+        });
+
+        Assert.AreEqual(1, combo.Items.Count);
+        Assert.AreEqual("opaque", combo.Items[0]);
+        Assert.AreEqual("opaque", combo.SelectedText);
+    }
+
+    [TestMethod]
+    public void AnEqualItemListIsNotReseededAndASpecifiedEmptyListClears()
+    {
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+
+        using var mount = VirtualDomRuntime.Mount(host, new VComboBox
+        {
+            Items = ["auto", "transparent"],
+            SelectedIndex = 1,
+        });
+
+        var combo = (ComboBox)mount.Root!;
+        combo.SelectedIndex = 0;
+
+        mount.Update(new VComboBox
+        {
+            Items = ["auto", "transparent"],
+            SelectedIndex = 0,
+        });
+
+        Assert.AreEqual(2, combo.Items.Count);
+        Assert.AreEqual(0, combo.SelectedIndex);
+
+        mount.Update(new VComboBox
+        {
+            Items = [],
+            SelectedIndex = -1,
+        });
+
+        Assert.AreEqual(0, combo.Items.Count);
+        Assert.AreEqual(-1, combo.SelectedIndex);
+    }
+
+    [TestMethod]
+    public void AnUnmentionedItemListLeavesTheLiveItemsAlone()
+    {
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+
+        using var mount = VirtualDomRuntime.Mount(host, new VComboBox
+        {
+            Items = ["auto"],
+        });
+
+        var combo = (ComboBox)mount.Root!;
+        mount.Update(new VComboBox
+        {
+            Dock = DockStyle.Fill,
+        });
+
+        Assert.AreEqual(1, combo.Items.Count);
+        Assert.AreEqual("auto", combo.Items[0]);
+    }
+
+    [TestMethod]
     public void AnImperativeRichLabelStillWorksWithoutAnyNode()
     {
         using var label = new RichLabel();

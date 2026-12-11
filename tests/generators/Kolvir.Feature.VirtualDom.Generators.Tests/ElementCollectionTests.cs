@@ -186,6 +186,121 @@ public sealed class ElementCollectionTests
     }
 
     [TestMethod]
+    public void APlainValueCollectionBecomesASeededValueSequence()
+    {
+        var generated = VirtualDomCompiler.Build("""
+            using Kolvir;
+            using Kolvir.Feature.VirtualDom;
+
+            namespace TestApp;
+
+            public sealed class HostControl : Control
+            {
+                public System.Collections.Generic.IList<object?> Items { get; } = new System.Collections.Generic.List<object?>();
+
+                public int SelectedIndex { get; set; }
+            }
+
+            [VirtualDom(typeof(HostControl))]
+            internal partial class App;
+            """);
+
+        Assert.IsEmpty(generated.Ids, string.Join("\n", generated.Ids));
+        Assert.IsEmpty(generated.CompileErrors, string.Join("\n", generated.CompileErrors));
+
+        var source = generated.Source;
+
+        // A value sequence, no description class: object and string cannot be made through a
+        // parameterless constructor, and nothing about them needs patching.
+        StringAssert.Contains(
+            source,
+            "public global::System.Collections.Generic.IReadOnlyList<object?>? Items");
+        Assert.IsFalse(source.Contains("class VObject", StringComparison.Ordinal), "no description class");
+
+        // It is seeded, not reconciled and never assigned: the live collection is cleared and filled.
+        StringAssert.Contains(source, "target.Items.Clear();");
+        StringAssert.Contains(source, "target.Items.Add(");
+        Assert.IsFalse(source.Contains("target.Items =", StringComparison.Ordinal), "not assigned");
+        Assert.IsFalse(
+            source.Contains("VNodeCollection.Create(target.Items", StringComparison.Ordinal),
+            "not reconciled");
+
+        // The seed runs before the node's other properties, so a selection bound on the same node
+        // is assigned against items that exist.
+        var seed = source.IndexOf("target.Items.Clear();", StringComparison.Ordinal);
+        var selection = source.IndexOf("target.SelectedIndex = _selectedIndex.Value;", StringComparison.Ordinal);
+
+        Assert.IsTrue(seed >= 0 && selection > seed, "the seed precedes the selection in ApplyTo");
+
+        var patchSeed = source.IndexOf("target.Items.Clear();", seed + 1, StringComparison.Ordinal);
+        var patchSelection = source.IndexOf(
+            "target.SelectedIndex = _selectedIndex.IsSpecified ? _selectedIndex.Value :",
+            StringComparison.Ordinal);
+
+        Assert.IsTrue(patchSeed > seed && patchSelection > patchSeed, "the reseed precedes the selection in PatchFrom");
+    }
+
+    [TestMethod]
+    public void AStringValueCollectionBecomesASeededValueSequence()
+    {
+        var generated = VirtualDomCompiler.Build("""
+            using Kolvir;
+            using Kolvir.Feature.VirtualDom;
+
+            namespace TestApp;
+
+            public sealed class HostControl : Control
+            {
+                public System.Collections.Generic.IList<string> Items { get; } = new System.Collections.Generic.List<string>();
+
+                public int SelectedIndex { get; set; }
+            }
+
+            [VirtualDom(typeof(HostControl))]
+            internal partial class App;
+            """);
+
+        Assert.IsEmpty(generated.Ids, string.Join("\n", generated.Ids));
+        Assert.IsEmpty(generated.CompileErrors, string.Join("\n", generated.CompileErrors));
+
+        StringAssert.Contains(
+            generated.Source,
+            "public global::System.Collections.Generic.IReadOnlyList<string>? Items");
+        Assert.IsFalse(generated.Source.Contains("class VString", StringComparison.Ordinal), "no description class");
+    }
+
+    [TestMethod]
+    public void AGetOnlyCollectionOfAnUnmarkedStatefulElementStaysOffTheNode()
+    {
+        var generated = VirtualDomCompiler.Build("""
+            using Kolvir;
+            using Kolvir.Feature.VirtualDom;
+
+            namespace TestApp;
+
+            public sealed class Row
+            {
+                public string Text { get; set; } = "";
+            }
+
+            public sealed class HostControl : Control
+            {
+                public System.Collections.Generic.IList<Row> Items { get; } = new System.Collections.Generic.List<Row>();
+            }
+
+            [VirtualDom(typeof(HostControl))]
+            internal partial class App;
+            """);
+
+        Assert.IsEmpty(generated.Ids, string.Join("\n", generated.Ids));
+        Assert.IsEmpty(generated.CompileErrors, string.Join("\n", generated.CompileErrors));
+
+        // Not a plain value and not marked: the collection is left off rather than the element being
+        // silently treated as a value, which would discard the state it carries.
+        Assert.IsFalse(generated.Source.Contains(" Items", StringComparison.Ordinal), "no Items member");
+    }
+
+    [TestMethod]
     public void AnElementDescriptionNameThatAControlAlreadyUsesIsReported()
     {
         var generated = VirtualDomCompiler.Build("""
