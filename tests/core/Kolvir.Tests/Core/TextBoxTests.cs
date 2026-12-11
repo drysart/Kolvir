@@ -188,6 +188,36 @@ public sealed class TextBoxTests : HeadlessTestBase
         }
     }
 
+    [TestMethod]
+    public void RepeatedShiftClicksKeepTheOriginalAnchor()
+    {
+        using (TestFont.Pin())
+        {
+            using var scene = Box("hello world", out var box);
+
+            scene.ClickAt(PointAtIndex(box, 2));
+            Assert.AreEqual(2, box.CaretIndex);
+            Assert.AreEqual(2, box.SelectionAnchor);
+
+            scene.ClickAt(PointAtIndex(box, 8), Modifiers.Shift);
+            Assert.AreEqual(8, box.CaretIndex);
+            Assert.AreEqual(2, box.SelectionAnchor, "the first Shift-click should keep the anchor where the caret was placed");
+            Assert.AreEqual(2, box.SelectionStart);
+            Assert.AreEqual("llo wo", box.SelectedText);
+
+            scene.ClickAt(PointAtIndex(box, 4), Modifiers.Shift);
+            Assert.AreEqual(4, box.CaretIndex);
+            Assert.AreEqual(2, box.SelectionAnchor, "the second Shift-click should still extend from the original anchor");
+            Assert.AreEqual(2, box.SelectionStart);
+            Assert.AreEqual("ll", box.SelectedText);
+
+            scene.ClickAt(PointAtIndex(box, 0), Modifiers.Shift);
+            Assert.AreEqual(0, box.CaretIndex);
+            Assert.AreEqual(2, box.SelectionAnchor, "crossing the anchor should keep the anchor fixed");
+            Assert.AreEqual("he", box.SelectedText);
+        }
+    }
+
     /// <summary>
     /// The host point a click would need to land the caret on <paramref name="index"/>: scans for
     /// the first point the field itself maps to that index, so the test asks the field where its

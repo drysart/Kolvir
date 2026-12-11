@@ -1946,7 +1946,12 @@ public sealed class UiHost
             // way, and pressing a popup's Copy row cannot clear the text the row copies (**D25**,
             // §4.4). Selection of the popup's own content still begins, because that is what the
             // hit control's own units make the press mean.
-            RunHostCapture(location, hit, takesFocus && !IsInsideOverlay(hit));
+            RunHostCapture(
+                location,
+                hit,
+                takesFocus && !IsInsideOverlay(hit),
+                (modifiers & Modifiers.Shift) != 0,
+                clickCount);
         }
 
         if (hit is null)
@@ -1998,11 +2003,22 @@ public sealed class UiHost
     /// leaves the selection and the caret of the focused text box alone, rather than clearing
     /// something the user is still typing into.
     /// </para>
+    /// <para>
+    /// A Shift-held single press on the control that already owns the selection is an extension
+    /// press, not a new selection: <see cref="BeginSelection"/> releases the current owner, and a
+    /// text box answers that by collapsing its anchor onto its caret, so the press would extend
+    /// from the caret the previous extension left behind instead of from the anchor the user
+    /// placed. The host therefore leaves the owner alone and lets the control's own handler extend
+    /// from its preserved anchor. A double or triple press keeps the ordinary path, because those
+    /// presses select a word or everything and re-anchor either way.
+    /// </para>
     /// </remarks>
     /// <param name="location">The pointer position, in logical client pixels.</param>
     /// <param name="hit">The control under the pointer, or null over empty surface.</param>
     /// <param name="takesFocus">Whether this press moves the focus to <paramref name="hit"/>.</param>
-    private void RunHostCapture(SKPoint location, Control? hit, bool takesFocus)
+    /// <param name="shiftHeld">Whether Shift was held for the press.</param>
+    /// <param name="clickCount">How many clicks of the sequence this press is.</param>
+    private void RunHostCapture(SKPoint location, Control? hit, bool takesFocus, bool shiftHeld, int clickCount)
     {
         var selectionTarget = FindSelectionTarget(hit);
         if (selectionTarget is null)
@@ -2014,6 +2030,16 @@ public sealed class UiHost
             {
                 ClearSelection();
             }
+        }
+        else if (shiftHeld && clickCount == 1 && ReferenceEquals(selectionTarget, _selectionOwner))
+        {
+            // An extension press on the current owner: leave its anchor exactly where it is and
+            // let the control's own press handler move its caret from there. Beginning a host
+            // selection here would release the owner below and collapse the anchor onto the
+            // caret, which is the moving end the press is supposed to extend from the fixed end.
+            _selectionOrigin = location;
+            _selecting = false;
+            _draggingSelection = false;
         }
         else
         {
@@ -2393,7 +2419,7 @@ public sealed class UiHost
     /// only the press exists today - no key destroys the selection. So it is named here and not
     /// called: the key reaches the window tier untouched, which is also what keeps the ordering
     /// from shadowing a mnemonic or an accelerator, because Alt+F and Ctrl+S are not in the set.
-    /// The tier's one occupant is <see cref="RunHostCapture(SKPoint, Control?, bool)"/> inside
+    /// The tier's one occupant is <see cref="RunHostCapture(SKPoint, Control?, bool, bool, int)"/> inside
     /// <see cref="ProcessMouseDown"/>, ahead of the control the press landed on (D17). Then come the
     /// window tier's capture side: the menu bar's Alt+mnemonic, the menu shortcuts, and focus
     /// traversal. They answer before the path, the way a native menu and a native focus ring do, so
