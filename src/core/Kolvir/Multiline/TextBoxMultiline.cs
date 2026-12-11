@@ -38,9 +38,6 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
     /// <summary>How wide a wrapped box asks to be when nothing constrains it.</summary>
     private const float PreferredWidth = 320f;
 
-    /// <summary>How many lines a box asks to be tall for when nothing constrains it.</summary>
-    private const int PreferredLines = 6;
-
     /// <summary>Space a caret keeps from the edge of the text area, so it never sits on the border.</summary>
     private const float CaretMargin = 2f;
 
@@ -288,7 +285,12 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
         // A wrapped box is exactly as wide as it was allowed to be, because that is what its lines
         // were wrapped to; an unwrapped one is as wide as its longest line, up to the same cap.
         float contentWidth = _wordWrap ? width : MathF.Min(MathF.Ceiling(widest) + 4f, PreferredWidth);
-        float contentHeight = (MathF.Min(lines.Count, PreferredLines) * textBox.EffectiveFont.LineHeight) + 2f;
+        // The height is every line the text wraps to, not a preference for a few: a box that
+        // sizes itself to its content (AutoSize, or an auto length) must fit everything it
+        // holds, or it scrolls against a box that could have grown to show it all. A box given
+        // its height reports that height instead (Control.Measure), and MinimumSize /
+        // MaximumSize remain the caller's floor and ceiling.
+        float contentHeight = (lines.Count * textBox.EffectiveFont.LineHeight) + 2f;
 
         return new SKSize(MathF.Max(1f, contentWidth), MathF.Max(1f, contentHeight));
     }

@@ -281,6 +281,38 @@ public sealed class TextBoxTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void AMultiLineFieldSizedToItsContentMeasuresEveryWrappedLine()
+    {
+        var multiline = new TextBox { Multiline = true, AutoSize = true };
+        using var scene = Box("", out var box, multiline);
+
+        // More lines than any fixed preference: sized to its content, the field must
+        // measure tall enough to show every line instead of scrolling inside a
+        // six-line box.
+        box.Text = string.Join("\n", Enumerable.Repeat("line", 10));
+        var measured = box.Measure(new SKSize(320f, 0f));
+
+        Assert.AreEqual(10, multiline.Text.Split('\n').Length);
+        Assert.IsTrue(measured.Height >= (9f * box.EffectiveFont.LineHeight) + 2f,
+            $"a 10-line field measured {measured.Height}px tall");
+        Assert.IsTrue(measured.Height < (11f * box.EffectiveFont.LineHeight) + 20f,
+            $"a 10-line field measured {measured.Height}px tall, well past its lines");
+    }
+
+    [TestMethod]
+    public void AMultiLineFieldGivenItsHeightMeasuresThatHeightNotItsContent()
+    {
+        var multiline = new TextBox { Multiline = true, Height = 96f };
+        using var scene = Box("", out var box, multiline);
+
+        box.Text = string.Join("\n", Enumerable.Repeat("line", 10));
+        var measured = box.Measure(new SKSize(320f, 0f));
+
+        Assert.AreEqual(96f, measured.Height, 0.01f,
+            "an explicit height is the answer, whether the content is taller or shorter");
+    }
+
+    [TestMethod]
     public void AssigningShorterTextClampsTheCaretOfAMultiLineField()
     {
         var multiline = new TextBox("one\ntwo\nthree") { Multiline = true };
