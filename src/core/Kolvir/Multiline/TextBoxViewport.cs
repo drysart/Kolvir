@@ -70,7 +70,7 @@ internal interface ITextBoxMultiline
     /// <summary>Normalises line breaks and expands tabs, without touching anything else.</summary>
     string SanitizeText(string text);
 
-    /// <summary>The preferred size of a multi-line box: a capped width and a few lines of height.</summary>
+    /// <summary>The preferred size of a multi-line box: a capped width, and the height of every wrapped line at that width; an explicit size on the control still wins over it.</summary>
     SKSize Measure(TextBox textBox, TextBoxViewport viewport, SKSize availableSize);
 
     /// <summary>Positions the scrollbars and rebuilds the visual lines for the current width.</summary>

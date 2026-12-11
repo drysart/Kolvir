@@ -43,9 +43,12 @@ internal sealed class ScrollBars
     private SKRect _contentArea;
     private SKSize _extent;
 
-    // The visibility the last pass settled on. Starting the next one from it is what keeps a
-    // steady state at one arrange: an Automatic bar is only discovered by arranging without it, so
-    // guessing "hidden" every time would arrange the whole content twice on every single pass.
+    // The visibility the last pass settled on. It is kept so a bar can be placed and read between
+    // passes, but a pass never seeds from it: with content that wraps to the width it is offered,
+    // a bar shown last time narrows the area, the narrower area needs one more line, and the bar
+    // then looks required by its own existence - a steady state an auto-sizing field can never
+    // leave. Deciding Automatic bars at the full width first keeps "fits" reachable, and a bar
+    // that is still needed at the narrowed width turns itself back on in a later pass.
     private bool _showHorizontal;
     private bool _showVertical;
 
@@ -235,19 +238,11 @@ internal sealed class ScrollBars
                 return;
             }
 
-            var showVertical = _vertical switch
-            {
-                ScrollStyle.Always => true,
-                ScrollStyle.Automatic => _showVertical,
-                _ => false,
-            };
-
-            var showHorizontal = _horizontal switch
-            {
-                ScrollStyle.Always => true,
-                ScrollStyle.Automatic => _showHorizontal,
-                _ => false,
-            };
+            // Automatic bars start hidden, never from last pass's verdict (see the fields): the
+            // first arrange is at the full width, so content that fits there is never talked into
+            // overflowing by a gutter it does not need.
+            var showVertical = _vertical == ScrollStyle.Always;
+            var showHorizontal = _horizontal == ScrollStyle.Always;
 
             var viewport = ViewportOf(client, showHorizontal, showVertical);
             var area = Geometry.Deflate(viewport, padding);

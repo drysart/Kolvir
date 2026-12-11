@@ -313,6 +313,53 @@ public sealed class TextBoxTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void ABarShownAtANarrowerWidthDoesNotStayWhenTheContentFitsAtFullWidth()
+    {
+        // The lock-in regression: a wrapping field can be talked into overflowing by its own
+        // scrollbar's gutter. Shown at a narrower width, the bar narrows the text area, the
+        // narrower area needs one more line, and a pass that seeds Automatic visibility from
+        // the last pass's verdict then keeps the bar forever - even after the field is widened
+        // to a width where the content fits. Each pass must decide at the full width first.
+        var prose = string.Join(" ", Enumerable.Repeat(
+            "a blonde woman smiling and sticking her tongue out. She is in a dark basement.", 5));
+        var box = new TextBox { Multiline = true, Text = prose };
+        var panel = new Panel { Dock = DockStyle.Fill };
+        panel.Controls.Add(box);
+        using var scene = HeadlessScene.Create(panel, 640f, 480f);
+
+        // Find a width where the gutter alone costs a line: the content fits at the full
+        // width, and needs one more line (a line-height more) at sixteen pixels narrower.
+        float width = 0f, fittedHeight = 0f;
+        for (var offered = 200f; offered < 340f; offered += 4f)
+        {
+            var atFull = box.Measure(new SKSize(offered, 0f));
+            var atGutter = box.Measure(new SKSize(offered - 16f, 0f));
+            if (atGutter.Height > atFull.Height + (box.EffectiveFont.LineHeight / 2f))
+            {
+                width = offered;
+                fittedHeight = atFull.Height;
+                break;
+            }
+        }
+        Assert.IsTrue(width > 0f, "the prose should have a width where the gutter costs a line");
+
+        // At the narrower width that height genuinely overflows, so the bar rightly appears.
+        box.Size = new SKSize(width - 16f, fittedHeight);
+        scene.Paint();
+        var bar = box.MultilineFeature?.VerticalScrollBar;
+        Assert.IsNotNull(bar, "the field should have grown a vertical bar at the narrower width");
+        Assert.IsTrue(bar.Visible, "the bar should show while the content genuinely overflows");
+
+        // Widened back, the same height fits at the full width: the bar must leave, not linger
+        // because the last pass showed it.
+        box.Size = new SKSize(width, fittedHeight);
+        scene.Paint();
+        bar = box.MultilineFeature?.VerticalScrollBar;
+        Assert.IsTrue(bar is null || !bar.Visible,
+            "a bar the full width does not need must not survive on the last pass's verdict");
+    }
+
+    [TestMethod]
     public void AssigningShorterTextClampsTheCaretOfAMultiLineField()
     {
         var multiline = new TextBox("one\ntwo\nthree") { Multiline = true };

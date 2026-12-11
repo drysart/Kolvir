@@ -130,6 +130,18 @@ public class TextBox : Control, IScrollHost, IHasScrollbarTheme
     /// <summary>True when the box edits several lines. Answers from the seam, so it costs one null check.</summary>
     internal bool IsMultiline => MultilineFeature is not null;
 
+    // A wrapping multi-line field is the archetype the two contracts exist for: its measured height
+    // is a function of the offered width alone, and it must be arranged at the width it was measured
+    // at or it re-wraps its lines and its height comes up short. Without the first, a table that
+    // measures its tracks at several heights re-wraps per height; without the second, a container
+    // that arranges it narrower than it measured it leaves its last line below the fold behind its
+    // own scrollbar.
+    /// <inheritdoc/>
+    protected override bool MeasureIgnoresHeight => MultilineFeature is { WordWrap: true };
+
+    /// <inheritdoc/>
+    internal override bool WrapsToItsWidth => MultilineFeature is { WordWrap: true };
+
     /// <summary>
     /// The client area and padding the multi-line feature lays text out against.
     /// </summary>
