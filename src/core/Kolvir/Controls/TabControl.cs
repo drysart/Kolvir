@@ -10,7 +10,10 @@ namespace Kolvir;
 /// Pages are ordinary children, so they are added through <see cref="TabPages"/>, which is the same
 /// collection as <see cref="Control.Controls"/>. Only the selected page is visible, which is
 /// what keeps a tab control with many pages cheap: the pages that are not showing are neither
-/// painted nor hit tested. The strip scrolls when the captions do not fit.
+/// painted nor hit tested. The strip scrolls when the captions do not fit. A page may give its
+/// tab a <see cref="TabPage.TitleControl"/> instead of a caption; the tab then sizes to that
+/// control and the control is painted and hit tested in the strip, while the page itself stays
+/// hidden until selected.
 /// </remarks>
 public class TabControl : Control
 {
@@ -27,6 +30,8 @@ public class TabControl : Control
     private readonly List<SKRect> _tabRects = [];
     private readonly List<IDisposable> _captionTokens = [];
     private readonly List<string> _captions = [];
+    private readonly List<Control?> _titleControls = [];
+    private readonly List<TabPage> _titleTokens = [];
     private Action<object>? _selectedIndexChanged;
     private int _selectedIndex = -1;
     private int _hotIndex = -1;
@@ -51,6 +56,11 @@ public class TabControl : Control
         Padding = new Thickness(0f);
         MinimumSize = new SKSize(160f, 90f);
         Size = new SKSize(360f, 220f);
+
+        // A press that lands on a control inside a tab's title control is claimed by that control
+        // (a button begins its press and stops the bubble), so selection happens here, on the
+        // capture pass, ahead of the target's own handling and without stopping it.
+        AddInputCaptureHandler(OnInputCapture);
     }
 
     /// <summary>A tab control is a raised surface until <see cref="Control.BackColor"/> is assigned.</summary>
@@ -132,6 +142,46 @@ public class TabControl : Control
         {
             Controls[i].SetArrangedBounds(content);
         }
+
+        // Rebuild the strip against the fresh page positions, which also places each title
+        // control over its tab.
+        EnsureTabs();
+    }
+
+    /// <summary>
+    /// Places each page's title control over its tab, in the page's own space: the strip rect
+    /// translated by the page's position, which every page shares, so a title control's bounds
+    /// are stable whichever page is showing.
+    /// </summary>
+    private void ArrangeTitleControls()
+    {
+        for (int i = 0; i < _titleControls.Count && i < Controls.Count; i++)
+        {
+            var title = _titleControls[i];
+            if (title is null || i >= _tabRects.Count)
+            {
+                continue;
+            }
+
+            var page = Controls[i];
+            var tab = _tabRects[i];
+            var area = new SKRect(
+                tab.Left - page.Left + TabPadding,
+                tab.Top - page.Top,
+                tab.Right - page.Left - TabPadding,
+                tab.Bottom - page.Top - IndicatorHeight);
+
+            var measured = title.Measure(new SKSize(
+                MathF.Max(0f, area.Width),
+                MathF.Max(0f, area.Height)));
+
+            float width = Math.Min(measured.Width, area.Width);
+            float height = Math.Min(measured.Height, area.Height);
+            float left = area.Left + MathF.Max(0f, (area.Width - width) / 2f);
+            float top = area.Top + MathF.Max(0f, (area.Height - height) / 2f);
+
+            title.SetArrangedBounds(new SKRect(left, top, left + width, top + height));
+        }
     }
 
     /// <summary>
@@ -169,6 +219,7 @@ public class TabControl : Control
             PaintTab(canvas, i, _tabRects[i]);
         }
 
+        PaintTitleControls(canvas, content);
         canvas.Restore();
 
         if (IsFocused && _selectedIndex >= 0 && _selectedIndex < _tabRects.Count)
@@ -177,7 +228,47 @@ public class TabControl : Control
         }
     }
 
+    /// <summary>
+    /// Selects the tab a press landed on, and tracks the hot tab under a move, ahead of the
+    /// targeted control's own handling. A press on a control inside a title control is claimed by
+    /// that control before it can bubble here, and the tab should still come to the front; a move
+    /// over such a control likewise never reaches <see cref="OnMouseMove"/>, which is dispatched at
+    /// the target only, so the capture pass is the one point that sees the pointer over a title
+    /// control. Presses and moves are left unclaimed so the control they target - a title's close
+    /// button, say - still receives them in full.
+    /// </summary>
+    private void OnInputCapture(object sender, InputEventArgs args)
+    {
+        if (args is not MouseEventArgs mouse || !EffectiveEnabled)
+        {
+            return;
+        }
+
+        if (mouse.Kind == InputEventKind.PointerPress && mouse.Button == MouseButtons.Left)
+        {
+            int index = TabIndexFromPoint(mouse.Location);
+            if (index >= 0)
+            {
+                SelectedIndex = index;
+            }
+        }
+        else if (mouse.Kind == InputEventKind.PointerMove)
+        {
+            int index = TabIndexFromPoint(mouse.Location);
+            if (index != _hotIndex)
+            {
+                _hotIndex = index;
+                Invalidate();
+            }
+        }
+    }
+
     /// <summary>Takes the focus and selects the tab under the pointer, when there is one.</summary>
+    /// <remarks>
+    /// The bubble half of tab selection, for presses nothing below claimed: a press on the strip
+    /// itself, or on a title area that holds no control. Presses a descendant claims are selected
+    /// earlier, on the capture pass - see <see cref="OnInputCapture"/>.
+    /// </remarks>
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
@@ -339,6 +430,13 @@ public class TabControl : Control
         base.OnControlAdded(control);
 
         _captionTokens.Add(control.AddTextChangedHandler(OnPageCaptionChanged));
+
+        if (control is TabPage page)
+        {
+            page.TitleControlChanged += OnPageTitleControlChanged;
+            _titleTokens.Add(page);
+        }
+
         _tabsDirty = true;
 
         if (_selectedIndex < 0)
@@ -353,6 +451,12 @@ public class TabControl : Control
     internal override void OnControlRemoved(Control control)
     {
         base.OnControlRemoved(control);
+
+        if (control is TabPage removedPage)
+        {
+            removedPage.TitleControlChanged -= OnPageTitleControlChanged;
+            _titleTokens.Remove(removedPage);
+        }
 
         if (_selectedIndex >= Controls.Count)
         {
@@ -375,6 +479,13 @@ public class TabControl : Control
             }
 
             _captionTokens.Clear();
+
+            foreach (var page in _titleTokens)
+            {
+                page.TitleControlChanged -= OnPageTitleControlChanged;
+            }
+
+            _titleTokens.Clear();
         }
 
         base.Dispose(disposing);
@@ -418,6 +529,13 @@ public class TabControl : Control
         Invalidate();
     }
 
+    private void OnPageTitleControlChanged()
+    {
+        _tabsDirty = true;
+        RequestLayout();
+        Invalidate();
+    }
+
     private void EnsureTabs()
     {
         if (!_tabsDirty)
@@ -428,6 +546,7 @@ public class TabControl : Control
         _tabsDirty = false;
         _tabRects.Clear();
         _captions.Clear();
+        _titleControls.Clear();
 
         float inset = FrameWidth;
         float stripWidth = ClientRect.Width - (inset * 2f);
@@ -438,10 +557,16 @@ public class TabControl : Control
             var caption = Controls[i].Text;
             _captions.Add(caption);
 
-            float width = Math.Clamp(
-                TextRenderer.Measure(caption, EffectiveFont, float.PositiveInfinity, false).Width + (TabPadding * 2f),
-                MinTabWidth,
-                MaxTabWidth);
+            // A page with a title control sizes its tab to the control's measured width, clamped
+            // to the same bounds as a caption; the caption is only a fallback.
+            var title = Controls[i] is TabPage page ? page.TitleControl : null;
+            _titleControls.Add(title);
+
+            float contentWidth = title is not null
+                ? title.Measure(new SKSize(float.PositiveInfinity, StripHeight)).Width
+                : TextRenderer.Measure(caption, EffectiveFont, float.PositiveInfinity, false).Width;
+
+            float width = Math.Clamp(contentWidth + (TabPadding * 2f), MinTabWidth, MaxTabWidth);
 
             _tabRects.Add(new SKRect(0f, 0f, width, StripHeight));
             total += width + TabGap;
@@ -462,6 +587,11 @@ public class TabControl : Control
             _tabRects[i] = new SKRect(x, inset, x + tab.Width, inset + StripHeight);
             x += tab.Width + TabGap;
         }
+
+        // The rects just moved - a caption changed, a title control was assigned, the strip
+        // scrolled - so the title controls follow them now rather than waiting for a layout pass
+        // that may not come: selection changes scroll the strip without laying anything out.
+        ArrangeTitleControls();
     }
 
     private void EnsureSelectedTabVisible(float total, float stripWidth)
@@ -529,11 +659,16 @@ public class TabControl : Control
             Painter.Fill(canvas, tab, Theme.Splitter, 6f);
         }
 
-        var color = !EffectiveEnabled
-            ? Theme.DisabledForeground
-            : selected ? EffectiveForeColor : Theme.MutedForeground;
+        // A tab with a title control shows that control instead of its caption; the control is
+        // painted afterwards, over the hot fill, by PaintTitleControls.
+        if (_titleControls[index] is null)
+        {
+            var color = !EffectiveEnabled
+                ? Theme.DisabledForeground
+                : selected ? EffectiveForeColor : Theme.MutedForeground;
 
-        TextRenderer.Draw(canvas, _captions[index], EffectiveFont, color, tab, ContentAlignment.MiddleCenter);
+            TextRenderer.Draw(canvas, _captions[index], EffectiveFont, color, tab, ContentAlignment.MiddleCenter);
+        }
 
         if (selected)
         {
@@ -543,5 +678,65 @@ public class TabControl : Control
                 EffectiveEnabled ? Theme.Accent : Theme.DisabledForeground,
                 1f);
         }
+    }
+
+    /// <summary>
+    /// Paints each page's title control over its tab. The canvas is in this control's space and
+    /// a title control's bounds are in its page's space, so the canvas is translated by the
+    /// page's offset (into this control's space) first; the caller has already clipped to the
+    /// strip.
+    /// </summary>
+    private void PaintTitleControls(SKCanvas canvas, SKRect pageBounds)
+    {
+        for (int i = 0; i < _titleControls.Count && i < Controls.Count; i++)
+        {
+            var title = _titleControls[i];
+            if (title is null || i >= _tabRects.Count || !title.Visible)
+            {
+                continue;
+            }
+
+            // Tabs scrolled fully out of the strip need no paint; partially visible ones are
+            // handled by the caller's clip.
+            if (_tabRects[i].Right <= ClientRect.Left || _tabRects[i].Left >= ClientRect.Right)
+            {
+                continue;
+            }
+
+            canvas.Save();
+            canvas.Translate(pageBounds.Left, pageBounds.Top);
+            title.Render(canvas);
+            canvas.Restore();
+        }
+    }
+
+    /// <summary>
+    /// Tests the title controls before the pages: a title control belongs to a page that may be
+    /// hidden, so the ordinary child walk would never reach it, and the strip is this control's
+    /// own space rather than any page's.
+    /// </summary>
+    protected override Control? HitTestChildren(SKPoint local)
+    {
+        EnsureTabs();
+
+        for (int i = _titleControls.Count - 1; i >= 0 && i < Controls.Count; i--)
+        {
+            var title = _titleControls[i];
+            if (title is null)
+            {
+                continue;
+            }
+
+            var page = Controls[i];
+            var pagePoint = new SKPoint(local.X - page.Left, local.Y - page.Top);
+            var hit = title.HitTest(pagePoint);
+
+            if (hit is not null)
+            {
+                return hit;
+            }
+        }
+
+        return base.HitTestChildren(local);
     }
 }

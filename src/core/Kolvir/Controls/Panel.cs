@@ -6,7 +6,10 @@ namespace Kolvir;
 /// A container control that hosts child <see cref="Control"/> instances.
 /// Children can be docked or positioned absolutely; docked children are arranged
 /// first (in reverse z-order, matching WinForms), then remaining space is left for
-/// absolutely positioned children.
+/// absolutely positioned children. A child a subclass excludes through
+/// <see cref="ExcludedFromLayout"/> stays parented here — events from it still bubble
+/// through the panel — but takes no part in the panel's layout, painting or hit testing
+/// of its body, because its owner arranges and paints it itself.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -355,7 +358,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
 
         foreach (var child in Controls)
         {
-            if (!child.Visible || child.Dock == DockStyle.Fill)
+            if (!child.Visible || child.Dock == DockStyle.Fill || ExcludedFromLayout(child))
             {
                 continue;
             }
@@ -780,13 +783,71 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
         _scroll.RenderBars(canvas);
     }
 
+    /// <summary>
+    /// Whether <paramref name="child"/> is left out of this panel's layout, painting and hit
+    /// testing of its body. The child stays parented here — events from it still bubble through
+    /// the panel — but its owner arranges, paints and hit tests it itself, the way a tab control
+    /// places a page's title control in its tab strip.
+    /// </summary>
+    protected virtual bool ExcludedFromLayout(Control child) => false;
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Children excluded through <see cref="ExcludedFromLayout"/> are skipped: they live outside
+    /// the body this panel hit tests for.
+    /// </remarks>
+    protected override Control? HitTestChildren(SKPoint local)
+    {
+        if (!HasChildren)
+        {
+            return null;
+        }
+
+        for (int i = Controls.Count - 1; i >= 0; i--)
+        {
+            var child = Controls[i];
+            if (ExcludedFromLayout(child))
+            {
+                continue;
+            }
+
+            var offset = GetChildOffset(child);
+            var childPoint = offset.X == 0f && offset.Y == 0f
+                ? local
+                : new SKPoint(local.X - offset.X, local.Y - offset.Y);
+
+            var hit = child.HitTest(childPoint);
+            if (hit is not null)
+            {
+                return hit;
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>Paints the children into the clipped, translated canvas.</summary>
     /// <remarks>
     /// The canvas arrives already clipped to the viewport and translated by the content offset, so
     /// children are painted in content coordinates. A container whose children are laid out in a
-    /// known order can override this to paint only the ones that can be seen.
+    /// known order can override this to paint only the ones that can be seen. Children excluded
+    /// through <see cref="ExcludedFromLayout"/> are not painted here.
     /// </remarks>
-    protected virtual void RenderScrolledChildren(SKCanvas canvas) => base.RenderChildren(canvas);
+    protected virtual void RenderScrolledChildren(SKCanvas canvas)
+    {
+        if (!HasChildren)
+        {
+            return;
+        }
+
+        foreach (var child in Controls)
+        {
+            if (!ExcludedFromLayout(child))
+            {
+                child.Render(canvas);
+            }
+        }
+    }
 
     /// <summary>Disposes the scrollbars the panel owns.</summary>
     /// <param name="disposing">True when the control is being disposed rather than finalized.</param>
@@ -879,7 +940,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
         for (int i = 0; i < Controls.Count; i++)
         {
             var child = Controls[i];
-            if (!child.Visible || child.Dock == DockStyle.None)
+            if (!child.Visible || child.Dock == DockStyle.None || ExcludedFromLayout(child))
             {
                 continue;
             }
@@ -918,7 +979,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
         // Freely positioned children keep their own position; only their size is resolved here.
         foreach (var child in Controls)
         {
-            if (!child.Visible || child.Dock != DockStyle.None || !child.AutoSize)
+            if (!child.Visible || child.Dock != DockStyle.None || !child.AutoSize || ExcludedFromLayout(child))
             {
                 continue;
             }
@@ -943,7 +1004,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
         {
             foreach (var child in Controls)
             {
-                if (!child.Visible || child.Dock != DockStyle.None)
+                if (!child.Visible || child.Dock != DockStyle.None || ExcludedFromLayout(child))
                 {
                     continue;
                 }
