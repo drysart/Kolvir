@@ -64,7 +64,11 @@ measured and is placed by its own `VerticalAlignment` in the run's row box - bec
 child's baseline would be a function of the panel's height and the panel's height a function of its
 children. `AlignedTop` and `BaselineCrossOf` answer where a child would have been placed and how tall
 its slot is; `PlanBaselines` collects them into a `BaselineRow`, which is the only place the rule
-now lives. A child that reports no baseline is arranged exactly as it always was, in the box the run
+now lives. A `StackPanel` that is itself horizontal and flagged declares a baseline for the run it
+forms: the shared line it puts its participants on, measured from its own top edge (border, padding and
+any top-docked band included), so any container that asks - a flagged stack around it, a flagged table
+row - can line the nested run's text up with its own siblings. An unflagged or vertical stack declares
+nothing and is placed as it always was. A child that reports no baseline is arranged exactly as it always was, in the box the run
 grew to. The row's grown height is reported through `Measure`, so an auto-sized stack is measured
 tall enough for the row it then arranges; the arrange pass is two walks for the same reason the
 helper is two passes.
@@ -118,7 +122,10 @@ array until their row's reference is known.
    for an AutoSize row because the row decides their box; every other dock value leaves the box to
    the cell's content and takes part.
 5. **One participant is a no-op.** The shared baseline is that cell's own, so the shift is zero and
-   the needed height is its own height - the row the ordinary growth already produced.
+   the needed height is its own height - the row the ordinary growth already produced. A flagged
+   stack is the exception that proves it: it still declares its line when it is the only participant
+   in its own run, because that declaration is what lets a stack (or table row) around it line the
+   nested row up with the siblings beside it.
 6. **Rows resolve independently.** Each row accumulates its own reference; nothing is shared between
    rows.
 
@@ -128,6 +135,9 @@ array until their row's reference is known.
 the shared baseline at two sizes, the measure/arrange agreement, spanned and filling cells, a
 single-cell row, two flagged rows, a fixed row that overflows, and the unflagged arrangement that has
 to stay exactly as it was. `TableStyleTests` and `RowOrColumnStyleTests` cover the style comparison.
+`BaselineAlignmentTests` also covers nested flagged stacks - a run inside a run, two levels deep, an
+auto-sized outer row around one, and the unflagged-inner and unflagged-outer non-cases - and
+`TableBaselineAlignmentTests` covers a flagged stack sitting in a flagged row's cell.
 
 The demo's `baseline-align` page shows a live horizontal run with the switch on and off, and below it
 the same demonstration for two table rows - one flagged and one not - so a single render shows both

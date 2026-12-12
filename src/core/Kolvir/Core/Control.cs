@@ -3288,6 +3288,10 @@ public class Control : IDisposable
     /// <para>
     /// Only a baseline that is real is declared. Empty text answers false rather than zero, so a
     /// blank label does not drag a row around; a control with several lines answers for its first.
+    /// A container that forms one baseline row of its own - a horizontal <c>StackPanel</c> with
+    /// baseline alignment on - declares the line it puts that row on instead, so a row shown inside
+    /// a row lines up with the siblings beside it; asking it plans its run at <paramref name="size"/>
+    /// without arranging anything.
     /// </para>
     /// </remarks>
     internal virtual bool TryGetBaseline(SKSize size, out float baseline)

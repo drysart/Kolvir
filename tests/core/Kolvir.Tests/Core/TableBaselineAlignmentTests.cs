@@ -455,6 +455,44 @@ public sealed class TableBaselineAlignmentTests : HeadlessTestBase
         return (subject.Top, BaselineOf(subject), BaselineOf(large));
     }
 
+    [TestMethod]
+    public void AFlaggedStackInACellLinesUpWithTheRow()
+    {
+        using (TestFont.Pin())
+        {
+            var table = Table();
+            var stack = new StackPanel
+            {
+                Orientation = StackOrientation.Horizontal,
+                AlignBaselines = true,
+                AutoSize = true,
+                Border = Border.None,
+                Padding = Thickness.Empty,
+                Spacing = 4f,
+            };
+            var small = Sized("small", 12f);
+            var large = Sized("large", 20f);
+            stack.Controls.Add(small);
+            stack.Controls.Add(large);
+            table.Add(stack, 0, 0);
+
+            var direct = Sized("direct", 13f);
+            table.Add(direct, 1, 0);
+            table.RowStyles = [Flagged()];
+            table.ColumnStyles = Columns(120f, 120f);
+
+            using var scene = HeadlessScene.Create(table, 400f, 200f);
+
+            // The stack declares the line it puts its own children on, so the row treats it like
+            // any other text control in the cell: the 20 pt label is the deepest line, and the
+            // 13 pt cell's text moves down to meet it.
+            Assert.IsTrue(stack.TryGetBaseline(stack.Size, out _), "the flagged stack in the cell declares a baseline");
+            Assert.AreEqual(20.5f, BaselineOf(small), 0.01f);
+            Assert.AreEqual(20.5f, BaselineOf(large), 0.01f);
+            Assert.AreEqual(20.5f, BaselineOf(direct), 0.01f);
+        }
+    }
+
     /// <summary>A label in the pinned face, at the top of its own box.</summary>
     private static Label Sized(string text, float size) => new(text)
     {

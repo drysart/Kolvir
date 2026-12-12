@@ -304,7 +304,169 @@ public sealed class BaselineAlignmentTests : HeadlessTestBase
         }
     }
 
+    [TestMethod]
+    public void ANestedBaselineRowLinesUpWithItsOutersRun()
+    {
+        using (TestFont.Pin())
+        {
+            var outer = Row(alignBaselines: true);
+            var innerStack = Row(alignBaselines: true);
+            var innerSmall = Sized("inner small", 12f);
+            var innerLarge = Sized("inner large", 20f);
+            innerStack.Controls.Add(innerSmall);
+            innerStack.Controls.Add(innerLarge);
+
+            var direct = Sized("direct", 13f);
+            outer.Controls.Add(innerStack);
+            outer.Controls.Add(direct);
+
+            using var scene = HeadlessScene.Create(outer, 400f, 120f);
+
+            // Every participant shares one line: the two inside the nested row and the one beside
+            // it in the outer row.
+            Assert.AreEqual(BaselineOf(direct), BaselineOf(innerSmall), 0.01f,
+                "the nested row's small label lines up with the outer run");
+            Assert.AreEqual(BaselineOf(direct), BaselineOf(innerLarge), 0.01f,
+                "the nested row's large label lines up with the outer run");
+            Assert.AreEqual(BaselineOf(innerSmall), BaselineOf(innerLarge), 0.01f,
+                "the nested row still lines up its own children");
+
+            // The nested stack reports the shared line it arranges its children on, offset by
+            // nothing but where it sits in the outer run.
+            Assert.IsTrue(
+                innerStack.TryGetBaseline(innerStack.Size, out float nestedBaseline),
+                "a horizontal baseline row declares its shared baseline");
+            Assert.AreEqual(BaselineOf(direct), innerStack.Top + nestedBaseline, 0.01f);
+            Assert.AreEqual(20.5f, innerStack.Top + nestedBaseline, 0.01f, "the nested row's line is its tallest label's");
+        }
+    }
+
+    [TestMethod]
+    public void ANestedRowWithoutItsOwnFlagDoesNotTakePartInTheOuterRun()
+    {
+        using (TestFont.Pin())
+        {
+            var outer = Row(alignBaselines: true);
+            var innerStack = Row(alignBaselines: false);
+            var inner = Sized("inner", 20f);
+            innerStack.Controls.Add(inner);
+
+            var direct = Sized("direct", 12f);
+            outer.Controls.Add(innerStack);
+            outer.Controls.Add(direct);
+
+            using var scene = HeadlessScene.Create(outer, 400f, 120f);
+
+            Assert.IsFalse(
+                innerStack.TryGetBaseline(innerStack.Size, out float nestedBaseline),
+                "a row that does not align its own children has no shared line to offer");
+            Assert.AreEqual(0f, nestedBaseline);
+
+            // The direct label is the only participant, so nothing moves it; the inner label keeps
+            // the ordinary stretched arrangement of a row that never asked to align.
+            Assert.AreEqual(12.5f, BaselineOf(direct), 0.01f);
+        }
+    }
+
+    [TestMethod]
+    public void ANestedRowInsideAnUnflaggedOuterRunKeepsItsOwnAlignment()
+    {
+        using (TestFont.Pin())
+        {
+            var outer = Row(alignBaselines: false);
+            var innerStack = Row(alignBaselines: true);
+            var innerSmall = Sized("inner small", 12f);
+            var innerLarge = Sized("inner large", 20f);
+            innerStack.Controls.Add(innerSmall);
+            innerStack.Controls.Add(innerLarge);
+
+            var direct = Sized("direct", 12f);
+            outer.Controls.Add(innerStack);
+            outer.Controls.Add(direct);
+
+            using var scene = HeadlessScene.Create(outer, 400f, 120f);
+
+            // The inner row still lines its own children up; the outer run asked for nothing, so
+            // the direct label keeps the ordinary arrangement for a Near-aligned child: at the
+            // top of the run, on its own first line.
+            Assert.AreEqual(BaselineOf(innerSmall), BaselineOf(innerLarge), 0.01f);
+            Assert.AreEqual(12.5f, BaselineOf(direct), 0.01f);
+        }
+    }
+
     /// <summary>The first-line baseline of a control's text, in its parent's coordinates.</summary>
+    [TestMethod]
+    public void ADeeplyNestedRowLinesUpWithTheOutermostRun()
+    {
+        using (TestFont.Pin())
+        {
+            var outer = Row(alignBaselines: true);
+            outer.Size = new SKSize(400f, 120f);
+
+            var middle = Row(alignBaselines: true);
+            var nested = Row(alignBaselines: true);
+            var deep = Sized("deep", 20f);
+            nested.Controls.Add(deep);
+            middle.Controls.Add(nested);
+
+            var middleSibling = Sized("middle", 13f);
+            middle.Controls.Add(middleSibling);
+
+            var direct = Sized("direct", 13f);
+            outer.Controls.Add(middle);
+            outer.Controls.Add(direct);
+
+            using var scene = HeadlessScene.Create(outer, 400f, 120f);
+
+            Assert.AreEqual(20.5f, BaselineOf(deep));
+            Assert.AreEqual(20.5f, BaselineOf(middleSibling));
+            Assert.AreEqual(20.5f, BaselineOf(direct));
+        }
+    }
+
+    [TestMethod]
+    public void AnAutoSizedOuterRowGrowsToHoldItsNestedRowShiftedContent()
+    {
+        using (TestFont.Pin())
+        {
+            var host = new Panel { Padding = Thickness.Empty };
+            var stack = Row(alignBaselines: true);
+            stack.Dock = DockStyle.Top;
+            stack.AutoSize = true;
+
+            var inner = Row(alignBaselines: true);
+            inner.AutoSize = true;
+            var small = Sized("small", 12f);
+            small.Margin = new Thickness(0f, 10f, 0f, 0f);
+            var large = Sized("large", 20f);
+            inner.Controls.Add(small);
+            inner.Controls.Add(large);
+            stack.Controls.Add(inner);
+
+            var direct = Sized("direct", 13f);
+            stack.Controls.Add(direct);
+
+            host.Controls.Add(stack);
+
+            using var scene = HeadlessScene.Create(host, 400f, 300f);
+
+            Assert.AreEqual(stack.Height, stack.DesiredSize.Height, 0.01f, "the stack is arranged at the height it measured");
+            Assert.AreEqual(inner.Height, inner.DesiredSize.Height, 0.01f, "the nested stack is arranged at the height it measured");
+
+            // The margin pushes the small label's baseline below the large one's inside the nested
+            // row, so the nested row measures 28 where its tallest child is 26, and the outer row
+            // has to grow past it by the shift the direct label costs: 28 is not just the tallest
+            // box either, since the nested row's own line sits deeper than the 13 pt text.
+            Assert.AreEqual(22.5f, BaselineOf(small));
+            Assert.AreEqual(22.5f, BaselineOf(large));
+            Assert.AreEqual(22.5f, BaselineOf(direct));
+            Assert.AreEqual(28f, inner.Height, 0.01f, "the nested row grew to hold its shifted label");
+            Assert.AreEqual(28f, stack.Height, 0.01f, "the outer row fits the nested row as measured");
+            Assert.IsTrue(inner.Bottom <= stack.Height + 0.01f, "the nested row fits in the height the outer row measured");
+            Assert.IsTrue(direct.Bottom <= stack.Height + 0.01f, "the direct label fits in the height the outer row measured");
+        }
+    }
+
     private static float BaselineOf(Control control)
     {
         Assert.IsTrue(
