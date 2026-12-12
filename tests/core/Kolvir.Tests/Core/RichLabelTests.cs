@@ -1103,6 +1103,124 @@ public sealed class RichLabelTests : HeadlessTestBase
     /// The first point inside the label whose glyphs belong to <paramref name="span"/>. Searching
     /// for it keeps the assertion about hit-testing rather than about where a font put a glyph.
     /// </summary>
+    [TestMethod]
+    public void ALongLabelAttachingToATreePreMeasuresAndLaysOutLikeTheSynchronousPath()
+    {
+        using var culture = CultureScope.English();
+        using (TestFont.Pin())
+        {
+            var panel = new Panel { Dock = DockStyle.Fill };
+            var label = new RichLabel { Dock = DockStyle.Top, Font = new Font(TestFont.Family, 13f) };
+            var lead = label.AddText(string.Join(" ", Enumerable.Repeat("premeasure", 60)));
+            label.AddText(" and more words to make the run long enough to schedule ");
+
+            // Suspended, so adding the label schedules the tokenize without a layout pass reaching
+            // in and adopting (and so clearing) it before it can be observed.
+            panel.SuspendLayout();
+            panel.Controls.Add(label);
+            Assert.IsTrue(label.HasPendingPreMeasure, "attaching a long label should start background tokenizing");
+            panel.ResumeLayout();
+
+            using var scene = HeadlessScene.Create(panel, 400f, 600f);
+
+            var measured = label.Measure(new SKSize(400f, float.PositiveInfinity));
+            var point = PointOver(label, lead);
+            Assert.AreSame(lead, label.SpanAt(point), "the adopted fragments lay the lead run out where it belongs");
+
+            // The same text measured synchronously - no background tokenize - must agree exactly:
+            // the fragments are the same fragments either way, so every line breaks in the same place.
+            var synchronous = new RichLabel { Font = new Font(TestFont.Family, 13f) };
+            synchronous.AddText(string.Join(" ", Enumerable.Repeat("premeasure", 60)));
+            synchronous.AddText(" and more words to make the run long enough to schedule ");
+            var syncMeasured = synchronous.Measure(new SKSize(400f, float.PositiveInfinity));
+
+            Assert.AreEqual(syncMeasured.Width, measured.Width, 0.01f, "same words, same widest line");
+            Assert.AreEqual(syncMeasured.Height, measured.Height, 0.01f, "and the same number of lines");
+        }
+    }
+
+    [TestMethod]
+    public void ChangingTextAfterSchedulingDiscardsTheBackgroundTokenize()
+    {
+        using var culture = CultureScope.English();
+        using (TestFont.Pin())
+        {
+            var panel = new Panel { Font = new Font(TestFont.Family, 13f) };
+            var label = new RichLabel { Font = new Font(TestFont.Family, 13f) };
+            label.AddText(string.Join(" ", Enumerable.Repeat("background measure", 18)));
+
+            panel.SuspendLayout();
+            panel.Controls.Add(label);
+            Assert.IsTrue(label.HasPendingPreMeasure);
+            panel.ResumeLayout();
+
+            label.Text = "short";
+
+            using var scene = HeadlessScene.Create(panel, 400f, 200f);
+
+            var afterChange = label.Measure(new SKSize(400f, float.PositiveInfinity));
+            Assert.AreEqual("short", label.Text);
+            Assert.IsTrue(afterChange.Width < 100f, $"the layout uses the new text, not the scheduled one ({afterChange.Width}px wide)");
+        }
+    }
+
+    [TestMethod]
+    public void NewlinesInsideASpanKeepTheirWordsOnTheirOwnLines()
+    {
+        using var culture = CultureScope.English();
+        using (TestFont.Pin())
+        {
+            var font = new Font(TestFont.Family, 13f);
+            float widest = MathF.Max(font.MeasureWidth("alpha"), font.MeasureWidth("beta"));
+
+            foreach (var text in new[] { "alpha\nbeta", "alpha\r\nbeta" })
+            {
+                var label = new RichLabel { Font = font, WrapText = true };
+                label.AddText(text);
+
+                var measured = label.Measure(new SKSize(480f, float.PositiveInfinity));
+                Assert.AreEqual(widest, measured.Width, 1f, "the word before the break keeps its own line");
+                Assert.IsTrue(measured.Height > 2f * font.LineHeight * 0.9f, "and the text after the break is on a second line");
+            }
+
+            // A long label schedules background tokenizing, whose fragments come from the same
+            // builder: breaks inside a span must order the same way there.
+            var panel = new Panel { Font = font };
+            var background = new RichLabel { Font = font, WrapText = true };
+            var leadSpan = background.AddText("alpha\n" + string.Join(" ", Enumerable.Repeat("word", 80)));
+
+            panel.SuspendLayout();
+            panel.Controls.Add(background);
+            Assert.IsTrue(background.HasPendingPreMeasure, "the long multi-line label schedules");
+            panel.ResumeLayout();
+
+            using var scene = HeadlessScene.Create(panel, 480f, 600f);
+            var backgroundMeasured = background.Measure(new SKSize(480f, float.PositiveInfinity));
+            Assert.AreSame(leadSpan, background.SpanAt(PointOver(background, leadSpan)), "the pre-measured run still hit-tests in reading order");
+            Assert.IsTrue(backgroundMeasured.Height > 2f * font.LineHeight, "and its break still starts a new line");
+        }
+    }
+
+    [TestMethod]
+    public void ALabelWithAnInlineControlNeverPreMeasures()
+    {
+        using var culture = CultureScope.English();
+        using (TestFont.Pin())
+        {
+            var panel = new Panel { Font = new Font(TestFont.Family, 13f) };
+            var label = new RichLabel { Font = new Font(TestFont.Family, 13f) };
+            label.AddText(string.Join(" ", Enumerable.Repeat("control", 60)));
+            label.AddInlineControl(new Button("Inline"));
+
+            panel.Controls.Add(label);
+
+            Assert.IsFalse(label.HasPendingPreMeasure, "measuring an inline control is UI-thread work, so nothing is scheduled");
+
+            using var scene = HeadlessScene.Create(panel, 400f, 300f);
+            Assert.IsTrue(label.Measure(new SKSize(400f, float.PositiveInfinity)).Height > 0f, "and the label still lays out");
+        }
+    }
+
     private static SKPoint PointOver(RichLabel label, TextSpan span)
     {
         var rect = label.ContentRect;

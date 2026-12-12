@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A diagnostic bench, not a shipped artifact: it is not in Kolvir.slnx, it is not packable, and
+       nothing references it. It exists so the parallel RichLabel pre-measure can be priced on real
+       hardware: attach a chat channel's worth of span-heavy labels at once and time the first layout.
+
+       The assembly name is deliberate and must not be "corrected": the core library grants
+       InternalsVisibleTo to Kolvir.Tests, and that grant is the only reason this bench can set
+       RichLabel.PreMeasureMinTextLength without a seam being added to production. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Kolvir.Tests</AssemblyName>
+    <RootNamespace>RichLabelBench</RootNamespace>
+    <IsAotCompatible>false</IsAotCompatible>
+    <IsPackable>false</IsPackable>
+    <ShipsToConsumers>false</ShipsToConsumers>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\core\Kolvir\Kolvir.csproj" />
+    <!-- The same embedded face the test suite pins, so a run here and a test there measure the
+         same glyphs. IBM Plex Sans is OFL 1.1; the licence is Kolvir.Demo.App/Fonts/OFL.txt. -->
+    <EmbeddedResource Include="..\..\src\demo\Kolvir.Demo.App\Fonts\IBMPlexSans-Regular.ttf"
+                      LogicalName="RichLabelBench.Fonts.IBMPlexSans-Regular.ttf" />
+  </ItemGroup>
+
+</Project>

@@ -38,6 +38,12 @@ internal sealed class RealizedFont
     /// <summary>How many strings remember how they split into faces before that cache starts over.</summary>
     private const int RunCacheLimit = 4096;
 
+    /// <summary>
+    /// Shorter strings measure word by word - a "batch" there spends more on the walk that sets it up
+    /// than the measuring saves; a longer fragment list is what the threadpool pre-measure runs over.
+    /// </summary>
+    private const int BatchMinFragmentCount = 8;
+
     /// <summary>How many code points a font resolves a fallback face for before it stops caching them.</summary>
     private const int FallbackCacheLimit = 512;
 
@@ -63,6 +69,9 @@ internal sealed class RealizedFont
     /// string skip the coverage check entirely.
     /// </summary>
     private readonly bool _coversAscii;
+
+    /// <summary>Guards every cache below: measurement runs on the UI thread and on threadpool threads at once.</summary>
+    private readonly object _gate = new();
 
     private readonly Dictionary<string, float> _widths = new(StringComparer.Ordinal);
 
@@ -331,22 +340,260 @@ internal sealed class RealizedFont
         // cost of the pass. A word's width cannot change while the text and this font are the same, so
         // it is worth remembering - a resize then spends its time building lines rather than shaping
         // glyphs it has already shaped.
-        if (_widths.TryGetValue(text, out float known))
+        lock (_gate)
         {
-            return known;
+            if (_widths.TryGetValue(text, out float known))
+            {
+                return known;
+            }
         }
 
+        // Measuring stays outside the lock: the native call is the expensive part, and threads that
+        // measure different words are exactly the parallel work this exists for.
         float width = MeasureByFace(text);
 
-        // Text that is mostly unique - a log, a chat that never repeats a word - would grow this
-        // without bound, and a miss only costs a measurement, so it starts over instead.
-        if (_widths.Count >= WidthCacheLimit)
+        lock (_gate)
         {
-            _widths.Clear();
+            // Text that is mostly unique - a log, a chat that never repeats a word - would grow this
+            // without bound, and a miss only costs a measurement, so it starts over instead.
+            if (_widths.Count >= WidthCacheLimit)
+            {
+                _widths.Clear();
+            }
+
+            _widths[text] = width;
         }
 
-        _widths[text] = width;
         return width;
+    }
+
+    /// <summary>
+    /// The widths of a run of fragments at consecutive offsets in <paramref name="text"/>, in fragment
+    /// order, so a whole span's worth of words can be measured in a handful of native calls rather
+    /// than one per word.
+    /// </summary>
+    /// <param name="text">The span text the fragments came from splitting.</param>
+    /// <param name="starts">The start offset of each fragment within <paramref name="text"/>.</param>
+    /// <param name="lengths">The length of each fragment.</param>
+    /// <returns>One breadth per fragment, in logical pixels.</returns>
+    /// <remarks>
+    /// <para>
+    /// Measuring fragments one by one is a native call per word, and many short calls made at once
+    /// from threadpool threads collapse inside Skia - an order of magnitude slower than the same work
+    /// done serially. One call per face-run over the whole span, read back as glyph positions, is a
+    /// long call each, and long calls are what scale across threads. The two routes agree to within
+    /// float noise: each fragment's width is where the next fragment starts minus where it starts, and
+    /// the last is the run's total minus its start, so no kerning is invented or lost between adjacent
+    /// words - the boundary kerning a word measured alone would not have is exactly what keeping the
+    /// run intact preserves.
+    /// </para>
+    /// <para>
+    /// The batched route is used only when it is provably the same measurement: the glyphs come back
+    /// one per code point (a ligature or a shaped cluster would break the correspondence with the
+    /// fragment offsets), the walk never runs against them, and the read-back positions are monotone.
+    /// Anything odd - an emoji, a combining cluster, a control character that shaped away - falls
+    /// back to measuring each fragment on its own. Widths from the batched route are not put in the
+    /// per-word cache: it is the cache a resize hits, and uncached-but-batched is still cheaper than a
+    /// dictionary lookup per word for text being measured for the first time.
+    /// </para>
+    /// </remarks>
+    internal float[] MeasureRunWidths(string text, int[] starts, int[] lengths)
+    {
+        var widths = new float[starts.Length];
+        if (starts.Length < BatchMinFragmentCount)
+        {
+            FillWidthsSingularly(text, starts, lengths, widths, 0, starts.Length);
+            return widths;
+        }
+
+        var runs = TextRuns(text);
+        for (int i = 0; i < runs.Length; i++)
+        {
+            MeasureRunBatch(text, runs[i], starts, lengths, widths);
+        }
+
+        return widths;
+    }
+
+    private void FillWidthsSingularly(string text, int[] starts, int[] lengths, float[] widths, int first, int count)
+    {
+        for (int i = first; i < first + count; i++)
+        {
+            widths[i] = MeasureWidth(text.AsSpan(starts[i], lengths[i]).ToString());
+        }
+    }
+
+    /// <summary>
+    /// Fills the widths of the fragments that fall in one face-run, from a single glyph-position call
+    /// over that run's slice of the text, or measurement-by-measurement where the run cannot be read
+    /// back that way.
+    /// </summary>
+    private void MeasureRunBatch(string text, TextRun run, int[] starts, int[] lengths, float[] widths)
+    {
+        int runStart = run.Start;
+        int runEnd = runStart + run.Length;
+        int first = IndexOfStart(starts, runStart);
+        int count = 0;
+        while (first + count < starts.Length && starts[first + count] < runEnd)
+        {
+            count++;
+        }
+
+        if (count == 0)
+        {
+            return;
+        }
+
+        // Fragments wholly inside this run batch together. A fragment that straddles the run's end
+        // was not drawn by one face, so it - and anything the batched read cannot do - measures on
+        // its own below.
+        int batched = 0;
+        while (batched < count && starts[first + batched] + lengths[first + batched] <= runEnd)
+        {
+            batched++;
+        }
+
+        var runText = run.Text;
+        if (batched == 0 || runText.IndexOf('\r') >= 0 ||
+            !TryMeasureRun(run.Font, runText, starts, lengths, widths, first, batched, runStart))
+        {
+            FillWidthsSingularly(text, starts, lengths, widths, first, count);
+            return;
+        }
+
+        if (batched < count)
+        {
+            FillWidthsSingularly(text, starts, lengths, widths, first + batched, count - batched);
+        }
+    }
+
+    /// <summary>
+    /// Reads the widths of <paramref name="count"/> fragments out of one glyph-positions call over
+    /// their face-run, or returns false where the positions cannot be read that way.
+    /// </summary>
+    /// <remarks>
+    /// Fragment boundaries are offsets in UTF-16 code units while glyph positions are per code
+    /// point, so the walk advances through both together, once: glyphs[i] is the position of the
+    /// i-th code point, and a surrogate pair is one glyph spanning two code units. Each fragment's
+    /// width is the x just past its last glyph minus where it starts, and the last fragment's end
+    /// is the run's measured total. A carriage return in the run also fails here - it shapes to a
+    /// glyph of its own, whose advance belongs to no fragment - and the caller measures singly.
+    /// </remarks>
+    private static bool TryMeasureRun(SKFont font, string runText, int[] starts, int[] lengths, float[] widths, int first, int count, int runStart)
+    {
+        var positions = font.GetGlyphPositions(runText);
+        if (positions.Length != CodePointCount(runText) || !PositionsReadCleanly(positions))
+        {
+            return false;
+        }
+
+        float total = font.MeasureText(runText);
+        int glyph = 0;
+        int offset = 0;
+
+        for (int i = 0; i < count; i++)
+        {
+            int fragmentStart = starts[first + i] - runStart;
+            int fragmentEnd = fragmentStart + lengths[first + i];
+
+            if (glyph >= positions.Length ||
+                !AdvanceGlyphs(runText, positions.Length, fragmentStart, ref glyph, ref offset))
+            {
+                return false;
+            }
+
+            float x = positions[glyph].X;
+
+            if (!AdvanceGlyphs(runText, positions.Length, fragmentEnd, ref glyph, ref offset))
+            {
+                return false;
+            }
+
+            float next = glyph < positions.Length ? positions[glyph].X : total;
+            widths[first + i] = next - x;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Advances the walk over the code points up to <paramref name="target"/> code units into the
+    /// run, or returns false where the target falls between the halves of a surrogate pair - a
+    /// boundary no fragment covering whole code points can have.
+    /// </summary>
+    private static bool AdvanceGlyphs(string runText, int glyphCount, int target, ref int glyph, ref int offset)
+    {
+        while (offset < target)
+        {
+            if (glyph >= glyphCount || offset >= runText.Length)
+            {
+                return false;
+            }
+
+            offset += char.IsHighSurrogate(runText[offset]) && offset + 1 < runText.Length && char.IsLowSurrogate(runText[offset + 1]) ? 2 : 1;
+            glyph++;
+        }
+
+        return offset == target;
+    }
+
+    /// <summary>The index of the first fragment starting at <paramref name="offset"/>, or the length if there is none.</summary>
+    private static int IndexOfStart(int[] starts, int offset)
+    {
+        int lo = 0;
+        int hi = starts.Length;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) / 2;
+            if (starts[mid] < offset)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        return lo;
+    }
+
+    /// <summary>How many code points a string has - a surrogate pair is one, not two.</summary>
+    private static int CodePointCount(string value)
+    {
+        int points = value.Length;
+        for (int i = 0; i < value.Length; i++)
+        {
+            if (char.IsLowSurrogate(value[i]))
+            {
+                points--;
+            }
+        }
+
+        return points;
+    }
+
+    /// <summary>
+    /// Whether glyph positions can be read as a left-to-right walk: they start at zero and never run
+    /// backwards. Anything shaped - a cluster reordered, a glyph with no advance - fails here and the
+    /// run is measured fragment by fragment instead.
+    /// </summary>
+    private static bool PositionsReadCleanly(SKPoint[] positions)
+    {
+        if (positions.Length == 0 || positions[0].X != 0f)
+        {
+            return false;
+        }
+
+        for (int i = 1; i < positions.Length; i++)
+        {
+            if (positions[i].X <= positions[i - 1].X)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -396,19 +643,28 @@ internal sealed class RealizedFont
             return Array.Empty<TextRun>();
         }
 
-        if (_runs.TryGetValue(text, out var known))
+        lock (_gate)
         {
-            return known;
+            if (_runs.TryGetValue(text, out var known))
+            {
+                return known;
+            }
         }
 
+        // The split stays outside the lock: it reaches the fallback caches, which take the same
+        // lock, and two threads splitting different strings is worth letting run in parallel.
         var runs = BuildTextRuns(text);
 
-        if (_runs.Count >= RunCacheLimit)
+        lock (_gate)
         {
-            _runs.Clear();
+            if (_runs.Count >= RunCacheLimit)
+            {
+                _runs.Clear();
+            }
+
+            _runs[text] = runs;
         }
 
-        _runs[text] = runs;
         return runs;
     }
 
@@ -549,19 +805,25 @@ internal sealed class RealizedFont
 
     private SKFont? FallbackFontFor(int codePoint)
     {
-        if (_coverage.TryGetValue(codePoint, out var known))
+        lock (_gate)
         {
-            return known;
+            if (_coverage.TryGetValue(codePoint, out var known))
+            {
+                return known;
+            }
         }
 
         var font = ResolveCoveringFont(codePoint);
 
-        // Past the limit a code point is resolved again on each measure rather than pinned: the cache
-        // exists for the characters a document actually uses, and text with more than that is not a
-        // hot path worth an unbounded table.
-        if (_coverage.Count < FallbackCacheLimit)
+        lock (_gate)
         {
-            _coverage[codePoint] = font;
+            // Past the limit a code point is resolved again on each measure rather than pinned: the cache
+            // exists for the characters a document actually uses, and text with more than that is not a
+            // hot path worth an unbounded table.
+            if (_coverage.Count < FallbackCacheLimit)
+            {
+                _coverage[codePoint] = font;
+            }
         }
 
         return font;
@@ -588,26 +850,30 @@ internal sealed class RealizedFont
         // The platform returns a new wrapper for the same physical face on every query, so the
         // identity that matters for a run is the family and style, not the wrapper.
         var key = (face.FamilyName ?? string.Empty, face.FontStyle.Weight, face.FontStyle.Slant);
-        if (_faceFonts.TryGetValue(key, out var existing))
-        {
-            face.Dispose();
-            return existing.GetGlyph(codePoint) != 0 ? existing : null;
-        }
 
-        var font = CreateRunFont(face);
-        if (font.GetGlyph(codePoint) == 0)
+        lock (_gate)
         {
-            // A platform can hand back a face that still has no glyph for the character. Drawing with
-            // it would be no better than the box it replaces, so it is refused and the primary face
-            // keeps the character, exactly as it did before there was any fallback.
-            font.Dispose();
-            face.Dispose();
-            return null;
-        }
+            if (_faceFonts.TryGetValue(key, out var existing))
+            {
+                face.Dispose();
+                return existing.GetGlyph(codePoint) != 0 ? existing : null;
+            }
 
-        _faceFonts[key] = font;
-        _ownedFaces.Add(face);
-        return font;
+            var font = CreateRunFont(face);
+            if (font.GetGlyph(codePoint) == 0)
+            {
+                // A platform can hand back a face that still has no glyph for the character. Drawing with
+                // it would be no better than the box it replaces, so it is refused and the primary face
+                // keeps the character, exactly as it did before there was any fallback.
+                font.Dispose();
+                face.Dispose();
+                return null;
+            }
+
+            _faceFonts[key] = font;
+            _ownedFaces.Add(face);
+            return font;
+        }
     }
 
     /// <summary>

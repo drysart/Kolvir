@@ -40,6 +40,9 @@ public sealed class Font : IEquatable<Font>
 {
     private readonly string _familyName;
 
+    /// <summary>Serializes creation of <see cref="_realized"/>: a font can first be measured from any thread.</summary>
+    private readonly object _realizeGate = new();
+
     /// <summary>
     /// The realization this font acquired, or null before it has needed one. Never disposed: the
     /// object releases its own native handles when it is collected, and the manager holds it
@@ -198,6 +201,22 @@ public sealed class Font : IEquatable<Font>
     public float MeasureWidth(string? text) =>
         string.IsNullOrEmpty(text) ? 0f : Realize().MeasureWidth(text);
 
+    /// <summary>
+    /// The widths of fragments at consecutive offsets in <paramref name="text"/>, in order, so a whole
+    /// span's worth of words can be measured in a handful of native calls rather than one per word.
+    /// </summary>
+    /// <param name="text">The text the fragments came from splitting.</param>
+    /// <param name="starts">The start offset of each fragment within <paramref name="text"/>.</param>
+    /// <param name="lengths">The length of each fragment.</param>
+    /// <returns>One width per fragment, in logical pixels.</returns>
+    /// <remarks>
+    /// The batched route agrees with <see cref="MeasureWidth"/> per fragment to within float noise and
+    /// is what <see cref="RichLabel"/> tokenizes with, on whichever thread its tokenize runs. Fewer
+    /// fragments than the batch threshold measure one by one.
+    /// </remarks>
+    internal float[] MeasureRunWidths(string text, int[] starts, int[] lengths) =>
+        Realize().MeasureRunWidths(text, starts, lengths);
+
     /// <summary>A font with the same family, weight and italic at another size.</summary>
     /// <param name="size">The size for the new font, in logical pixels.</param>
     /// <returns>A new description; this one is unchanged.</returns>
@@ -330,20 +349,37 @@ public sealed class Font : IEquatable<Font>
     /// a description resolves to without changing the description. Reading it first means an
     /// invalidation that lands while this call runs makes the next call resolve again rather than
     /// caching the stale answer.
+    /// <para>
+    /// Safe to call from any thread: background measurement (a <see cref="RichLabel"/> tokenizing its
+    /// spans on the threadpool) can be the first caller, so creation is serialized here and the slot
+    /// is read and written atomically, which keeps the realization and the epoch it was taken under
+    /// from being seen as a mismatched pair.
+    /// </para>
     /// </remarks>
     internal RealizedFont Realize()
     {
         int epoch = FontManager.Epoch;
-        var realized = _realized;
+        var realized = Volatile.Read(ref _realized);
 
-        if (realized is null || _realizedEpoch != epoch)
+        if (realized is not null && Volatile.Read(ref _realizedEpoch) == epoch)
         {
-            realized = FontManager.Realize(this);
-            _realizedEpoch = epoch;
-            _realized = realized;
+            return realized;
         }
 
-        return realized;
+        lock (_realizeGate)
+        {
+            epoch = FontManager.Epoch;
+            realized = _realized;
+
+            if (realized is null || _realizedEpoch != epoch)
+            {
+                realized = FontManager.Realize(this);
+                Volatile.Write(ref _realizedEpoch, epoch);
+                Volatile.Write(ref _realized, realized);
+            }
+
+            return realized;
+        }
     }
 
     /// <summary>Whether <paramref name="other"/> describes the same font.</summary>

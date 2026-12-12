@@ -50,6 +50,30 @@ public class RichLabel : Control
     private readonly Dictionary<string, Font> _derivedFonts = new(StringComparer.Ordinal);
     private Layout? _layout;
     private List<Fragment>? _fragments;
+
+    /// <summary>
+    /// Whether a label tokenizes its spans on a threadpool thread as soon as it joins a tree and
+    /// knows its font, so a channel full of long messages shapes its glyphs in parallel instead of
+    /// one label at a time on the UI thread. On by default; labels with inline controls are always
+    /// tokenized during layout, because measuring a control is UI-thread work.
+    /// </summary>
+    public static bool PreMeasureEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Labels with less text than this stay on the synchronous path: queueing a threadpool item
+    /// costs more than measuring a handful of words inline.
+    /// </summary>
+    internal static int PreMeasureMinTextLength { get; set; } = 256;
+
+    private int _premeasureGeneration;
+    private int _pendingGeneration;
+    private Task<List<Fragment>>? _pendingFragments;
+    private readonly IDisposable _addedToTreeToken;
+    private readonly IDisposable _removedFromTreeToken;
+    private bool _disposed;
+
+    /// <summary>Whether a background tokenize is in flight for the current text and font.</summary>
+    internal bool HasPendingPreMeasure => _pendingFragments is not null;
     private TextSpan? _hoverSpan;
     private TextSpan? _pressedSpan;
     private bool _wrapText = true;
@@ -61,6 +85,8 @@ public class RichLabel : Control
     public RichLabel()
     {
         _spans = new TextSpanCollection(this);
+        _addedToTreeToken = AddAddedToTreeHandler(_ => TrySchedulePreMeasure());
+        _removedFromTreeToken = AddRemovedFromTreeHandler(_ => ClearLayoutCache());
         AutoSize = true;
         SelectionStyle = SelectionStyle.Partial;
     }
@@ -99,6 +125,7 @@ public class RichLabel : Control
     {
         ClearDerivedFonts();
         ClearLayoutCache();
+        TrySchedulePreMeasure();
     }
 
     /// <summary>When true (the default) lines break at the control's width.</summary>
@@ -516,6 +543,9 @@ public class RichLabel : Control
     {
         if (disposing)
         {
+            _disposed = true;
+            _addedToTreeToken.Dispose();
+            _removedFromTreeToken.Dispose();
             _spans.Clear();
             ClearDerivedFonts();
             ClearLayoutCache();
@@ -543,6 +573,92 @@ public class RichLabel : Control
     {
         _layout = null;
         _fragments = null;
+        _pendingFragments = null;
+
+        // Anything tokenized in the background was built from the text and font that are being
+        // thrown away here, so its result is dropped rather than adopted: the generation is how
+        // the adoption in FragmentsFor tells a stale result from a current one.
+        _premeasureGeneration++;
+    }
+
+    /// <summary>
+    /// Starts tokenizing this label's spans on a threadpool thread, if there is anything worth
+    /// measuring and a font to measure it with. Called when the label joins a tree and whenever its
+    /// appearance changes - the two moments it reliably knows its effective font.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The snapshot is taken here, on the UI thread: each span's text, the font resolved for it and
+    /// its vertical shift. The worker then touches only that snapshot - never this label, its spans
+    /// or its derived-font cache - and shaping glyphs is all it does, which is the work that used to
+    /// serialize on the UI thread when a channel of long messages was attached at once. Each label
+    /// gets its own task, so a tree full of labels tokenizes across the machine's cores.
+    /// </para>
+    /// <para>
+    /// Anything that makes the snapshot stale - a span changing, the font changing, the label
+    /// leaving the tree - bumps the generation through <see cref="ClearLayoutCache"/> and the result
+    /// is discarded on adoption, so a stale measurement can never be laid out. Scheduling never
+    /// throws out of a parent assignment: a label that cannot be pre-measured simply measures
+    /// during layout, as it always did.
+    /// </para>
+    /// </remarks>
+    private void TrySchedulePreMeasure()
+    {
+        try
+        {
+            if (!PreMeasureEnabled || _disposed || Parent is null || _fragments is not null ||
+                _pendingFragments is not null)
+            {
+                return;
+            }
+
+            var snapshot = new List<(TextSpan Span, string Text, Font Font)>(_spans.Count);
+            int length = 0;
+
+            foreach (var span in _spans)
+            {
+                if (span.Control is not null)
+                {
+                    return;
+                }
+
+                var text = span.Text;
+                if (text.Length == 0)
+                {
+                    continue;
+                }
+
+                snapshot.Add((span, text, ResolveFont(span)));
+                length += text.Length;
+            }
+
+            if (length < PreMeasureMinTextLength)
+            {
+                return;
+            }
+
+            int generation = _premeasureGeneration;
+            _pendingGeneration = generation;
+            _pendingFragments = Task.Run(() =>
+            {
+                var fragments = new List<Fragment>();
+                var builder = new FragmentBuilder(fragments);
+                int offset = 0;
+
+                foreach (var (span, text, font) in snapshot)
+                {
+                    builder.TokenizeSpan(span, text, font, ref offset);
+                }
+
+                builder.Flush();
+
+                return fragments;
+            });
+        }
+        catch
+        {
+            _pendingFragments = null;
+        }
     }
 
     private float NormalizeWrapWidth(float width) =>
@@ -1283,6 +1399,7 @@ public class RichLabel : Control
                                     Span = fragment.Span,
                                     Kind = FragmentKind.Word,
                                     Font = fragment.Font,
+                                    Shift = fragment.Shift,
                                     Start = fragment.Start + consumed,
                                     Text = remaining[..take],
                                 };
@@ -1347,8 +1464,39 @@ public class RichLabel : Control
     /// control in the text, which is not the cost this avoids.
     /// </para>
     /// </remarks>
-    private List<Fragment> FragmentsFor(float wrapWidth) =>
-        HasInlineControl ? BuildFragments(wrapWidth) : _fragments ??= BuildFragments(wrapWidth);
+    private List<Fragment> FragmentsFor(float wrapWidth)
+    {
+        if (HasInlineControl)
+        {
+            return BuildFragments(wrapWidth);
+        }
+
+        if (_fragments is not null)
+        {
+            return _fragments;
+        }
+
+        var pending = _pendingFragments;
+        if (pending is not null && _pendingGeneration == _premeasureGeneration)
+        {
+            _pendingFragments = null;
+
+            try
+            {
+                // The measuring already happened on a threadpool thread, in parallel with every
+                // other label attached in the same breath; all that is left here is to wait for
+                // this label's share of it, which is normally long finished.
+                return _fragments = pending.GetAwaiter().GetResult();
+            }
+            catch
+            {
+                // A background tokenize that failed must not fail the layout: fall through and
+                // tokenize here, on the UI thread, exactly as a label that never scheduled would.
+            }
+        }
+
+        return _fragments ??= BuildFragments(wrapWidth);
+    }
 
     private bool HasInlineControl
     {
@@ -1369,6 +1517,7 @@ public class RichLabel : Control
     private List<Fragment> BuildFragments(float wrapWidth)
     {
         var fragments = new List<Fragment>();
+        var builder = new FragmentBuilder(fragments);
         int offset = 0;
 
         foreach (var span in _spans)
@@ -1376,7 +1525,7 @@ public class RichLabel : Control
             if (span.Control is { } control)
             {
                 var size = MeasureInlineControl(control, wrapWidth);
-                fragments.Add(new Fragment
+                builder.AddControl(new Fragment
                 {
                     Span = span,
                     Kind = FragmentKind.Control,
@@ -1387,77 +1536,176 @@ public class RichLabel : Control
                 continue;
             }
 
-            Tokenize(span, ResolveFont(span), fragments, ref offset);
+            builder.TokenizeSpan(span, span.Text, ResolveFont(span), ref offset);
         }
+
+        builder.Flush();
 
         return fragments;
     }
 
     /// <summary>
-    /// Splits a span's text into word, space and break fragments, assigning each its offset in the
-    /// label's <see cref="Text"/> so selection can map between characters and geometry.
+    /// How many same-font fragments a tokenize buffers before measuring them in one batch: long
+    /// native calls are what scale across threadpool threads, so a label of many short spans
+    /// measures its spans' words together rather than a quarter-span at a time. At ~120 fragments
+    /// a label's parallel calls were still short enough to contend; a few hundred fragments is
+    /// where the parallel calls stop losing to the serial ones on this platform.
     /// </summary>
-    private static void Tokenize(TextSpan span, Font font, List<Fragment> output, ref int offset)
+    private const int PendingFragmentBatch = 600;
+
+    /// <summary>
+    /// Tokenizes spans into a fragment list across both the synchronous path and the threadpool
+    /// pre-measure, measuring word and space fragments in batches of one font.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Everything a fragment carries besides its width comes from the arguments - the span itself
+    /// for painting identity, its text, its resolved font and its vertical shift - so the same
+    /// split runs on a threadpool thread over a snapshot taken while the label was still on the UI
+    /// thread, and the two paths cannot disagree about what a fragment holds.
+    /// </para>
+    /// <para>
+    /// Word and space fragments stay buffered until the batch fills, the font changes, or a break
+    /// or inline control must come next: those flush first, so fragments always land in the output
+    /// in reading order. Consecutive same-font fragments measure as one batch however many spans
+    /// they came from, which is what makes the native measuring calls long enough to run in
+    /// parallel - many short calls made at once from threadpool threads collapse inside Skia.
+    /// </para>
+    /// </remarks>
+    private sealed class FragmentBuilder
     {
-        var text = span.Text;
-        int index = 0;
+        private readonly List<Fragment> _output;
+        private readonly List<Fragment> _pending = new();
+        private readonly List<string> _pendingRuns = new();
+        private Font? _pendingFont;
 
-        while (index < text.Length)
+        public FragmentBuilder(List<Fragment> output) => _output = output;
+
+        /// <summary>Splits one span's text into word, space and break fragments, in order.</summary>
+        public void TokenizeSpan(TextSpan span, string text, Font font, ref int offset)
         {
-            char c = text[index];
-            if (c == '\r')
-            {
-                index++;
-                offset++;
-                continue;
-            }
+            var shift = span.VerticalShift is { IsZero: false } value ? value : default(VerticalShift?);
+            int index = 0;
 
-            if (c == '\n')
+            while (index < text.Length)
             {
-                output.Add(new Fragment { Span = span, Kind = FragmentKind.Break, Font = font, Start = offset });
-                index++;
-                offset++;
-                continue;
-            }
-
-            int start = index;
-            if (char.IsWhiteSpace(c))
-            {
-                while (index < text.Length && text[index] != '\n' && char.IsWhiteSpace(text[index]))
+                char c = text[index];
+                if (c == '\r')
                 {
+                    // A skipped carriage return can never be part of a measured batch: its glyph
+                    // advance belongs to no fragment, so buffered fragments measure before it.
+                    Flush();
                     index++;
+                    offset++;
+                    continue;
+                }
+
+                if (c == '\n')
+                {
+                    Flush();
+                    _output.Add(new Fragment { Span = span, Kind = FragmentKind.Break, Font = font, Shift = shift, Start = offset });
+                    index++;
+                    offset++;
+                    continue;
+                }
+
+                int start = index;
+                bool space = char.IsWhiteSpace(c);
+                if (space)
+                {
+                    while (index < text.Length && text[index] != '\n' && char.IsWhiteSpace(text[index]))
+                    {
+                        index++;
+                    }
+                }
+                else
+                {
+                    while (index < text.Length && !char.IsWhiteSpace(text[index]))
+                    {
+                        index++;
+                    }
                 }
 
                 var run = text[start..index];
-                output.Add(new Fragment
+
+                if (_pendingFont is not null && !ReferenceEquals(_pendingFont, font))
+                {
+                    Flush();
+                }
+
+                _pendingFont = font;
+                _pending.Add(new Fragment
                 {
                     Span = span,
-                    Kind = FragmentKind.Space,
+                    Kind = space ? FragmentKind.Space : FragmentKind.Word,
                     Font = font,
+                    Shift = shift,
                     Start = offset,
                     Text = run,
-                    Width = font.MeasureWidth(run),
                 });
+                _pendingRuns.Add(run);
                 offset += run.Length;
-                continue;
+
+                if (_pending.Count >= PendingFragmentBatch)
+                {
+                    Flush();
+                }
+            }
+        }
+
+        /// <summary>Appends an inline-control fragment, after everything buffered so far.</summary>
+        public void AddControl(Fragment fragment)
+        {
+            Flush();
+            _output.Add(fragment);
+        }
+
+        /// <summary>Measures whatever is buffered, in reading order, and appends it to the output.</summary>
+        public void Flush()
+        {
+            if (_pending.Count == 0)
+            {
+                return;
             }
 
-            while (index < text.Length && !char.IsWhiteSpace(text[index]))
+            var font = _pendingFont ?? throw new InvalidOperationException("Buffered fragments have no font.");
+            var widths = MeasurePending(_pendingRuns, font);
+            for (int i = 0; i < _pending.Count; i++)
             {
-                index++;
+                _pending[i].Width = widths[i];
+                _output.Add(_pending[i]);
             }
 
-            var word = text[start..index];
-            output.Add(new Fragment
+            _pending.Clear();
+            _pendingRuns.Clear();
+            _pendingFont = null;
+        }
+
+        /// <summary>
+        /// The widths of the buffered fragments, measured as one batch: the fragments' own text is
+        /// concatenated and the batch measures that, so a flush of 120 fragments costs one long
+        /// native measuring call however short the spans it came from.
+        /// </summary>
+        /// <remarks>
+        /// Measuring the concatenated runs gives each fragment the neighbours it has in the label,
+        /// which is the same approximation measuring a whole span's words together already accepts:
+        /// a width can differ from the isolated-word measurement by shaping across a fragment
+        /// boundary. A fragment split at a span boundary only occurs where the label itself puts a
+        /// formatting change, and there the painted width is the batched one either way.
+        /// </remarks>
+        private static float[] MeasurePending(List<string> runs, Font font)
+        {
+            var joined = new System.Text.StringBuilder();
+            var starts = new int[runs.Count];
+            var lengths = new int[runs.Count];
+            for (int i = 0; i < runs.Count; i++)
             {
-                Span = span,
-                Kind = FragmentKind.Word,
-                Font = font,
-                Start = offset,
-                Text = word,
-                Width = font.MeasureWidth(word),
-            });
-            offset += word.Length;
+                starts[i] = joined.Length;
+                lengths[i] = runs[i].Length;
+                joined.Append(runs[i]);
+            }
+
+            return font.MeasureRunWidths(joined.ToString(), starts, lengths);
         }
     }
 
@@ -1523,7 +1771,7 @@ public class RichLabel : Control
     /// <see cref="TextSpan.FontSize"/> is moved by that size's x-height and cap height.
     /// </remarks>
     private static float ResolveBaselineShift(Fragment fragment) =>
-        fragment.Span.VerticalShift is { IsZero: false } shift ? shift.Resolve(fragment.Font.Realize()) : 0f;
+        fragment.Shift is { } shift ? shift.Resolve(fragment.Font.Realize()) : 0f;
 
     private static SKSize MeasureInlineControl(Control control, float wrapWidth)
     {
@@ -1618,6 +1866,13 @@ public class RichLabel : Control
 
         /// <summary>How far the run is painted from its line's natural baseline; positive is up.</summary>
         public float BaselineShift;
+
+        /// <summary>
+        /// The span's vertical shift as it was when this fragment was tokenized, or null for none.
+        /// Captured with the text so a fragment built off the UI thread resolves the same shift the
+        /// synchronous path would, without reading live span state during layout.
+        /// </summary>
+        public VerticalShift? Shift;
 
         /// <summary>The absolute baseline the run's text is drawn on, assigned by <see cref="Place"/>.</summary>
         public float Baseline;

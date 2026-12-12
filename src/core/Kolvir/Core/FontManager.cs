@@ -48,9 +48,10 @@ namespace Kolvir;
 /// waits for the publish and then drops the entry, or is refused by the check.
 /// </para>
 /// <para>
-/// Everything else in the font subsystem - the fonts, the realizations and their caches - is
-/// UI-thread code, exactly as the controls are. The epoch is a plain read and the compare that uses
-/// it is a UI-thread compare; only this table is touched from a finalizer thread.
+/// The fonts and the realizations are measured off the UI thread as well - background tokenization
+/// calls into them from threadpool threads - so <see cref="Font.Realize"/> guards its slot and a
+/// realization guards its caches. The epoch is an atomic read either way; only this table is touched
+/// from a finalizer thread.
 /// </para>
 /// </remarks>
 internal static class FontManager

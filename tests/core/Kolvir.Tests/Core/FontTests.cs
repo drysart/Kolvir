@@ -99,4 +99,68 @@ public sealed class FontTests
             font.With(size: 14f).FamilyName,
             "keeping the family is spelled by omitting the argument, not by passing null");
     }
+
+    [TestMethod]
+    public void ConcurrentMeasuringAgreesWithSerialMeasuring()
+    {
+        // Background tokenizing measures from threadpool threads while the UI thread measures too,
+        // so one realization's caches and native calls have to agree with a serial measurement
+        // bit for bit - a race here would show up as words laid out at the wrong width.
+        var font = new Font(TestFont.Family, 13f);
+        var words = Enumerable.Range(0, 400)
+            .Select(i => $"word{i}uniquename")
+            .ToArray();
+        var expected = words.Select(font.MeasureWidth).ToArray();
+
+        Parallel.For(0, words.Length, i =>
+        {
+            float width = font.MeasureWidth(words[i]);
+            if (width != expected[i])
+            {
+                throw new InvalidOperationException($"'{words[i]}' measured {width} concurrently and {expected[i]} serially");
+            }
+        });
+    }
+
+    [TestMethod]
+    public void BatchedMeasuringAgreesWithPerFragmentMeasuring()
+    {
+        // Tokenizing measures a span's fragments in one batched call instead of one call per word,
+        // because concurrent short native measuring calls collapse inside Skia. The batched widths
+        // have to agree with measuring each fragment alone, including for text whose shaping makes
+        // the batched glyph walk give up and measure word by word - a width that drifts here moves
+        // every later word on its line.
+        var font = new Font(TestFont.Family, 13f);
+        string[] fragments =
+        [
+            "alpha", " ", "beta,", " ", "gamma.", " ",
+            // The ligature-prone pair: batched shaping may join them into one glyph.
+            "fi", " ", "first", " ",
+            // A surrogate pair (emoji) and a combining mark: the batched walk has to count these
+            // code points correctly or fall back - either way the widths must agree.
+            "he\ud83d\ude00o cafe\u0301", " ",
+            "delta!", " ", "epsilon?",
+        ];
+        string text = string.Concat(fragments);
+        var starts = new int[fragments.Length];
+        var lengths = new int[fragments.Length];
+        int offset = 0;
+        for (int i = 0; i < fragments.Length; i++)
+        {
+            starts[i] = offset;
+            lengths[i] = fragments[i].Length;
+            offset += fragments[i].Length;
+        }
+
+        float[] widths = font.MeasureRunWidths(text, starts, lengths);
+
+        for (int i = 0; i < fragments.Length; i++)
+        {
+            Assert.AreEqual(
+                font.MeasureWidth(fragments[i]),
+                widths[i],
+                0.1f,
+                $"the batched width of '{fragments[i]}' should match measuring it alone");
+        }
+    }
 }
