@@ -51,10 +51,10 @@ namespace Kolvir.Feature.VirtualDom;
 /// <para>
 /// <b>A render that fails is still listening.</b> The collection scope subscribes as the render reads, so a
 /// render that throws halfway is still subscribed to what it reached by then, and the next change to one of
-/// those asks for another render. The exception itself is not caught: it travels out of
-/// <see cref="Render"/> into the mount, which is where the frame's own failure boundary is. A first render
-/// that throws is different - the mount has nothing to patch, so it detaches again immediately, which
-/// releases that run.
+/// those asks for another render. The exception itself is not caught here: it travels out of
+/// <see cref="Render"/> into the mount, which swaps in a red label naming the failure and reports it to
+/// the frame's own boundary, and stays attached - so a first render that throws mounts the label rather
+/// than failing, and the value that broke it is the thing that can ask for the render that fixes it.
 /// </para>
 /// <para>
 /// <b>One model, one component.</b> <see cref="DataModel"/> holds the model by reference: setting the same
@@ -236,11 +236,12 @@ public abstract class ObservableComponent<TDataModel> : IComponent, IDisposable
     }
 
     /// <summary>Forgets <paramref name="mount"/> if it is the one this component renders through.</summary>
-    /// <param name="mount">The mount being disposed, or the one whose first render threw.</param>
+    /// <param name="mount">The mount being disposed.</param>
     /// <remarks>
-    /// Called both when the mount goes away and as the undo of a first render that threw - and a component
-    /// can be mounted again elsewhere - so this is a reset rather than a tombstone, and a call for a mount
-    /// that is not the current one is ignored.
+    /// Called when the mount goes away - and a component can be mounted again elsewhere - so this is a
+    /// reset rather than a tombstone, and a call for a mount that is not the current one is ignored. A
+    /// render that threw does not end up here: the mount's error label stands in for the tree and the
+    /// component stays attached, subscriptions included.
     /// </remarks>
     void IComponent.Detach(ComponentMount mount)
     {

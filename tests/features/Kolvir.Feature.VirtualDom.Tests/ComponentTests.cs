@@ -1,4 +1,5 @@
 using Kolvir;
+using SkiaSharp;
 
 namespace Kolvir.Feature.VirtualDom.Tests;
 
@@ -114,15 +115,19 @@ public sealed class ComponentTests
     {
         // A render describes the state it is given, so one that changes the state describes a tree that
         // is already out of date: there is no fixed point to settle on, so this is refused at the call.
+        // The refusal reaches the screen as the mount's error label rather than as a thrown mount - a
+        // failure you can see beats a stale tree you cannot.
         var host = new Panel { Dock = DockStyle.Fill };
         using var scene = Scene.Create(host);
         var corrector = new Corrector();
 
-        var exception = Assert.ThrowsExactly<InvalidOperationException>(
-            () => VirtualDomRuntime.Mount(host, corrector));
+        using var mount = VirtualDomRuntime.Mount(host, corrector);
 
-        StringAssert.Contains(exception.Message, nameof(Corrector));
-        StringAssert.Contains(exception.Message, nameof(Component.SetState));
+        var label = (Label)mount.Root!;
+        StringAssert.Contains(label.Text, nameof(Corrector), "the label names the component, as the message did");
+        StringAssert.Contains(label.Text, nameof(Component.SetState));
+        Assert.AreEqual(SKColors.Red, label.EffectiveBackColor);
+        Assert.AreEqual(SKColors.White, label.EffectiveForeColor);
     }
 
     [TestMethod]

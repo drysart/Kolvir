@@ -77,11 +77,12 @@ public interface IComponent
     void Attach(ComponentMount mount);
 
     /// <summary>Forgets <paramref name="mount"/> if it is the one this component renders through.</summary>
-    /// <param name="mount">The mount being disposed, or the one whose first render threw.</param>
+    /// <param name="mount">The mount being disposed.</param>
     /// <remarks>
     /// Called when the mount goes away, and the component is usually thrown away with it - but not
-    /// always: a component can be mounted again elsewhere, and one whose first render threw is still
-    /// perfectly usable. So this is a reset rather than a tombstone.
+    /// always: a component can be mounted again elsewhere, and a failed render does not detach it -
+    /// the mount shows an error label in its place and the component stays attached, so the next
+    /// healthy render replaces the label. So this is a reset rather than a tombstone.
     /// </remarks>
     void Detach(ComponentMount mount);
 }

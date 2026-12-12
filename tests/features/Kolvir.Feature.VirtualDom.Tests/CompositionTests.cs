@@ -1,4 +1,5 @@
 using Kolvir;
+using SkiaSharp;
 
 namespace Kolvir.Feature.VirtualDom.Tests;
 
@@ -397,8 +398,8 @@ public sealed class CompositionTests
     public void AComponentWhoseRenderThrowsDoesNotStrandTheRestOfTheFrame()
     {
         // The batch leaves the queue before it renders, so an exception escaping one render would leave
-        // everything behind it marked pending and never queued again. It goes to the application
-        // instead, and the rest of the frame still renders.
+        // everything behind it marked pending and never queued again. The throwing mount swaps in its
+        // error label and reports to the application, and the rest of the frame still renders.
         var host = new Panel { Dock = DockStyle.Fill };
         using var scene = Scene.Create(host);
 
@@ -423,9 +424,15 @@ public sealed class CompositionTests
 
         Assert.AreEqual(1, reported.Count, "the render that threw was reported to the application");
         StringAssert.Contains(reported[0].Message, "boom");
+        Assert.IsInstanceOfType<InvalidOperationException>(reported[0].InnerException, "wrapped as a handled render failure, with the original inside");
         Assert.AreEqual(2, first.Renders, "the component before it rendered");
         Assert.AreEqual(2, last.Renders, "and so did the component after it");
-        Assert.AreEqual("one,boom,three", string.Join(",", Texts(mount)), "and the screen shows both of them");
+
+        var controls = ChildControls(mount);
+        Assert.AreEqual("one", ((Panel)controls[0]).Controls.OfType<Label>().First().Text);
+        Assert.AreEqual("boom", ((Label)controls[1]).Text, "the thrower's slot shows the failure where its tree was");
+        Assert.AreEqual(SKColors.Red, ((Label)controls[1]).EffectiveBackColor);
+        Assert.AreEqual("three", ((Panel)controls[2]).Controls.OfType<Label>().First().Text, "and the screen shows both healthy neighbours too");
     }
 
     [TestMethod]
@@ -485,24 +492,25 @@ public sealed class CompositionTests
     [TestMethod]
     public void AFailedFirstRenderLeavesTheComponentMountable()
     {
-        // The first render runs after the attach, so a throw has to undo it: otherwise the component
-        // points at a mount that never finished, and everything from there is a null dereference.
+        // A failed first render mounts the error label rather than failing the mount, and the component
+        // stays attached: it can be re-rendered in place as soon as it stops throwing, and - the mount
+        // having succeeded - a second mount of it is still refused.
         var host = new Panel { Dock = DockStyle.Fill };
         using var scene = Scene.Create(host);
         var thrower = new ThrowOnce("boom", throwOnRender: 1);
 
-        var exception = Assert.ThrowsExactly<InvalidOperationException>(
-            () => VirtualDomRuntime.Mount(host, thrower));
-
-        StringAssert.Contains(exception.Message, "boom");
-
-        thrower.SetState();
-
-        Assert.AreEqual(1, thrower.Renders, "the unattached component has nothing to render");
-
         using var mount = VirtualDomRuntime.Mount(host, thrower);
 
-        Assert.AreEqual(2, thrower.Renders, "and it mounts once it stops throwing");
+        Assert.AreEqual(1, thrower.Renders, "the first render ran, and threw");
+        Assert.AreEqual("boom", ((Label)mount.Root!).Text, "and the mount shows the failure in its place");
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => VirtualDomRuntime.Mount(new Panel(), thrower));
+
+        thrower.SetState();
+        scene.Frame();
+
+        Assert.AreEqual(2, thrower.Renders, "attached, so SetState renders it again");
+        Assert.AreEqual("boom", ((Panel)mount.Root!).Controls.OfType<Label>().First().Text);
     }
 
     [TestMethod]

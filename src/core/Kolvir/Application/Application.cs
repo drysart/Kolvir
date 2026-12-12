@@ -530,6 +530,13 @@ public sealed partial class Application : IDisposable
     /// the UI thread, instead of letting it unwind into the platform's message pump.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// Handlers run in the order they were added, and all of them run: one handler setting
+    /// <see cref="UnhandledExceptionEventArgs.Handled"/> does not stop the ones after it, so a
+    /// handler can always observe a failure another handler has already claimed.
+    /// </para>
+    /// </remarks>
+    /// <remarks>
     /// The exception is fatal unless a handler sets
     /// <see cref="UnhandledExceptionEventArgs.Handled"/>: the application then shuts down
     /// through the normal path - windows close, <see cref="AddExitingHandler"/> runs, services are

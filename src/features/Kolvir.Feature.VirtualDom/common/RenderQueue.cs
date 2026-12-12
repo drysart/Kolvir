@@ -43,11 +43,13 @@ internal static class RenderQueue
     /// nothing, so the batch stays simple.
     /// </para>
     /// <para>
-    /// A render that throws is the application's to handle, exactly as it would be from the frame hook
-    /// itself, so it goes to <see cref="Application.HandleNativeBoundary"/> and the rest of the batch
-    /// still runs. Letting it out of here instead would strand every component behind it: they have
-    /// already left the queue, and their pending flag makes the next <c>SetState</c> a no-op, so they
-    /// would never render again.
+    /// A render that throws is largely the mount's to handle - <see cref="ComponentMount"/> swaps in
+    /// a red error label and reports to the same boundary below, so the failure is on screen and on
+    /// record. What is left for here is a failure the mount cannot handle at all, such as the error
+    /// label itself failing to mount: that goes to <see cref="Application.HandleNativeBoundary"/> and
+    /// the rest of the batch still runs. Letting it out of here instead would strand every component
+    /// behind it: they have already left the queue, and their pending flag makes the next
+    /// <c>SetState</c> a no-op, so they would never render again.
     /// </para>
     /// </remarks>
     internal static void Drain()

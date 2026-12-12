@@ -18,9 +18,53 @@ namespace Kolvir.Feature.VirtualDom;
 /// The component layer is built on top of the tree API and the tree API does not know about it, which
 /// is what keeps the reconciler testable with no state machinery in the way.
 /// </para>
+/// <para>
+/// A component whose render fails is shown as a red label at its root - see
+/// <see cref="RenderFailureNode"/> - and the failure is reported to the application's
+/// unhandled-exception handlers wrapped in a <see cref="RenderFailureException"/>, which this
+/// library registers a handler to mark handled: the label is the report, the component stays
+/// mounted, and the application keeps running.
+/// </para>
 /// </remarks>
 public static class VirtualDomRuntime
 {
+    private static Application? _renderFailureHandledFor;
+
+    /// <summary>
+    /// Makes sure render failures reported to the current application are marked handled there.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A failed render is already on screen as a red label, and the component stays mounted to
+    /// recover on its next healthy render, so the failure must not fault the application. The
+    /// handler registered here does the marking; the application's own unhandled-exception
+    /// handlers still run and see the failure wrapped in a <see cref="RenderFailureException"/>.
+    /// </para>
+    /// <para>
+    /// Registration is lazy - on the first failure, not on the first mount - and at most once per
+    /// application, because the handler token is deliberately never disposed: it has to outlive
+    /// every mount, and an application is one per process here besides. It appends rather than
+    /// prepending: a consumer handler that runs before it sees the failure unmarked, which is the
+    /// honest state at that point, and every handler still runs either way.
+    /// </para>
+    /// </remarks>
+    internal static void EnsureRenderFailureHandled()
+    {
+        if (Application.Current is not { } application || ReferenceEquals(_renderFailureHandledFor, application))
+        {
+            return;
+        }
+
+        _renderFailureHandledFor = application;
+        application.AddUnhandledExceptionHandler((_, args) =>
+        {
+            if (args.Exception is RenderFailureException)
+            {
+                args.Handled = true;
+            }
+        });
+    }
+
     /// <summary>Mounts <paramref name="root"/> under <paramref name="parent"/>.</summary>
     /// <param name="parent">The control whose children the tree owns. Typically a window's root panel.</param>
     /// <param name="root">The tree to show.</param>

@@ -15,6 +15,19 @@ namespace Kolvir.Feature.VirtualDom;
 /// nothing about trees. That render does not happen at the call site, though - it happens at the start
 /// of the next frame, which is what <see cref="RenderQueue"/> is for.
 /// </para>
+/// <para>
+/// A render that throws does not leave the previous tree standing and hope: the mount swaps in a
+/// <see cref="RenderFailureNode"/> - a red label carrying the exception's message - where the tree
+/// belongs, reports the failure to <see cref="Application.HandleNativeBoundary"/> wrapped in a
+/// <see cref="RenderFailureException"/> that the library's own boundary handler marks handled, and
+/// keeps the component attached, so the next healthy render replaces the label as a matter of
+/// course. The failure is on screen, where the person looking needs it, and in the application's
+/// unhandled-exception handlers, where whoever is watching the app needs it; it is not fatal,
+/// because the tree is already showing the problem and the component may well recover. That covers
+/// a failure in applying the tree as well as in producing it: a render that describes the wrong
+/// thing - a child component where the root belongs, say - fails in the update, and showing the
+/// label there is what stops "the screen hasn't changed" from being the only symptom.
+/// </para>
 /// </remarks>
 public sealed class ComponentMount : IDisposable
 {
@@ -45,14 +58,15 @@ public sealed class ComponentMount : IDisposable
 
         try
         {
-            _handle = new MountHandle(parent, Render());
+            _handle = new MountHandle(parent, RenderWithFallback());
         }
         catch
         {
-            // A mount that never happened must not leave the component pointing at a half-built handle:
-            // every later SetState, and any attempt to mount it again, would dereference null. Render
-            // has to run after the attach for a render that changes state to be caught by name, so the
-            // attach is undone here rather than moved.
+            // The mount failed even at its fallback, so it never happened - and a mount that never
+            // happened must not leave the component pointing at a half-built handle: every later
+            // SetState, and any attempt to mount it again, would dereference null. Render has to run
+            // after the attach for a render that changes state to be caught by name, so the attach is
+            // undone here rather than moved.
             component.Detach(this);
             throw;
         }
@@ -156,7 +170,36 @@ public sealed class ComponentMount : IDisposable
         }
 
         _pending = false;
-        _handle.Update(Render());
+
+        try
+        {
+            _handle.Update(Render());
+        }
+        catch (Exception exception) when (exception is not ObjectDisposedException)
+        {
+            // The render - or applying its tree - failed. Show the failure where the tree belongs
+            // rather than leaving the stale one standing, then tell the boundary as well: the label
+            // is for the person looking at the screen, the report for whoever is watching the app.
+            // ReportFailure marks it handled there - the label is the report, and this failure is
+            // recoverable, so it must not take the application with it. A component disposed
+            // mid-work is not a render failure (Render had no right to run at all), so that one
+            // still travels the old road.
+            _handle.Update(new RenderFailureNode(exception.Message));
+            ReportFailure(exception);
+        }
+    }
+
+    private VNode RenderWithFallback()
+    {
+        try
+        {
+            return Render();
+        }
+        catch (Exception exception) when (exception is not ObjectDisposedException)
+        {
+            ReportFailure(exception);
+            return new RenderFailureNode(exception.Message);
+        }
     }
 
     private VNode Render()
@@ -171,5 +214,22 @@ public sealed class ComponentMount : IDisposable
         {
             _rendering = false;
         }
+    }
+
+    /// <summary>Tells the application about a render failure without making it fatal.</summary>
+    /// <param name="exception">What the render - or applying its tree - failed with.</param>
+    /// <remarks>
+    /// The label is already showing the failure where the tree belongs, and a failed render is
+    /// recoverable: the next healthy one replaces it. Reporting the failure bare would fault the
+    /// application - windows closing, <see cref="Application.Run"/> rethrowing - for something the
+    /// screen can say out loud, so it travels wrapped in a <see cref="RenderFailureException"/>,
+    /// which the library's boundary handler in <see cref="VirtualDomRuntime.EnsureRenderFailureHandled"/>
+    /// marks handled. The application's own unhandled-exception handlers still run and see the
+    /// original exception as the wrapper's inner exception.
+    /// </remarks>
+    private static void ReportFailure(Exception exception)
+    {
+        VirtualDomRuntime.EnsureRenderFailureHandled();
+        Application.HandleNativeBoundary(new RenderFailureException(exception));
     }
 }

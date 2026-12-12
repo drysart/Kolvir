@@ -1,5 +1,6 @@
 using Kolvir;
 using Kolvir.Feature.Observables;
+using SkiaSharp;
 
 namespace Kolvir.Feature.VirtualDom.Tests;
 
@@ -212,13 +213,18 @@ public sealed class ObservableComponentTests
     public void ARenderThatFailsLaterKeepsListening()
     {
         // Subscribing as the render reads is what leaves a failed render listening to what it did read, so
-        // the value that broke it is also the thing that can ask for another try. A render that fails after
-        // the mount reaches the frame's own boundary rather than the caller - that is the virtual DOM's
-        // rule, not the observables layer's.
+        // the value that broke it is also the thing that can ask for another try. And the failure does not
+        // leave the stale tree standing: the mount swaps in a red label naming it, and reports it to the
+        // frame's boundary as well - the label is for the person at the screen, the report for the log.
         var host = new Panel { Dock = DockStyle.Fill };
         using var scene = Scene.Create(host);
         Exception? boundary = null;
-        using var reported = scene.Application.AddUnhandledExceptionHandler((_, args) => boundary = args.Exception);
+        var handledWhenReported = true;
+        using var reported = scene.Application.AddUnhandledExceptionHandler((_, args) =>
+        {
+            boundary = args.Exception;
+            handledWhenReported = args.Handled;
+        });
         var model = new PageModel();
         var page = new TwoLabelPage { DataModel = model, BreakOn = "boom" };
         using var mount = VirtualDomRuntime.Mount(host, page);
@@ -226,7 +232,21 @@ public sealed class ObservableComponentTests
         model.Text.Value = "boom";
         scene.Frame();
 
-        Assert.IsInstanceOfType<InvalidOperationException>(boundary, "the failed render reached the frame boundary");
+        // The report travels wrapped, so the library's own handler can mark the failure handled -
+        // the label is already showing it, and a render that may recover must not kill the app. This
+        // handler was registered before the library's, so it sees the failure unmarked; the wrapped
+        // report is what lets a handler registered after it - or none at all - leave the app running.
+        Assert.IsInstanceOfType<InvalidOperationException>(
+            boundary?.InnerException,
+            "the failed render reached the frame boundary, wrapped as a handled render failure");
+        StringAssert.Contains(boundary!.Message, "boom");
+        Assert.IsFalse(handledWhenReported, "and it arrives unmarked here, for the library's handler to claim");
+
+        var failure = (Label)mount.Root!;
+        Assert.AreEqual("the render of \"boom\" failed", failure.Text, "and the failure is on screen where the tree was");
+        Assert.AreEqual(SKColors.Red, failure.EffectiveBackColor);
+        Assert.AreEqual(SKColors.White, failure.EffectiveForeColor);
+        Assert.AreEqual(1, host.Controls.Count, "the label took the tree's place, not an extra item beside it");
 
         model.Text.Value = "better";
         scene.Frame();
@@ -236,26 +256,51 @@ public sealed class ObservableComponentTests
     }
 
     [TestMethod]
-    public void AFirstRenderThatFailsLeavesTheComponentUnmountedAndUnwatched()
+    public void ARenderThatFailsDoesNotKillTheApplication()
     {
-        // A mount that never happened has nothing to patch, so the mount undoes the attach - which releases
-        // the run that the failing render had already subscribed. The component is still usable.
+        // The label is the report: with no application handler registered at all, a failed render is
+        // still just shown where the tree belongs, the component stays mounted to recover, and
+        // nothing faults. This is the case a consumer with no boundary handler of its own hits.
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+        var model = new PageModel();
+        var page = new TwoLabelPage { DataModel = model, BreakOn = "boom" };
+
+        using var mount = VirtualDomRuntime.Mount(host, page);
+
+        model.Text.Value = "boom";
+        scene.Frame();
+
+        Assert.AreEqual("the render of \"boom\" failed", ((Label)mount.Root!).Text, "the failure is on screen");
+        Assert.IsTrue(mount.IsMounted, "and the component is still mounted");
+
+        model.Text.Value = "better";
+        scene.Frame();
+
+        Assert.AreEqual("better", Labels(mount)[0].Text, "and the next healthy render replaced the label");
+    }
+
+    [TestMethod]
+    public void AFirstRenderThatFailsMountsAnErrorLabelAndKeepsListening()
+    {
+        // The mount has no previous tree to leave standing, so a failed first render mounts the error
+        // label instead of failing the mount - and the run the render subscribed is kept, so fixing the
+        // value recovers the tree without a remount.
         var host = new Panel { Dock = DockStyle.Fill };
         using var scene = Scene.Create(host);
         var model = new PageModel();
         var page = new TwoLabelPage { DataModel = model, BreakOn = "boom" };
         model.Text.Value = "boom";
 
-        Assert.ThrowsExactly<InvalidOperationException>(() => VirtualDomRuntime.Mount(host, page));
+        using var mount = VirtualDomRuntime.Mount(host, page);
+
+        Assert.AreEqual(1, page.Renders, "the first render ran, and failed");
+        Assert.AreEqual("the render of \"boom\" failed", ((Label)mount.Root!).Text);
 
         model.Text.Value = "fine";
         scene.Frame();
 
-        Assert.AreEqual(1, page.Renders, "nothing was watching the model, so nothing rendered");
-
-        using var mount = VirtualDomRuntime.Mount(host, page);
-
-        Assert.AreEqual(2, page.Renders, "and mounting it again works");
+        Assert.AreEqual(2, page.Renders, "the failed render kept listening, so the fix rendered");
         Assert.AreEqual("fine", Labels(mount)[0].Text);
     }
 
@@ -279,14 +324,16 @@ public sealed class ObservableComponentTests
     public void AChangeInsideTheRenderIsRefusedLikeAnyOtherStateChange()
     {
         // The observables layer does not forbid a write during a run - it bounds one by depth - so the rule
-        // that a render must not change the state it is rendering belongs where the mount keeps it.
+        // that a render must not change the state it is rendering belongs where the mount keeps it. The
+        // refusal still arrives as the mount's own message - it just arrives on the error label now,
+        // because a failed first render mounts the label rather than failing the mount.
         var host = new Panel { Dock = DockStyle.Fill };
         using var scene = Scene.Create(host);
         var page = new SelfChangingPage { DataModel = new PageModel() };
 
-        var thrown = Assert.ThrowsExactly<InvalidOperationException>(() => VirtualDomRuntime.Mount(host, page));
+        using var mount = VirtualDomRuntime.Mount(host, page);
 
-        StringAssert.Contains(thrown.Message, "inside Render", "the mount's own message, from its own rule");
+        StringAssert.Contains(((Label)mount.Root!).Text, "inside Render", "the mount's own message, from its own rule");
     }
 
     [TestMethod]
