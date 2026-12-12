@@ -122,6 +122,12 @@ public class StackPanel : Panel
     /// reports that grown height, so an auto-sized stack is measured tall enough for the row it
     /// then arranges. Turning the property off restores the ordinary arrangement exactly.
     /// </para>
+    /// <para>
+    /// A horizontal stack with this on declares a baseline of its own - the line it puts its
+    /// children on, measured from its top edge - so a flagged stack around it lines the nested
+    /// row's text up with the siblings beside it. A stack that is not flagged, or not horizontal,
+    /// declares none and is arranged by its parent exactly as it always was.
+    /// </para>
     /// </remarks>
     public bool AlignBaselines
     {
@@ -137,6 +143,116 @@ public class StackPanel : Panel
             PerformLayout();
             Invalidate();
         }
+    }
+
+    /// <summary>
+    /// Reports where the line this stack puts its children on would sit at <paramref name="size"/>,
+    /// measured from the stack's top edge, so a flagged container around this stack lines the
+    /// nested row's text up with the siblings beside it.
+    /// </summary>
+    /// <param name="size">The size this stack is about to be arranged at.</param>
+    /// <param name="baseline">Its row's shared baseline, measured from its top edge.</param>
+    /// <returns>
+    /// True only for a horizontal stack with <see cref="AlignBaselines"/> on and at least one child
+    /// in the run that declares a baseline; false otherwise, so the stack is arranged by its
+    /// parent exactly as a child with no text is.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// The answer is the arrange pass's own planning done without arranging: every child is given
+    /// the slot <see cref="ArrangeHorizontalBaselines"/> would plan at this size, asked for its
+    /// baseline there, and the lowest provisional line - margin and the child's own
+    /// <see cref="Control.VerticalAlignment"/> included, by <see cref="AlignedTop"/> - is reported
+    /// from the top of the run's area rather than from the stack's edge. Nothing is arranged, so a
+    /// container may ask at any size and the line has to be the one the real arrangement draws at
+    /// that size: the two passes plan alike or the outer row aligns on a line the inner row never
+    /// paints, which is what the shared planning in <see cref="PlanRun"/> keeps from happening.
+    /// </para>
+    /// <para>
+    /// Two frame offsets ride on top of that line. The run starts below the stack's border and
+    /// padding, which is <see cref="Control.ContentRect"/>'s top at this size. And a child docked
+    /// to the top takes its band before the run starts, which pushes the line down by the height
+    /// that band occupies in <see cref="Panel.LayoutDockedChildren"/> - measured here, because the
+    /// band is not part of the run and nothing else records how tall it was. Children docked to
+    /// the other edges take no vertical room from the run and do not move the line.
+    /// </para>
+    /// <para>
+    /// Asking changes no bounds, but it does measure the children, and a measure is not free of
+    /// the last pass: a child whose own size owns an axis is planned at that size here exactly as
+    /// the arrange pass plans it, so the answer agrees with the arrangement this stack will make
+    /// when - and only when - it is arranged at <paramref name="size"/>.
+    /// </para>
+    /// </remarks>
+    internal override bool TryGetBaseline(SKSize size, out float baseline)
+    {
+        baseline = 0f;
+        if (Orientation != StackOrientation.Horizontal || !AlignBaselines || size.Height <= 0f || size.Width <= 0f)
+        {
+            return false;
+        }
+
+        var chrome = Border.Insets(this) + Padding;
+        var content = new SKRect(chrome.Left, chrome.Top, size.Width - chrome.Right, size.Height - chrome.Bottom);
+        var dockedBand = DockedTopBand(content);
+        var area = new SKRect(content.Left, content.Top + dockedBand, content.Right, content.Bottom);
+
+        var row = PlanRun(area, out _, out _);
+        if (row.IsEmpty)
+        {
+            return false;
+        }
+
+        baseline = chrome.Top + dockedBand + row.Reference;
+        return true;
+    }
+
+    /// <summary>
+    /// How tall the band at the top of <paramref name="content"/> is, once the children docked to
+    /// the top have taken their heights from it.
+    /// </summary>
+    /// <param name="content">The area the stack's docked children are arranged in.</param>
+    /// <returns>The distance from the content's top to where the run starts.</returns>
+    /// <remarks>
+    /// This is the top-docked share of <see cref="Panel.LayoutDockedChildren"/> alone: each such
+    /// child contributes its measured height and its vertical margins, in declaration order, and
+    /// nothing here arranges it - asking for a baseline must not move a child. The remaining area
+    /// then shrinks from the top by exactly the band, which matches the docking pass whenever the
+    /// stack is arranged at the size this band was measured for: the pass gives a top-docked child
+    /// the height it measures at the width the pass offers it, which is the width asked here.
+    /// </remarks>
+    private float DockedTopBand(SKRect content)
+    {
+        float band = 0f;
+        float availableHeight = MathF.Max(0f, content.Height);
+
+        foreach (var child in Controls)
+        {
+            if (!child.Visible || child.Dock != DockStyle.Top || ExcludedFromLayout(child))
+            {
+                continue;
+            }
+
+            var margin = child.Margin;
+            float remaining = MathF.Max(0f, availableHeight - band);
+            var available = new SKSize(
+                MathF.Max(0f, content.Width - margin.Horizontal),
+                MathF.Max(0f, remaining - margin.Vertical));
+
+            float height;
+            if (child.SizeOwnsAxis(vertical: false) && child.SizeOwnsAxis(vertical: true))
+            {
+                height = child.Size.Height;
+            }
+            else
+            {
+                var measured = child.Measure(available);
+                height = child.SizeOwnsAxis(vertical: true) ? child.Size.Height : MathF.Max(measured.Height, 0f);
+            }
+
+            band += margin.Top + height + margin.Bottom;
+        }
+
+        return band;
     }
 
     /// <summary>
@@ -396,15 +512,81 @@ public class StackPanel : Panel
     /// </remarks>
     private SKSize ArrangeHorizontalBaselines(SKRect area, SKRect content)
     {
+        var row = PlanRun(area, out int planned, out float crossAvailable);
+
+        float right = content.Right;
+        float bottom = content.Bottom;
+
+        for (int i = 0; i < planned; i++)
+        {
+            ref var plan = ref _rowPlans[i];
+
+            float top;
+            if (plan.Participates)
+            {
+                // The shared baseline is the lowest any child's own baseline wanted to be, so this
+                // is at or below where the child's alignment put it.
+                top = area.Top + row.Reference - plan.Baseline;
+            }
+            else
+            {
+                if (plan.Alignment == Alignment.Stretch)
+                {
+                    plan.CrossLength = MathF.Max(0f, crossAvailable - plan.Margin.Vertical);
+                }
+
+                float crossBox = MathF.Max(0f, crossAvailable - plan.Margin.Vertical);
+                top = area.Top + AlignedTop(plan, crossBox);
+            }
+
+            var slot = new SKRect(
+                plan.MainPosition,
+                top,
+                plan.MainPosition + plan.MainLength,
+                top + plan.CrossLength);
+
+            plan.Child.SetArrangedBounds(slot);
+            _run.Add(plan.Index);
+
+            var outer = Geometry.Inflate(slot, plan.Margin);
+            right = MathF.Max(right, outer.Right);
+            bottom = MathF.Max(bottom, outer.Bottom);
+        }
+
+        _runValid = true;
+        return new SKSize(MathF.Max(0f, right - content.Left), MathF.Max(0f, bottom - content.Top));
+    }
+
+    /// <summary>
+    /// The first walk of a baseline run: measure every child, remember the rectangle it would
+    /// get, work out the run's row box, and ask each child for its baseline at that size.
+    /// </summary>
+    /// <remarks>
+    /// Shared by the arrange pass, which places the children afterwards, and by
+    /// <see cref="TryGetBaseline"/>, which calls it to learn where the run's shared line would
+    /// fall at a size it is only being asked about. The two must plan the run the same way or
+    /// the line this panel declares to its parent would not be the one its children end up on,
+    /// so asking measures children at the asked size (cached by epoch and size, as measuring
+    /// anywhere is) and quietly re-plans; nothing is arranged, and the next arrange rebuilds
+    /// the plans before it uses them.
+    /// </remarks>
+    /// <param name="area">The run's area, after the docked children took their edges.</param>
+    /// <param name="planned">How many children the run holds.</param>
+    /// <param name="crossAvailable">
+    /// The run's height, which the placement walk aligns and stretches the non-participants in.
+    /// </param>
+    /// <returns>The row the run's children share, empty when none declares a baseline.</returns>
+    private BaselineRow PlanRun(SKRect area, out int planned, out float crossAvailable)
+    {
         if (_rowPlans.Length < Controls.Count)
         {
             Array.Resize(ref _rowPlans, Controls.Count);
         }
 
         float main = area.Left;
-        float crossAvailable = area.Height;
+        crossAvailable = area.Height;
         bool first = true;
-        int planned = 0;
+        planned = 0;
         float rowCross = 0f;
 
         for (int i = 0; i < Controls.Count; i++)
@@ -452,49 +634,7 @@ public class StackPanel : Panel
             rowCross = MathF.Max(rowCross, crossLength + margin.Vertical);
         }
 
-        var row = PlanBaselines(planned, rowCross);
-
-        float right = content.Right;
-        float bottom = content.Bottom;
-
-        for (int i = 0; i < planned; i++)
-        {
-            ref var plan = ref _rowPlans[i];
-
-            float top;
-            if (plan.Participates)
-            {
-                // The shared baseline is the lowest any child's own baseline wanted to be, so this
-                // is at or below where the child's alignment put it.
-                top = area.Top + row.Reference - plan.Baseline;
-            }
-            else
-            {
-                if (plan.Alignment == Alignment.Stretch)
-                {
-                    plan.CrossLength = MathF.Max(0f, crossAvailable - plan.Margin.Vertical);
-                }
-
-                float crossBox = MathF.Max(0f, crossAvailable - plan.Margin.Vertical);
-                top = area.Top + AlignedTop(plan, crossBox);
-            }
-
-            var slot = new SKRect(
-                plan.MainPosition,
-                top,
-                plan.MainPosition + plan.MainLength,
-                top + plan.CrossLength);
-
-            plan.Child.SetArrangedBounds(slot);
-            _run.Add(plan.Index);
-
-            var outer = Geometry.Inflate(slot, plan.Margin);
-            right = MathF.Max(right, outer.Right);
-            bottom = MathF.Max(bottom, outer.Bottom);
-        }
-
-        _runValid = true;
-        return new SKSize(MathF.Max(0f, right - content.Left), MathF.Max(0f, bottom - content.Top));
+        return PlanBaselines(planned, rowCross);
     }
 
     /// <summary>
