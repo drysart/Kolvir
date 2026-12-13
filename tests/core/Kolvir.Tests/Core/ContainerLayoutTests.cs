@@ -115,6 +115,77 @@ public sealed class ContainerLayoutTests : HeadlessTestBase
         Assert.AreEqual(new SKRect(34f, 0f, 54f, 100f), second.Bounds);
     }
 
+    /// <summary>
+    /// A share along the run is the slot the run advances by. The child's own pass resolves the same
+    /// request afterwards from the same area, so a stack that advanced by anything else - the child's
+    /// measured content, say - would draw the next child over this one.
+    /// </summary>
+    [TestMethod]
+    public void AShareAlongTheRunIsTheSlotTheRunAdvancesBy()
+    {
+        var stack = new StackPanel { Dock = DockStyle.Fill, Orientation = StackOrientation.Horizontal, Padding = Thickness.Empty };
+
+        var children = new List<Panel>();
+        for (int i = 0; i < 3; i++)
+        {
+            var child = Plain();
+            child.Width = "33%";
+            children.Add(child);
+            stack.Controls.Add(child);
+        }
+
+        using var scene = HeadlessScene.Create(stack, 300f, 100f);
+
+        Assert.AreEqual(new SKRect(0f, 0f, 99f, 100f), children[0].Bounds, "a third of the three hundred offered");
+        Assert.AreEqual(new SKRect(99f, 0f, 198f, 100f), children[1].Bounds, "the run advanced by that third");
+        Assert.AreEqual(new SKRect(198f, 0f, 297f, 100f), children[2].Bounds, "and so to the last one");
+    }
+
+    /// <summary>The same rule on the other axis: a share of the height is the band the run gives it.</summary>
+    [TestMethod]
+    public void AShareOfTheHeightIsTheBandAVerticalRunGivesIt()
+    {
+        var stack = new StackPanel { Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        var top = Plain();
+        var bottom = Plain();
+        top.Height = "50%";
+        bottom.Height = "50%";
+        stack.Controls.Add(top);
+        stack.Controls.Add(bottom);
+
+        using var scene = HeadlessScene.Create(stack, 200f, 100f);
+
+        Assert.AreEqual(new SKRect(0f, 0f, 200f, 50f), top.Bounds);
+        Assert.AreEqual(new SKRect(0f, 50f, 200f, 100f), bottom.Bounds);
+    }
+
+    /// <summary>
+    /// An auto-sized stack counts a share as that share of the room it was offered, so the length it
+    /// reports is the length its own children are arranged at.
+    /// </summary>
+    [TestMethod]
+    public void AnAutoSizedStackCountsAShareAlongTheRunAsThatShare()
+    {
+        var stack = new StackPanel
+        {
+            AutoSize = true,
+            Orientation = StackOrientation.Horizontal,
+            Padding = Thickness.Empty,
+        };
+
+        for (int i = 0; i < 3; i++)
+        {
+            var child = Plain();
+            child.Width = "33%";
+            child.Height = 20f;
+            stack.Controls.Add(child);
+        }
+
+        var measured = stack.Measure(new SKSize(300f, 100f));
+
+        Assert.AreEqual(297f, measured.Width, 0.01f, "three thirds of the room it was offered");
+    }
+
     [TestMethod]
     public void AStackChildThatDoesNotStretchIsAlignedAcrossTheAxis()
     {
