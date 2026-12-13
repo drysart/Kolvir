@@ -1979,17 +1979,27 @@ public class Control : IDisposable
 
     /// <summary>
     /// The cursor this control actually shows: its own assignment, else the nearest ancestor's, else
-    /// <see cref="Cursor.Default"/>.
+    /// the arrow.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// The walk runs on demand rather than being cached like the inherited colours, because what a
     /// control shows depends on where the pointer is as well as on the tree: a label answers
     /// differently over a link and over the text beside it. Nothing has to run down the tree when an
     /// ancestor assigns one - the next pointer move reads it - and nothing can go stale when one
     /// clears it.
+    /// </para>
+    /// <para>
+    /// <b>The root of a control tree acts as an assignment of <see cref="Cursor.Default"/>.</b> A
+    /// control with no parent has nothing above it to ask, so a tree that names no cursor anywhere -
+    /// the ordinary case - ends the walk at the arrow rather than leaving the question open. That is
+    /// what the top of the walk is, not a class default: unlike a font or a colour, there is no
+    /// per-type cursor to fall back to, because the type that would want one assigns it in its own
+    /// constructor and that assignment answers for it.
+    /// </para>
     /// </remarks>
     /// <exception cref="InvalidOperationException">
-    /// <see cref="Cursor"/> was assigned <c>default</c>, so it holds no case.
+    /// <see cref="Cursor"/> was assigned <c>default</c> somewhere in the chain, so it holds no case.
     /// </exception>
     public Cursor EffectiveCursor
     {
@@ -2005,6 +2015,8 @@ public class Control : IDisposable
                 }
             }
 
+            // The root acts as an assignment of the arrow: a tree that names no cursor anywhere ends
+            // here, and this is that end rather than a class default.
             return Kolvir.Cursor.Default;
         }
     }
