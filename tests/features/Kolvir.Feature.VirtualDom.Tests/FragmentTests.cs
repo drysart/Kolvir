@@ -37,6 +37,19 @@ public sealed class FragmentTests
     }
 
     [TestMethod]
+    public void ANullInsideAFragmentIsDropped()
+    {
+        // A fragment is children and nothing else, so an optional one among them has to disappear the
+        // same way it does among a container's own: inlined and then not there.
+        using var session = new Session(new VFragment
+        {
+            Children = [new VLabel { Text = "a" }, null, new VLabel { Text = "b" }],
+        });
+
+        CollectionAssert.AreEqual(new[] { "a", "b" }, session.Texts());
+    }
+
+    [TestMethod]
     public void ANestedFragmentFlattensToItsChildren()
     {
         using var session = new Session(new VFragment
@@ -337,7 +350,7 @@ public sealed class FragmentTests
         private readonly Scene _scene;
         private readonly MountHandle _mount;
 
-        public Session(params VNode[] children)
+        public Session(params VNode?[] children)
         {
             _scene = Scene.Create(_host);
             _mount = VirtualDomRuntime.Mount(_host, new VPanel { Children = children });

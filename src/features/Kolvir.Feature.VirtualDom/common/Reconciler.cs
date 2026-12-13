@@ -117,27 +117,29 @@ internal static class Reconciler
 
     /// <summary>
     /// Reconciles the children of <paramref name="owner"/> from <paramref name="previous"/> to
-    /// <paramref name="next"/>, then re-enters each child.
+    /// <paramref name="children"/>, then re-enters each child.
     /// </summary>
     /// <param name="owner">The control whose <see cref="Control.Controls"/> this maintains.</param>
     /// <param name="previous">The mounted children as they stand, replaced by the new list.</param>
-    /// <param name="next">The children the new node asks for.</param>
+    /// <param name="children">The children the new node asks for, nulls and fragments and all.</param>
     /// <param name="startIndex">
     /// Where in <paramref name="owner"/> the first of these children belongs. Zero for a control's own
     /// children, and not zero for a mount that owns a slice of a parent's list - a window's root panel
     /// already holding something, or a component whose controls sit between two of its parent's.
     /// </param>
     /// <remarks>
-    /// Fragments are inlined first, so everything below deals in nodes that each own exactly one control:
-    /// a fragment is never matched, placed or patched, because it is no longer in the list.
+    /// Fragments are inlined and null entries dropped first, so everything below deals in nodes that
+    /// each own exactly one control: a fragment is never matched, placed or patched because it is no
+    /// longer in the list, and a null never occupies a position to match at.
     /// </remarks>
     internal static void ReconcileChildren(
         Control owner,
         List<Mounted> previous,
-        IReadOnlyList<VNode> next,
+        IReadOnlyList<VNode?> children,
         int startIndex = 0)
     {
-        next = Inline(next);
+        // Nulls and fragments are gone from here on, so every use below is an ordinary node.
+        IReadOnlyList<VNode> next = Inline(children);
 
         if (previous.Count == 0 && next.Count == 0)
         {
@@ -171,7 +173,7 @@ internal static class Reconciler
                 var match = matches[i];
                 Mounted mounted;
 
-                if (node is VComponent { Children.Count: > 0 })
+                if (node is VComponent component && HasAny(component.Children))
                 {
                     throw new InvalidOperationException(
                         "A VComponent takes its controls from the component's render, so it cannot be given Children as well - return them from the component's own Render instead.");
@@ -955,14 +957,23 @@ internal static class Reconciler
     }
 
     /// <summary>
-    /// Replaces each <see cref="VFragment"/> in <paramref name="nodes"/> with its children, in place.
+    /// Replaces each <see cref="VFragment"/> in <paramref name="nodes"/> with its children, and drops
+    /// the null entries, in place.
     /// </summary>
-    /// <param name="nodes">The child nodes as the tree gives them.</param>
+    /// <param name="nodes">The child nodes as the tree gives them, nulls and all.</param>
     /// <returns>
     /// The nodes that stand for controls, which is <paramref name="nodes"/> itself when it holds no
-    /// fragment - the ordinary case, and the reason a tree without fragments allocates nothing extra.
+    /// fragment and no null - the ordinary case, and the reason a tree without either allocates
+    /// nothing extra.
     /// </returns>
-    private static IReadOnlyList<VNode> Inline(IReadOnlyList<VNode> nodes)
+    /// <remarks>
+    /// This is the one place a child list is normalised, so everything below - matching, placement,
+    /// keys, recursion into a child's own children - deals in nodes that stand for exactly one control
+    /// and never has to ask whether an entry is there. A null is dropped rather than reserved: it takes
+    /// no position, so the entries around it pair with the previous render's children as if it had
+    /// never been written.
+    /// </remarks>
+    private static IReadOnlyList<VNode> Inline(IReadOnlyList<VNode?> nodes)
     {
         List<VNode>? flat = null;
 
@@ -970,26 +981,37 @@ internal static class Reconciler
         {
             var node = nodes[i];
 
+            if (node is null)
+            {
+                flat ??= Copy(nodes, i);
+                continue;
+            }
+
             if (node is not VFragment fragment)
             {
                 flat?.Add(node);
                 continue;
             }
 
-            if (flat is null)
-            {
-                flat = new List<VNode>(nodes.Count);
-
-                for (int j = 0; j < i; j++)
-                {
-                    flat.Add(nodes[j]);
-                }
-            }
-
+            flat ??= Copy(nodes, i);
             Inline(fragment, flat, 1);
         }
 
-        return flat ?? nodes;
+        // The list is unchanged only when every entry was a node, which is what the cast states: a null
+        // would have started the copy above.
+        return flat ?? (IReadOnlyList<VNode>)nodes!;
+
+        static List<VNode> Copy(IReadOnlyList<VNode?> source, int count)
+        {
+            var destination = new List<VNode>(source.Count);
+
+            for (int j = 0; j < count; j++)
+            {
+                destination.Add(source[j]!);
+            }
+
+            return destination;
+        }
     }
 
     /// <summary>Adds a fragment's children to <paramref name="flat"/>, inlining the fragments among them.</summary>
@@ -1012,6 +1034,12 @@ internal static class Reconciler
 
         foreach (var child in fragment.Children)
         {
+            if (child is null)
+            {
+                // A fragment has no children of its own to speak of, so a null among them is nothing.
+                continue;
+            }
+
             if (child is VFragment nested)
             {
                 Inline(nested, flat, depth + 1);
@@ -1020,6 +1048,26 @@ internal static class Reconciler
 
             flat.Add(child);
         }
+    }
+
+    /// <summary>Whether <paramref name="nodes"/> holds any node at all, nulls not counting.</summary>
+    /// <param name="nodes">The child list to test.</param>
+    /// <remarks>
+    /// A component's "given Children" test has to agree with what the walk does with the list, and the
+    /// walk drops nulls - so a component handed a list of nothing but nulls was not given children, and
+    /// saying so is what keeps <c>[ maybe ]</c> usable as an optional child of any node.
+    /// </remarks>
+    private static bool HasAny(IReadOnlyList<VNode?> nodes)
+    {
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            if (nodes[i] is not null)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
