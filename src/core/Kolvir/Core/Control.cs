@@ -816,6 +816,22 @@ public class Control : IDisposable
     protected internal virtual float GetChildScaleFactor(Control child) => ChildScaleMultiplier;
 
     /// <summary>
+    /// The translation and zoom this control applies to <paramref name="child"/>'s coordinates when
+    /// painting, hit testing and mapping it: the pair <see cref="GetChildOffset"/> and
+    /// <see cref="GetChildScaleFactor"/> report for that child.
+    /// </summary>
+    /// <remarks>
+    /// A walk that runs top-down accumulating the host transform - the paint walk, and the
+    /// effective-in-view snapshot - applies this pair once per edge instead of folding the whole
+    /// ancestor chain again for every control. Internal so that the public geometry surface keeps
+    /// the folded conversions (<see cref="GetPositionInHost"/>, <see cref="EffectiveScaleMultiplier"/>)
+    /// and nothing here invites an application to reimplement them half-way.
+    /// </remarks>
+    /// <param name="child">The child whose transform is asked for.</param>
+    internal (SKPoint Offset, float ScaleFactor) GetChildTransform(Control child) =>
+        (GetChildOffset(child), GetChildScaleFactor(child));
+
+    /// <summary>
     /// The product of <see cref="Panel.ScaleFactor"/> for every zoomed container above this
     /// control: the multiplier between this control's own coordinate space and the host's.
     /// </summary>

@@ -26,7 +26,8 @@ namespace Kolvir.Feature.InView;
 /// which is exact for the rectangle model and collapses to nothing in one subtraction when a popup
 /// covers the whole target. The walk happens once per pass for every listener, not once per
 /// listener, which is what keeps the cost proportional to the number of listeners rather than to the
-/// tree.
+/// tree. The host transform is threaded down the walk - each parent's paint transform applied to a
+/// child once - so visiting a control costs one edge, not a fold of its whole ancestor chain.
 /// </para>
 /// </remarks>
 internal sealed class InViewSnapshot
@@ -72,15 +73,16 @@ internal sealed class InViewSnapshot
         var snapshot = new InViewSnapshot(set);
         var client = new SKRect(0f, 0f, host.ClientSize.Width, host.ClientSize.Height);
 
-        snapshot.Visit(host.MenuBar, client, visible: true);
-        snapshot.Visit(host.Root, client, visible: true);
+        snapshot.VisitRoot(host.MenuBar, client);
+        snapshot.VisitRoot(host.Root, client);
 
         foreach (var overlay in host.Overlays)
         {
-            snapshot.Visit(overlay, client, visible: true);
+            snapshot.VisitRoot(overlay, client);
         }
 
         snapshot.BuildGrid();
+
         return snapshot;
     }
 
@@ -153,14 +155,59 @@ internal sealed class InViewSnapshot
         return _pieces.Count > 0;
     }
 
-    private int Visit(Control? control, SKRect clip, bool visible)
+    /// <summary>Seeds a walk at a tree root, whose own host transform still comes from the fold.</summary>
+    /// <param name="root">The menu bar, the root control, or one overlay.</param>
+    /// <param name="client">The host's client rectangle, the outermost clip.</param>
+    private void VisitRoot(Control? root, SKRect client)
+    {
+        if (root is null)
+        {
+            return;
+        }
+
+        Visit(root, client, visible: true, root.GetPositionInHost(), root.EffectiveScaleMultiplier);
+    }
+
+    /// <summary>Applies this parent's per-child transform and recurses into one child.</summary>
+    /// <param name="parent">The control being visited.</param>
+    /// <param name="child">The child to visit, or null for an absent scrollbar.</param>
+    /// <param name="clip">The clip this child is painted under.</param>
+    /// <param name="hostOrigin">The parent's top-left corner in host coordinates.</param>
+    /// <param name="hostScale">The parent's cumulative zoom toward the host.</param>
+    private void VisitChild(Control parent, Control? child, SKRect clip, SKPoint hostOrigin, float hostScale)
+    {
+        if (child is null)
+        {
+            return;
+        }
+
+        var (offset, multiplier) = parent.GetChildTransform(child);
+        float childScale = hostScale * multiplier;
+
+        Visit(
+            child,
+            clip,
+            visible: true,
+            new SKPoint(
+                hostOrigin.X + ((child.Left + offset.X) * childScale),
+                hostOrigin.Y + ((child.Top + offset.Y) * childScale)),
+            childScale);
+    }
+
+    private int Visit(Control? control, SKRect clip, bool visible, SKPoint hostOrigin, float hostScale)
     {
         if (control is null || !visible || !control.Visible)
         {
             return _nextRank - 1;
         }
 
-        var rect = InViewGeometry.Intersect(InViewGeometry.HostRect(control), clip);
+        var rect = InViewGeometry.Intersect(
+            new SKRect(
+                hostOrigin.X,
+                hostOrigin.Y,
+                hostOrigin.X + (control.Width * hostScale),
+                hostOrigin.Y + (control.Height * hostScale)),
+            clip);
         if (InViewGeometry.IsEmpty(rect))
         {
             // Nothing this control or anything inside it paints can reach the clip.
@@ -181,25 +228,31 @@ internal sealed class InViewSnapshot
 
         // Children are clipped by this control's own area and, for a scrolling container, by its
         // viewport as well. The bars are outside that viewport: the panel paints them in its own
-        // space after the content.
+        // space after the content, and their own transform out of the panel (no scroll offset, no
+        // zoom) is what VisitChild applies to them below.
         var contentClip = rect;
 
         if (control is Panel panel && !panel.ViewportRect.IsEmpty)
         {
+            var viewport = panel.ViewportRect;
             contentClip = InViewGeometry.Intersect(
                 contentClip,
-                InViewGeometry.MapRect(panel, panel.ViewportRect));
+                new SKRect(
+                    hostOrigin.X + (viewport.Left * hostScale),
+                    hostOrigin.Y + (viewport.Top * hostScale),
+                    hostOrigin.X + (viewport.Right * hostScale),
+                    hostOrigin.Y + (viewport.Bottom * hostScale)));
         }
 
         for (int index = 0; index < control.Controls.Count; index++)
         {
-            Visit(control.Controls[index], contentClip, visible: true);
+            VisitChild(control, control.Controls[index], contentClip, hostOrigin, hostScale);
         }
 
         if (control is Panel scroller)
         {
-            Visit(scroller.VerticalScrollBar, rect, visible: true);
-            Visit(scroller.HorizontalScrollBar, rect, visible: true);
+            VisitChild(scroller, scroller.VerticalScrollBar, rect, hostOrigin, hostScale);
+            VisitChild(scroller, scroller.HorizontalScrollBar, rect, hostOrigin, hostScale);
         }
 
         if (_watched.Contains(control) && _targets.TryGetValue(control, out var target))
