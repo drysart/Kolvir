@@ -8565,10 +8565,17 @@ the package's other seven - and a NativeAOT publish of an application that only 
 context starts, extracts, and reports `RendererKind.Native`. Set `EmbedAudioNative` to `false` for the
 old shape, and the publish is the executable plus a loose `kolvir_audio.*` again.
 
-Three things about that are worth knowing rather than discovering. The audio artifact used to reach
-`bin/` and stop there: a target that copies a file into `$(OutDir)` is not something `dotnet publish`
-knows about, so a RID-specific publish *without* AOT produced a folder that could not find the
-library either. The same targets now add it to the publish list in that case, which is why
+Four things about that are worth knowing rather than discovering. **The reference may be
+transitive.** An application that names `Kolvir.Feature.AssetLoading.Audio` and never the feature
+itself still has it in its graph, and `@(PackageReference)` holds only the direct references, so a
+gate that asked it for "Kolvir.Feature.Audio" answered no and published a loose `kolvir_audio.dll`
+instead of an embedded archive - measured on `KolvirManualTest`, a 13.6 MB publish with the file
+beside it. The gate now asks that question only inside the repository, where the file is imported for
+every project; a package's own build asset is proof enough that its package is in the graph.
+
+The audio artifact used to reach `bin/` and stop there: a target that copies a file into `$(OutDir)`
+is not something `dotnet publish` knows about, so a RID-specific publish *without* AOT produced a
+folder that could not find the library either. The same targets now add it to the publish list in that case, which is why
 `dotnet publish -r win-x64` carries what `dotnet build` already had, and why a portable single-file
 publish ends up with one loose `kolvir_audio.*` beside the executable rather than an extraction the
 loader cannot see. And macOS is excluded from the embed for the reason the HarfBuzz native is: a
