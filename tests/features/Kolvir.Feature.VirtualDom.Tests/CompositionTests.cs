@@ -182,6 +182,22 @@ public sealed class CompositionTests
     }
 
     [TestMethod]
+    public void AComponentNodeGivenOnlyNullsWasGivenNoChildren()
+    {
+        // The rule above has to agree with what the walk does with a child list, and the walk drops
+        // nulls - so a component handed nothing but nulls has not been given children, which is what
+        // lets an optional child be written the same way on a component node as on any other.
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+        var child = new Child("one");
+
+        using var mount = VirtualDomRuntime.Mount(host, new ChildWithOptionalChild(child));
+
+        Assert.AreEqual(1, child.Renders, "the component renders its own tree and no other");
+        Assert.AreEqual(1, ((Panel)mount.Root!).Controls.Count, "and the null added nothing beside it");
+    }
+
+    [TestMethod]
     public void AComponentChildOfAComponentChildRenders()
     {
         // Nesting is the ordinary shape of a screen, so depth has to work without a special case: each
@@ -742,6 +758,20 @@ public sealed class CompositionTests
     /// A component that puts children on a component node, which is a mistake: the child's own render
     /// is what says what the child contains.
     /// </summary>
+    /// <summary>The shape an optional child has: a component node listing only nulls.</summary>
+    private sealed class ChildWithOptionalChild : Component
+    {
+        private readonly Child _child;
+
+        internal ChildWithOptionalChild(Child child) => _child = child;
+
+        public override VNode Render() => new VPanel
+        {
+            Dock = DockStyle.Fill,
+            Children = [new VComponent(_child) { Children = [null] }],
+        };
+    }
+
     private sealed class ChildWithChildren : Component
     {
         private readonly Child _child;

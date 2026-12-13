@@ -187,6 +187,72 @@ public sealed class ChildrenTests
         session.Container.ResumeLayout();
     }
 
+    [TestMethod]
+    public void ANullChildTakesNoPlaceAmongItsSiblings()
+    {
+        // The point of allowing null in the list: a render can say "this child, when there is one"
+        // without a conditional around the whole collection.
+        using var session = new Session(
+            new VLabel { Text = "a" },
+            null,
+            new VLabel { Text = "b" });
+
+        Assert.AreEqual(2, session.Children, "a null is not a child");
+        Assert.AreEqual("a", session.Child(0).Text);
+        Assert.AreEqual("b", session.Child(1).Text, "and it leaves no gap where it was written");
+    }
+
+    [TestMethod]
+    public void ANullAppearingAndDisappearingLeavesTheOtherChildrenAlone()
+    {
+        using var session = new Session(new VLabel { Text = "a" }, new VLabel { Text = "b" });
+        var first = session.Child(0);
+        var second = session.Child(1);
+
+        session.Update(new VLabel { Text = "a" }, null, new VLabel { Text = "b" });
+
+        Assert.AreEqual(2, session.Children);
+        Assert.AreSame(first, session.Child(0), "a null inserted between them is not a slot to fill");
+        Assert.AreSame(second, session.Child(1), "so nothing after it shifts");
+
+        session.Update(new VLabel { Text = "a" }, new VLabel { Text = "b" });
+
+        Assert.AreSame(first, session.Child(0));
+        Assert.AreSame(second, session.Child(1), "and taking it back out again changes nothing either");
+    }
+
+    [TestMethod]
+    public void ANullDoesNotDisturbAKeyedList()
+    {
+        using var session = new Session(
+            new VLabel { Key = "a", Text = "a" },
+            new VLabel { Key = "b", Text = "b" });
+
+        var a = session.Child(0);
+        var b = session.Child(1);
+
+        session.Update(
+            new VLabel { Key = "b", Text = "b" },
+            null,
+            new VLabel { Key = "a", Text = "a" });
+
+        Assert.AreEqual(2, session.Children);
+        Assert.AreSame(b, session.Child(0), "the key still decides which control is which");
+        Assert.AreSame(a, session.Child(1));
+    }
+
+    [TestMethod]
+    public void AListOfNothingButNullsIsAnEmptyList()
+    {
+        using var session = new Session(null, null);
+
+        Assert.AreEqual(0, session.Children, "nothing to show is nothing to add");
+
+        session.Update();
+
+        Assert.AreEqual(0, session.Children);
+    }
+
     /// <summary>A mounted panel of label-sized children, with the narration a child test needs.</summary>
     private sealed class Session : IDisposable
     {
@@ -194,7 +260,7 @@ public sealed class ChildrenTests
         private readonly Scene _scene;
         private readonly MountHandle _mount;
 
-        public Session(params VNode[] children)
+        public Session(params VNode?[] children)
         {
             _scene = Scene.Create(_host);
             _mount = VirtualDomRuntime.Mount(_host, new VPanel { Children = children });
@@ -206,7 +272,7 @@ public sealed class ChildrenTests
 
         public Control Child(int index) => Container.Controls[index];
 
-        public void Update(params VNode[] children) => _mount.Update(new VPanel { Children = children });
+        public void Update(params VNode?[] children) => _mount.Update(new VPanel { Children = children });
 
         public void Dispose()
         {

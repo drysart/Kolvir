@@ -39,11 +39,26 @@ public abstract class VNode
 
     /// <summary>The child nodes, in the order they should be laid out and painted.</summary>
     /// <remarks>
+    /// <para>
     /// Init-only rather than a get-only list so that a collection expression works, including spread:
     /// <c>Children = [ heading, ..rows ]</c>. The reconciler only looks at it for a control that can
     /// hold children; assigning it to a node whose control cannot is a mistake the generator reports.
+    /// </para>
+    /// <para>
+    /// <b>A null entry is nothing at all.</b> The reconciler skips it, so a list can say "a node here,
+    /// none today, a node there" without a conditional around the whole collection:
+    /// </para>
+    /// <code>
+    /// Children = [ header, detail is null ? null : new VLabel { Text = detail }, footer ]
+    /// </code>
+    /// <para>
+    /// It is skipped as if it had never been written, not as a placeholder: it takes no position, so
+    /// the entries around it pair up with the previous render's children exactly as they would have
+    /// without it, and adding or removing one moves nothing and rebuilds nothing. A list of nothing
+    /// but nulls is empty, which is what a container with no children looks like.
+    /// </para>
     /// </remarks>
-    public IReadOnlyList<VNode> Children { get; init; } = [];
+    public IReadOnlyList<VNode?> Children { get; init; } = [];
 
     /// <summary>The generated description of the control this node makes.</summary>
     [EditorBrowsable(EditorBrowsableState.Never)]
