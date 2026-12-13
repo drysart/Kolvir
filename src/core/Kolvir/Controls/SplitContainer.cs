@@ -733,8 +733,8 @@ public class SplitContainer : Control
 
     private void UpdateCursor() =>
         Cursor = _isSplitterFixed
-            ? Cursor.Default
-            : _orientation == Orientation.Vertical ? Cursor.SizeWE : Cursor.SizeNS;
+            ? PropertyValue.Inherited
+            : _orientation == Orientation.Vertical ? Kolvir.Cursor.SizeWE : Kolvir.Cursor.SizeNS;
 
     /// <summary>Clamps a requested distance to the range allowed for the given available space.</summary>
     private float ClampDistance(float value, float available)

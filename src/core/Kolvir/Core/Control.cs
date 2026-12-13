@@ -108,6 +108,10 @@ public class Control : IDisposable
     private Union<SKColor, ThemeColor, InheritedValue> _backColor = PropertyValue.Inherited;
     private Union<SKColor, ThemeColor, InheritedValue> _foreColor = PropertyValue.Inherited;
 
+    // Not part of the appearance cache below: what a control shows depends on where the pointer is,
+    // not on the tree alone, so the walk that resolves it runs per pointer move and nothing caches it.
+    private Union<Cursor, InheritedValue> _cursor = PropertyValue.Inherited;
+
     // Text-layout set on this control. Deliberately not inherited - unlike _font - because a trim is
     // a decision about one control's box, not a property of the type in it.
     private TextBoxSpec _textBoxSpec = TextBoxSpec.Normal;
@@ -1939,19 +1943,80 @@ public class Control : IDisposable
     public Alignment VerticalAlignment { get; set; }
 
     /// <summary>
-    /// The cursor shown while the pointer is over the control. <see cref="GetCursorAt"/> is what
-    /// decides it, so a control with sub-elements can vary it by position; the default returns this
-    /// value unchanged.
+    /// The cursor assigned to this control: a <see cref="Cursor"/>, or
+    /// <see cref="PropertyValue.Inherited"/> to take the nearest ancestor's.
     /// </summary>
-    public Cursor Cursor { get; set; }
+    /// <remarks>
+    /// <para>
+    /// The property reports what was assigned, not what the control shows. Read
+    /// <see cref="EffectiveCursor"/> for the cursor that resolves through the parent chain, and
+    /// <see cref="GetCursorAt"/> for the one a point inside the control asks for.
+    /// </para>
+    /// <para>
+    /// A cursor assigned to a container answers for everything inside it, the way its background
+    /// does: a panel that is dragged as a whole says <see cref="Cursor.SizeAll"/> once instead of
+    /// each of its children repeating it. Assigning <see cref="Cursor.Default"/> is an ordinary
+    /// assignment and stops the walk there, so a child can opt out of an ancestor's hand pointer.
+    /// </para>
+    /// </remarks>
+    public Union<Cursor, InheritedValue> Cursor
+    {
+        get => _cursor;
+        set
+        {
+            if (_cursor.Equals(value))
+            {
+                return;
+            }
+
+            _cursor = value;
+
+            // The pointer is not moving, so nothing will ask again on its own: a control that
+            // changes what it shows under a still pointer has to say so.
+            Host?.RefreshCursor();
+        }
+    }
+
+    /// <summary>
+    /// The cursor this control actually shows: its own assignment, else the nearest ancestor's, else
+    /// <see cref="Cursor.Default"/>.
+    /// </summary>
+    /// <remarks>
+    /// The walk runs on demand rather than being cached like the inherited colours, because what a
+    /// control shows depends on where the pointer is as well as on the tree: a label answers
+    /// differently over a link and over the text beside it. Nothing has to run down the tree when an
+    /// ancestor assigns one - the next pointer move reads it - and nothing can go stale when one
+    /// clears it.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// <see cref="Cursor"/> was assigned <c>default</c>, so it holds no case.
+    /// </exception>
+    public Cursor EffectiveCursor
+    {
+        get
+        {
+            for (var control = this; control is not null; control = control._parent)
+            {
+                control._cursor.ThrowIfUnspecified();
+
+                if (control._cursor.TryGetValue<Cursor>(out var cursor))
+                {
+                    return cursor;
+                }
+            }
+
+            return Kolvir.Cursor.Default;
+        }
+    }
 
     /// <summary>
     /// Returns the cursor to show while the pointer is at <paramref name="pointInLocal"/>
     /// (a point in this control's coordinate space, the same space as
     /// <see cref="MouseEventArgs.Location"/>). Controls with sub-elements - such as the
-    /// links inside an <see cref="RichLabel"/> - override this to vary the cursor.
+    /// links inside an <see cref="RichLabel"/> - override this to vary the cursor, and answer with
+    /// <see cref="EffectiveCursor"/> everywhere they have nothing of their own to show.
     /// </summary>
-    public virtual Cursor GetCursorAt(SKPoint pointInLocal) => Cursor;
+    public virtual Cursor GetCursorAt(SKPoint pointInLocal) => EffectiveCursor;
 
     /// <summary>True when the control participates in Tab navigation. Defaults to false.</summary>
     /// <remarks>

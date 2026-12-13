@@ -63,7 +63,7 @@ public class DateTimePicker : TextBox
     public DateTimePicker()
     {
         TabStop = true;
-        Cursor = Cursor.IBeam;
+        Cursor = Kolvir.Cursor.IBeam;
         Padding = new Thickness(7f, 5f, 7f, 5f);
         MinimumSize = new SKSize(120f, 30f);
         Size = new SKSize(180f, 30f);
@@ -279,7 +279,7 @@ public class DateTimePicker : TextBox
 
     /// <summary>The calendar button is chrome rather than text, so the pointer stays an arrow over it.</summary>
     public override Cursor GetCursorAt(SKPoint pointInLocal) =>
-        Geometry.Contains(ButtonBounds, pointInLocal) ? Cursor.Default : base.GetCursorAt(pointInLocal);
+        Geometry.Contains(ButtonBounds, pointInLocal) ? Kolvir.Cursor.Default : base.GetCursorAt(pointInLocal);
 
     /// <summary>
     /// Paints the field's background and, while the picker has the focus, a focus ring around the
@@ -1190,7 +1190,6 @@ public class DateTimePicker : TextBox
             _owner = owner;
             TabStop = false;
             Focusable = false;
-            Cursor = Cursor.Default;
             Border = SimpleBorder.Thin.WithWidth(0f).WithCornerRadius(10f);
         }
 

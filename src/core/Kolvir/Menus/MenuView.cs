@@ -77,7 +77,6 @@ public sealed class MenuView : Control, IInputPathSink
         TabStop = false;
         Focusable = false;
         Selectable = false;
-        Cursor = Cursor.Default;
     }
 
     /// <summary>The items shown, in order, with the separators that would look wrong already dropped.</summary>

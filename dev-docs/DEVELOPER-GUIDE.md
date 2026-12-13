@@ -125,7 +125,7 @@ has to read `--classic-menus` before it can build a backend.
 
 | Concept | WinForms equivalent | Notes |
 | --- | --- | --- |
-| `Control` | `Control` | Bounds, `Margin`/`Padding`, `Dock`, `Visible`/`Enabled` as the raw flags, with `EffectiveVisible`/`EffectiveEnabled`/`IsDisplayed` answering for the whole chain (a disabled container disables its subtree), `Inert` with `EffectiveInert` for a control that paints but cannot be reached (a disabled one is always inert), `Font`/`ForeColor`/`BackColor` inherited down the tree, with `EffectiveFont`/`EffectiveForeColor`/`EffectiveBackColor` giving the resolved value, focus, mouse/keyboard events; any control can host children |
+| `Control` | `Control` | Bounds, `Margin`/`Padding`, `Dock`, `Visible`/`Enabled` as the raw flags, with `EffectiveVisible`/`EffectiveEnabled`/`IsDisplayed` answering for the whole chain (a disabled container disables its subtree), `Inert` with `EffectiveInert` for a control that paints but cannot be reached (a disabled one is always inert), `Font`/`ForeColor`/`BackColor`/`Cursor` inherited down the tree, with `EffectiveFont`/`EffectiveForeColor`/`EffectiveBackColor`/`EffectiveCursor` giving the resolved value, focus, mouse/keyboard events; any control can host children |
 | `BackColor` | `BackColor` | The background a control assigned: a colour, a palette role, or inherit; a transparent class default paints nothing |
 | `UiHost` | the window/`Form` | Owns the root control, lays out, paints into an `SKCanvas`, routes input, tracks hover/capture/focus |
 | `Panel` | `Panel` | Docking layout, `None`/`Automatic`/`Always` scrolling per axis, a `ScrollbarTheme` for its bars, and `ScaleFactor` to zoom the subtree. It paints no background and draws no border of its own - assign `BackColor` and `Border` for a card |
@@ -3794,6 +3794,24 @@ default.** `DefaultFont`, `DefaultForeColor` and `DefaultBackColor` are the clas
 `IHasScrollbarTheme`, which only the controls that own scrollbars implement, because a field or a
 virtual on the base class would be paid by every control that can never have a bar.
 [Scrollbar appearance](#scrollbar-appearance) has the details.
+
+`Cursor` inherits by the same rule, and it is the one inherited property with nothing behind it but
+the arrow: a control that assigns none shows whatever the nearest ancestor that named one shows,
+which is what lets a panel that is dragged as a whole say `SizeAll` once instead of each of its
+children repeating it, and lets everything inside a link-heavy region show a hand without passing
+it down by hand.
+
+| Member | Meaning |
+| --- | --- |
+| `Cursor` | The cursor assigned here - a `Cursor`, or `PropertyValue.Inherited` |
+| `EffectiveCursor` | The resolved cursor: assigned here, else the nearest ancestor's, else `Cursor.Default` |
+| `GetCursorAt` | The cursor for one point of the control; the base returns `EffectiveCursor`, and a control with sub-elements overrides it and falls back to the base for the parts it has no answer for |
+
+Assigning `Cursor.Default` is an assignment like any other, so it stops the walk - a child opts out
+of an ancestor's hand pointer by naming the arrow. The walk runs per pointer move rather than being
+cached like the colours, because what a control shows depends on where the pointer is as well as on
+the tree; a control that changes its cursor while the pointer is already over it tells the host, so
+the platform cursor changes without waiting for a move.
 
 A font can be assigned in part as well, which is the one thing a complete `Font` cannot express: a
 `Font` always names its family, so `Theme.DefaultFont.WithSize(14f)` stops inheriting the parent

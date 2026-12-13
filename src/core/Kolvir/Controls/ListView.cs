@@ -582,7 +582,7 @@ public class ListView : VirtualList
     {
         if (_resizeColumn >= 0 || ResizeColumnFromPoint(pointInLocal) >= 0)
         {
-            return Cursor.SizeWE;
+            return Kolvir.Cursor.SizeWE;
         }
 
         return base.GetCursorAt(pointInLocal);

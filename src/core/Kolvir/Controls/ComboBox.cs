@@ -38,7 +38,7 @@ public class ComboBox : Control
     public ComboBox()
     {
         TabStop = true;
-        Cursor = Cursor.Hand;
+        Cursor = Kolvir.Cursor.Hand;
         Border = DefaultBorder;
         Padding = new Thickness(7f, 5f, 25f, 5f);
         MinimumSize = new SKSize(64f, 30f);

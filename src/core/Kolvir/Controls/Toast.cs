@@ -100,7 +100,7 @@ public class Toast : Control
         TabStop = true;
         Focusable = true;
         AutoSize = true;
-        Cursor = Cursor.Hand;
+        Cursor = Kolvir.Cursor.Hand;
         Border = DefaultBorder;
         Padding = new Thickness(21f, 9f, 39f, 9f);
         MinimumSize = new SKSize(160f, 40f);
@@ -520,9 +520,9 @@ public class Toast : Control
         }
     }
 
-    /// <summary>The hand cursor over the close glyph, and the arrow elsewhere on the message.</summary>
+    /// <summary>The hand cursor over the close glyph, and whatever the toast was put in elsewhere.</summary>
     public override Cursor GetCursorAt(SKPoint pointInLocal) =>
-        Geometry.Contains(CloseBounds, pointInLocal) ? Cursor.Hand : Cursor.Default;
+        Geometry.Contains(CloseBounds, pointInLocal) ? Kolvir.Cursor.Hand : base.GetCursorAt(pointInLocal);
 
     /// <summary>Starts a press on the close glyph when the left button goes down over it.</summary>
     protected override void OnMouseDown(MouseEventArgs e)

@@ -212,7 +212,7 @@ public class TrackBar : Control
 
     /// <summary>The knob travels along the pointer, so the cursor names the axis of the drag.</summary>
     public override Cursor GetCursorAt(SKPoint pointInLocal) =>
-        _orientation == Orientation.Vertical ? Cursor.SizeNS : Cursor.SizeWE;
+        _orientation == Orientation.Vertical ? Kolvir.Cursor.SizeNS : Kolvir.Cursor.SizeWE;
 
     /// <summary>
     /// Paints the track, its tick marks, the part of the track filled up to the knob and the knob

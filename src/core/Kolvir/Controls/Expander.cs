@@ -82,7 +82,7 @@ public class Expander : Panel
         Border = DefaultBorder;
         Padding = new Thickness(11f, 0f, 11f, 11f);
         TabStop = true;
-        Cursor = Cursor.Hand;
+        Cursor = Kolvir.Cursor.Hand;
     }
 
     /// <summary>An expander is a card: a surface with a border, which is what it was drawn as.</summary>

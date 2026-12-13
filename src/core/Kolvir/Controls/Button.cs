@@ -37,7 +37,7 @@ public class Button : Control
     public Button()
     {
         TabStop = true;
-        Cursor = Cursor.Hand;
+        Cursor = Kolvir.Cursor.Hand;
         Border = DefaultBorder;
         Padding = new Thickness(14f, 8f);
         MinimumSize = new SKSize(0f, 32f);

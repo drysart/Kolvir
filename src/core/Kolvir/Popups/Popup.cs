@@ -606,7 +606,6 @@ internal sealed class PopupDismissCatcher : Control
     public PopupDismissCatcher(Popup popup)
     {
         _popup = popup;
-        Cursor = Cursor.Default;
     }
 
     // The catcher paints nothing, so the pointer still hovers whatever it covers.

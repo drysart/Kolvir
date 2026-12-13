@@ -30,7 +30,7 @@ public sealed class ControlModelTests : HeadlessTestBase
         Assert.IsFalse(control.TabStop, "a plain control is not a tab stop");
         Assert.IsFalse(control.AutoSize);
         Assert.AreEqual(DockStyle.None, control.Dock);
-        Assert.AreEqual(Cursor.Default, control.Cursor);
+        Assert.AreEqual(Cursor.Default, control.EffectiveCursor, "a control with nothing assigned shows the arrow");
         Assert.AreEqual(0f, control.Padding.Left);
         Assert.AreEqual(0f, control.Margin.Left);
         Assert.AreEqual(SKSize.Empty, control.Size);

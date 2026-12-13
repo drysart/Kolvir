@@ -671,7 +671,7 @@ public class ToolStrip : Control
         }
 
         _hot = hit;
-        Cursor = hit is null ? Cursor.Default : Cursor.Hand;
+        Cursor = hit is null ? PropertyValue.Inherited : Kolvir.Cursor.Hand;
         Invalidate();
     }
 
@@ -710,7 +710,7 @@ public class ToolStrip : Control
             ReleaseMouseCapture();
         }
 
-        Cursor = Cursor.Default;
+        Cursor = PropertyValue.Inherited;
         if (changed)
         {
             Invalidate();
