@@ -7,41 +7,15 @@ namespace Kolvir.Feature.InView;
 /// </summary>
 /// <remarks>
 /// Everything here works in the host's logical pixels, because that is the one space two controls in
-/// different subtrees share. <see cref="HostRect"/> and <see cref="MapRect"/> wrap the public
-/// conversions the library already has - <see cref="Control.GetPositionInHost"/> and
-/// <see cref="Control.EffectiveScaleMultiplier"/> - so a control inside a scrolled, zoomed panel maps
-/// exactly where it is painted without the feature reaching for any internal offset.
+/// different subtrees share. Mapping a control into that space is the snapshot walk's job: it
+/// threads the accumulated host transform down the tree (see InViewSnapshot), applying each
+/// parent's paint transform to a child once, instead of folding the whole ancestor chain through
+/// <see cref="Control.GetPositionInHost"/> and <see cref="Control.EffectiveScaleMultiplier"/> for
+/// every control visited - which made one pass over a deep tree cost several times the tree's size
+/// in chain walks, on every scroll tick.
 /// </remarks>
 internal static class InViewGeometry
 {
-    /// <summary>The control's whole rectangle, in host coordinates.</summary>
-    /// <param name="control">The control to map.</param>
-    public static SKRect HostRect(Control control)
-    {
-        float scale = control.EffectiveScaleMultiplier;
-        var origin = control.GetPositionInHost();
-
-        return new SKRect(
-            origin.X,
-            origin.Y,
-            origin.X + (control.Width * scale),
-            origin.Y + (control.Height * scale));
-    }
-
-    /// <summary>Maps a rectangle from the control's client space into host coordinates.</summary>
-    /// <param name="control">The control whose space <paramref name="local"/> is in.</param>
-    /// <param name="local">The rectangle, in the control's client coordinates.</param>
-    public static SKRect MapRect(Control control, SKRect local)
-    {
-        float scale = control.EffectiveScaleMultiplier;
-        var origin = control.GetPositionInHost();
-
-        return new SKRect(
-            origin.X + (local.Left * scale),
-            origin.Y + (local.Top * scale),
-            origin.X + (local.Right * scale),
-            origin.Y + (local.Bottom * scale));
-    }
 
     /// <summary>The overlap of two rectangles; empty when they do not.</summary>
     /// <param name="a">The first rectangle.</param>

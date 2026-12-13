@@ -26,11 +26,14 @@
 
   <!-- The HDR feature switch is internal, so that nothing on a public surface names the trim gate. The
        Win32 backend reads it because that is where the present path lives; the two test assemblies read
-       it because they assert that an image without the switch carries no HDR type. -->
+       it because they assert that an image without the switch carries no HDR type. The effective-in-view
+       snapshot walk runs top-down accumulating the host transform and needs the same per-child pair the
+       paint path uses, so the feature assembly is named here for that one seam. -->
   <ItemGroup>
     <InternalsVisibleTo Include="Kolvir.Backend.Win32" />
     <InternalsVisibleTo Include="Kolvir.Tests" />
     <InternalsVisibleTo Include="Kolvir.Backend.Win32.Tests" />
+    <InternalsVisibleTo Include="Kolvir.Feature.EffectiveInView" />
   </ItemGroup>
 
   <!-- FrameRequest is created by the manager that owns the registration rather than by application
