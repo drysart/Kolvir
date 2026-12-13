@@ -71,6 +71,10 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     /// <summary>How many quanta a context renders before the debug guard starts measuring it.</summary>
     private const int GuardWarmupQuanta = 2;
 
+#if DEBUG
+    private readonly RenderAllocationGuard _allocationGuard = new();
+#endif
+
     private readonly IEndedNotifier?[] _ended = new IEndedNotifier?[64];
     private long _framesRendered;
     private int _quantaRendered;
@@ -213,18 +217,18 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
         if (guarded)
         {
             long allocatedAfter = GC.GetAllocatedBytesForCurrentThread();
+            long allocated = allocatedAfter - allocatedBefore;
 
-            if (allocatedAfter != allocatedBefore)
-            {
-                // The name is what makes this actionable: it is the one node whose code is not ours.
-                string where = NativeWorklet.Executing is { } processor
+            // Only construct the attribution string on a quantum that actually allocated.
+            string where = allocated == 0
+                ? string.Empty
+                : NativeWorklet.Executing is { } processor
                     ? $"the application's {processor} processor"
                     : "a node";
 
-                throw new InvalidOperationException(
-                    $"The graph allocated {allocatedAfter - allocatedBefore} byte(s) while rendering a quantum, "
-                    + $"in {where}. A node renders from memory the graph owns: an allocation here is a click on "
-                    + "a loaded machine and an invisible one on a quiet one.");
+            if (_allocationGuard.Record(allocated, where) is { } message)
+            {
+                throw new InvalidOperationException(message);
             }
         }
 #endif
