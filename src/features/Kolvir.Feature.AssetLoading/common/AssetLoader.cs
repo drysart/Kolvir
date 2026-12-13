@@ -147,8 +147,10 @@ internal sealed class AssetLoader<TResult> : IAssetLoader<TResult>
     /// </para>
     /// <para>
     /// The await deliberately does not say <c>ConfigureAwait(false)</c>: the manager calls this from
-    /// the UI thread with the UI context installed, and the decode after it is UI-thread state - an
-    /// animated <c>ImageData</c> carries the clock its frames are computed from
+    /// the UI thread with the UI context installed, and the caller applies the result to a control
+    /// when it comes back, so this handle resumes where it started. It is the decode that leaves the
+    /// thread, not this await - a decoder turns the bytes into pixels on a pool thread, which is CPU
+    /// work proportional to the file rather than something the control tree owns
     /// (dev-docs/ASSET-LOADING.md sections 3.4 and 3.12).
     /// </para>
     /// </remarks>

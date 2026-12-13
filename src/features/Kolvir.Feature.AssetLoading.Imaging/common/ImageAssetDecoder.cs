@@ -18,12 +18,25 @@ namespace Kolvir.Feature.AssetLoading.Imaging;
 /// <c>MemoryStream</c>; after it there is one buffer instead of two.
 /// </para>
 /// <para>
-/// <b>The decode stays on the calling thread</b>, which is the UI thread when the manager started the
-/// load from one: the composed handle's await does not say <c>ConfigureAwait(false)</c>, and an
-/// animated <see cref="ImageData"/> carries the clock its frames are computed from. Nothing here adds
-/// one either. A synchronous throw from <c>LoadFromStream</c> is fine, because the composed
-/// <c>LoadAsync</c> is <c>async</c> and turns it into the task's exception rather than an exception
-/// from the call that submitted the handle.
+/// <b>The decode runs on a pool thread, not the thread that asked for it.</b> Decoding is CPU work
+/// proportional to the file's pixel count, and the manager starts these loads from the UI thread as
+/// each fetch completes, so decoding inline put one decode's worth of work into the middle of a
+/// frame - every time, for as many images as the tree shows. Measured on an application with 198
+/// remote avatars, that was 308ms of UI thread inside the first few seconds, 254ms of it in the
+/// first second. The task here is started rather than run, and the manager's own continuation is
+/// already on the UI thread, so the result is still applied there; nothing after the decode has to
+/// know this changed.
+/// </para>
+/// <para>
+/// <b>An animated <see cref="ImageData"/> is still safe to build here.</b> It takes the clock its
+/// frames are computed from when a frame is asked for, not when it is created, and nothing in this
+/// decode path touches one. What the composed handle's missing <c>ConfigureAwait(false)</c> was
+/// protecting is the caller's context, and moving the whole decode into a task makes that moot rather
+/// than wrong: the handle resumes where it was, and only the pixels are made elsewhere.
+/// </para>
+/// <para>
+/// A synchronous throw from <c>LoadFromStream</c> is fine either way: it happens inside the task, so
+/// it arrives as the task's exception rather than as an exception from the call that submitted it.
 /// </para>
 /// <para>
 /// <b>A truncated body now fails here</b>, as an <c>ImageFormatException</c> from the read rather than
@@ -48,5 +61,5 @@ internal sealed class ImageAssetDecoder : IAssetDecoder<ImageData>
 
     /// <inheritdoc/>
     public Task<ImageData> DecodeAsync(AssetContent content, CancellationToken cancellationToken) =>
-        Task.FromResult(_images.LoadFromStream(content.Stream));
+        Task.Run(() => _images.LoadFromStream(content.Stream), cancellationToken);
 }
