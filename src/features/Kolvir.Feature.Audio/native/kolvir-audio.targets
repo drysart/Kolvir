@@ -70,6 +70,28 @@
     <_KolvirAudioRunnable Condition="'$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe' or '$(IsTestProject)' == 'true'">true</_KolvirAudioRunnable>
   </PropertyGroup>
 
+  <!-- Whether this file is running inside the repository, where it is imported for every project and
+       so has to work out which of them the feature belongs to, or as a package's own build asset,
+       where the import exists only because the package is in the graph.
+
+       The distinction matters for a reference that arrives transitively. An application that names
+       Kolvir.Feature.AssetLoading.Audio and never the feature itself is a package consumer whose
+       graph contains the feature - the package import is the proof - but @(PackageReference) holds
+       only the direct references, so testing it for "Kolvir.Feature.Audio" answered no and left the
+       publish with a loose kolvir_audio.dll instead of an embedded archive. Measured on
+       KolvirManualTest, which references the asset-loading decoder: a 13.6 MB publish with
+       kolvir_audio.dll beside it, where the same application with the archive embedded has no such
+       file.
+
+       So the test now asks only where the answer can be wrong: never in a package, where the import
+       itself is the proof, and in a repository by the direct project reference or, failing that, the
+       resolved references, so that a project reaching the feature through another one is covered too.
+       The cargo build above keeps the narrow test, because it is the one that must not run for a
+       project that has nothing to do with audio. -->
+  <PropertyGroup>
+    <_KolvirAudioInRepository Condition="Exists('$(KolvirAudioCrateDirectory)Cargo.toml')">true</_KolvirAudioInRepository>
+  </PropertyGroup>
+
   <Target Name="_KolvirBuildAudioNative"
           Condition="Exists('$(KolvirAudioCrateDirectory)Cargo.toml')
                      and '$(_KolvirAudioRunnable)' == 'true'
@@ -166,8 +188,9 @@
        is a drop message at the first sound rather than one at the publish. -->
   <Target Name="_KolvirAudioLocateNative"
           Condition="'$(_KolvirAudioEmbedNative)' == 'true'
-                     and ('@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true'
-                          or '@(PackageReference->AnyHaveMetadataValue(&quot;Identity&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true')"
+                     and ('$(_KolvirAudioInRepository)' != 'true'
+                          or '@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true'
+                          or '@(ReferencePath->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true')"
           DependsOnTargets="_KolvirBuildAudioNative;ResolvePackageAssets"
           BeforeTargets="CreateManifestResourceNames">
     <ItemGroup>
@@ -252,8 +275,9 @@
   <Target Name="_KolvirAudioIncludeNativeInPublish"
           Condition="'$(_KolvirAudioEmbedNative)' != 'true'
                      and '$(_KolvirAudioRunnable)' == 'true'
-                     and ('@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true'
-                          or '@(PackageReference->AnyHaveMetadataValue(&quot;Identity&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true')"
+                     and ('$(_KolvirAudioInRepository)' != 'true'
+                          or '@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true'
+                          or '@(ReferencePath->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;Kolvir.Feature.Audio&quot;))' == 'true')"
           DependsOnTargets="_KolvirBuildAudioNative"
           AfterTargets="ComputeFilesToPublish">
     <ItemGroup>
