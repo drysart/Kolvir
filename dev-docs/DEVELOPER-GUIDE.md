@@ -3816,6 +3816,14 @@ cached like the colours, because what a control shows depends on where the point
 the tree; a control that changes its cursor while the pointer is already over it tells the host, so
 the platform cursor changes without waiting for a move.
 
+The control that holds the pointer answers, and that is the captured one while a capture is held:
+the host asks `GetCursorAt` for the pointer's real position even when that position has left the
+control, which is what stops a drag flickering between the cursor the gesture started with and
+whatever is under the pointer. A splitter is the standard case - its band moves with the drag, so
+the pointer spends the whole gesture one or two frames off it - and the rule is the cursor half of
+the same precedence that routes input to `CapturedControl` first. A press captures the control it
+lands on, so this also means the cursor stays with that control for as long as the button is held.
+
 A font can be assigned in part as well, which is the one thing a complete `Font` cannot express: a
 `Font` always names its family, so `Theme.DefaultFont.WithSize(14f)` stops inheriting the parent
 chain. `InheritedFont` starts a `FontOverride` - the members it names replace the inherited ones and
