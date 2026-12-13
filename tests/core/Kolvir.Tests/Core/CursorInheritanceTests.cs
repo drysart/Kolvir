@@ -96,6 +96,72 @@ public sealed class CursorInheritanceTests : HeadlessTestBase
         Assert.AreEqual(Cursor.Default, scene.Host.Cursor, "a splitter that cannot be dragged says nothing");
     }
 
+    /// <summary>
+    /// While the splitter is being dragged it owns the cursor, wherever the pointer has got to: the
+    /// band moves with the drag and is a frame behind, so asking whatever is under the pointer would
+    /// flicker between the resize and the arrow.
+    /// </summary>
+    [TestMethod]
+    public void ADraggedSplitterKeepsTheResizeCursorOffItsBand()
+    {
+        var split = new SplitContainer();
+        using var scene = HeadlessScene.Create(split, 200f, 100f);
+
+        var band = split.SplitterRect;
+        var grab = new SKPoint(band.MidX, 50f);
+        var pulledTo = new SKPoint(band.Left / 2f, 50f);
+
+        scene.Host.ProcessMouseMove(grab);
+        Assert.AreEqual(Cursor.SizeWE, scene.Host.Cursor, "over the band, before the press");
+
+        scene.Host.ProcessMouseDown(grab, MouseButtons.Left, Modifiers.None);
+        Assert.IsTrue(split.IsDragging, "the press started the drag");
+
+        scene.Host.ProcessMouseMove(pulledTo);
+        Assert.AreEqual(Cursor.SizeWE, scene.Host.Cursor, "the drag has left the band, and still owns the pointer");
+
+        scene.Host.ProcessMouseUp(pulledTo, MouseButtons.Left, Modifiers.None);
+        Assert.AreEqual(
+            Cursor.Default,
+            scene.Host.Cursor,
+            "the release hands the pointer back without waiting for it to move");
+    }
+
+    /// <summary>
+    /// The rule is the capture, not the splitter: a press hands the pointer to the control it landed
+    /// on, and that control answers until the button comes up.
+    /// </summary>
+    [TestMethod]
+    public void APressedControlAnswersForThePointerUntilItIsReleased()
+    {
+        var panel = new Panel { Padding = Thickness.Empty };
+        var pressing = new Panel { Padding = Thickness.Empty, Bounds = new SKRect(0f, 0f, 80f, 40f) };
+        var hand = new Panel { Padding = Thickness.Empty, Cursor = Kolvir.Cursor.Hand, Bounds = new SKRect(100f, 0f, 180f, 40f) };
+        panel.Controls.Add(pressing);
+        panel.Controls.Add(hand);
+
+        using var scene = HeadlessScene.Create(panel, 200f, 80f);
+
+        var press = new SKPoint(10f, 10f);
+        var over = new SKPoint(140f, 10f);
+
+        scene.Host.ProcessMouseMove(over);
+        Assert.AreEqual(Kolvir.Cursor.Hand, scene.Host.Cursor, "the hand is under the pointer");
+
+        scene.Host.ProcessMouseMove(press);
+        Assert.AreEqual(Kolvir.Cursor.Default, scene.Host.Cursor, "and out of it again");
+
+        scene.Host.ProcessMouseDown(press, MouseButtons.Left, Modifiers.None);
+        scene.Host.ProcessMouseMove(over);
+        Assert.AreEqual(
+            Kolvir.Cursor.Default,
+            scene.Host.Cursor,
+            "the pressed control owns the pointer, so the hand under it does not answer");
+
+        scene.Host.ProcessMouseUp(over, MouseButtons.Left, Modifiers.None);
+        Assert.AreEqual(Kolvir.Cursor.Hand, scene.Host.Cursor, "and gives it back on release");
+    }
+
     /// <summary>A control that assigned nothing takes the nearest assignment above it.</summary>
     [TestMethod]
     public void AControlWithNoCursorOfItsOwnTakesTheNearestAncestors()    {

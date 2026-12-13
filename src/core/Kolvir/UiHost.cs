@@ -1861,7 +1861,7 @@ public sealed class UiHost
             });
         }
 
-        SetCursor(hit is null ? Cursor.Default : hit.GetCursorAt(ToLocal(hit, location)));
+        SetCursorFor(_captured ?? hit);
 
         if (_selecting && _selectionOwner is null)
         {
@@ -1937,6 +1937,11 @@ public sealed class UiHost
 
         var hit = HitTest(location);
         _captured = hit;
+
+        // The capture is what answers the cursor now, so taking it on this press is the moment the
+        // answer can change without the pointer moving.
+        RefreshCursor();
+
         var takesFocus = hit is null || (hit.TabStop && hit.Focusable);
 
         if (button == MouseButtons.Left)
@@ -2079,6 +2084,12 @@ public sealed class UiHost
                 HostLocation = location,
             });
         }
+
+        // Whoever was owning the cursor while the button was down has let go, and the pointer has not
+        // moved to say so: the control under it answers again from here. Asked after the release is
+        // routed, so a control that ends its own gesture while handling the release has already said
+        // what it shows now.
+        RefreshCursor();
     });
 
     /// <summary>
@@ -2212,6 +2223,7 @@ public sealed class UiHost
         _captured = null;
         _selecting = false;
         _draggingSelection = false;
+        RefreshCursor();
     });
 
     /// <summary>
@@ -3291,6 +3303,10 @@ public sealed class UiHost
         }
 
         _captured = control;
+
+        // The cursor answers from the capture now, so the control that just took it may already show
+        // something else than what is under the pointer did.
+        RefreshCursor();
     }
 
     /// <summary>Gives up a capture taken by <paramref name="control"/>, if it is the one holding it.</summary>
@@ -3302,6 +3318,7 @@ public sealed class UiHost
         if (ReferenceEquals(_captured, control))
         {
             _captured = null;
+            RefreshCursor();
         }
     }
 
@@ -3682,19 +3699,34 @@ public sealed class UiHost
     }
 
     /// <summary>
-    /// Asks the control under the pointer for its cursor again, after one in the tree changed what it
-    /// shows. The pointer has not moved, so nothing else would ask on its own.
+    /// Sets the cursor from the control that owns the pointer, which is the captured control when
+    /// there is one and the control under the pointer otherwise.
     /// </summary>
     /// <remarks>
-    /// The answer is resolved from the control that is hovered, which walks its own ancestors: a
-    /// container that assigns a cursor changes this only when the pointer is somewhere inside it,
-    /// because only then is one of its descendants the control being asked.
+    /// The capture comes first for the same reason input routing puts it first: while a control holds
+    /// the pointer it is the control the gesture belongs to, and what it is dragging can be a frame
+    /// behind the pointer. Asking whatever is under the pointer in that moment is what made a pressed
+    /// splitter flicker between its resize cursor and the arrow.
+    /// </remarks>
+    /// <param name="owner">The control that captured the pointer, or the one under it.</param>
+    private void SetCursorFor(Control? owner)
+    {
+        SetCursor(owner is not null && _mousePosition is { } position
+            ? owner.GetCursorAt(ToLocal(owner, position))
+            : Cursor.Default);
+    }
+
+    /// <summary>
+    /// Asks the control under the pointer for its cursor again, after something in the tree changed
+    /// what it shows - or after the capture moved the question to another control.
+    /// </summary>
+    /// <remarks>
+    /// The answer is resolved from the captured control when there is one, which is the point of it:
+    /// a drag that has left the thing being dragged keeps the cursor the drag started with.
     /// </remarks>
     internal void RefreshCursor()
     {
-        SetCursor(_hovered is { } hovered && _mousePosition is { } position
-            ? hovered.GetCursorAt(ToLocal(hovered, position))
-            : Cursor.Default);
+        SetCursorFor(_captured ?? (_mousePosition is { } position ? HitTest(position, hover: true) : null));
     }
 
     private void MoveFocus(int direction)

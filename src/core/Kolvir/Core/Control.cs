@@ -3827,7 +3827,25 @@ public class Control : IDisposable
         }
     }
 
-    /// <summary>Routes all mouse input to this control until the capture is released.</summary>
+    /// <summary>
+    /// Routes all mouse input to this control until the capture is released, and answers the pointer's
+    /// cursor from this control while it is held.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The capture is what makes a drag work when the thing being dragged is a frame behind the
+    /// pointer: input keeps arriving here wherever the pointer has gone, and
+    /// <see cref="GetCursorAt"/> is asked for the pointer's real position rather than for whatever
+    /// control the pointer has reached. A control that shows something of its own while it holds the
+    /// pointer - the resize a splitter takes on a press - says so by returning it from
+    /// <see cref="GetCursorAt"/> while it is dragging, not by assigning <see cref="Cursor"/>.
+    /// </para>
+    /// <para>
+    /// The answer is asked for the pointer's position in this control's coordinates, which may be
+    /// outside its bounds by then, so an override that looks for a sub-element has to fall through to
+    /// the inherited cursor when the point misses.
+    /// </para>
+    /// </remarks>
     public void CaptureMouse() => Host?.CaptureMouse(this);
 
     /// <summary>
