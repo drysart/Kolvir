@@ -7,8 +7,8 @@ namespace Kolvir;
 /// Children can be docked or positioned absolutely; docked children are arranged
 /// first (in reverse z-order, matching WinForms), then remaining space is left for
 /// absolutely positioned children. A child a subclass excludes through
-/// <see cref="ExcludedFromLayout"/> stays parented here — events from it still bubble
-/// through the panel — but takes no part in the panel's layout, painting or hit testing
+/// <see cref="ExcludedFromLayout"/> stays parented here - events from it still bubble
+/// through the panel - but takes no part in the panel's layout, painting or hit testing
 /// of its body, because its owner arranges and paints it itself.
 /// </summary>
 /// <remarks>
@@ -785,8 +785,8 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
 
     /// <summary>
     /// Whether <paramref name="child"/> is left out of this panel's layout, painting and hit
-    /// testing of its body. The child stays parented here — events from it still bubble through
-    /// the panel — but its owner arranges, paints and hit tests it itself, the way a tab control
+    /// testing of its body. The child stays parented here - events from it still bubble through
+    /// the panel - but its owner arranges, paints and hit tests it itself, the way a tab control
     /// places a page's title control in its tab strip.
     /// </summary>
     protected virtual bool ExcludedFromLayout(Control child) => false;
