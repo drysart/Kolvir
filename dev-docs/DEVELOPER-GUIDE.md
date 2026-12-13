@@ -3799,12 +3799,15 @@ virtual on the base class would be paid by every control that can never have a b
 the arrow: a control that assigns none shows whatever the nearest ancestor that named one shows,
 which is what lets a panel that is dragged as a whole say `SizeAll` once instead of each of its
 children repeating it, and lets everything inside a link-heavy region show a hand without passing
-it down by hand.
+it down by hand. **The root of a control tree acts as an assignment of `Cursor.Default`** - a tree
+that names no cursor anywhere ends the walk at the arrow - so an unresolved cursor is not a state
+the tree can be in. There is no `DefaultCursor` to go with the other class defaults, because a type
+that wants one assigns it in its own constructor and that assignment answers for it.
 
 | Member | Meaning |
 | --- | --- |
 | `Cursor` | The cursor assigned here - a `Cursor`, or `PropertyValue.Inherited` |
-| `EffectiveCursor` | The resolved cursor: assigned here, else the nearest ancestor's, else `Cursor.Default` |
+| `EffectiveCursor` | The resolved cursor: assigned here, else the nearest ancestor's, else `Cursor.Default` - the root acting as that last assignment |
 | `GetCursorAt` | The cursor for one point of the control; the base returns `EffectiveCursor`, and a control with sub-elements overrides it and falls back to the base for the parts it has no answer for |
 
 Assigning `Cursor.Default` is an assignment like any other, so it stops the walk - a child opts out

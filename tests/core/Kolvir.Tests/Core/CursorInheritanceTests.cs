@@ -16,10 +16,89 @@ namespace Kolvir.Tests;
 [TestCategory("Core")]
 public sealed class CursorInheritanceTests : HeadlessTestBase
 {
+    /// <summary>
+    /// A tree that names no cursor anywhere ends the walk at the arrow: the root acts as an assignment
+    /// of <see cref="Cursor.Default"/>, so there is no such thing as an unresolved cursor.
+    /// </summary>
+    [TestMethod]
+    public void TheRootOfATreeThatNamesNoCursorActsAsAnAssignmentOfTheArrow()
+    {
+        using var root = new Panel();
+        using var middle = new Panel();
+        using var leaf = new Panel();
+        root.Controls.Add(middle);
+        middle.Controls.Add(leaf);
+
+        Assert.AreEqual(Kolvir.Cursor.Default, root.EffectiveCursor, "the root has nothing above it to ask");
+        Assert.AreEqual(Kolvir.Cursor.Default, middle.EffectiveCursor);
+        Assert.AreEqual(Kolvir.Cursor.Default, leaf.EffectiveCursor, "and neither does anything under it");
+        Assert.AreEqual(Kolvir.Cursor.Default, leaf.GetCursorAt(new SKPoint(1f, 1f)), "a point asks the same question");
+    }
+
+    /// <summary>
+    /// The same shape with the root naming something: what the root assigns answers for the whole tree,
+    /// which is the other half of acting as the top of the walk.
+    /// </summary>
+    [TestMethod]
+    public void WhatTheRootAssignsAnswersForEverythingUnderIt()
+    {
+        using var root = new Panel { Cursor = Kolvir.Cursor.SizeAll };
+        using var middle = new Panel();
+        using var leaf = new Panel();
+        root.Controls.Add(middle);
+        middle.Controls.Add(leaf);
+
+        Assert.AreEqual(Kolvir.Cursor.SizeAll, leaf.EffectiveCursor);
+    }
+
+    /// <summary>
+    /// A splitter's resize cursor is about the band, not about the controls either side of it: the
+    /// container's own cursor is inherited by both panels, so it cannot be what says "drag here".
+    /// </summary>
+    [TestMethod]
+    public void AChildOfASplitContainerDoesNotInheritTheResizeCursor()
+    {
+        using var split = new SplitContainer();
+        var child = new Panel();
+        split.Panel1.Controls.Add(child);
+
+        Assert.AreEqual(Cursor.Default, split.Panel1.EffectiveCursor, "a panel is not the splitter");
+        Assert.AreEqual(Cursor.Default, child.EffectiveCursor, "and neither is anything in it");
+    }
+
+    /// <summary>The band answers with a resize cursor and the panels over it do not, from one session.</summary>
+    [TestMethod]
+    public void TheSplitterBandAnswersWithTheResizeCursorAndThePanelsDoNot()
+    {
+        var split = new SplitContainer();
+        using var scene = HeadlessScene.Create(split, 200f, 100f);
+
+        var band = split.SplitterRect;
+        Assert.IsTrue(band.Width > 0f, "the splitter has a band to hover");
+
+        scene.Host.ProcessMouseMove(new SKPoint(band.MidX, 50f));
+        Assert.AreEqual(Cursor.SizeWE, scene.Host.Cursor, "the band is where a drag begins");
+
+        scene.Host.ProcessMouseMove(new SKPoint(band.Left / 2f, 50f));
+        Assert.AreEqual(Cursor.Default, scene.Host.Cursor, "the panel beside it is not");
+    }
+
+    /// <summary>A fixed splitter answers with nothing at all, even over its band.</summary>
+    [TestMethod]
+    public void AFixedSplitterDoesNotAnswerWithAResizeCursor()
+    {
+        var split = new SplitContainer { IsSplitterFixed = true };
+        using var scene = HeadlessScene.Create(split, 200f, 100f);
+
+        var band = split.SplitterRect;
+        scene.Host.ProcessMouseMove(new SKPoint(band.MidX, 50f));
+
+        Assert.AreEqual(Cursor.Default, scene.Host.Cursor, "a splitter that cannot be dragged says nothing");
+    }
+
     /// <summary>A control that assigned nothing takes the nearest assignment above it.</summary>
     [TestMethod]
-    public void AControlWithNoCursorOfItsOwnTakesTheNearestAncestors()
-    {
+    public void AControlWithNoCursorOfItsOwnTakesTheNearestAncestors()    {
         using var outer = new Panel { Cursor = Kolvir.Cursor.Hand };
         using var middle = new Panel();
         using var inner = new Panel();

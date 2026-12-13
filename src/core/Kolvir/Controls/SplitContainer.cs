@@ -116,8 +116,8 @@ public class SplitContainer : Control
 
     /// <summary>
     /// Which way the splitter runs. Changing it turns <see cref="SplitterDistance"/> from a width
-    /// into a height or back, moves the panels to match and picks the resize cursor for the new
-    /// axis.
+    /// into a height or back, moves the panels to match and makes the splitter band answer with the
+    /// resize cursor for the new axis.
     /// </summary>
     public Orientation Orientation
     {
@@ -346,6 +346,30 @@ public class SplitContainer : Control
     /// <summary>The splitter band in the control's own coordinates.</summary>
     public SKRect SplitterRect => _splitterRect;
 
+    /// <summary>
+    /// The resize cursor over the splitter band, and whatever the container was put in everywhere
+    /// else.
+    /// </summary>
+    /// <remarks>
+    /// The answer is about a point rather than about the control, which is the whole reason it is here
+    /// and not an assignment of <see cref="Control.Cursor"/>: a cursor assigned to the container is
+    /// inherited by both panels and everything in them, so a split view would show the resize cursor
+    /// across its whole width. The band is the control's own area - neither panel is under that
+    /// point - so the splitter is the only place this answers with a resize, and a drag keeps it while
+    /// the pointer strays off the band.
+    /// </remarks>
+    /// <param name="pointInLocal">The point, in this control's coordinates.</param>
+    /// <returns>The cursor to show at <paramref name="pointInLocal"/>.</returns>
+    public override Cursor GetCursorAt(SKPoint pointInLocal)
+    {
+        if (!_isSplitterFixed && (_isDragging || _splitterRect.Contains(pointInLocal)))
+        {
+            return _orientation == Orientation.Vertical ? Kolvir.Cursor.SizeWE : Kolvir.Cursor.SizeNS;
+        }
+
+        return base.GetCursorAt(pointInLocal);
+    }
+
     /// <inheritdoc />
     protected override SKSize MeasureContent(SKSize availableSize)
     {
@@ -533,6 +557,7 @@ public class SplitContainer : Control
         _dragOrigin = AxisCoordinate(e.Location);
         _dragOriginDistance = _splitterDistance;
         CaptureMouse();
+        UpdateCursor();
         InvalidateSplitter();
     }
 
@@ -648,6 +673,7 @@ public class SplitContainer : Control
 
         _isDragging = false;
         ReleaseMouseCapture();
+        UpdateCursor();
         InvalidateSplitter();
     }
 
@@ -731,10 +757,15 @@ public class SplitContainer : Control
         Invalidate();
     }
 
-    private void UpdateCursor() =>
-        Cursor = _isSplitterFixed
-            ? PropertyValue.Inherited
-            : _orientation == Orientation.Vertical ? Kolvir.Cursor.SizeWE : Kolvir.Cursor.SizeNS;
+    /// <summary>
+    /// Asks the host to ask again, for the changes that alter the answer under a pointer that is not
+    /// moving: the splitter was fixed, released or turned onto the other axis.
+    /// </summary>
+    /// <remarks>
+    /// The resize cursor is <see cref="GetCursorAt"/>'s answer now rather than an assignment, so
+    /// nothing in the control or its tree changes to signal the host - this says so instead.
+    /// </remarks>
+    private void UpdateCursor() => Host?.RefreshCursor();
 
     /// <summary>Clamps a requested distance to the range allowed for the given available space.</summary>
     private float ClampDistance(float value, float available)
