@@ -327,8 +327,12 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     /// </para>
     /// <para>
     /// A docked child other than <see cref="DockStyle.Fill"/> takes an edge of the same content area
-    /// and the docking pass stacks them, so docked sizes still add up the way they always have; a
-    /// <see cref="DockStyle.Fill"/> child is the viewport itself and contributes nothing.
+    /// and the docking pass stacks them, so docked sizes still add up the way they always have. A
+    /// <see cref="DockStyle.Fill"/> child takes the box the panel has left, so it cannot say how big
+    /// that box is and contributes nothing - unless the child is <see cref="Control.AutoSize"/>, which
+    /// is that child asking to be its own content. A child sized to its content does have an answer,
+    /// and the panel has to hold it or clip it: that is what an AutoSize row holding such a panel
+    /// measured, which was nothing at all.
     /// </para>
     /// <para>
     /// The children are measured in their own, zoomed space: the room they are offered is this
@@ -356,9 +360,13 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
         float dockWidth = 0f;
         float dockHeight = 0f;
 
+        // A Fill child is whatever the panel leaves, so it asks for nothing - unless it is AutoSize,
+        // which is the child asking to be its own content: then its measurement is what the panel has
+        // to hold. WinForms' layout engine resolves the same circle the same way, contributing a
+        // filled child's preferred size and only when that child is AutoSize.
         foreach (var child in Controls)
         {
-            if (!child.Visible || child.Dock == DockStyle.Fill || ExcludedFromLayout(child))
+            if (!child.Visible || (child.Dock == DockStyle.Fill && !child.AutoSize) || ExcludedFromLayout(child))
             {
                 continue;
             }

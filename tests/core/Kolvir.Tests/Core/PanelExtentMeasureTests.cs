@@ -147,6 +147,34 @@ public sealed class PanelExtentMeasureTests : HeadlessTestBase
         Assert.AreEqual(20f, measured.Height, 0.01f);
     }
 
+    /// <summary>
+    /// A dock-filled child that is <see cref="Control.AutoSize"/> is asking to be its own content, so
+    /// that content is what the panel has to hold and what it measures.
+    /// </summary>
+    /// <remarks>
+    /// This is the exception WinForms makes in the same place, and for the same reason: a child that
+    /// cannot say how big the box is contributes nothing, but a child sized to its content has an
+    /// answer the panel would otherwise clip. Without it an AutoSize row holding a panel whose only
+    /// child fills it measured zero and the row collapsed.
+    /// </remarks>
+    [TestMethod]
+    public void AFillChildThatIsAutoSizeIsWhatThePanelHasToHold()
+    {
+        var fill = new FixedControl(new SKSize(200f, 120f))
+        {
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+        };
+
+        var panel = new Panel { AutoSize = true, Padding = Thickness.Empty };
+        panel.Controls.Add(fill);
+
+        var measured = panel.Measure(Roomy);
+
+        Assert.AreEqual(200f, measured.Width, 0.01f, "the panel is as wide as the child that sizes to content");
+        Assert.AreEqual(120f, measured.Height, 0.01f, "and as tall, or it would clip it");
+    }
+
     /// <summary>The margin is room the child occupies, and a zoomed panel reports the extent scaled.</summary>
     [TestMethod]
     public void MarginIsIncludedAndTheScaleFactorMultipliesTheExtent()
@@ -241,6 +269,51 @@ public sealed class PanelExtentMeasureTests : HeadlessTestBase
             table.Measure(Roomy).Height,
             0.01f,
             "the row holds the panel, and the panel measures the gauge the caption is drawn over");
+    }
+
+    /// <summary>
+    /// The sidebar shape that reported this: an AutoSize row whose cell holds a panel that exists only
+    /// to tint the region, with content that sizes to itself filling it. The row is as tall as that
+    /// content, not zero.
+    /// </summary>
+    [TestMethod]
+    public void AnAutoSizeRowHoldingAPanelWhoseOnlyChildFillsItIsTheChildsHeight()
+    {
+        const float content = 24f;
+
+        var child = new FixedControl(new SKSize(120f, content))
+        {
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+        };
+
+        var row = new Panel { AutoSize = true, Dock = DockStyle.Fill, Padding = Thickness.Empty };
+        row.Controls.Add(child);
+        row.TableRow = 2;
+
+        var table = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            Padding = Thickness.Empty,
+            CellPadding = Thickness.Empty,
+        };
+        table.ColumnStyles.Add(ColumnStyle.Percent(100f));
+        table.RowStyles.Add(RowStyle.Absolute(60f));
+        table.RowStyles.Add(RowStyle.Percent(100f));
+        table.RowStyles.Add(RowStyle.AutoSize());
+        table.Controls.Add(row);
+
+        var host = new Panel { Padding = Thickness.Empty };
+        host.Controls.Add(table);
+
+        using var scene = HeadlessScene.Create(host, 300f, 600f);
+
+        Assert.AreEqual(
+            content,
+            row.Height,
+            0.01f,
+            "the AutoSize row holds the panel, and the panel holds what fills it");
+        Assert.AreEqual(600f - content, row.Top, 0.01f, "so the row sits at the bottom of the table");
     }
 
     /// <summary>
