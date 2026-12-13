@@ -517,9 +517,10 @@ nothing, because the SVG provider is one of the `IImageFormatProvider`s the fact
 The draft's `SKImage` is the rejected alternative, and it lost because it would silently change what a
 URL of a given format means - the difference would look like a bug in the application's assets.
 
-A consequence worth writing down rather than discovering: producing an `ImageData` is UI-thread
-state, so the decode is the part of a load that happens on the UI thread after the bytes arrive
-(3.12).
+A consequence worth writing down rather than discovering: applying an `ImageData` is UI-thread state,
+because the control that draws it lives there - but producing one is not. The decode is CPU work
+proportional to the file's pixel count, and it happens on a pool thread (3.12), so a load's only
+UI-thread cost is handing the finished result to the control.
 
 ### 3.5 Priority applies only while a load is queued
 
@@ -639,15 +640,19 @@ or ignoring. This is deliberately narrower than "a loader is single use forever"
 submitted again once its request has finished. The distinction is load-bearing rather than pedantic -
 section 4.1 is why reuse and non-reuse both exist.
 
-### 3.12 Threads: fetch off-thread, decode and every queue change on the UI thread
+### 3.12 Threads: fetch and decode off-thread, every queue change on the UI thread
 
 - `LoadAsync` is called by application code on the UI thread. The manager's queue is UI-thread state,
   like the control tree, so a walk and a completion both happen there.
 - A loader's own fetching runs off the thread - an HTTP request, a file read - and an internal
   `await` on that work uses `ConfigureAwait(false)` like the rest of the library's internals.
-- The bytes are turned into an `ImageData` on the UI thread, because that is what the result is:
-  `ImageDataFactory` composes the registered providers and an animated `ImageData` carries the clock
-  its frames are computed from (3.4).
+- The bytes are turned into an `ImageData` on a pool thread. Decoding is CPU work proportional to the
+  file's pixel count, and the manager starts these loads from the UI thread as each fetch completes,
+  so decoding inline put a decode's worth of work into the middle of a frame, once per image. Measured
+  on an application with 198 remote avatars, that was 308ms of UI thread over the first few seconds,
+  254ms of it in the first second. What is UI-thread state is the result being *applied*: building an
+  `ImageData` takes the clock its frames are computed from when a frame is asked for, not when it is
+  created (3.4), so nothing in the decode path is thread-affine.
 - The continuation that touches the queue or calls back into a control therefore uses the ambient
   context, which `Application.Run` supplies: `UiSynchronizationContext`
   (`src/core/Kolvir/Application/UiSynchronizationContext.cs`) is installed for the duration of the

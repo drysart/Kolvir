@@ -422,11 +422,15 @@ internal sealed class ImageAssetDecoder(IImageDataFactory images) : IAssetDecode
   case, and putting a second copy in the decoder would double it. Today the transport reads the whole
   body into a `byte[]` and hands it to `LoadFromBytes`, which copies it into a `MemoryStream`; after
   the split there is one buffer instead of two.
-- **The decode stays on the UI thread.** `LoadAsync`'s await resumes on the ambient context (§3.12),
-  exactly as it does today inside `HttpAssetLoaderFactory.DecodeAsync`, and an animated `ImageData`
-  needs that context. The decoder adds no `ConfigureAwait(false)`, and a synchronous throw from
-  `LoadFromStream` is fine: `LoadAsync` is `async`, so it becomes the task's exception rather than an
-  exception from the call that submitted the handle.
+- **The decode runs in a task, and the handle's await still resumes on the ambient context.** This
+  plan originally kept the decode on the caller's thread; measurement since then says it should not
+  be there (198 remote avatars cost 308ms of UI thread, 254ms of it in the first second), so
+  `DecodeAsync` starts the decode rather than running it. `LoadAsync` still adds no
+  `ConfigureAwait(false)` - the handle resumes where it was, which is what §3.12 promises its
+  callers - but only the pixels are made elsewhere. An animated `ImageData` does not need the calling
+  thread to be *built*, only to be played. A synchronous throw from `LoadFromStream` is still fine: it
+  happens inside the task, so it becomes the task's exception rather than an exception from the call
+  that submitted the handle.
 - **A truncated body now fails in the decoder**, as an `ImageFormatException` from the read rather
   than an `HttpRequestException` from a completed body read. The control integration reports whatever
   it gets through `SourceLoadError`, so the surface is unchanged; the exception type is not, and that
@@ -604,7 +608,7 @@ it; the column is the test file, and every one of them needs no edit except wher
 | cancellation is the manager's guarantee | §3.9 | `AssetLoadCancellationTests`, `AssetLoadCancellationOrderingTests` |
 | every handler subscription is released | §3.10 | `AssetLoadLifetimeTests` |
 | one outstanding request per handle | §3.11 | `AssetLoadReentrancyTests` |
-| decode and every queue change on the UI thread | §3.12 | `AssetLoadThreadTests` |
+| fetch and decode off-thread, every queue change on the UI thread | §3.12 | `AssetLoadThreadTests` |
 | handler pairs and disposable tokens | §3.13 | `AssetLoadLifetimeTests` |
 | only the generic form is offered to callers | §3.14 | compile-time |
 | the started callback, and its ordering | §2.4 | `AssetLoadReentrancyTests`, `ImageSourceLoadingTests` |
