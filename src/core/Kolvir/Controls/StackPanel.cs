@@ -29,6 +29,13 @@ namespace Kolvir;
 /// or a footer is added to a stack.
 /// </para>
 /// <para>
+/// A child's length along the run is the length the run makes room for: a number of pixels is that
+/// number, a share is that fraction of the room the panel has, and <c>auto</c> is what the child
+/// measures at. A share is settled by the panel rather than by the child's own pass afterwards, so
+/// the slot a child is given is the slot the run advances by - three children at <c>33%</c> sit side
+/// by side rather than on top of one another.
+/// </para>
+/// <para>
 /// The run of children is the scrollable content, so the panel scrolls like any other:
 /// <see cref="Panel.VerticalScroll"/> for a vertical stack, and
 /// <see cref="Panel.HorizontalScroll"/> for a horizontal one.
@@ -305,14 +312,28 @@ public class StackPanel : Panel
             var size = new SKSize(
                 ownWidth ? child.Width.Value : measured.Width,
                 ownHeight ? child.Height.Value : measured.Height);
+
+            // A share along the run is a fraction of the room the stack was offered, and the run has
+            // to count it as that fraction: the arrange pass places the child at the share, so a
+            // measurement that reported its content instead would leave the stack claiming a length
+            // its own children do not fit in. Only an unbounded offer has nothing to take a share
+            // of, and there the measurement is the only answer there is.
+            var shareAlong = vertical ? child.Height : child.Width;
+            float along = vertical ? size.Height : size.Width;
+            float offerAlong = vertical ? availableSize.Height : availableSize.Width;
+            if (shareAlong.IsPercent && float.IsFinite(offerAlong))
+            {
+                along = MathF.Max(0f, shareAlong.Resolve(offerAlong, along));
+                size = vertical ? new SKSize(size.Width, along) : new SKSize(along, size.Height);
+            }
+
             if (!first)
             {
                 length += Spacing;
             }
 
             first = false;
-            length += (vertical ? size.Height : size.Width) +
-                      (vertical ? child.Margin.Vertical : child.Margin.Horizontal);
+            length += along + (vertical ? child.Margin.Vertical : child.Margin.Horizontal);
 
             float cross = vertical ? size.Width : size.Height;
             if (baselines)
@@ -452,6 +473,17 @@ public class StackPanel : Panel
             var desired = measuresMain || measuresCross || !stretch ? child.Measure(available) : default;
 
             float mainLength = MathF.Max(0f, measuresMain ? MainOf(desired) : MainOf(child.Size));
+
+            // A share along the run is settled here and not left to the child's own pass: the slot is
+            // what the run advances by, so a box worked out afterwards from the same share would grow
+            // past the slot and be drawn over its neighbour. The basis is the area the child's pass
+            // will use, so the two agree rather than merely being close.
+            var shareAlong = vertical ? child.Height : child.Width;
+            if (shareAlong.IsPercent)
+            {
+                mainLength = MathF.Max(0f, shareAlong.Resolve(vertical ? content.Height : content.Width, mainLength));
+            }
+
             float crossLength = crossBox;
 
             if (!stretch)
