@@ -1185,11 +1185,16 @@ Enforcement, in order of how much it actually catches:
 
 1. **A debug allocation guard around the node walk.** In `DEBUG` the renderer reads
    `GC.GetAllocatedBytesForCurrentThread()` before and after the **node walk** - not the whole
-   quantum, so the driver's one permitted continuation is outside it - and fails, naming the
-   node, if the delta is not zero after a warm-up quantum. This catches the actual failure
-   mode - a `List<T>` growing inside a hot loop - rather than the shape of a call, and the
-   counter itself allocates nothing. It costs two reads per quantum in debug builds, which do
-   not ship.
+   quantum, so the driver's one permitted continuation is outside it. The managed walk holds one
+   quantum's allocation before reporting on the next consecutive allocating quantum. The native
+   renderer requires three consecutive guarded quanta, resetting the streak after any clean quantum,
+   and names the application's processor when it can attribute the allocation. This tolerance is
+   for one-off runtime costs, not repeated node allocations: in CI, the native looping-stream test
+   once observed a 6600-byte allocation after warm-up on Windows, consistent with re-JIT or type
+   resolution on the render thread. A persistent allocation is still reported within about 9 ms.
+   This catches the actual failure mode - a `List<T>` growing inside a hot loop - rather than the
+   shape of a call, and the counter itself allocates nothing. It costs two reads per quantum in
+   debug builds, which do not ship.
    - Why not a source scanner, which is the pattern `TestTimeRuleTests` established for
      `Thread.Sleep`: `Thread.Sleep` is a *syntactic* thing. An allocation is not. `new`, a
      closure, a `foreach` over an `IEnumerable`, a boxed cast, `string.Concat` and a `params`
