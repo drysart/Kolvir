@@ -59,7 +59,7 @@ public class LinkLabel : RichLabel
     public LinkLabel()
     {
         TabStop = true;
-        Cursor = Cursor.Hand;
+        Cursor = Kolvir.Cursor.Hand;
         Padding = new Thickness(4f, 2f);
         MinimumSize = new SKSize(0f, 0f);
         Own(AddSpanClickHandler(static (label, e) => ((LinkLabel)label).Activate(e.Span)));

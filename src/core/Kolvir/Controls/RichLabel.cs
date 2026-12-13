@@ -224,7 +224,7 @@ public class RichLabel : Control
             ForeColor = ThemeColor.Accent,
             Underline = true,
             HoverBackColor = ThemeColor.Accent,
-            Cursor = Cursor.Hand,
+            Cursor = Kolvir.Cursor.Hand,
         };
 
         if (onClick is not null)
@@ -340,7 +340,7 @@ public class RichLabel : Control
     public override Cursor GetCursorAt(SKPoint pointInLocal)
     {
         var span = SpanAt(pointInLocal);
-        if (span is not null && span.Cursor != Cursor.Default)
+        if (span is not null && span.Cursor != Kolvir.Cursor.Default)
         {
             return span.Cursor;
         }

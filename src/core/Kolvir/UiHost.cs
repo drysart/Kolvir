@@ -3681,6 +3681,22 @@ public sealed class UiHost
         _cursorChanged?.Invoke(this);
     }
 
+    /// <summary>
+    /// Asks the control under the pointer for its cursor again, after one in the tree changed what it
+    /// shows. The pointer has not moved, so nothing else would ask on its own.
+    /// </summary>
+    /// <remarks>
+    /// The answer is resolved from the control that is hovered, which walks its own ancestors: a
+    /// container that assigns a cursor changes this only when the pointer is somewhere inside it,
+    /// because only then is one of its descendants the control being asked.
+    /// </remarks>
+    internal void RefreshCursor()
+    {
+        SetCursor(_hovered is { } hovered && _mousePosition is { } position
+            ? hovered.GetCursorAt(ToLocal(hovered, position))
+            : Cursor.Default);
+    }
+
     private void MoveFocus(int direction)
     {
         var focusable = new List<Control>();

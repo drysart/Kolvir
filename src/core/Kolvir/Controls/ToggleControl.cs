@@ -35,7 +35,7 @@ public abstract class ToggleControl : Control
     {
         TabStop = true;
         AutoSize = true;
-        Cursor = Cursor.Hand;
+        Cursor = Kolvir.Cursor.Hand;
 
         // The focus ring is drawn just inside the bounds, so the content starts outside it.
         Padding = new Thickness(4f);

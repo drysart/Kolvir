@@ -90,7 +90,6 @@ public class Gauge : Control
         MinimumSize = new SKSize(48f, 24f);
         TabStop = false;
         Focusable = false;
-        Cursor = Cursor.Default;
         AutoSize = true;
     }
 

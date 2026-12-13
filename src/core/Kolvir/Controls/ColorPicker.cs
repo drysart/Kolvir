@@ -101,7 +101,6 @@ public class ColorPicker : Control
     {
         TabStop = false;
         Focusable = false;
-        Cursor = Cursor.Default;
         MinimumSize = new SKSize(150f, 270f);
 
         _spectrum = new SpectrumView(this) { TabIndex = 0, Name = "Spectrum" };
@@ -782,14 +781,14 @@ public class ColorPicker : Control
         {
             _owner = owner;
             TabStop = true;
-            Cursor = Cursor.Cross;
+            Cursor = Kolvir.Cursor.Cross;
             Padding = new Thickness(0f);
             MinimumSize = new SKSize(40f, 40f);
         }
 
         internal int GenerationCount { get; private set; }
 
-        public override Cursor GetCursorAt(SKPoint pointInLocal) => Cursor.Cross;
+        public override Cursor GetCursorAt(SKPoint pointInLocal) => Kolvir.Cursor.Cross;
 
         protected override void OnPaint(SKCanvas canvas, SKRect rect)
         {
@@ -1104,12 +1103,12 @@ public class ColorPicker : Control
         {
             _owner = owner;
             TabStop = true;
-            Cursor = Cursor.SizeNS;
+            Cursor = Kolvir.Cursor.SizeNS;
             Padding = new Thickness(0f);
             MinimumSize = new SKSize(10f, 40f);
         }
 
-        public override Cursor GetCursorAt(SKPoint pointInLocal) => Cursor.SizeNS;
+        public override Cursor GetCursorAt(SKPoint pointInLocal) => Kolvir.Cursor.SizeNS;
 
         protected override void OnPaint(SKCanvas canvas, SKRect rect)
         {

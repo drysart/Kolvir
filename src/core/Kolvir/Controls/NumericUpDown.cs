@@ -194,7 +194,7 @@ public class NumericUpDown : TextBox
 
     /// <summary>The spinner is chrome rather than text, so the pointer stays an arrow over it.</summary>
     public override Cursor GetCursorAt(SKPoint pointInLocal) =>
-        ButtonFromPoint(pointInLocal) != 0 ? Cursor.Default : base.GetCursorAt(pointInLocal);
+        ButtonFromPoint(pointInLocal) != 0 ? Kolvir.Cursor.Default : base.GetCursorAt(pointInLocal);
 
     /// <summary>Paints the text field as a text box does, then the spinner over its right-hand edge.</summary>
     protected override void OnPaint(SKCanvas canvas, SKRect rect)

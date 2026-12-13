@@ -65,7 +65,7 @@ public class TextBox : Control, IScrollHost, IHasScrollbarTheme
     public TextBox()
     {
         TabStop = true;
-        Cursor = Cursor.IBeam;
+        Cursor = Kolvir.Cursor.IBeam;
         _caret = new Caret(this);
         Border = DefaultBorder;
         Padding = new Thickness(7f, 5f);

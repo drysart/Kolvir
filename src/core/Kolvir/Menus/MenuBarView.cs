@@ -42,7 +42,6 @@ public sealed class MenuBarView : Control
         TabStop = false;
         Focusable = false;
         Selectable = false;
-        Cursor = Cursor.Default;
     }
 
     /// <summary>Creates a bar showing <paramref name="menuBar"/>.</summary>
