@@ -61,6 +61,8 @@ public sealed class HttpAssetLoadConcurrencyTests : HttpAssetLoadingTestBase
         Task<ImageData> first = Load(provider, Uri);
         Task<ImageData> second = Load(provider, Uri);
 
+        await handler.WaitForCountAsync(2);
+
         Assert.AreEqual(2, handler.Count, "each handle is a request");
         Assert.AreEqual(2, Transport(provider).InFlightSlotCount, "and each request owns a slot of its own (D8)");
 
@@ -80,8 +82,16 @@ public sealed class HttpAssetLoadConcurrencyTests : HttpAssetLoadingTestBase
         using var firstCancellation = new CancellationTokenSource();
         using var secondCancellation = new CancellationTokenSource();
 
+        // Waited for one at a time: a send is started on a pool thread, so two loads submitted back to
+        // back can reach the transport in either order. This test is about which request belongs to which
+        // handle, so the order is established rather than hoped for.
         Task<ImageData> first = Load(provider, Uri, firstCancellation.Token);
+
+        await handler.WaitForCountAsync(1);
+
         Task<ImageData> second = Load(provider, Uri, secondCancellation.Token);
+
+        await handler.WaitForCountAsync(2);
 
         Assert.AreEqual(2, handler.Count, "two handles, two requests");
 
@@ -112,6 +122,8 @@ public sealed class HttpAssetLoadConcurrencyTests : HttpAssetLoadingTestBase
 
         Task<ImageData> first = Load(provider, Uri);
         Task<ImageData> second = Load(provider, Uri);
+
+        await handler.WaitForCountAsync(1);
 
         Assert.AreEqual(1, handler.Count, "a duplicate is a request, so the per-host limit queues it instead of sharing it");
         Assert.IsFalse(second.IsCompleted);

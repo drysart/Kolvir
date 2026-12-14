@@ -19,8 +19,13 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
         using ServiceProvider provider = CreateProvider(options, handler);
 
         Task<ImageData> first = Load(provider, "https://a.test/1.png");
+
+        await handler.WaitForCountAsync(1);
+
         Task<ImageData> second = Load(provider, "https://a.test/2.png");
         Task<ImageData> other = Load(provider, "https://b.test/1.png");
+
+        await handler.WaitForCountAsync(2);
 
         Assert.AreEqual(2, handler.Count, "one request to a.test and one to b.test; the second to a.test is queued");
         Assert.AreEqual("a.test", handler.Requests[0].Uri!.Host);
@@ -49,6 +54,9 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
         using ServiceProvider provider = CreateProvider(options, handler);
 
         Task<ImageData> first = Load(provider, "https://a.test/1.png");
+
+        await handler.WaitForCountAsync(1);
+
         Task<ImageData> second = Load(provider, "https://b.test/1.png");
 
         Assert.AreEqual(1, handler.Count, "one total slot, and a.test has it");
@@ -74,11 +82,16 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
         using ServiceProvider provider = CreateProvider(options, handler);
 
         _ = Load(provider, "https://a.test/1.png");
+
+        await handler.WaitForCountAsync(1);
+
         Task<ImageData> queued = Load(provider, "https://b.test/1.png");
 
         Assert.AreEqual(1, handler.Count);
 
         options.MaxConcurrentRequests = 2;
+
+        await handler.WaitForCountAsync(2);
 
         Assert.AreEqual(2, handler.Count, "the raised cap notifies the waiting handles and the manager re-walks");
         Assert.AreEqual("b.test", handler.Requests[1].Uri!.Host);
@@ -98,13 +111,20 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
         using ServiceProvider provider = CreateProvider(options, handler);
 
         Task<ImageData> aFirst = Load(provider, "https://a.test/1.png");
+
+        await handler.WaitForCountAsync(1);
+
         Task<ImageData> aSecond = Load(provider, "https://a.test/2.png");
         Task<ImageData> bFirst = Load(provider, "https://b.test/1.png");
         Task<ImageData> bSecond = Load(provider, "https://b.test/2.png");
 
+        await handler.WaitForCountAsync(2);
+
         Assert.AreEqual(2, handler.Count, "both hosts are at one request each");
 
         options.MaxConcurrentRequestsPerHost = 2;
+
+        await handler.WaitForCountAsync(3);
 
         Assert.AreEqual(3, handler.Count, "one of the queued requests can now fit, and it is a.test's first");
         Assert.AreEqual("a.test", handler.Requests[2].Uri!.Host);
@@ -142,6 +162,9 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
         Assert.IsNotNull(second);
         Assert.IsFalse(second.CanLoadNow, "the slot moved at submission, inside LoadAsync and before the task was returned");
         Assert.IsFalse(second.CanLoadNow, "and a second ask does not release it either");
+
+        await handler.WaitForCountAsync(1);
+
         Assert.AreEqual(1, handler.Count, "asking still consumes nothing");
 
         handler.RespondAutomatically = true;
@@ -159,6 +182,8 @@ public sealed class HttpAssetLoadLimitTests : HttpAssetLoadingTestBase
 
         Task<ImageData> first = Load(provider, "https://a.test/1.png");
         Task<ImageData> second = Load(provider, "https://a.test/2.png");
+
+        await handler.WaitForCountAsync(2);
 
         Assert.AreEqual(2, handler.Count);
 

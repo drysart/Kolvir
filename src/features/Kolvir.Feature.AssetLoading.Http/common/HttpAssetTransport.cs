@@ -190,22 +190,6 @@ internal sealed class HttpAssetTransport : IAssetTransport
             }
         }
 
-        HttpClient client = EnsureClient(out bool isOurs);
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-
-        if (isOurs)
-        {
-            // The application's own client keeps its own default headers; ours carries the product
-            // token the server would otherwise not see.
-            string? userAgent = _options.UserAgent;
-
-            if (userAgent is not null)
-            {
-                request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
-            }
-        }
-
         TimeSpan timeout = _options.Timeout;
 
         // Armed before the request is sent, so the deadline covers the headers as well as the body.
@@ -223,9 +207,9 @@ internal sealed class HttpAssetTransport : IAssetTransport
 
         try
         {
-            response = await client
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token)
-                .ConfigureAwait(false);
+            // Started, not run: everything this submits happens on a pool thread. See SendAsync for
+            // why the send cannot be allowed to begin on the thread that asked for it.
+            response = await Task.Run(() => SendAsync(uri, linked.Token), linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
@@ -261,6 +245,51 @@ internal sealed class HttpAssetTransport : IAssetTransport
 
             throw;
         }
+    }
+
+    /// <summary>Sends one request and returns the response, whose body the caller still has to read.
+    /// </summary>
+    /// <param name="uri">The canonical URI to ask for.</param>
+    /// <param name="cancellationToken">The caller's token, already linked to the deadline.</param>
+    /// <returns>The response, with its body unread.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>It exists to be called from a pool thread.</b> <see cref="DownloadAsync"/> is entered on the
+    /// UI thread, because the manager starts loads there - it is UI-thread state - and so everything
+    /// up to the first incomplete await would otherwise run on the thread that paints. For a send that
+    /// is not nothing: <c>HttpClient.SendAsync</c> builds the request, resolves the proxy and takes a
+    /// connection before it hands back a task, and <see cref="EnsureClient"/> may be creating the
+    /// client and its handler for the first time. A debugger found the UI thread parked in this file
+    /// during a session switch, which is only possible if one of those steps blocked there; measured on
+    /// a 202-avatar application the median was 0.05 ms per fetch, so the point is not the average - it
+    /// is that this is work with no upper bound, sitting on the thread that paints.
+    /// </para>
+    /// <para>
+    /// The request is disposed here, once the headers have arrived. Its content was never set and the
+    /// response does not keep it alive, so nothing below this point reads it.
+    /// </para>
+    /// </remarks>
+    private async Task<HttpResponseMessage> SendAsync(string uri, CancellationToken cancellationToken)
+    {
+        HttpClient client = EnsureClient(out bool isOurs);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+
+        if (isOurs)
+        {
+            // The application's own client keeps its own default headers; ours carries the product
+            // token the server would otherwise not see.
+            string? userAgent = _options.UserAgent;
+
+            if (userAgent is not null)
+            {
+                request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+            }
+        }
+
+        return await client
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>

@@ -38,6 +38,7 @@ public sealed class HttpAssetLoadMemoryTests : HttpAssetLoadingTestBase
 
         Assert.AreEqual(1, Transport(provider).InFlightSlotCount, "the request is counted while it runs");
 
+        await handler.WaitForCountAsync(1);
         handler.Respond(0);
         await task;
 
@@ -71,6 +72,7 @@ public sealed class HttpAssetLoadMemoryTests : HttpAssetLoadingTestBase
 
         Task<ImageData> task = Load(provider, Uri);
 
+        await handler.WaitForCountAsync(1);
         handler.RespondWith(0, new StreamContent(body));
 
         ImageData image = await task;
