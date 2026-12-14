@@ -237,8 +237,15 @@ starved request, nothing retries. The mitigation is the same notification contra
 - a gate opens only because a load finished or a limit was raised, and both raise - plus the head
 backstop above, plus a test that opens a gate *without* raising and asserts the head still starts.
 
-`_queue` stays a `List` and `IndexFor` stays a scan: insertion is once per request, and the scan this
-decision removes is the one that ran per *start*.
+**Measured.** [Stage 2 below](#stage-2-in-detail-the-startable-index) is implemented and reads as predicted:
+the per-switch queue-entry reads fall from ~2.55 million to ~42,000, in three parts - ~20,200 to re-read the
+entries the index offered and found stale, ~640 to ask the head of the queue when the index is empty, and
+~202 to index each submission. Twenty thousand notifications now cost one set operation each instead of one
+pass over the queue each.
+
+`_queue` stays a `List` and `IndexFor` stays a scan: insertion is once per request (~19,300 entries
+examined per switch, which was invisible under the 2.55 M and is now the second-largest term), and the
+scan this decision removes is the one that ran per *start*.
 
 ### M5. Cancelling a load stops the work, and cancelling must be cheap
 
@@ -332,7 +339,7 @@ dependency - either can land first.
 | # | Stage | What proves it | Size (est.) |
 |---|---|---|---|
 | 1 | **Coalesced walks.** One pending-walk flag drained per turn, for availability notifications; a reorder stops walking. **Shipped.** | Measured: 19,450 walks and 2.55 M queue reads per session change become 640 and 65 k, with ~19,060 availability notifications collapsing to 186; the existing ordering, availability, priority and re-entrancy suites pass with the two tests that asserted the old inline answer moved to a turn; a test that raises 100 gate notifications in one turn observes one walk. See M3. | ~120 / ~260 |
-| 2 | **Startable index.** The walk reads a set fed by `CanLoadNowChanged` instead of scanning the queue, re-reads each entry, and falls back to the head of the queue. Detail below. | The queue-entry scan count for a switch falls from ~2.2 M to one `CanLoadNow` per stale entry plus one per walk; a closed gate keeps its request out of the index and a notification admits it; a gate opened *without* a notification still starts when its request is the head; a stale entry is dropped and the next startable request starts; 3.6's order (priority, then submission) is asserted among startable requests; 4.2 still holds (a Background request that queued first loses to a Visible one); a started or cancelled request leaves both structures. | ~200 / ~250 |
+| 2 | **Startable index.** The walk reads a set fed by `CanLoadNowChanged` instead of scanning the queue, re-reads each entry, and falls back to the head of the queue. **Shipped.** | Measured: queue-entry reads per session change fall from ~2.55 M to ~42 k (20.2 k stale re-reads, 640 head reads, 202 submissions), with the walk count unchanged at 640, as it should be - this stage attacks the cost of a walk, not its number. A closed gate keeps its request out of the index and a notification admits it; a gate opened *without* a notification still starts when its request is the head, and provably waits when it is not; a stale entry is dropped and the next startable request starts; 3.6's order (priority, then submission) is asserted among startable requests; a started or cancelled request is in neither structure. | ~200 / ~250 |
 | 3 | **The manager's own dispatcher.** `SynchronizationContext`-backed single thread, `LoadAsync` posts, `EnsureManagerThread`, no locking added. | Every manager test passes with the manager's thread being neither the test's thread nor the UI thread; a caller's continuation still resumes on the context it awaited from; `EnsureManagerThread` refuses a call from the UI thread and from the pool with a message naming the rule; the harness shows no manager code on the UI thread in a frame trace; the ~90 ms of walk time stops appearing in frame markers. | ~600 / ~500 |
 | 4 | **Cheap cancellation.** A queued request that is abandoned is removed from the queue instead of being started, while still answering its caller cancelled; the library's own waiting inspects `IsCanceled` instead of awaiting a cancelled task; `ImageSourceLoadingState` subscribes to a load's outcome instead of awaiting it, so a cancellation reaches the control as a state. | The first-chance exception count for a session switch falls from 95-245 to at most the number of requests that were actually running (single digits with the default per-host limit), with **zero thrown on the UI thread**; the work still stops - a cancelled in-flight load's connection is aborted and its slot released, asserted on the transport side rather than assumed, and a queued cancellation is asserted never to reach a transport; a caller that awaits and cancels still observes `OperationCanceledException`, while the integration receives the same cancellation as a state with no exception escaping; `Image` still shows a placeholder, the image, or the failure state across cancel/replace/retry, asserted on the control rather than on the task. | ~350 / ~450 |
 

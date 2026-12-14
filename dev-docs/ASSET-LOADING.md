@@ -566,14 +566,15 @@ on the UI thread, for a queue that is usually idle. And the events are sufficien
 because a load finished or because a limit was raised, and both of those raise
 `CanLoadNowChanged`. There is no state change the manager needs to hear about that has no event.
 
-The walk is O(n) in the queued loaders. The queue is what is on screen plus a little prefetch - tens of
-entries in a quiet application, two hundred in a chat client with a user list and a hover card per
-message - and a linear scan of that, with the insertion that keeps it ordered, is nothing next to a
-fetch. What that assumption was hiding is not the scan but the *rate*: one change is not one
-notification. A per-host limit of six admits one start per freed slot, and the transport tells every
-handle waiting on that host that its gate may have opened, so a single completion arrived as a hundred
-notifications and produced a hundred scans of a two-hundred-entry queue. Measured on the probe app, a
-session change was ~19,450 walks and ~2.55 million queue reads, 98% of them from those notifications.
+The walk used to be O(n) in the queued loaders, and that is what this note assumed was harmless. The
+queue is what is on screen plus a little prefetch - tens of entries in a quiet application, two hundred in
+a chat client with a user list and a hover card per message - and a linear scan of that, with the insertion
+that keeps it ordered, is nothing next to a fetch. What the assumption was hiding is not the scan but the
+*rate*: one change is not one notification. A per-host limit of six admits one start per freed slot, and
+the transport tells every handle waiting on that host that its gate may have opened, so a single completion
+arrived as a hundred notifications and produced a hundred scans of a two-hundred-entry queue. Measured on
+the probe app, a session change was ~19,450 walks and ~2.55 million queue reads, 98% of them from those
+notifications.
 
 Two consequences, both shipped. Availability changes are coalesced into one walk per turn (the
 "walking / walk again" flag of 3.8 handles a notification that arrives *during* a walk; a scheduled
@@ -582,9 +583,12 @@ drain handles the burst that arrives between walks), which took that session cha
 start, so moving a request within the order cannot make one startable - the order it leaves behind is
 the one the next walk reads.
 
-One lever is recorded for the day the queue's *length* stops being harmless, not as work: replacing the
-scan with an index of what is currently startable, so a walk that can start nothing costs a read rather
-than a pass over the queue ([ASSET-MANAGER-PLAN.md](ASSET-MANAGER-PLAN.md), M4).
+One lever was recorded for the day the queue's *length* stops being harmless, and it has since been
+pulled: the walk reads an index of the requests whose gate last said they could start instead of scanning
+the queue, so a walk that can start nothing costs a re-read of the entries offered plus one read of the
+head of the queue - ~42,000 reads for a session change, against 2.55 million for the scan. What remains
+O(n) is the *insertion*, which is once per request rather than once per walk
+([ASSET-MANAGER-PLAN.md](ASSET-MANAGER-PLAN.md), M4).
 
 ### 3.8 The walk is re-entrancy safe
 

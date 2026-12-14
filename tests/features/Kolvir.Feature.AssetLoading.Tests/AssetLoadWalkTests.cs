@@ -95,9 +95,15 @@ public sealed class AssetLoadWalkTests : AssetLoadingTestBase
         backend.DrainPending();
 
         Assert.AreEqual(
-            2,
+            3,
             first.CanLoadNowReads + second.CanLoadNowReads,
-            "the burst is coalesced into one walk, which reads the gates as they are rather than once per notification");
+            "one read per notification to index it, plus one asking the head of the queue after the index is " +
+            "exhausted - where a walk per notification would have been two reads each");
+
+        CollectionAssert.AreEqual(
+            new[] { AssetLoadPhase.Queued, AssetLoadPhase.Queued },
+            manager.Snapshot().Select(snapshot => snapshot.Phase).ToArray(),
+            "and every gate is still shut");
     }
 
     [TestMethod]
@@ -130,10 +136,14 @@ public sealed class AssetLoadWalkTests : AssetLoadingTestBase
 
         backend.DrainPending();
 
+        // One read per notification to index it, plus one asking the head of the queue once the index is
+        // exhausted - 101 here, where a walk per notification would have been ~100 reads for each of the
+        // hundred notifications. The bound is what matters: it says the cost is per notification rather
+        // than per notification times the queue.
         Assert.AreEqual(
-            100,
+            101,
             loaders.Sum(loader => loader.CanLoadNowReads),
-            "one walk reads a hundred gates once; a walk per notification would read ten thousand");
+            "a hundred notifications cost a hundred reads plus one, not ten thousand");
         Assert.AreEqual(0, loaders.Sum(loader => loader.LoadCount), "and every gate is still shut");
     }
 
