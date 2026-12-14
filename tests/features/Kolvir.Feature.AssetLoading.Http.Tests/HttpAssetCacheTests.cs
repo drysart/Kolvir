@@ -462,6 +462,29 @@ public sealed class HttpAssetCacheTests : HttpAssetLoadingTestBase
         Assert.AreEqual(1, Directory.GetFiles(directory, "*.body").Length);
     }
 
+    [TestMethod]
+    public async Task CacheFileNamesAreATenCharacterHashPlusExtension()
+    {
+        string directory = NewDirectory();
+        using ServiceProvider provider = CreateCachedProvider(
+            new HttpAssetTransportOptions(),
+            new FakeHttpMessageHandler { ConfigureResponse = Cacheable() },
+            new HttpAssetCacheOptions { Directory = directory, MaxBytes = 1024 * 1024 });
+
+        await Load(provider, Uri);
+
+        List<string?> names = Directory.GetFiles(directory).Select(path => Path.GetFileName(path)).ToList();
+
+        Assert.AreEqual(2, names.Count, "the entry's body and metadata");
+        foreach (string? name in names)
+        {
+            string stem = Path.GetFileNameWithoutExtension(name ?? string.Empty);
+
+            Assert.AreEqual(10, stem.Length, $"{name} is a ten-character key plus its extension");
+            Assert.IsTrue(stem.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')), $"{name} is hex");
+        }
+    }
+
     private string NewDirectory()
     {
         string directory = Path.Combine(Path.GetTempPath(), "kolvir-http-cache-" + Guid.NewGuid().ToString("N"));

@@ -158,6 +158,20 @@ internal static class HttpAssetCacheKeys
             names.Select(name => name.ToLowerInvariant() + "=" + (headers.Get(name) ?? AbsentValue)));
     }
 
+    /// <summary>
+    /// The cache key for a URI and its variant values: the first ten hex characters of a SHA-256 of
+    /// the canonical string.
+    /// </summary>
+    /// <param name="value">What to key on.</param>
+    /// <returns>Ten lowercase hex characters.</returns>
+    /// <remarks>
+    /// Ten, because the key becomes a file name on disk and a full SHA-256 is sixty-four characters of
+    /// name that a deep cache directory pushes towards Windows' path limit for no gain. Forty bits is
+    /// plenty to separate the entries one application makes; two entries colliding would share a slot
+    /// and the stored metadata's URL and variant values are what decide whether a stored entry answers
+    /// a lookup, so a collision costs a miss rather than serving the wrong bytes
+    /// (dev-docs/ASSET-CACHE-PLAN.md, C5).
+    /// </remarks>
     private static string Hash(string value) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant()[..10];
 }
