@@ -38,6 +38,8 @@ public sealed class AudioAssetDecoderTests : AudioAssetLoadingTestBase
         var body = new RecordingStream(AudioFixtures.Wav(samples: 200));
 
         Task<AudioClip> load = Load(provider, WavUri);
+
+        await handler.WaitForCountAsync(1);
         handler.Requests[0].Respond(HttpStatusCode.OK, new StreamContent(body));
 
         AudioClip clip = await load;
@@ -66,6 +68,8 @@ public sealed class AudioAssetDecoderTests : AudioAssetLoadingTestBase
         var body = new RecordingStream(AudioFixtures.Mp3());
 
         Task<AudioClip> load = Load(provider, Mp3Uri);
+
+        await handler.WaitForCountAsync(1);
         handler.Requests[0].Respond(HttpStatusCode.OK, new StreamContent(body));
 
         AudioClip clip = await load;
@@ -112,6 +116,8 @@ public sealed class AudioAssetDecoderTests : AudioAssetLoadingTestBase
 
         Task<AudioClip> load = Load(provider, Mp3Uri, cancellation.Token);
 
+        await handler.WaitForCountAsync(1);
+
         Assert.AreEqual(1, handler.Count, "the request was started");
 
         cancellation.Cancel();
@@ -143,6 +149,8 @@ public sealed class AudioAssetDecoderTests : AudioAssetLoadingTestBase
         var body = new RecordingStream(AudioFixtures.BrokenWav());
 
         Task<AudioClip> load = Load(provider, WavUri);
+
+        await handler.WaitForCountAsync(1);
         handler.Requests[0].Respond(HttpStatusCode.OK, new StreamContent(body));
 
         await Assert.ThrowsExactlyAsync<AudioFormatException>(async () => await load);

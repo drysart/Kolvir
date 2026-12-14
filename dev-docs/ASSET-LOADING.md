@@ -646,6 +646,13 @@ section 4.1 is why reuse and non-reuse both exist.
   like the control tree, so a walk and a completion both happen there.
 - A loader's own fetching runs off the thread - an HTTP request, a file read - and an internal
   `await` on that work uses `ConfigureAwait(false)` like the rest of the library's internals.
+- The *send* is started on a pool thread rather than issued inline, for the same reason the decode is
+  below: `DownloadAsync` is entered on the UI thread, so anything before its first incomplete await
+  runs there, and `HttpClient.SendAsync` builds the request, resolves the proxy and takes a connection
+  before it hands back a task. Measured on a 202-avatar application the median was 0.05ms per fetch,
+  but it is work with no upper bound - proxy discovery in particular can block for seconds - and a
+  debugger found the UI thread inside that file during a session switch. The capacity bookkeeping
+  stays synchronous, before the task exists, because the walk reads those gates (4.2).
 - The bytes are turned into an `ImageData` on a pool thread. Decoding is CPU work proportional to the
   file's pixel count, and the manager starts these loads from the UI thread as each fetch completes,
   so decoding inline put a decode's worth of work into the middle of a frame, once per image. Measured

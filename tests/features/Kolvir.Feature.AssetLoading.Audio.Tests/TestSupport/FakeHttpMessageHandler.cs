@@ -57,6 +57,7 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
 {
     private readonly object _sync = new();
     private readonly List<FakeRequest> _requests = [];
+    private readonly Dictionary<int, TaskCompletionSource> _countWaiters = [];
 
     /// <summary>True to answer as soon as the request arrives; false to wait for the test.</summary>
     public bool RespondAutomatically { get; set; } = true;
@@ -79,6 +80,33 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
     /// <summary>How many requests were made.</summary>
     public int Count => Requests.Count;
 
+    /// <summary>Completes when the loader has made <paramref name="count"/> requests.</summary>
+    /// <param name="count">How many requests to wait for.</param>
+    /// <returns>A task the transport completes when the request arrives.</returns>
+    /// <remarks>
+    /// The send is started on a pool thread rather than issued inline, so a test that answers a request
+    /// has to wait for the transport to see it. This is that event, rather than an amount of time that
+    /// is usually long enough.
+    /// </remarks>
+    public Task WaitForCountAsync(int count)
+    {
+        lock (_sync)
+        {
+            if (_requests.Count >= count)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (!_countWaiters.TryGetValue(count, out TaskCompletionSource? waiter))
+            {
+                waiter = new TaskCompletionSource();
+                _countWaiters.Add(count, waiter);
+            }
+
+            return waiter.Task;
+        }
+    }
+
     /// <inheritdoc/>
     protected override Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
@@ -89,6 +117,12 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
         lock (_sync)
         {
             _requests.Add(pending);
+
+            foreach (int count in _countWaiters.Keys.Where(count => _requests.Count >= count).ToArray())
+            {
+                _countWaiters[count].TrySetResult();
+                _countWaiters.Remove(count);
+            }
         }
 
         if (RespondAutomatically && Body is not null)

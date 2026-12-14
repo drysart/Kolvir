@@ -39,6 +39,8 @@ public sealed class HttpAssetLoadFailureTests : HttpAssetLoadingTestBase
         Task<ImageData> first = Load(provider, "https://example.test/logo.png");
         Task<ImageData> second = Load(provider, "https://example.test/logo.png");
 
+        await handler.WaitForCountAsync(1);
+
         Assert.AreEqual(1, handler.Count, "one slot, so the second handle is queued behind the first rather than sharing it");
 
         handler.Respond(0);
@@ -65,14 +67,18 @@ public sealed class HttpAssetLoadFailureTests : HttpAssetLoadingTestBase
     [TestMethod]
     public async Task ARequestThatOutlivesItsTimeoutFailsTheCallerWithATimeout()
     {
-        // One tick rather than a wait: the transport never answers, the deadline fires as soon as the
-        // runtime runs its timer, and the test only awaits the task that already has to end. Nothing
-        // here sleeps or measures an interval.
-        var options = new HttpAssetTransportOptions { Timeout = TimeSpan.FromTicks(1) };
+        // The deadline cannot be a tick any more: the send is started on a pool thread rather than
+        // issued inline, so a deadline that short fires before the request exists and the assertions
+        // below would be about a request that was never made. Two seconds is long enough for the work
+        // item to run on any machine the suite runs on, and short enough that a test that has to wait
+        // for a real deadline stays a test rather than a timeout.
+        var options = new HttpAssetTransportOptions { Timeout = TimeSpan.FromSeconds(2) };
         var handler = new FakeHttpMessageHandler { RespondAutomatically = false };
         using ServiceProvider provider = CreateProvider(options, handler);
 
         Task<ImageData> task = Load(provider, "https://slow.test/logo.png");
+
+        await handler.WaitForCountAsync(1);
 
         await Assert.ThrowsExactlyAsync<TimeoutException>(async () => await task);
         Assert.IsTrue(
@@ -98,6 +104,7 @@ public sealed class HttpAssetLoadFailureTests : HttpAssetLoadingTestBase
 
         Task<ImageData> task = Load(provider, "https://slow.test/dribble.png");
 
+        await handler.WaitForCountAsync(1);
         handler.RespondWith(0, new StreamContent(body));
 
         await Assert.ThrowsExactlyAsync<TimeoutException>(async () => await task);
