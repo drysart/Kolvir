@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Net.Http.Headers;
-using System.Security.Cryptography;
 using System.Text;
 
 namespace Kolvir.Feature.AssetLoading.Http;
@@ -85,31 +84,22 @@ internal sealed class HttpAssetCacheStore
         }
     }
 
-    /// <summary>Whether <paramref name="uri"/> currently has a fresh entry on disk.</summary>
+    /// <summary>Whether <paramref name="uri"/> currently has a fresh entry for these request headers.</summary>
     /// <param name="uri">The canonical URI to check.</param>
+    /// <param name="headers">The request headers that select a <c>Vary</c> variant.</param>
     /// <returns>True when a stored entry exists and is still within its freshness lifetime.</returns>
-    public bool HasFreshEntry(string uri)
+    public bool HasFreshEntry(string uri, HttpAssetRequestHeaders headers)
     {
         if (!IsEnabledFor(uri))
         {
             return false;
         }
 
-        string key;
-
-        try
-        {
-            key = ComputeKey(uri);
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-
         lock (_sync)
         {
-            return _entries.TryGetValue(key, out CacheEntry? entry)
-                && IsFresh(entry.Metadata, DateTimeOffset.UtcNow);
+            CacheEntry? entry = FindEntryLocked(uri, headers);
+
+            return entry is not null && IsFresh(entry.Metadata, DateTimeOffset.UtcNow);
         }
     }
 
@@ -118,9 +108,10 @@ internal sealed class HttpAssetCacheStore
     /// persisting the last-access stamp at most once per entry per run.
     /// </summary>
     /// <param name="uri">The canonical URI to open.</param>
+    /// <param name="headers">The request headers that select a <c>Vary</c> variant.</param>
     /// <param name="stream">The body stream, on a hit.</param>
     /// <returns>True when a fresh entry was opened; false when the caller should treat it as a miss.</returns>
-    public bool TryOpenFresh(string uri, out Stream? stream)
+    public bool TryOpenFresh(string uri, HttpAssetRequestHeaders headers, out Stream? stream)
     {
         stream = null;
 
@@ -129,20 +120,11 @@ internal sealed class HttpAssetCacheStore
             return false;
         }
 
-        string key;
-
-        try
-        {
-            key = ComputeKey(uri);
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-
         lock (_sync)
         {
-            if (!_entries.TryGetValue(key, out CacheEntry? entry))
+            CacheEntry? entry = FindEntryLocked(uri, headers);
+
+            if (entry is null)
             {
                 return false;
             }
@@ -202,14 +184,130 @@ internal sealed class HttpAssetCacheStore
     }
 
     /// <summary>
+    /// Finds the expired stored variant for <paramref name="uri"/> and returns its validators when it
+    /// can be revalidated.
+    /// </summary>
+    /// <param name="uri">The canonical URI being requested.</param>
+    /// <param name="headers">The request headers that select a <c>Vary</c> variant.</param>
+    /// <returns>The stored validators, or null when there is no matching stale entry or it has no
+    /// validator and should be treated as an ordinary miss.</returns>
+    public CacheValidation? TryGetRevalidation(string uri, HttpAssetRequestHeaders headers)
+    {
+        if (!IsEnabledFor(uri))
+        {
+            return null;
+        }
+
+        lock (_sync)
+        {
+            CacheEntry? entry = FindEntryLocked(uri, headers);
+
+            if (entry is null || IsFresh(entry.Metadata, DateTimeOffset.UtcNow))
+            {
+                return null;
+            }
+
+            CacheMetadata metadata = entry.Metadata;
+
+            if (string.IsNullOrWhiteSpace(metadata.ETag)
+                && string.IsNullOrWhiteSpace(metadata.LastModified))
+            {
+                return null;
+            }
+
+            return new CacheValidation(metadata.ETag, metadata.LastModified);
+        }
+    }
+
+    /// <summary>
+    /// Applies a <c>304 Not Modified</c> response to the matching stored variant, recomputing its
+    /// freshness from the 304 headers (falling back to stored values) and opening the stored body.
+    /// </summary>
+    /// <param name="uri">The canonical URI that was revalidated.</param>
+    /// <param name="headers">The request headers that select the <c>Vary</c> variant.</param>
+    /// <param name="response">The 304 response; its body is never read.</param>
+    /// <param name="stream">The stored body stream on success.</param>
+    /// <returns>False when the matching entry or its body cannot be served.</returns>
+    public bool TryRefreshFromNotModified(
+        string uri,
+        HttpAssetRequestHeaders headers,
+        HttpResponseMessage response,
+        out Stream? stream)
+    {
+        stream = null;
+
+        if (!IsEnabledFor(uri))
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            CacheEntry? entry = FindEntryLocked(uri, headers);
+
+            if (entry is null)
+            {
+                return false;
+            }
+
+            FileStream file;
+
+            try
+            {
+                file = new FileStream(
+                    entry.BodyPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    CopyBufferSize,
+                    FileOptions.Asynchronous);
+            }
+            catch (Exception ex) when (IsDiskFailure(ex))
+            {
+                RemoveEntryLocked(entry);
+                TryDelete(entry.BodyPath);
+                TryDelete(entry.MetaPath);
+
+                return false;
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            CacheMetadata refreshed = RefreshMetadata(entry.Metadata, response, now);
+            entry.Metadata = refreshed;
+            entry.OpenReaders++;
+            entry.LastAccessSequence = ++_sequence;
+            entry.StampedThisRun = true;
+
+            try
+            {
+                WriteMetadataAtomic(entry.MetaPath, Serialize(refreshed));
+            }
+            catch (Exception ex) when (IsDiskFailure(ex))
+            {
+                // The refreshed entry is still usable in memory; failing to update its sidecar is a
+                // missed optimization, not a load failure.
+                TryDelete(entry.MetaPath + ".tmp");
+            }
+
+            stream = new CacheReadStream(file, () => ReleaseReader(entry));
+
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Starts writing a response body to a temp file for <paramref name="uri"/>.
     /// </summary>
     /// <param name="uri">The canonical URI being stored.</param>
+    /// <param name="headers">The request headers that select a <c>Vary</c> variant.</param>
     /// <param name="response">The response whose headers describe freshness and validators. Its body is
     /// not read here.</param>
     /// <returns>The write session, or null when the cache cannot be written and the caller should fall
     /// back to the un-cached path.</returns>
-    public CacheWriteSession? BeginWrite(string uri, HttpResponseMessage response)
+    public CacheWriteSession? BeginWrite(
+        string uri,
+        HttpAssetRequestHeaders headers,
+        HttpResponseMessage response)
     {
         if (!IsEnabledFor(uri))
         {
@@ -225,8 +323,8 @@ internal sealed class HttpAssetCacheStore
                 return null;
             }
 
-            string key = ComputeKey(uri);
-            CacheMetadata metadata = CreateMetadata(uri, response);
+            CacheMetadata metadata = CreateMetadata(uri, headers, response);
+            string key = HttpAssetCacheKeys.ComputeKey(uri, metadata.Vary, headers);
 
             Directory.CreateDirectory(directory);
 
@@ -493,24 +591,35 @@ internal sealed class HttpAssetCacheStore
         }
     }
 
-    private static CacheMetadata CreateMetadata(string uri, HttpResponseMessage response)
+    private CacheEntry? FindEntryLocked(string uri, HttpAssetRequestHeaders headers)
+    {
+        foreach (CacheEntry entry in _entries.Values)
+        {
+            if (!string.Equals(entry.Metadata.Url, uri, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            string key = HttpAssetCacheKeys.ComputeKey(uri, entry.Metadata.Vary, headers);
+
+            if (string.Equals(key, entry.Key, StringComparison.Ordinal))
+            {
+                return entry;
+            }
+        }
+
+        return null;
+    }
+
+    private static CacheMetadata CreateMetadata(
+        string uri,
+        HttpAssetRequestHeaders headers,
+        HttpResponseMessage response)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         CacheControlHeaderValue? cacheControl = response.Headers.CacheControl;
-        DateTimeOffset? freshUntil = null;
-
-        if (cacheControl?.NoCache != true)
-        {
-            if (cacheControl?.MaxAge is TimeSpan maxAge)
-            {
-                freshUntil = now + maxAge;
-            }
-            else if (response.Content?.Headers.Expires is DateTimeOffset expires)
-            {
-                DateTimeOffset baseline = response.Headers.Date ?? now;
-                freshUntil = now + (expires - baseline);
-            }
-        }
+        DateTimeOffset? expires = response.Content?.Headers.Expires;
+        DateTimeOffset? date = response.Headers.Date;
 
         string? vary = response.Headers.Vary.Count == 0
             ? null
@@ -520,22 +629,89 @@ internal sealed class HttpAssetCacheStore
         {
             Url = uri,
             StoredAtUtc = now,
-            FreshUntilUtc = freshUntil,
+            FreshUntilUtc = ComputeFreshUntil(cacheControl, expires, date, now),
             LastAccessUtc = now,
             ETag = response.Headers.ETag?.ToString(),
             LastModified = response.Content?.Headers.LastModified?.ToString("O", CultureInfo.InvariantCulture),
             CacheControl = cacheControl?.ToString(),
-            ExpiresHeader = response.Content?.Headers.Expires?.ToString("O", CultureInfo.InvariantCulture),
+            ExpiresHeader = expires?.ToString("O", CultureInfo.InvariantCulture),
+            DateHeader = date?.ToString("O", CultureInfo.InvariantCulture),
             Vary = vary,
+            VaryValues = HttpAssetCacheKeys.FormatVaryValues(vary, headers),
             ContentLength = response.Content?.Headers.ContentLength,
         };
     }
 
+    private static CacheMetadata RefreshMetadata(
+        CacheMetadata stored,
+        HttpResponseMessage response,
+        DateTimeOffset now)
+    {
+        string? cacheControlText = response.Headers.CacheControl?.ToString() ?? stored.CacheControl;
+        string? expiresText = response.Content?.Headers.Expires?.ToString("O", CultureInfo.InvariantCulture)
+            ?? stored.ExpiresHeader;
+        string? dateText = response.Headers.Date?.ToString("O", CultureInfo.InvariantCulture)
+            ?? stored.DateHeader;
+
+        CacheControlHeaderValue? cacheControl = null;
+
+        if (!string.IsNullOrWhiteSpace(cacheControlText))
+        {
+            CacheControlHeaderValue.TryParse(cacheControlText, out cacheControl);
+        }
+
+        CacheMetadata refreshed = stored.Clone();
+        refreshed.StoredAtUtc = now;
+        refreshed.FreshUntilUtc = ComputeFreshUntil(
+            cacheControl,
+            ParseDate(expiresText),
+            ParseDate(dateText),
+            now);
+        refreshed.LastAccessUtc = now;
+        refreshed.ETag = response.Headers.ETag?.ToString() ?? stored.ETag;
+        refreshed.LastModified = response.Content?.Headers.LastModified?.ToString("O", CultureInfo.InvariantCulture)
+            ?? stored.LastModified;
+        refreshed.CacheControl = cacheControlText;
+        refreshed.ExpiresHeader = expiresText;
+        refreshed.DateHeader = dateText;
+
+        return refreshed;
+    }
+
+    private static DateTimeOffset? ComputeFreshUntil(
+        CacheControlHeaderValue? cacheControl,
+        DateTimeOffset? expires,
+        DateTimeOffset? date,
+        DateTimeOffset now)
+    {
+        if (cacheControl?.NoCache == true)
+        {
+            return null;
+        }
+
+        if (cacheControl?.MaxAge is TimeSpan maxAge)
+        {
+            return now + maxAge;
+        }
+
+        if (expires is DateTimeOffset expiresAt)
+        {
+            DateTimeOffset baseline = date ?? now;
+
+            return now + (expiresAt - baseline);
+        }
+
+        return null;
+    }
+
+    private static DateTimeOffset? ParseDate(string? text) =>
+        !string.IsNullOrWhiteSpace(text)
+        && DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsed)
+            ? parsed
+            : null;
+
     private static bool IsFresh(CacheMetadata metadata, DateTimeOffset now) =>
         metadata.FreshUntilUtc is DateTimeOffset freshUntil && now < freshUntil;
-
-    private static string ComputeKey(string uri) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(uri))).ToLowerInvariant();
 
     private static void WriteMetadataAtomic(string metaPath, string content)
     {
@@ -568,7 +744,9 @@ internal sealed class HttpAssetCacheStore
         builder.Append("lastModified=").Append(Encode(metadata.LastModified)).Append('\n');
         builder.Append("cacheControl=").Append(Encode(metadata.CacheControl)).Append('\n');
         builder.Append("expiresHeader=").Append(Encode(metadata.ExpiresHeader)).Append('\n');
+        builder.Append("date=").Append(Encode(metadata.DateHeader)).Append('\n');
         builder.Append("vary=").Append(Encode(metadata.Vary)).Append('\n');
+        builder.Append("varyValues=").Append(Encode(metadata.VaryValues)).Append('\n');
         builder.Append("contentLength=").Append(metadata.ContentLength?.ToString(CultureInfo.InvariantCulture)).Append('\n');
 
         return builder.ToString();
@@ -653,7 +831,9 @@ internal sealed class HttpAssetCacheStore
                 LastModified = Decode(values.GetValueOrDefault("lastModified")),
                 CacheControl = Decode(values.GetValueOrDefault("cacheControl")),
                 ExpiresHeader = Decode(values.GetValueOrDefault("expiresHeader")),
+                DateHeader = Decode(values.GetValueOrDefault("date")),
                 Vary = Decode(values.GetValueOrDefault("vary")),
+                VaryValues = Decode(values.GetValueOrDefault("varyValues")),
                 ContentLength = contentLength,
             };
         }
@@ -716,7 +896,7 @@ internal sealed class HttpAssetCacheStore
 
         public string MetaPath { get; }
 
-        public CacheMetadata Metadata { get; }
+        public CacheMetadata Metadata { get; set; }
 
         public int OpenReaders { get; set; }
 
@@ -811,11 +991,29 @@ internal sealed class CacheMetadata
 
     public string? ExpiresHeader { get; set; }
 
+    public string? DateHeader { get; set; }
+
     public string? Vary { get; set; }
+
+    public string? VaryValues { get; set; }
 
     public long? ContentLength { get; set; }
 
     public CacheMetadata Clone() => (CacheMetadata)MemberwiseClone();
+}
+
+/// <summary>The validators a stale cache entry sends on a conditional request.</summary>
+internal sealed class CacheValidation
+{
+    public CacheValidation(string? etag, string? lastModified)
+    {
+        ETag = etag;
+        LastModified = lastModified;
+    }
+
+    public string? ETag { get; }
+
+    public string? LastModified { get; }
 }
 
 /// <summary>

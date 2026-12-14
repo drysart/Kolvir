@@ -30,9 +30,7 @@ internal sealed class FakeRequest
     {
         Uri = request.RequestUri;
         Method = request.Method;
-        UserAgent = request.Headers.TryGetValues("User-Agent", out IEnumerable<string>? values)
-            ? string.Join(", ", values)
-            : null;
+        Headers = CaptureHeaders(request);
         Token = token;
 
         if (!observeCancellation)
@@ -57,7 +55,16 @@ internal sealed class FakeRequest
     public HttpMethod Method { get; }
 
     /// <summary>The raw <c>User-Agent</c> header, or null when none was sent.</summary>
-    public string? UserAgent { get; }
+    public string? UserAgent => GetHeader("User-Agent");
+
+    /// <summary>All request headers, keyed case-insensitively.</summary>
+    public IReadOnlyDictionary<string, string> Headers { get; }
+
+    /// <summary>Reads one captured request header.</summary>
+    /// <param name="name">The header name.</param>
+    /// <returns>The joined value, or null when the header was not sent.</returns>
+    public string? GetHeader(string name) =>
+        Headers.TryGetValue(name, out string? value) ? value : null;
 
     /// <summary>The token the loader sent the request with, which is the fetch's own.</summary>
     public CancellationToken Token { get; }
@@ -90,6 +97,18 @@ internal sealed class FakeRequest
 
     /// <summary>Stops the request the way an aborted connection does.</summary>
     private void Cancel() => _response.TrySetCanceled(Token);
+
+    private static IReadOnlyDictionary<string, string> CaptureHeaders(HttpRequestMessage request)
+    {
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
+        {
+            headers[header.Key] = string.Join(", ", header.Value);
+        }
+
+        return headers;
+    }
 }
 
 /// <summary>

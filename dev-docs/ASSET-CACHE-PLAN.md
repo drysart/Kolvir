@@ -1,6 +1,6 @@
 ﻿# HTTP asset cache and in-flight sharing
 
-Status: plan. Nothing here is implemented.
+Status: stages 1-3 shipped; stage 4 remains.
 
 This is phase 1 of the caching work: a cache at the HTTP transport layer, and one in-flight
 request per URI shared by every consumer. Phase 2 (decoded assets in a weak-reference cache) is
@@ -152,9 +152,9 @@ without asking the transport; one that would be a miss asks the transport's gate
 
 | # | Stage | What proves it |
 |---|---|---|
-| 1 | **Shared in-flight fetch (no disk).** One request per URI, joiners get their own stream over the growing body; ref-counted cancellation. | Two handles on one URI make one request and both read the same bytes; one cancelling leaves the other complete; the last cancelling aborts the request; a joiner arriving mid-body reads from 0 |
-| 2 | **Disk store + freshness.** Directory, metadata sidecars, `max-age`/`Expires`, LRU under `MaxBytes`, restart survives. | A fresh entry serves with no network call (the fake handler counts zero); restart serves the same entry; LRU prunes the least recently used until the limit fits; `no-store` is never stored |
-| 3 | **Revalidation.** Conditional requests, `304`, `Vary` in the key. | An expired entry with an `ETag` revalidates with `If-None-Match`; `304` refreshes metadata and serves stored bytes; `200` replaces the body; `Vary` separates two entries |
+| 1 | **Shared in-flight fetch (no disk).** One request per URI, joiners get their own stream over the growing body; ref-counted cancellation. **Shipped.** | Two handles on one URI make one request and both read the same bytes; one cancelling leaves the other complete; the last cancelling aborts the request; a joiner arriving mid-body reads from 0 |
+| 2 | **Disk store + freshness.** Directory, metadata sidecars, `max-age`/`Expires`, LRU under `MaxBytes`, restart survives. **Shipped.** | A fresh entry serves with no network call (the fake handler counts zero); restart serves the same entry; LRU prunes the least recently used until the limit fits; `no-store` is never stored |
+| 3 | **Revalidation.** Conditional requests, `304`, `Vary` in the key. **Shipped.** | An expired entry with an `ETag` revalidates with `If-None-Match`; `304` refreshes metadata and serves stored bytes without reading a body; `200` replaces the body; `Last-Modified` revalidates with `If-Modified-Since`; `Vary` separates two entries |
 | 4 | **Options and registration.** `AddHttpAssetCache`, `HttpAssetCacheOptions`, per-request opt-out. | Registering the cache is opt-in; an application without it behaves exactly as today; the suite covers the disabled path |
 
 Each stage lands on its own and leaves the packages usable.
