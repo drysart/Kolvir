@@ -95,4 +95,82 @@ public static class HttpAssetTransportServiceCollectionExtensions
 
         return services;
     }
+
+    /// <summary>
+    /// Opts this application into the HTTP asset disk cache in <paramref name="directory"/> with the
+    /// given byte limit.
+    /// </summary>
+    /// <param name="services">The collection being built.</param>
+    /// <param name="directory">The directory the cache owns. Required, with no default.</param>
+    /// <param name="maxBytes">The most bytes cached bodies may occupy. Required, and positive.</param>
+    /// <returns>The same collection, so calls can be chained.</returns>
+    /// <remarks>
+    /// The call is opt-in: an application that never calls it keeps the transport's own behaviour and
+    /// writes nothing to disk. Call it alongside <c>AddHttpAssetTransport()</c> or a convenience such
+    /// as <c>AddHttpAssetLoading()</c>.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="services"/> is null or
+    /// <paramref name="directory"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="directory"/> is empty.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxBytes"/> is zero or
+    /// negative.</exception>
+    public static IServiceCollection AddHttpAssetCache(
+        this IServiceCollection services,
+        string directory,
+        long maxBytes)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        return services.AddHttpAssetCache(new HttpAssetCacheOptions
+        {
+            Directory = directory,
+            MaxBytes = maxBytes,
+        });
+    }
+
+    /// <summary>
+    /// Opts this application into the HTTP asset disk cache with the given options, which stay live
+    /// for the application's life.
+    /// </summary>
+    /// <param name="services">The collection being built.</param>
+    /// <param name="options">
+    /// The settings. It is registered as an instance, so the caller keeps a reference to the same
+    /// object the cache reads; assigning to it later changes the running cache.
+    /// </param>
+    /// <returns>The same collection, so calls can be chained.</returns>
+    /// <remarks>
+    /// The first options registration wins, in the same way every other registration in this feature
+    /// is a <c>TryAdd</c>. Calling it again leaves one cache store.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="services"/> or
+    /// <paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException">The options have no directory.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The options have a non-positive
+    /// <see cref="HttpAssetCacheOptions.MaxBytes"/>.</exception>
+    public static IServiceCollection AddHttpAssetCache(
+        this IServiceCollection services,
+        HttpAssetCacheOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(options);
+
+        if (string.IsNullOrWhiteSpace(options.Directory))
+        {
+            throw new ArgumentException(
+                "HttpAssetCacheOptions.Directory is required and has no default.",
+                nameof(options));
+        }
+
+        if (options.MaxBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                "HttpAssetCacheOptions.MaxBytes is required and must be positive.");
+        }
+
+        services.TryAddSingleton(options);
+        services.TryAddSingleton<HttpAssetCacheStore>();
+
+        return services;
+    }
 }

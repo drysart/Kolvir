@@ -46,7 +46,7 @@ internal sealed class HttpAssetFetchHandle : IAssetFetch
     /// <remarks>Asking changes nothing: the count moves when <see cref="FetchAsync"/> runs, which is
     /// what keeps the manager's walk from overshooting (dev-docs/ASSET-LOADING.md section 4.2).
     /// </remarks>
-    public bool CanLoadNow => _transport.CanLoadNow(Host);
+    public bool CanLoadNow => _transport.CanLoadNow(_uri, Host);
 
     /// <inheritdoc/>
     public IDisposable AddCanLoadNowChangedHandler(Action<object> handler)

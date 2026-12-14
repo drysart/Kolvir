@@ -7,9 +7,12 @@ namespace Kolvir.Feature.AssetLoading.Http;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The body is pumped once, on a pool thread, through a <see cref="TimeoutStream"/> of its own, into a
-/// growing in-memory buffer. Every consumer gets its own forward-only reader over that buffer, starting
-/// at position zero, so a decoder that joins late can still read the bytes it missed.
+/// The body is pumped once, on a pool thread, through a <see cref="TimeoutStream"/> of its own. With
+/// the disk cache opted in, it is appended to the cache entry's temp file and flushed so every reader
+/// can follow the growing file at its own position; without it, it grows in an in-memory buffer. A
+/// disk failure in the middle of the pump falls back to a memory tail, so the load still succeeds.
+/// Every consumer gets its own forward-only reader starting at position zero, so a decoder that joins
+/// late can still read the bytes it missed.
 /// </para>
 /// <para>
 /// The network request is ref-counted by the consumers attached to it. One consumer leaving leaves the
@@ -35,6 +38,12 @@ internal sealed class SharedHttpFetch
     private TaskCompletionSource _currentSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _length;
     private int _lastChunkLength;
+    private long _memoryStart;
+    private long _fileLength;
+    private string? _filePath;
+    private CacheWriteSession? _cacheSession;
+    private bool _fileMode;
+    private bool _diskFailed;
     private State _state = State.Running;
     private Exception? _failure;
     private bool _finishedOnce;
@@ -181,6 +190,28 @@ internal sealed class SharedHttpFetch
     /// <param name="consumer">The registered consumer.</param>
     /// <returns>A reader starting at position zero.</returns>
     public Stream CreateReader(Consumer consumer) => new Reader(this, consumer);
+
+    /// <summary>Turns this fetch into a file-backed one writing the cache entry's temp body.</summary>
+    /// <param name="session">The cache write session that owns the temp file.</param>
+    /// <returns>False when the fetch already ended or was already file-backed; the caller should abort
+    /// the session.</returns>
+    public bool UseFile(CacheWriteSession session)
+    {
+        lock (_sync)
+        {
+            if (_state != State.Running || _finishedOnce || _fileMode)
+            {
+                return false;
+            }
+
+            _fileMode = true;
+            _memoryStart = long.MaxValue;
+            _cacheSession = session;
+            _filePath = session.TempBodyPath;
+
+            return true;
+        }
+    }
 
     /// <summary>Hands the body and linked request token to the pump and starts it on a pool thread.</summary>
     /// <param name="body">The deadline-owning body stream.</param>
@@ -360,12 +391,15 @@ internal sealed class SharedHttpFetch
     public void Abandon()
     {
         Consumer[] consumers;
+        CacheWriteSession? session;
 
         lock (_sync)
         {
             _state = State.Canceled;
             consumers = [.. _consumers];
             _consumers.Clear();
+            session = _cacheSession;
+            _cacheSession = null;
 
             foreach (Consumer consumer in consumers)
             {
@@ -378,6 +412,18 @@ internal sealed class SharedHttpFetch
         foreach (Consumer consumer in consumers)
         {
             consumer.Registration.Dispose();
+        }
+
+        if (session is not null)
+        {
+            try
+            {
+                session.Abort();
+            }
+            catch (Exception)
+            {
+                // Abandoning an unattached fetch must not turn into a load failure.
+            }
         }
 
         try
@@ -464,7 +510,7 @@ internal sealed class SharedHttpFetch
         }
     }
 
-    /// <summary>Appends bytes to the growing buffer and wakes every waiting reader.</summary>
+    /// <summary>Appends bytes to the growing file or memory tail and wakes every waiting reader.</summary>
     private void Append(ReadOnlySpan<byte> data)
     {
         lock (_sync)
@@ -472,6 +518,27 @@ internal sealed class SharedHttpFetch
             if (_state != State.Running)
             {
                 return;
+            }
+
+            if (_fileMode)
+            {
+                if (!_diskFailed && _cacheSession is not null && _cacheSession.TryAppend(data))
+                {
+                    _fileLength += data.Length;
+                    _length += data.Length;
+                    SignalLocked();
+
+                    return;
+                }
+
+                if (!_diskFailed)
+                {
+                    // A failed disk write turns the rest of the body into the memory tail. Bytes already
+                    // served from the file stay there; readers switch to memory at this offset, so the
+                    // load continues even though the entry will not be stored.
+                    _diskFailed = true;
+                    _memoryStart = _length;
+                }
             }
 
             while (!data.IsEmpty)
@@ -495,14 +562,13 @@ internal sealed class SharedHttpFetch
         }
     }
 
-    /// <summary>Copies buffered bytes from <paramref name="position"/> into <paramref name="destination"/>.
-    /// </summary>
-    private int CopyLocked(long position, Span<byte> destination, int count)
+    /// <summary>Copies buffered memory-tail bytes from <paramref name="position"/> into
+    /// <paramref name="destination"/>.</summary>
+    private void CopyMemoryLocked(long position, Span<byte> destination, int count)
     {
-        int toCopy = (int)Math.Min(count, _length - position);
-        int remaining = toCopy;
+        int remaining = count;
         int destinationOffset = 0;
-        long cursor = position;
+        long cursor = position - _memoryStart;
 
         while (remaining > 0)
         {
@@ -516,8 +582,6 @@ internal sealed class SharedHttpFetch
             destinationOffset += take;
             remaining -= take;
         }
-
-        return toCopy;
     }
 
     /// <summary>Completes the fetch once, waking readers and releasing the transport resources.</summary>
@@ -525,6 +589,9 @@ internal sealed class SharedHttpFetch
     {
         TimeoutStream? body;
         CancellationTokenSource? linked;
+        CacheWriteSession? session;
+        long finalLength;
+        bool completeCache;
         bool alreadyFinished;
 
         lock (_sync)
@@ -540,6 +607,10 @@ internal sealed class SharedHttpFetch
             _body = null;
             linked = _linked;
             _linked = null;
+            session = _cacheSession;
+            _cacheSession = null;
+            finalLength = _length;
+            completeCache = state == State.Completed && _fileMode && !_diskFailed;
         }
 
         if (alreadyFinished)
@@ -568,6 +639,32 @@ internal sealed class SharedHttpFetch
             catch (ObjectDisposedException)
             {
                 // The linked source was already released.
+            }
+        }
+
+        if (session is not null)
+        {
+            try
+            {
+                if (completeCache)
+                {
+                    session.Complete(finalLength);
+                }
+                else
+                {
+                    session.Abort();
+                }
+            }
+            catch (Exception)
+            {
+                try
+                {
+                    session.Abort();
+                }
+                catch (Exception)
+                {
+                    // Disk cleanup is best-effort; a failed cache write never fails the load.
+                }
             }
         }
 
@@ -634,11 +731,12 @@ internal sealed class SharedHttpFetch
         public bool IsReleased;
     }
 
-    /// <summary>One consumer's forward-only reader over the shared body buffer.</summary>
+    /// <summary>One consumer's forward-only reader over the shared body (file and/or memory tail).</summary>
     private sealed class Reader : Stream
     {
         private readonly SharedHttpFetch _owner;
         private readonly Consumer _consumer;
+        private readonly FileStream? _file;
         private long _position;
         private int _disposed;
 
@@ -646,6 +744,31 @@ internal sealed class SharedHttpFetch
         {
             _owner = owner;
             _consumer = consumer;
+
+            string? path;
+
+            lock (owner._sync)
+            {
+                path = owner._filePath;
+            }
+
+            if (path is not null)
+            {
+                try
+                {
+                    _file = new FileStream(
+                        path,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete,
+                        PumpBufferSize,
+                        FileOptions.Asynchronous);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _file = null;
+                }
+            }
         }
 
         public override bool CanRead => Volatile.Read(ref _disposed) == 0;
@@ -654,8 +777,21 @@ internal sealed class SharedHttpFetch
 
         public override bool CanWrite => false;
 
-        public override long Length =>
-            throw new NotSupportedException("A shared response body has no length to ask for here.");
+        public override long Length
+        {
+            get
+            {
+                lock (_owner._sync)
+                {
+                    if (_owner._state == State.Completed)
+                    {
+                        return _owner._length;
+                    }
+                }
+
+                throw new NotSupportedException("A shared response body has no length to ask for here.");
+            }
+        }
 
         public override long Position
         {
@@ -681,36 +817,66 @@ internal sealed class SharedHttpFetch
 
             _consumer.Token.ThrowIfCancellationRequested();
 
-            lock (_owner._sync)
+            while (true)
             {
-                long available = _owner._length - _position;
+                int fileCount = 0;
+                Task? signal = null;
 
-                if (available > 0)
+                lock (_owner._sync)
                 {
-                    int read = _owner.CopyLocked(_position, buffer, buffer.Length);
+                    if (_position < _owner._fileLength)
+                    {
+                        fileCount = (int)Math.Min(buffer.Length, _owner._fileLength - _position);
+                    }
+                    else if (_position >= _owner._memoryStart && _position < _owner._length)
+                    {
+                        int memoryCount = (int)Math.Min(buffer.Length, _owner._length - _position);
+
+                        _owner.CopyMemoryLocked(_position, buffer[..memoryCount], memoryCount);
+                        _position += memoryCount;
+
+                        return memoryCount;
+                    }
+                    else
+                    {
+                        if (_owner._state == State.Completed)
+                        {
+                            return 0;
+                        }
+
+                        if (_owner._state == State.Failed)
+                        {
+                            ThrowFailure(_owner._failure);
+                        }
+
+                        if (_owner._state == State.Canceled)
+                        {
+                            throw new OperationCanceledException(_consumer.Token);
+                        }
+
+                        signal = _owner._currentSignal.Task;
+                    }
+                }
+
+                if (fileCount > 0)
+                {
+                    FileStream file = _file
+                        ?? throw new IOException("The cached response body file could not be opened.");
+
+                    int read = file.Read(buffer[..fileCount]);
+
+                    if (read == 0)
+                    {
+                        throw new IOException("The cached response body ended before its recorded length.");
+                    }
+
                     _position += read;
 
                     return read;
                 }
 
-                if (_owner._state == State.Completed)
-                {
-                    return 0;
-                }
-
-                if (_owner._state == State.Failed)
-                {
-                    ThrowFailure(_owner._failure);
-                }
-
-                if (_owner._state == State.Canceled)
-                {
-                    throw new OperationCanceledException(_consumer.Token);
-                }
-
-                // Only already-buffered bytes are delivered by the synchronous path. Waiting here
-                // would block the thread a fake body is fed from; async readers wait on the signal.
-                return 0;
+                signal!.GetAwaiter().GetResult();
+                _consumer.Token.ThrowIfCancellationRequested();
             }
         }
 
@@ -749,39 +915,63 @@ internal sealed class SharedHttpFetch
                 _consumer.Token.ThrowIfCancellationRequested();
                 cancellationToken.ThrowIfCancellationRequested();
 
-                Task signal;
+                int fileCount = 0;
+                Task? signal = null;
 
                 lock (_owner._sync)
                 {
-                    long available = _owner._length - _position;
-
-                    if (available > 0)
+                    if (_position < _owner._fileLength)
                     {
-                        int read = _owner.CopyLocked(_position, buffer.Span, buffer.Length);
-                        _position += read;
-
-                        return read;
+                        fileCount = (int)Math.Min(buffer.Length, _owner._fileLength - _position);
                     }
-
-                    if (_owner._state == State.Completed)
+                    else if (_position >= _owner._memoryStart && _position < _owner._length)
                     {
-                        return 0;
-                    }
+                        int memoryCount = (int)Math.Min(buffer.Length, _owner._length - _position);
 
-                    if (_owner._state == State.Failed)
+                        _owner.CopyMemoryLocked(_position, buffer.Span[..memoryCount], memoryCount);
+                        _position += memoryCount;
+
+                        return memoryCount;
+                    }
+                    else
                     {
-                        ThrowFailure(_owner._failure);
-                    }
+                        if (_owner._state == State.Completed)
+                        {
+                            return 0;
+                        }
 
-                    if (_owner._state == State.Canceled)
-                    {
-                        throw new OperationCanceledException(_consumer.Token);
-                    }
+                        if (_owner._state == State.Failed)
+                        {
+                            ThrowFailure(_owner._failure);
+                        }
 
-                    signal = _owner._currentSignal.Task;
+                        if (_owner._state == State.Canceled)
+                        {
+                            throw new OperationCanceledException(_consumer.Token);
+                        }
+
+                        signal = _owner._currentSignal.Task;
+                    }
                 }
 
-                await signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (fileCount > 0)
+                {
+                    FileStream file = _file
+                        ?? throw new IOException("The cached response body file could not be opened.");
+
+                    int read = await file.ReadAsync(buffer[..fileCount], cancellationToken).ConfigureAwait(false);
+
+                    if (read == 0)
+                    {
+                        throw new IOException("The cached response body ended before its recorded length.");
+                    }
+
+                    _position += read;
+
+                    return read;
+                }
+
+                await signal!.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -802,6 +992,15 @@ internal sealed class SharedHttpFetch
         {
             if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
             {
+                try
+                {
+                    _file?.Dispose();
+                }
+                catch (Exception)
+                {
+                    // Closing a reader during teardown cannot produce a useful failure.
+                }
+
                 _owner.ReleaseConsumer(_consumer);
             }
 
