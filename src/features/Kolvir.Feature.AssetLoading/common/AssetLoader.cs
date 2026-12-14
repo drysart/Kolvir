@@ -154,11 +154,98 @@ internal sealed class AssetLoader<TResult> : IAssetLoader<TResult>
     /// (dev-docs/ASSET-LOADING.md sections 3.4 and 3.12).
     /// </para>
     /// </remarks>
-    public async Task<TResult> LoadAsync(CancellationToken cancellationToken)
+    public Task<TResult> LoadAsync(CancellationToken cancellationToken)
     {
-        using AssetContent content = await _fetch.FetchAsync(cancellationToken);
+        var completion = new TaskCompletionSource<TResult>();
 
-        return await _decoder.DecodeAsync(content, cancellationToken);
+        _ = CompleteAsync(completion, cancellationToken);
+
+        return completion.Task;
+    }
+
+    /// <summary>
+    /// Fetches, decodes, and reports the outcome on <paramref name="completion"/>.
+    /// </summary>
+    /// <param name="completion">The task the manager reads.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <remarks>
+    /// The waits are <c>WhenAny</c> rather than <c>await</c> on purpose. Awaiting these tasks directly
+    /// throws on the thread that resumed the wait - which for this stack is the UI thread - and every
+    /// abandoned load would raise a first-chance exception there, which is what a debugger turns into a
+    /// stall (dev-docs/ASSET-MANAGER-PLAN.md, M5). Cancellation and failure are outcomes to set on the
+    /// task the manager reads, not exceptions to raise on the thread that awaited them.
+    /// </remarks>
+    private async Task CompleteAsync(TaskCompletionSource<TResult> completion, CancellationToken cancellationToken)
+    {
+        Task<AssetContent> fetch = _fetch.FetchAsync(cancellationToken);
+
+        await Task.WhenAny(fetch);
+
+        if (fetch.IsCanceled)
+        {
+            completion.SetCanceled(cancellationToken);
+
+            return;
+        }
+
+        if (fetch.IsFaulted)
+        {
+            completion.SetException(fetch.Exception!.InnerException ?? fetch.Exception!);
+
+            return;
+        }
+
+        TResult? result = default;
+        Exception? error = null;
+        bool canceled = false;
+
+        // The content is disposed before the completion is set, so a caller that resumes inline on its
+        // result sees the stream already closed rather than racing the `using` (section 3.4).
+        using (AssetContent content = fetch.Result)
+        {
+            Task<TResult>? decode;
+
+            try
+            {
+                decode = _decoder.DecodeAsync(content, cancellationToken);
+            }
+            catch (Exception thrown)
+            {
+                error = thrown;
+                decode = null;
+            }
+
+            if (decode is not null)
+            {
+                await Task.WhenAny(decode);
+
+                if (decode.IsCanceled)
+                {
+                    canceled = true;
+                }
+                else if (decode.IsFaulted)
+                {
+                    error = decode.Exception!.InnerException ?? decode.Exception!;
+                }
+                else
+                {
+                    result = decode.Result;
+                }
+            }
+        }
+
+        if (canceled)
+        {
+            completion.SetCanceled(cancellationToken);
+        }
+        else if (error is not null)
+        {
+            completion.SetException(error);
+        }
+        else
+        {
+            completion.SetResult(result!);
+        }
     }
 
     /// <inheritdoc/>

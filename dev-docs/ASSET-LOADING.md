@@ -1,4 +1,4 @@
-# Asset loading - design note
+﻿# Asset loading - design note
 
 Status: **shipped feature; the manager, the `Image` integration, the HTTP transport, the two decoders
 and the demo page are all in the tree.** Rung: **3**, and there are four packages:
@@ -605,6 +605,18 @@ rather than nest, and the queue is what keeps the chain flat
 (`src/features/Kolvir.Feature.Observables/common/ObservableChangeBatch.cs`).
 
 ### 3.9 Cancellation is the manager's guarantee, not the loader's
+
+**Amendment: a cancellation is an outcome the stack reads, not an exception it raises.** Three places
+used to await a task that may be cancelled - the control integration waiting for the manager, the
+manager waiting for its loader, and the loader waiting for its fetch and decode. Each of those throws
+TaskCanceledException on whichever thread resumed the wait, which for the first two is the UI thread,
+and a debugger pays per first-chance exception there: measured on the probe app, ~230 of them per session
+change was what turned a session switch into a multi-second frame. They now wait with Task.WhenAny and
+read IsCanceled / IsFaulted / the result, which is the same outcome with nothing thrown. First-chance
+exceptions per session change fell from ~95-245 to ~18, and the ones on the UI thread from ~113 to ~1.6.
+The work still stops: the token is still cancelled, the connection is still aborted, and a queued request
+still never reaches its loader (see the note below).
+
 
 A loader may ignore the token entirely, and some will - a loader over an already-open stream has
 nothing to cancel. So the manager cannot rely on any loader honouring it. Three things follow, and

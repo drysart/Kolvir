@@ -378,13 +378,24 @@ internal sealed class AssetLoadManager : IAssetLoadManager
         object? result = null;
         Exception? error = null;
 
-        try
+        // Waited through WhenAny so the wait cannot throw. Awaiting the loader's task directly throws
+        // its cancellation or failure on whichever thread resumed the await, which in an application is
+        // the UI thread - one first-chance exception per abandoned load, which is what a debugger turns
+        // into a stall (dev-docs/ASSET-MANAGER-PLAN.md, M5). The outcome is a fact about the task, and
+        // it is read rather than caught.
+        await Task.WhenAny(underlying);
+
+        if (underlying.IsFaulted)
         {
-            result = await underlying;
+            error = underlying.Exception!.InnerException ?? underlying.Exception!;
         }
-        catch (Exception exception)
+        else if (underlying.IsCanceled)
         {
-            error = exception;
+            error = new TaskCanceledException("The load was cancelled.", null, request.CancellationToken);
+        }
+        else
+        {
+            result = underlying.Result;
         }
 
         OnUnderlyingCompleted(request, result, error);

@@ -410,13 +410,11 @@ internal sealed class ImageSourceLoadingState
 
         try
         {
-            data = await task;
-        }
-        catch (OperationCanceledException) when (task.IsCanceled)
-        {
-            // The caller's own cancellation, which is what a superseded, detached or disposed load
-            // produces. It is not a failure and the control has already moved on.
-            return;
+            // Waited through WhenAny so the wait itself cannot throw: a cancellation is an outcome to
+            // read, not an exception to catch. Awaiting the task directly would throw on the UI thread
+            // for every abandoned load, and a debugger pays per first-chance exception on the thread
+            // that awaited it (dev-docs/ASSET-MANAGER-PLAN.md, M6).
+            await Task.WhenAny(task);
         }
         catch (Exception error)
         {
@@ -425,7 +423,21 @@ internal sealed class ImageSourceLoadingState
             return;
         }
 
-        state.Load(image, request, data);
+        if (task.IsCanceled)
+        {
+            // The caller's own cancellation, which is what a superseded, detached or disposed load
+            // produces. It is not a failure and the control has already moved on.
+            return;
+        }
+
+        if (task.IsFaulted)
+        {
+            state.Fail(image, request, task.Exception!.InnerException ?? task.Exception!);
+
+            return;
+        }
+
+        state.Load(image, request, task.Result);
     }
 
     /// <summary>Settles a loaded image into the control.</summary>
