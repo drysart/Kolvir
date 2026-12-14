@@ -1,4 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
+using System.Net;
 using System.Net.Http.Headers;
 
 namespace Kolvir.Feature.AssetLoading.Http;
@@ -20,8 +22,10 @@ namespace Kolvir.Feature.AssetLoading.Http;
 /// no <c>no-store</c>/<c>Vary: *</c> is therefore pumped once and every consumer joins with a reader
 /// of its own starting at zero. When the application opted into the disk cache, the shared body is
 /// the cache entry's growing file and successful completions promote it to a fresh entry; without
-/// the cache it grows in memory. A response without cache headers (or excluded by those headers)
-/// keeps the old behaviour: its own request, its own slot and its own stream.
+/// the cache it grows in memory. A stale entry with validators revalidates conditionally, and a
+/// <c>304</c> refreshes its metadata and serves the stored bytes without a body read. A response
+/// without cache headers (or excluded by those headers) keeps the old behaviour: its own request,
+/// its own slot and its own stream.
 /// </para>
 /// <para>
 /// <b>Capacity counts network requests, and a shared slot comes back when its body is read.</b> A
@@ -130,14 +134,17 @@ internal sealed class HttpAssetTransport : IAssetTransport
     /// both caps have room.</returns>
     internal bool CanLoadNow(string uri, string host)
     {
-        if (_cache is not null && _cache.HasFreshEntry(uri))
+        HttpAssetRequestHeaders headers = SnapshotRequestHeaders();
+        string sharedKey = BuildSharedKey(uri, headers);
+
+        if (_cache is not null && _cache.HasFreshEntry(uri, headers))
         {
             return true;
         }
 
         lock (_sync)
         {
-            if (_shared.TryGetValue(uri, out SharedHttpFetch? shared) && shared.IsRunning)
+            if (_shared.TryGetValue(sharedKey, out SharedHttpFetch? shared) && shared.IsRunning)
             {
                 return true;
             }
@@ -169,7 +176,10 @@ internal sealed class HttpAssetTransport : IAssetTransport
         string host,
         CancellationToken cancellationToken)
     {
-        if (_cache is not null && _cache.TryOpenFresh(uri, out Stream? cached))
+        HttpAssetRequestHeaders headers = SnapshotRequestHeaders();
+        string sharedKey = BuildSharedKey(uri, headers);
+
+        if (_cache is not null && _cache.TryOpenFresh(uri, headers, out Stream? cached))
         {
             lock (_sync)
             {
@@ -193,7 +203,7 @@ internal sealed class HttpAssetTransport : IAssetTransport
         {
             RemoveWaiter(handle);
 
-            if (_shared.TryGetValue(uri, out SharedHttpFetch? shared))
+            if (_shared.TryGetValue(sharedKey, out SharedHttpFetch? shared))
             {
                 SharedHttpFetch.JoinOutcome outcome = shared.TryJoin(
                     cancellationToken,
@@ -215,7 +225,7 @@ internal sealed class HttpAssetTransport : IAssetTransport
 
                 // The shared fetch ended between the lookup and the join; drop the stale entry and
                 // start this consumer's own request.
-                _shared.Remove(uri);
+                _shared.Remove(sharedKey);
             }
 
             if (_inFlight >= _options.MaxConcurrentRequests
@@ -231,13 +241,19 @@ internal sealed class HttpAssetTransport : IAssetTransport
             _perHost[host] = HostCount(host) + 1;
         }
 
-        return DownloadAsync(uri, host, cancellationToken);
+        CacheValidation? validation = _cache?.TryGetRevalidation(uri, headers);
+
+        return DownloadAsync(uri, host, sharedKey, headers, validation, cancellationToken);
     }
 
     /// <summary>Sends the request, and either starts a shared fetch or hands an unshared body over
     /// under a deadline that follows it.</summary>
     /// <param name="uri">The canonical URI to ask for.</param>
     /// <param name="host">The host whose slot this request owns until it is released.</param>
+    /// <param name="sharedKey">The URI and request variant this fetch is registered under.</param>
+    /// <param name="headers">The request headers that select a <c>Vary</c> variant.</param>
+    /// <param name="validation">Validators to send when a stale entry is being revalidated, or null
+    /// for an unconditional request.</param>
     /// <param name="cancellationToken">The caller's token.</param>
     /// <returns>The body. A shared body releases its single slot when the pump finishes reading it;
     /// an unshared body releases its slot when the content stops being the transport's.</returns>
@@ -246,7 +262,13 @@ internal sealed class HttpAssetTransport : IAssetTransport
     /// content has nothing left that could release it later. The pump reads a shared body through its
     /// own <see cref="TimeoutStream"/>, so the deadline and detach semantics are unchanged.
     /// </remarks>
-    private async Task<AssetContent> DownloadAsync(string uri, string host, CancellationToken cancellationToken)
+    private async Task<AssetContent> DownloadAsync(
+        string uri,
+        string host,
+        string sharedKey,
+        HttpAssetRequestHeaders headers,
+        CacheValidation? validation,
+        CancellationToken cancellationToken)
     {
         int released = 0;
 
@@ -273,7 +295,7 @@ internal sealed class HttpAssetTransport : IAssetTransport
 
         shared = new SharedHttpFetch(uri, () =>
         {
-            RemoveShared(uri, shared!);
+            RemoveShared(sharedKey, shared!);
             Release();
         });
 
@@ -295,7 +317,7 @@ internal sealed class HttpAssetTransport : IAssetTransport
         {
             // Started, not run: everything this submits happens on a pool thread. See SendAsync for
             // why the send cannot be allowed to begin on the thread that asked for it.
-            response = await Task.Run(() => SendAsync(uri, linked.Token), linked.Token).ConfigureAwait(false);
+            response = await Task.Run(() => SendAsync(uri, validation, linked.Token), linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested && !shared.IsAborted)
         {
@@ -324,6 +346,34 @@ internal sealed class HttpAssetTransport : IAssetTransport
 
         try
         {
+            if (validation is not null && response.StatusCode == HttpStatusCode.NotModified)
+            {
+                if (_cache is not null
+                    && _cache.TryRefreshFromNotModified(uri, headers, response, out Stream? refreshed))
+                {
+                    response.Dispose();
+                    linked.Dispose();
+                    shared.Abandon();
+                    deadline.Dispose();
+                    Release();
+
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        refreshed!.Dispose();
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    return new AssetContent(refreshed!);
+                }
+
+                // The stored bytes could not be opened (a disk failure). A 304 cannot serve a body, so
+                // fall back to an unconditional request rather than failing the load.
+                response.Dispose();
+                response = await Task.Run(
+                    () => SendAsync(uri, validation: null, linked.Token),
+                    linked.Token).ConfigureAwait(false);
+            }
+
             response.EnsureSuccessStatusCode();
 
             Stream body = await response.Content.ReadAsStreamAsync(shared.AbortToken).ConfigureAwait(false);
@@ -339,16 +389,16 @@ internal sealed class HttpAssetTransport : IAssetTransport
 
             if (_cache is not null && _cache.IsEnabledFor(uri))
             {
-                cacheSession = _cache.BeginWrite(uri, response);
+                cacheSession = _cache.BeginWrite(uri, headers, response);
             }
 
             bool registered = false;
 
             lock (_sync)
             {
-                if (!_shared.TryGetValue(uri, out SharedHttpFetch? existing) || !existing.IsRunning)
+                if (!_shared.TryGetValue(sharedKey, out SharedHttpFetch? existing) || !existing.IsRunning)
                 {
-                    _shared[uri] = shared;
+                    _shared[sharedKey] = shared;
                     registered = true;
                 }
             }
@@ -375,7 +425,7 @@ internal sealed class HttpAssetTransport : IAssetTransport
                 cacheSession.Abort();
                 cacheSession = null;
                 shared.Abandon();
-                RemoveShared(uri, shared);
+                RemoveShared(sharedKey, shared);
                 linked.Dispose();
 
                 return new AssetContent(timeoutStream, released: Release, detached: timeoutStream.Disarm);
@@ -427,6 +477,7 @@ internal sealed class HttpAssetTransport : IAssetTransport
     /// <summary>Sends one request and returns the response, whose body the caller still has to read.
     /// </summary>
     /// <param name="uri">The canonical URI to ask for.</param>
+    /// <param name="validation">Stored validators for a conditional request, or null.</param>
     /// <param name="cancellationToken">The caller's token, already linked to the deadline.</param>
     /// <returns>The response, with its body unread.</returns>
     /// <remarks>
@@ -446,7 +497,10 @@ internal sealed class HttpAssetTransport : IAssetTransport
     /// response does not keep it alive, so nothing below this point reads it.
     /// </para>
     /// </remarks>
-    private async Task<HttpResponseMessage> SendAsync(string uri, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendAsync(
+        string uri,
+        CacheValidation? validation,
+        CancellationToken cancellationToken)
     {
         HttpClient client = EnsureClient(out bool isOurs);
 
@@ -464,10 +518,48 @@ internal sealed class HttpAssetTransport : IAssetTransport
             }
         }
 
+        if (validation?.ETag is { Length: > 0 } etag)
+        {
+            request.Headers.TryAddWithoutValidation("If-None-Match", etag);
+        }
+
+        if (validation?.LastModified is { Length: > 0 } lastModified
+            && DateTimeOffset.TryParse(
+                lastModified,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind,
+                out DateTimeOffset modified))
+        {
+            request.Headers.TryAddWithoutValidation(
+                "If-Modified-Since",
+                modified.ToUniversalTime().ToString("R", CultureInfo.InvariantCulture));
+        }
+
         return await client
             .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
     }
+
+    /// <summary>Snapshots the headers this transport will send on a request.</summary>
+    /// <returns>The request-header snapshot used for cache keys and variant identity.</returns>
+    private HttpAssetRequestHeaders SnapshotRequestHeaders()
+    {
+        HttpClient? supplied = _options.HttpClient;
+
+        if (supplied is not null)
+        {
+            return HttpAssetRequestHeaders.FromRequestHeaders(supplied.DefaultRequestHeaders);
+        }
+
+        return HttpAssetRequestHeaders.FromSingle("User-Agent", _options.UserAgent);
+    }
+
+    /// <summary>Builds the in-flight key for one URI and request variant.</summary>
+    /// <param name="uri">The canonical URI.</param>
+    /// <param name="headers">The request headers.</param>
+    /// <returns>The shared-fetch dictionary key.</returns>
+    private static string BuildSharedKey(string uri, HttpAssetRequestHeaders headers) =>
+        headers.Identity.Length == 0 ? uri : uri + "\n" + headers.Identity;
 
     /// <summary>
     /// Chooses the transport once, on the first request, and never changes it afterwards.
@@ -673,15 +765,15 @@ internal sealed class HttpAssetTransport : IAssetTransport
     }
 
     /// <summary>Forgets a shared fetch once it has ended.</summary>
-    /// <param name="uri">The canonical URI it was registered under.</param>
+    /// <param name="sharedKey">The URI and request variant it was registered under.</param>
     /// <param name="shared">The shared fetch that ended.</param>
-    private void RemoveShared(string uri, SharedHttpFetch shared)
+    private void RemoveShared(string sharedKey, SharedHttpFetch shared)
     {
         lock (_sync)
         {
-            if (_shared.TryGetValue(uri, out SharedHttpFetch? existing) && ReferenceEquals(existing, shared))
+            if (_shared.TryGetValue(sharedKey, out SharedHttpFetch? existing) && ReferenceEquals(existing, shared))
             {
-                _shared.Remove(uri);
+                _shared.Remove(sharedKey);
             }
         }
     }
@@ -692,8 +784,8 @@ internal sealed class HttpAssetTransport : IAssetTransport
     /// <c>no-store</c> or <c>Vary: *</c>.</returns>
     /// <remarks>
     /// A response with no cache headers stays on the unshared path, which is today's behaviour. This
-    /// is the stage-1 gate for sharing; the disk store's freshness and revalidation rules build on the
-    /// same headers in later stages (dev-docs/ASSET-CACHE-PLAN.md C3).
+    /// is the sharing gate (dev-docs/ASSET-CACHE-PLAN.md C3); the disk store applies the same
+    /// <c>no-store</c> and <c>Vary: *</c> rules before writing.
     /// </remarks>
     private static bool IsShareable(HttpResponseMessage response)
     {
