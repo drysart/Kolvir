@@ -17,6 +17,60 @@ namespace Kolvir.Feature.AssetLoading.Tests;
 public sealed class AssetLoadIndexTests : AssetLoadingTestBase
 {
     [TestMethod]
+    public void AGateOpenedByAnotherHandlesNotificationIsStillFoundBehindAClosedHead()
+    {
+        IAssetLoadManager manager = CreateManager();
+        var started = new List<string>();
+
+        var visible = new FakeAssetLoader<string>(AssetLoadPriority.Visible, canLoadNow: false);
+        var background = new FakeAssetLoader<string>(AssetLoadPriority.Background, canLoadNow: false);
+
+        manager.LoadAsync(visible, () => started.Add("visible"), CancellationToken.None);
+        manager.LoadAsync(background, () => started.Add("background"), CancellationToken.None);
+
+        // Both answers changed because a shared slot freed, and neither handle said so itself: the
+        // transport raises from whichever handle it likes for a host-wide limit. The visible one is
+        // still shut; the background one can go, and it must not be missed for being behind the head.
+        background.CanLoadNow = true;
+
+        var other = new FakeAssetLoader<string>(canLoadNow: false);
+        manager.LoadAsync(other, null, CancellationToken.None);
+
+        // Any handle raising is enough: the transport does not promise it is the one whose answer changed.
+        other.SetCanLoadNow(false);
+
+        CollectionAssert.AreEqual(new[] { "background" }, started, "the open request behind a closed head still starts");
+        Assert.AreEqual(0, visible.LoadCount);
+    }
+
+    [TestMethod]
+    public void AVisibleRequestKeepsItsPlaceWhenAnotherHandlesNotificationWakesTheWalk()
+    {
+        IAssetLoadManager manager = CreateManager();
+        var started = new List<string>();
+
+        var first = new FakeAssetLoader<string>(AssetLoadPriority.Background, canLoadNow: false);
+        var second = new FakeAssetLoader<string>(AssetLoadPriority.Background, canLoadNow: false);
+
+        manager.LoadAsync(first, () => started.Add("first"), CancellationToken.None);
+        manager.LoadAsync(second, () => started.Add("second"), CancellationToken.None);
+
+        second.SetPriority(AssetLoadPriority.Visible);
+
+        // Both open silently, then an unrelated handle raises: the walk must see the visible one as
+        // visible rather than as whatever was indexed last.
+        first.CanLoadNow = true;
+        second.CanLoadNow = true;
+
+        var other = new FakeAssetLoader<string>(canLoadNow: false);
+        manager.LoadAsync(other, null, CancellationToken.None);
+
+        other.SetCanLoadNow(false);
+
+        CollectionAssert.AreEqual(new[] { "second", "first" }, started, "the visible request goes first");
+    }
+
+    [TestMethod]
     public void AGateThatOpensWithoutANotificationStartsWhenItIsTheHead()
     {
         IAssetLoadManager manager = CreateManager();
