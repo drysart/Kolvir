@@ -406,8 +406,6 @@ internal sealed class ImageSourceLoadingState
         object request,
         Task<ImageData> task)
     {
-        ImageData data;
-
         try
         {
             // Waited through WhenAny so the wait itself cannot throw: a cancellation is an outcome to
