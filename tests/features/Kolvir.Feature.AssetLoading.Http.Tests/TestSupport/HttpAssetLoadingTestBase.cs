@@ -59,6 +59,29 @@ public abstract class HttpAssetLoadingTestBase
         return provider;
     }
 
+    /// <summary>Builds the container an application would have, with the opt-in disk cache too.</summary>
+    /// <param name="options">The transport settings under test.</param>
+    /// <param name="handler">The fake transport.</param>
+    /// <param name="cacheOptions">The cache settings under test.</param>
+    /// <returns>The container, for resolving the manager and the provider.</returns>
+    protected ServiceProvider CreateCachedProvider(
+        HttpAssetTransportOptions options,
+        HttpMessageHandler handler,
+        HttpAssetCacheOptions cacheOptions)
+    {
+        options.MessageHandler = handler;
+
+        var services = new ServiceCollection();
+        services.AddSingleton<IImageDataFactory>(static _ => new ImageDataFactory());
+        services.AddHttpAssetLoading(options);
+        services.AddHttpAssetCache(cacheOptions);
+
+        ServiceProvider provider = services.BuildServiceProvider();
+        _providers.Add(provider);
+
+        return provider;
+    }
+
     /// <summary>The manager an application resolves, which is what schedules a handle.</summary>
     /// <param name="provider">The container.</param>
     /// <returns>The application's single manager.</returns>

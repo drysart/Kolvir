@@ -17,11 +17,11 @@ namespace Kolvir.Feature.AssetLoading.Http;
 /// <para>
 /// <b>One request per cacheable URI in flight, with readers over a shared body.</b> A stream has a
 /// position, so two decoders cannot read one stream; a response with a positive caching signal and
-/// no <c>no-store</c>/<c>Vary: *</c> is therefore pumped once into a growing buffer and every consumer
-/// joins with a reader of its own over that buffer. A response without cache headers (or excluded
-/// by those headers) keeps the old behaviour: its own request, its own slot and its own stream. The
-/// in-flight map lives in this transport for stage 1 of dev-docs/ASSET-CACHE-PLAN.md; the disk store
-/// is stage 2.
+/// no <c>no-store</c>/<c>Vary: *</c> is therefore pumped once and every consumer joins with a reader
+/// of its own starting at zero. When the application opted into the disk cache, the shared body is
+/// the cache entry's growing file and successful completions promote it to a fresh entry; without
+/// the cache it grows in memory. A response without cache headers (or excluded by those headers)
+/// keeps the old behaviour: its own request, its own slot and its own stream.
 /// </para>
 /// <para>
 /// <b>Capacity counts network requests, and a shared slot comes back when its body is read.</b> A
@@ -43,6 +43,7 @@ namespace Kolvir.Feature.AssetLoading.Http;
 internal sealed class HttpAssetTransport : IAssetTransport
 {
     private readonly HttpAssetTransportOptions _options;
+    private readonly HttpAssetCacheStore? _cache;
     private readonly object _sync = new();
     private readonly Dictionary<string, int> _perHost = new(StringComparer.Ordinal);
     private readonly List<WeakReference<HttpAssetFetchHandle>> _waiting = [];
@@ -52,14 +53,17 @@ internal sealed class HttpAssetTransport : IAssetTransport
     private bool _ownsClient;
     private int _inFlight;
 
-    /// <summary>Builds the transport the container resolves: the options and nothing else.</summary>
+    /// <summary>Builds the transport the container resolves: the options and the opt-in disk cache.</summary>
     /// <param name="options">The settings, which this transport reads live.</param>
+    /// <param name="cache">The disk cache store when the application called AddHttpAssetCache, or null
+    /// for an application that never opted in.</param>
     /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
-    public HttpAssetTransport(HttpAssetTransportOptions options)
+    public HttpAssetTransport(HttpAssetTransportOptions options, HttpAssetCacheStore? cache = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
         _options = options;
+        _cache = cache;
 
         // A limit going up is the one change that can admit work without a request ending. The options
         // object notifies after releasing its own lock, and this subscribes once, at construction, so
@@ -118,14 +122,26 @@ internal sealed class HttpAssetTransport : IAssetTransport
         return true;
     }
 
-    /// <summary>Whether a request to <paramref name="host"/> could start now, without reserving
+    /// <summary>Whether a request for <paramref name="uri"/> could start now, without reserving
     /// anything.</summary>
+    /// <param name="uri">The canonical URI the request would ask for.</param>
     /// <param name="host">The host the per-host limit is counted against.</param>
-    /// <returns>True when both caps have room.</returns>
-    internal bool CanLoadNow(string host)
+    /// <returns>True when the request is a fresh cache hit, can join an in-flight shared fetch, or
+    /// both caps have room.</returns>
+    internal bool CanLoadNow(string uri, string host)
     {
+        if (_cache is not null && _cache.HasFreshEntry(uri))
+        {
+            return true;
+        }
+
         lock (_sync)
         {
+            if (_shared.TryGetValue(uri, out SharedHttpFetch? shared) && shared.IsRunning)
+            {
+                return true;
+            }
+
             return _inFlight < _options.MaxConcurrentRequests
                 && HostCount(host) < _options.MaxConcurrentRequestsPerHost;
         }
@@ -153,6 +169,23 @@ internal sealed class HttpAssetTransport : IAssetTransport
         string host,
         CancellationToken cancellationToken)
     {
+        if (_cache is not null && _cache.TryOpenFresh(uri, out Stream? cached))
+        {
+            lock (_sync)
+            {
+                RemoveWaiter(handle);
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                cached!.Dispose();
+
+                return Task.FromCanceled<AssetContent>(cancellationToken);
+            }
+
+            return Task.FromResult(new AssetContent(cached!));
+        }
+
         // The count moves here, synchronously, before the task exists: a walk that starts one request
         // and immediately reads every gate sees this slot taken, which is what stops it overshooting
         // (dev-docs/ASSET-LOADING.md section 4.2).
@@ -286,6 +319,7 @@ internal sealed class HttpAssetTransport : IAssetTransport
         }
 
         TimeoutStream? timeoutStream = null;
+        CacheWriteSession? cacheSession = null;
         bool handedToShared = false;
 
         try
@@ -301,6 +335,11 @@ internal sealed class HttpAssetTransport : IAssetTransport
                 shared.Abandon();
 
                 return new AssetContent(timeoutStream, released: Release, detached: timeoutStream.Disarm);
+            }
+
+            if (_cache is not null && _cache.IsEnabledFor(uri))
+            {
+                cacheSession = _cache.BeginWrite(uri, response);
             }
 
             bool registered = false;
@@ -322,6 +361,23 @@ internal sealed class HttpAssetTransport : IAssetTransport
                 linked.Dispose();
                 shared.Abandon();
 
+                if (cacheSession is not null)
+                {
+                    cacheSession.Abort();
+                    cacheSession = null;
+                }
+
+                return new AssetContent(timeoutStream, released: Release, detached: timeoutStream.Disarm);
+            }
+
+            if (cacheSession is not null && !shared.UseFile(cacheSession))
+            {
+                cacheSession.Abort();
+                cacheSession = null;
+                shared.Abandon();
+                RemoveShared(uri, shared);
+                linked.Dispose();
+
                 return new AssetContent(timeoutStream, released: Release, detached: timeoutStream.Disarm);
             }
 
@@ -336,6 +392,12 @@ internal sealed class HttpAssetTransport : IAssetTransport
         }
         catch
         {
+            if (cacheSession is not null && !handedToShared)
+            {
+                cacheSession.Abort();
+                cacheSession = null;
+            }
+
             if (handedToShared)
             {
                 shared.Abort();

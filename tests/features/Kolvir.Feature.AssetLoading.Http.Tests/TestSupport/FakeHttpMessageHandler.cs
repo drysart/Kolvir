@@ -68,8 +68,13 @@ internal sealed class FakeRequest
     /// <summary>Answers the request, which resumes the loader on this thread.</summary>
     /// <param name="status">The status code to answer with.</param>
     /// <param name="body">The body to answer with.</param>
-    public void Respond(HttpStatusCode status, byte[] body) =>
-        _response.TrySetResult(new HttpResponseMessage(status) { Content = new ByteArrayContent(body) });
+    /// <param name="configure">Optional response-header setup.</param>
+    public void Respond(HttpStatusCode status, byte[] body, Action<HttpResponseMessage>? configure = null)
+    {
+        var response = new HttpResponseMessage(status) { Content = new ByteArrayContent(body) };
+        configure?.Invoke(response);
+        _response.TrySetResult(response);
+    }
 
     /// <summary>Answers the request with a body the test can watch being closed.</summary>
     /// <param name="status">The status code to answer with.</param>
@@ -109,6 +114,9 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
     /// <summary>When set, the request fails with this instead of producing a response.</summary>
     public Exception? SendError { get; set; }
 
+    /// <summary>Optional response-header setup applied to every automatic answer.</summary>
+    public Action<HttpResponseMessage>? ConfigureResponse { get; set; }
+
     /// <summary>
     /// True to stop a request when its token is cancelled; false to leave it pending, so a test can
     /// hold a fetch in the state between its last handle leaving and the transport unwinding.
@@ -132,7 +140,7 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
 
     /// <summary>Answers one recorded request.</summary>
     /// <param name="index">Which request, in arrival order.</param>
-    public void Respond(int index) => Requests[index].Respond(StatusCode, Body);
+    public void Respond(int index) => Requests[index].Respond(StatusCode, Body, ConfigureResponse);
 
     /// <summary>Answers one recorded request with a body the test supplies.</summary>
     /// <param name="index">Which request, in arrival order.</param>
@@ -146,7 +154,7 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
     {
         for (int index = 0; index < Count; index++)
         {
-            Requests[index].Respond(StatusCode, Body);
+            Requests[index].Respond(StatusCode, Body, ConfigureResponse);
         }
     }
 
@@ -204,7 +212,7 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
 
         if (RespondAutomatically)
         {
-            pending.Respond(StatusCode, Body);
+            pending.Respond(StatusCode, Body, ConfigureResponse);
         }
 
         return pending.Response;
