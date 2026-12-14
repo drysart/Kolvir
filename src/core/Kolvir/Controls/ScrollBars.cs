@@ -246,6 +246,7 @@ internal sealed class ScrollBars
 
             var viewport = ViewportOf(client, showHorizontal, showVertical);
             var area = Geometry.Deflate(viewport, padding);
+            var arrangedAt = new SKPoint(_displayHorizontal, _displayVertical);
             var extent = arrange(area);
 
             for (int pass = 0; pass < 3; pass++)
@@ -273,6 +274,7 @@ internal sealed class ScrollBars
                 showHorizontal = nextHorizontal;
                 viewport = ViewportOf(client, showHorizontal, showVertical);
                 area = Geometry.Deflate(viewport, padding);
+                arrangedAt = new SKPoint(_displayHorizontal, _displayVertical);
                 extent = arrange(area);
             }
 
@@ -299,6 +301,17 @@ internal sealed class ScrollBars
             _childOffset = new SKPoint(-_displayHorizontal, -_displayVertical);
 
             PlaceBars();
+
+            // The anchor restore and the clamps above can move the displayed offset after the content
+            // was arranged, and a container that arranges only the band it can see arranged the band
+            // the old offset showed. The pass is not over yet, so the owner arranges the band it now
+            // shows rather than waiting for a frame that would paint content it never placed.
+            if ((MathF.Abs(arrangedAt.X - _displayHorizontal) >= 0.01f ||
+                 MathF.Abs(arrangedAt.Y - _displayVertical) >= 0.01f) &&
+                _owner is Panel settleTarget)
+            {
+                settleTarget.OnContentSettled(area);
+            }
         }
         finally
         {
@@ -485,6 +498,16 @@ internal sealed class ScrollBars
     {
         _childOffset = new SKPoint(-_displayHorizontal, -_displayVertical);
         PlaceBars();
+
+        // The content moved under a fixed viewport, which is not a layout pass: a container that
+        // arranges only what can be seen hears about it here, so the children the scroll brought
+        // into view are arranged before the frame that shows them. Not from inside a pass, where
+        // the tree is half-arranged and the pass completing raises the event itself.
+        if (!_layingOut && _owner is Panel panel)
+        {
+            panel.OnContentMoved();
+        }
+
         _owner.Invalidate();
         NotifyScrolled();
     }

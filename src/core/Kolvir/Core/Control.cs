@@ -3343,6 +3343,24 @@ public class Control : IDisposable
 
     private int _measureEpoch = -1;
     private int _measureFontVersion = -1;
+
+    // The part of this control its scroll ancestors can show, in the control's own coordinates, or
+    // null when nothing above it clips it. A run that leaves a child unarranged because its slot is
+    // off the viewport sets this on the child, so a run nested inside that child knows which of its
+    // own children are worth placing: a list of sections inside one scroller is culled twice, once
+    // for the section and once for the rows inside it.
+    private SKRect? _visibleBand;
+
+    /// <summary>
+    /// Logically outside the viewport of a scrolling ancestor, so it arranges nothing.
+    /// </summary>
+    internal bool IsOutsideVisibleBand => _visibleBand is { Width: <= 0f } or { Height: <= 0f };
+
+    /// <summary>The band a scrolling ancestor can show, in this control's coordinates, if any.</summary>
+    internal SKRect? VisibleBand => _visibleBand;
+
+    /// <summary>Records the band a scrolling ancestor can show, or null when nothing clips it.</summary>
+    internal void SetVisibleBand(SKRect? band) => _visibleBand = band;
     private SKSize _measureAvailable;
     private SKSize _measureResult;
 
@@ -3469,7 +3487,7 @@ public class Control : IDisposable
         // against an empty rectangle - measuring nothing, placing everything at zero, and damaging
         // areas that are not on screen. In a user list of a few thousand rows that was the larger
         // half of the cost of building the tree.
-        if (_bounds.Width <= 0f || _bounds.Height <= 0f)
+        if (_bounds.Width <= 0f || _bounds.Height <= 0f || IsOutsideVisibleBand)
         {
             _layoutPending = true;
             return;

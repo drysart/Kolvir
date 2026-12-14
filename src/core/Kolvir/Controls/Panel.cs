@@ -912,6 +912,35 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     }
 
     /// <summary>
+    /// Called when the content moved under a fixed viewport without a layout pass, which is what a
+    /// scroll is. Nothing has been arranged differently, so a container that arranges everything can
+    /// ignore it.
+    /// </summary>
+    /// <remarks>
+    /// A container that arranges only the part of its content that can be seen - a stack of thousands
+    /// of rows - has new children to place after this, and they are the ones the scroll just brought
+    /// into view. Asking for a pass here is what gives them their bounds before the frame that shows
+    /// them is painted; the pass arranges the band that arrived and leaves the rest alone.
+    /// </remarks>
+    protected internal virtual void OnContentMoved()
+    {
+    }
+
+    /// <summary>
+    /// Called at the end of a scroll pass when the offset the pass arranged at is not the one it
+    /// finished with - the anchor restore, or a clamp against an extent that changed under it.
+    /// </summary>
+    /// <param name="area">The content area the pass arranged in, in the children's coordinates.</param>
+    /// <remarks>
+    /// The pass is still running, so this is not a place to ask for another one: the container that
+    /// arranges the band it can see places the band the settled offset shows, inside the pass that
+    /// settled it. Anything else waits a frame and paints content it never arranged.
+    /// </remarks>
+    protected internal virtual void OnContentSettled(SKRect area)
+    {
+    }
+
+    /// <summary>
     /// Positions the children and returns the size of the content the panel scrolls. The scrollbars
     /// call this once per visibility pass, so it has to be idempotent.
     /// </summary>

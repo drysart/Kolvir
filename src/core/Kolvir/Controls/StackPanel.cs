@@ -38,7 +38,12 @@ namespace Kolvir;
 /// <para>
 /// The run of children is the scrollable content, so the panel scrolls like any other:
 /// <see cref="Panel.VerticalScroll"/> for a vertical stack, and
-/// <see cref="Panel.HorizontalScroll"/> for a horizontal one.
+/// <see cref="Panel.HorizontalScroll"/> for a horizontal one. A stack that scrolls arranges only the
+/// band of its run that can be seen, one viewport either side of it; the rest is placed when a scroll
+/// reaches it. The run keeps the slot it worked out for every child, so painting, hit testing and the
+/// scrollable extent are the same as before - what is saved is the pass each unseen child would run
+/// over content nothing can paint. A run nested inside one of those children culls by the same rule,
+/// against the band its ancestor handed down.
 /// </para>
 /// </remarks>
 public class StackPanel : Panel
@@ -58,6 +63,32 @@ public class StackPanel : Panel
     // order is kept: the geometry is read back from each child, so a child that is resized or moved
     // outside of a layout pass cannot leave the search looking in the wrong place.
     private readonly List<int> _run = [];
+
+    // Where each of those children was placed, position for position with _run. The slots are kept
+    // rather than read back from the children because a child outside the arranged band is given no
+    // rectangle at all: it keeps whatever the last pass that could see it left, which is nothing or
+    // a position that no longer applies. The run's own copy is what the searches use, so hit testing
+    // and painting still put every child where this pass would have put it.
+    private readonly List<SKRect> _runSlots = [];
+
+    // The band of content the last pass arranged, along the stacking axis, in content space. A scroll
+    // that takes the viewport outside it asks for a pass; anything inside it is already arranged.
+    private float _bandStart;
+    private float _bandEnd;
+
+    // One viewport of content above and below the visible band is arranged ahead of the scroll, so
+    // dragging or wheeling through a screenful costs no pass at all.
+    private float _overscan;
+
+    // True while a pass is arranging the band a settled offset left the viewport on, rather than the
+    // one the content was first arranged at.
+    private bool _repairingBand;
+
+    // The content area the last arrange pass was given, which is the viewport the band was measured
+    // against. A band check that runs inside a pass cannot ask the scrollbars for it: they publish the
+    // new viewport only after the pass that arranges against it.
+    private SKRect _arrangedArea;
+
     private bool _runValid;
 
     /// <summary>
@@ -390,9 +421,14 @@ public class StackPanel : Panel
         // Docked children take their edges first; the stack runs inside what is left of the panel.
         var content = area;
         SetResolveArea(content);
+
+        // A band belongs to one pass. Nothing that is not placed by the run below keeps the band the
+        // last pass gave it, or a child that moved out of the run would go on arranging nothing.
+        ClearVisibleBands();
         area = LayoutDockedChildren(area);
 
         _run.Clear();
+        _runSlots.Clear();
         _runValid = false;
 
         // A stack nobody has sized yet has no room to place its run in, and a pass that runs anyway
@@ -439,6 +475,11 @@ public class StackPanel : Panel
         // children instead of walking them all a second time.
         float right = content.Right;
         float bottom = content.Bottom;
+
+        // What can be seen, in the same space the slots are in, plus one viewport either side. A
+        // child whose slot misses it is not given a rectangle: nothing can paint it, and arranging
+        // it would cost the child's own pass over content that is not on screen.
+        bool cull = BandForArrangement(area, vertical, out float bandStart, out float bandEnd);
 
         for (int i = 0; i < Controls.Count; i++)
         {
@@ -512,15 +553,42 @@ public class StackPanel : Panel
 
             float mainPosition = main + (vertical ? margin.Top : margin.Left);
             var slot = Slot(mainPosition, mainLength, crossPosition, crossLength);
-            child.SetArrangedBounds(slot);
+
+            if (!cull || InBand(slot, bandStart, bandEnd))
+            {
+                // This child can be seen, so a run inside it arranges against the part of it the band
+                // covers rather than against its whole, mostly invisible, height.
+                var band = cull ? BandWithin(slot, bandStart, bandEnd) : (SKRect?)null;
+                bool placed = band == child.VisibleBand && slot.Equals(child.Bounds);
+
+                child.SetVisibleBand(band);
+
+                // A repair pass that a settled offset asked for places the children the new band
+                // brought in. Everything it placed already, at the same rectangle and against the
+                // same band, is left alone: re-arranging it would start the child's whole layout
+                // again for a rectangle it already has, once per level of nesting.
+                if (!_repairingBand || !placed)
+                {
+                    child.SetArrangedBounds(slot);
+                }
+            }
+            else
+            {
+                // Nothing about this child can be painted, so nothing inside it needs placing either.
+                child.SetVisibleBand(SKRect.Empty);
+            }
+
             main = mainPosition + mainLength + (vertical ? margin.Bottom : margin.Right);
 
             _run.Add(i);
+            _runSlots.Add(slot);
 
             var outer = Geometry.Inflate(slot, margin);
             right = MathF.Max(right, outer.Right);
             bottom = MathF.Max(bottom, outer.Bottom);
         }
+
+        RecordBand(bandStart, bandEnd, area);
 
         _runValid = true;
         return new SKSize(MathF.Max(0f, right - content.Left), MathF.Max(0f, bottom - content.Top));
@@ -579,6 +647,7 @@ public class StackPanel : Panel
 
             plan.Child.SetArrangedBounds(slot);
             _run.Add(plan.Index);
+            _runSlots.Add(slot);
 
             var outer = Geometry.Inflate(slot, plan.Margin);
             right = MathF.Max(right, outer.Right);
@@ -587,6 +656,182 @@ public class StackPanel : Panel
 
         _runValid = true;
         return new SKSize(MathF.Max(0f, right - content.Left), MathF.Max(0f, bottom - content.Top));
+    }
+
+    /// <summary>
+    /// Works out the band of content this pass may leave unarranged, in the space the slots are in.
+    /// </summary>
+    /// <param name="area">The run's area, which is the viewport the panel draws into.</param>
+    /// <param name="vertical">True when the run is vertical, so the band is measured down it.</param>
+    /// <param name="start">The low end of the band, one viewport below the top of the visible range.</param>
+    /// <param name="end">The high end of the band, one viewport above the bottom of it.</param>
+    /// <returns>
+    /// False when this panel arranges everything: it does not scroll along the run, or the viewport has
+    /// no length to measure against, and then there is no band worth keeping anything out of.
+    /// </returns>
+    /// <remarks>
+    /// The visible range is the viewport moved by the content offset, which is the same pair the
+    /// painting pass uses to decide what to draw - so whatever the band leaves out could not have been
+    /// painted anyway. It is widened by one viewport at each end because a scroll is not a layout
+    /// pass: the children a wheel brings in are already arranged, and the pass that arranges more is
+    /// only asked for when the viewport leaves this band entirely.
+    /// </remarks>
+    private bool BandForArrangement(SKRect area, bool vertical, out float start, out float end)
+    {
+        start = 0f;
+        end = 0f;
+
+        var style = vertical ? VerticalScroll : HorizontalScroll;
+        float viewportStart = vertical ? area.Top : area.Left;
+        float viewportEnd = vertical ? area.Bottom : area.Right;
+        float length = viewportEnd - viewportStart;
+        float shift = 0f;
+
+        if (style != ScrollStyle.None)
+        {
+            var offset = ContentOffset;
+            shift = vertical ? offset.Y : offset.X;
+        }
+        else if (VisibleBand is { } inherited)
+        {
+            // Nothing here scrolls, so the band is the one an ancestor handed down: the part of this
+            // run its scroller can actually show, in this panel's own coordinates. A section of a
+            // user list is taller than the viewport, so its own rows are culled by the same rule the
+            // outer run used on the section.
+            viewportStart = vertical ? inherited.Top : inherited.Left;
+            viewportEnd = vertical ? inherited.Bottom : inherited.Right;
+            length = viewportEnd - viewportStart;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (length <= 0f)
+        {
+            return false;
+        }
+
+        _overscan = length;
+        start = viewportStart - shift - length;
+        end = viewportEnd - shift + length;
+        return true;
+    }
+
+    private void RecordBand(float start, float end, SKRect area)
+    {
+        _bandStart = start;
+        _bandEnd = end;
+        _arrangedArea = area;
+    }
+
+    /// <summary>Drops the band every child was given, so only this pass's run hands them out again.</summary>
+    private void ClearVisibleBands()
+    {
+        if (!HasChildren)
+        {
+            return;
+        }
+
+        foreach (var child in Controls)
+        {
+            if (child.VisibleBand is not null)
+            {
+                child.SetVisibleBand(null);
+            }
+        }
+    }
+
+    /// <summary>True when a slot overlaps the band, along the stacking axis.</summary>
+    private bool InBand(SKRect slot, float start, float end)
+    {
+        bool vertical = Orientation == StackOrientation.Vertical;
+        float slotStart = vertical ? slot.Top : slot.Left;
+        float slotEnd = vertical ? slot.Bottom : slot.Right;
+        return slotEnd > start && slotStart < end;
+    }
+
+    /// <summary>
+    /// The part of a slot the band covers, along the stacking axis, in the child's own coordinates.
+    /// The child spans its whole cross extent: the band only answers which of its children can be
+    /// seen, not how wide the ones that can are.
+    /// </summary>
+    private SKRect BandWithin(SKRect slot, float start, float end)
+    {
+        if (Orientation == StackOrientation.Vertical)
+        {
+            float top = MathF.Max(slot.Top, start) - slot.Top;
+            float bottom = MathF.Min(slot.Bottom, end) - slot.Top;
+            return new SKRect(0f, top, slot.Width, bottom);
+        }
+
+        float left = MathF.Max(slot.Left, start) - slot.Left;
+        float right = MathF.Min(slot.Right, end) - slot.Left;
+        return new SKRect(left, 0f, right, slot.Height);
+    }
+
+    /// <summary>
+    /// Adds the children a scroll just brought into the band, and leaves the pass alone while the
+    /// viewport is still inside what was already arranged.
+    /// </summary>
+    protected internal override void OnContentMoved()
+    {
+        if (NeedsBandArrange())
+        {
+            PerformLayout();
+        }
+    }
+
+    /// <summary>
+    /// The pass ended at a different offset from the one it arranged at, so the band it placed is not
+    /// the band the frame will paint. Placing the new one here keeps that inside the same pass.
+    /// </summary>
+    protected internal override void OnContentSettled(SKRect area)
+    {
+        if (!NeedsBandArrange())
+        {
+            return;
+        }
+
+        _repairingBand = true;
+        try
+        {
+            ArrangeChildren(area);
+        }
+        finally
+        {
+            _repairingBand = false;
+        }
+    }
+
+    /// <summary>
+    /// True when the viewport shows a band this panel has not arranged - the whole point of the
+    /// overscan being that a scroll within it costs nothing.
+    /// </summary>
+    private bool NeedsBandArrange()
+    {
+        if (!_runValid || _overscan <= 0f)
+        {
+            return false;
+        }
+
+        // The area the last pass arranged in, not the panel's current viewport: inside a pass the
+        // scrollbars have not published the new one yet, and reading it would compare against the
+        // previous frame's geometry.
+        var area = _arrangedArea;
+        if (area.Width <= 0f || area.Height <= 0f)
+        {
+            return false;
+        }
+
+        bool vertical = Orientation == StackOrientation.Vertical;
+        var offset = ContentOffset;
+        float shift = vertical ? offset.Y : offset.X;
+
+        float visibleStart = (vertical ? area.Top : area.Left) - shift;
+        float visibleEnd = (vertical ? area.Bottom : area.Right) - shift;
+
+        return visibleStart < _bandStart || visibleEnd > _bandEnd;
     }
 
     /// <summary>
@@ -974,7 +1219,7 @@ public class StackPanel : Panel
         while (low <= high)
         {
             int mid = (low + high) >> 1;
-            if (MainEndOf(_run[mid]) > position)
+            if (MainEndOf(mid) > position)
             {
                 found = mid;
                 high = mid - 1;
@@ -997,7 +1242,7 @@ public class StackPanel : Panel
         while (low <= high)
         {
             int mid = (low + high) >> 1;
-            if (MainStartOf(_run[mid]) < position)
+            if (MainStartOf(mid) < position)
             {
                 found = mid;
                 low = mid + 1;
@@ -1020,13 +1265,12 @@ public class StackPanel : Panel
         while (low <= high)
         {
             int mid = (low + high) >> 1;
-            int index = _run[mid];
 
-            if (main < MainStartOf(index))
+            if (main < MainStartOf(mid))
             {
                 high = mid - 1;
             }
-            else if (main >= MainEndOf(index))
+            else if (main >= MainEndOf(mid))
             {
                 low = mid + 1;
             }
@@ -1039,15 +1283,15 @@ public class StackPanel : Panel
         return -1;
     }
 
-    private float MainStartOf(int index)
+    private float MainStartOf(int slot)
     {
-        var bounds = Controls[index].Bounds;
+        var bounds = _runSlots[slot];
         return Orientation == StackOrientation.Vertical ? bounds.Top : bounds.Left;
     }
 
-    private float MainEndOf(int index)
+    private float MainEndOf(int slot)
     {
-        var bounds = Controls[index].Bounds;
+        var bounds = _runSlots[slot];
         return Orientation == StackOrientation.Vertical ? bounds.Bottom : bounds.Right;
     }
 }
