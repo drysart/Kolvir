@@ -1453,6 +1453,15 @@ something changes that only it can resolve. `OnLayout` is the protected hook a c
 Neither of them is how a caller arranges children: set `Dock`, `Bounds` or `Location` and let the
 control do it.
 
+A control with no width or no height does not arrange anything. It is clipped to a rectangle that can
+show neither it nor its children, so a pass there could only place everything at zero and damage
+areas that are not on screen; the request is kept, and the pass that runs when a container gives the
+control a real rectangle is the one that arranges it. This is the shape of a subtree that is built
+before it is attached - the virtual DOM's mount path creates a whole tree with no bounds - and
+skipping those passes is what keeps building a screen from costing a pass per container over
+children that are about to be arranged for real. It is also why a control that has never been
+arranged reports an empty `Bounds` and zero passes: nothing has asked it to hold anything yet.
+
 A window's own layout follows the frame that shows it, not the event that asked for it. A dragged
 edge delivers sizes faster than a frame can be painted, so `UiHost.SetClientSize` marks the surface
 dirty and the pass runs in `Paint`: forty sizes that arrive before the next frame cost one layout,
