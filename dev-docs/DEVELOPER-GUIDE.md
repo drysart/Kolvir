@@ -811,6 +811,55 @@ everything, while a press can only be stopped at the host tier, because `IInputS
 typed text and no pointer member. An `Overlay` is both - a sink for the keys, and a layer that covers
 the point in the owner's own tree for the presses.
 
+### The click gesture
+
+`AddClickHandler` is on `Control`, so every node can dispatch a `Click` - a panel, a card, a tab, not
+just the controls whose job is a button. Leaving it there while only `Button` raised it was the worst
+of both worlds: a node generator offers `Click` on anything that has the method
+(`ExtensionCatalog` builds the property from the `Add`/`Remove` pair), so `new VPanel { Click = ... }`
+compiled and silently never fired. The gesture is therefore part of the routing rather than a
+button's private business.
+
+```csharp
+// A tab is a panel with a glyph in it: the click belongs to the panel, and the glyph is decoration.
+new VStackPanel
+{
+    Click = _ => sessions.Select(session),
+    DoubleClick = _ => sessions.Open(session),
+    Children = [new VImage { Source = tab.Image, Inert = true }],   // not in the hit test
+}
+```
+
+What makes a release a click is decided by the host, because it is the only tier that knows which
+press a release belongs to and how far the pointer travelled:
+
+| The release is a click when | Why |
+| --- | --- |
+| it goes to the control the press landed on | the press captured it, so this is nearly always true - the two differ when something took the capture away |
+| it is at most `DragThreshold` from its press | a release the pointer carried away is the end of a drag, so a scrollbar thumb or a splitter does not also click |
+| the press and the release both satisfy the control's `IsClickPoint` | a control with regions says which ones act, and a gesture that starts in one and ends in another is neither |
+| the control has not thrown the press away | `CancelClick()` is what a button calls when the pointer leaves it, so drag-off-then-release cancels rather than clicking |
+
+The count comes from the platform, not from the library: a backend asks its own double-click time and
+square (`GetDoubleClickTime` and `SM_CXDOUBLECLK` on Win32, `NSEvent.clickCount` on macOS,
+`GtkGestureClick`'s press count on GTK4) and stamps it on the press, which is what lets a second press
+of a pair raise `DoubleClick` after the `Click` it also is. `MouseEventArgs.ClickCount` is that copy of
+the answer; a release carries `0` when it completed no click, so a handler tests for a count of at
+least one rather than for the release alone. The host drops the count when the release leaves
+`DragThreshold`, so nothing in a control has to remember where the press was.
+
+Only the target raises it. `Click` is not a bubble notification - the pointer was over that control,
+and a container is not clicked by a click on its child - which is what makes a decorative child a
+problem and `Inert` the answer: an inert child is not in the hit test, so the press reaches the
+container behind it. A control whose own regions differ overrides `IsClickPoint` instead:
+`SplitButton` excludes the arrow, so the arrow opens the menu and raises no click, and a press that
+slides from one half to the other is neither action.
+
+The keyboard takes the same road where it has one. Space and Enter call `OnClick()` directly, because a
+key activation has no pointer gesture to speak for it, and a control that wants both paths to agree
+overrides `OnClick` - `ToggleControl` applies `AutoCheck` there, so a mouse click and a Space press
+change the state once each and never twice.
+
 ### Sizes and positions
 
 `Width`, `Height`, `Left` and `Top` take a `ControlLength`: a number of pixels, a percentage of the

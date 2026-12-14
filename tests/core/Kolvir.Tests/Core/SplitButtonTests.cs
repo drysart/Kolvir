@@ -216,6 +216,28 @@ public sealed class SplitButtonTests : HeadlessTestBase
         Assert.IsFalse(button.IsDropDownOpen);
     }
 
+    [TestMethod]
+    public void ADropDownButtonClicksFromTheChevronToo()
+    {
+        var button = new DropDownButton("More") { Dock = DockStyle.Top, AutoSize = true };
+        button.Menu.Add("Export...");
+        button.Menu.Add("Archive...");
+
+        using var scene = Scene(button, 200f);
+
+        int clicks = 0;
+        button.AddClickHandler(_ => clicks++);
+
+        // A drop-down button has no second region: the chevron is decoration on the one face, not a
+        // half that means something else, so a press on it is the same click as a press beside it.
+        scene.ClickAt(ArrowPoint(button));
+
+        Assert.IsTrue(button.IsDropDownOpen, "the menu opens");
+        Assert.AreEqual(1, clicks, "and the click still reaches a handler");
+
+        button.CloseDropDown();
+    }
+
     private static HeadlessScene Scene(Control button, float height)
     {
         // The root of a window is laid out at the client size, so a button put there directly would

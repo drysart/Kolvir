@@ -167,8 +167,10 @@ public class Button : Control
     }
 
     /// <summary>
-    /// Releases the capture and raises <see cref="Control.AddClickHandler"/> when a press that began
-    /// on the button is released inside it.
+    /// Releases the capture and clears the pressed state when the left button comes up. The click
+    /// itself is raised by the gesture every control gets (see <see cref="Control.OnMouseUp"/>): a
+    /// release that came back to the button without travelling is already what a click means, so the
+    /// button does not test for it a second time.
     /// </summary>
     protected override void OnMouseUp(MouseEventArgs e)
     {
@@ -179,15 +181,9 @@ public class Button : Control
             return;
         }
 
-        bool wasPressed = IsPressed;
         IsPressed = false;
         ReleaseMouseCapture();
         Invalidate();
-
-        if (wasPressed && Geometry.Contains(ClientRect, e.Location))
-        {
-            OnClick();
-        }
     }
 
     /// <inheritdoc />
@@ -207,6 +203,7 @@ public class Button : Control
         if (IsPressed)
         {
             IsPressed = false;
+            CancelClick();
             ReleaseMouseCapture();
         }
 
@@ -255,6 +252,7 @@ public class Button : Control
     {
         base.OnLostFocus();
         IsPressed = false;
+        CancelClick();
         Invalidate();
     }
 
@@ -264,6 +262,7 @@ public class Button : Control
         if (!EffectiveEnabled)
         {
             IsPressed = false;
+            CancelClick();
             ReleaseMouseCapture();
         }
 

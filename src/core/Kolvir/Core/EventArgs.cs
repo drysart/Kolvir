@@ -186,8 +186,10 @@ public class MouseEventArgs : InputEventArgs
     public Modifiers Modifiers { get; }
 
     /// <summary>
-    /// How many consecutive clicks the press or release represents, counting from 1. A control that
-    /// wants a double click tests for 2 rather than tracking the time between events itself.
+    /// How many consecutive clicks the press or release represents, counting from 1: 2 is the
+    /// second press of a double click. Zero on a release says its gesture was not a click at all -
+    /// a drag, or a release on a control other than the one pressed - so a control that acts on a
+    /// click tests for a count of at least one rather than for the release alone.
     /// </summary>
     public int ClickCount { get; }
 
