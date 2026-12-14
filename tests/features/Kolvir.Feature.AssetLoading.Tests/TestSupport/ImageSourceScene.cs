@@ -22,6 +22,7 @@ namespace Kolvir.Feature.AssetLoading.Tests;
 internal sealed class ImageSourceScene : IDisposable
 {
     private readonly Application _application;
+    private readonly HeadlessApplicationBackend _backend;
 
     /// <summary>Creates the application and registers the feature.</summary>
     /// <param name="configure">Extra registrations - normally the loader factory.</param>
@@ -30,7 +31,8 @@ internal sealed class ImageSourceScene : IDisposable
     /// </param>
     public ImageSourceScene(Action<IServiceCollection>? configure = null, bool registerInfrastructure = true)
     {
-        _application = new Application(new HeadlessApplicationBackend(), new ApplicationOptions
+        _backend = new HeadlessApplicationBackend();
+        _application = new Application(_backend, new ApplicationOptions
         {
             ConfigureServices = services =>
             {
@@ -64,6 +66,17 @@ internal sealed class ImageSourceScene : IDisposable
     /// <summary>Runs another layout pass, as a frame would.</summary>
     /// <param name="window">The window whose tree to lay out.</param>
     public static void Layout(Window window) => window.Host.PerformLayout();
+
+    /// <summary>
+    /// Takes one turn of the loop, which is what an application does between frames.
+    /// </summary>
+    /// <remarks>
+    /// An availability notification asks for a walk and the walk runs on the next turn rather than
+    /// inside the notification, so a test that opens a gate and expects the load to start has to take
+    /// that turn. Nothing is loaded lazily here: a test that does not call this sees exactly the
+    /// before-the-turn state, which is what makes "the notification was queued" assertable.
+    /// </remarks>
+    public void Drain() => _backend.DrainPending();
 
     /// <inheritdoc/>
     public void Dispose() => _application.Dispose();

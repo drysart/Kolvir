@@ -20,9 +20,12 @@
 /// the outer walk repeats when it finishes (section 3.8).
 /// </para>
 /// <para>
-/// Nothing here polls: a walk happens on enqueue, on a priority change, on an availability change and
-/// on a completion that frees a slot, and those are the only state changes there are
-/// (section 3.7).
+/// Nothing here polls: a walk happens on enqueue, on an availability change and on a completion that
+/// frees a slot, and those are the only state changes that can change what may start
+/// (section 3.7). A reorder is not one of them - it changes which request starts next, not whether
+/// any can - and availability changes are coalesced into one walk per turn rather than walked one
+/// each (<see cref="ScheduleWalk"/>), because a walk reads the gates as they are when it runs and a
+/// burst of notifications needs reading once.
 /// </para>
 /// <para>
 /// The queue belongs to the UI thread, and both directions respect that. A caller that is not on it
@@ -47,6 +50,7 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     private long _nextSequence;
     private bool _walking;
     private bool _walkAgain;
+    private bool _walkScheduled;
 
     /// <inheritdoc/>
     public Task<TResult> LoadAsync<TResult>(
@@ -154,6 +158,56 @@ internal sealed class AssetLoadManager : IAssetLoadManager
         {
             _walking = false;
         }
+    }
+
+    /// <summary>
+    /// Walks for an availability notification: once per turn, however many notifications that turn
+    /// brought.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A walk reads every queued request's gate as it is at the moment it runs, so a second walk over
+    /// unchanged state starts nothing the first did not: coalescing is safe for the same reason the
+    /// walk is not incremental. That redundancy is not hypothetical - a per-host limit of six means one
+    /// freed slot admits one start, and the transport tells <em>every</em> handle waiting on that host
+    /// that its gate may have opened, so one change arrives as a hundred notifications. Each used to be
+    /// its own scan of a queue of two hundred: the harness measured ~19,450 walks per session switch
+    /// for ~200 loads before this, 98% of them these notifications, and 640 after
+    /// (dev-docs/ASSET-MANAGER-PLAN.md, M3).
+    /// </para>
+    /// <para>
+    /// It is the turn, not the thread, that separates one walk from the next. Deferring even on the UI
+    /// thread is what makes a hundred notifications cost one walk, so a caller there does not see the
+    /// effect of its own notification when it returns - it sees it when the loop next turns, which is
+    /// what a real application already lives with for every load that starts as a fetch finishes on a
+    /// pool thread. With no application in the process there is no loop to defer to and the walk runs
+    /// where it is: a test host and a headless render have one thread and no turn to lose.
+    /// </para>
+    /// <para>
+    /// The flag is cleared before the walk runs, so a notification that arrives while the drain is
+    /// walking schedules the next turn's walk instead of being lost to the burst already being served.
+    /// </para>
+    /// </remarks>
+    private void ScheduleWalk()
+    {
+        if (_walkScheduled)
+        {
+            return;
+        }
+
+        if (Application.Current is not { } application)
+        {
+            Walk();
+            return;
+        }
+
+        _walkScheduled = true;
+
+        application.BeginInvoke(() =>
+        {
+            _walkScheduled = false;
+            Walk();
+        });
     }
 
     /// <summary>
@@ -458,8 +512,14 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     /// </remarks>
     private void OnPriorityChanged(object sender) => OnUiThread(() => ApplyPriorityChange((IAssetLoader)sender));
 
-    /// <summary>Moves an already-queued request to wherever its new priority puts it, and walks.</summary>
+    /// <summary>Moves an already-queued request to wherever its new priority puts it.</summary>
     /// <param name="loader">The loader whose priority changed.</param>
+    /// <remarks>
+    /// Nothing is started here, and that is not an omission. A walk ends only when no queued request
+    /// could start, so the queue is settled after every walk; moving one of those requests within the
+    /// order cannot make one startable, because a reorder touches no gate. The walk that matters is
+    /// the next one - a freed slot or an opened gate - and it reads the order this leaves behind.
+    /// </remarks>
     private void ApplyPriorityChange(IAssetLoader loader)
     {
         if (!_live.TryGetValue(loader, out AssetLoadRequest? request))
@@ -474,20 +534,13 @@ internal sealed class AssetLoadManager : IAssetLoadManager
             _queue.Remove(request);
             _queue.Insert(IndexFor(request), request);
         }
-
-        Walk();
     }
 
     /// <summary>Walks, because a loader said its availability answer had changed.</summary>
     /// <param name="sender">The loader that raised the notification. Its identity is not needed: a
     /// walk asks every queued request's loader anyway, which is what makes a notification for one
     /// gate safe for the rest of the queue.</param>
-    /// <remarks>
-    /// This is the notification a real gate raises from the thread that finished a fetch, so it is
-    /// the one that most often arrives off the UI thread; the walk is therefore queued rather than
-    /// run where the notification landed.
-    /// </remarks>
-    private void OnCanLoadNowChanged(object sender) => OnUiThread(Walk);
+    private void OnCanLoadNowChanged(object sender) => ScheduleWalk();
 
     /// <summary>Finds where a request belongs in the ordered queue.</summary>
     /// <param name="request">The request to place.</param>

@@ -826,7 +826,14 @@ public sealed class ImageSourceLoadingTests
 
         factory.Last!.SetCanLoadNow(true);
 
-        Assert.AreEqual(ImageSourceLoadState.Loading, image.SourceLoadState);
+        Assert.AreEqual(
+            ImageSourceLoadState.Pending,
+            image.SourceLoadState,
+            "opening a gate asks for a walk rather than running one, and the walk runs on the next turn");
+
+        scene.Drain();
+
+        Assert.AreEqual(ImageSourceLoadState.Loading, image.SourceLoadState, "and the turn starts it");
         CollectionAssert.AreEqual(new[] { ImageSourceLoadState.Loading }, states.ToArray());
     }
 

@@ -20,6 +20,16 @@ image if it wanted to (7.1's structural test is the lock on that), and a clip lo
 the split did not touch - the manager, the queue, the control integration - remain descriptions of
 shipped code.
 
+**Amendment: the manager's thread and walk rate are being replaced, in stages.**
+[ASSET-MANAGER-PLAN.md](ASSET-MANAGER-PLAN.md) records what an application with 202 images per channel
+view measured: ~15,600 to ~19,450 queue walks and ~2.2 to ~2.55 million queue scans per session change
+(~90 ms of UI thread), and ~230 first-chance exceptions per change because abandonment cancels a load at a
+time. Three of this note's premises do not survive that workload - 3.7's "a queue that is usually idle",
+3.7's "walks once per notification", and 3.12's UI-thread affinity - and the plan replaces them without
+touching the priority queue, the gates, the limits or the seam. 3.7 has since been rewritten to describe
+what ships and quotes the measured before/after. Where the two documents disagree about the manager, the
+plan is the newer statement; everything else here still describes the tree.
+
 It rests on four things core now has, all merged: `Control`'s tree-lifetime notifications (`AddedToTree`,
 `RemovedFromTree`, `Disposing`); `Image`'s `Source` change notification (#167); the virtual DOM's
 reconciler disposing the controls it removes (#166); and `Window` disposing its tree when it tears down
@@ -548,26 +558,33 @@ that nudges one image would reorder its whole row.
 
 ### 3.7 The manager never polls
 
-It walks once per enqueue, and once per `CanLoadNow` change. Nothing else - no timer, no per-frame
-scan, no loop that re-tests until nothing changes.
+It walks once per enqueue, once per completion that frees a slot, and once per *turn* for availability
+changes however many of those arrive in that turn. A reorder does not walk at all.
 
 Two reasons. A poll's cost would depend on the queue length, at a rate the application did not choose,
 on the UI thread, for a queue that is usually idle. And the events are sufficient: a gate opens only
 because a load finished or because a limit was raised, and both of those raise
-`CanLoadNowChanged`; a priority changes only because something set it, and that raises
-`PriorityChanged`. There is no state change the manager needs to hear about that has no event.
+`CanLoadNowChanged`. There is no state change the manager needs to hear about that has no event.
 
-The walk is O(n) in the queued loaders, and that is decided rather than tolerated. The queue is what is
-on screen plus a little prefetch - tens of entries, not thousands - and a linear scan of that, with the
-insertion that keeps it ordered, is nothing next to a fetch. The number worth remembering is that the
-cost is per *call* rather than per enqueue: a scroll that submits two hundred loaders in one pass is
-O(n) walks of O(n) each. That is the shape that would break first if the assumption ever stops holding,
-and it is cheaper to name it here than to rediscover it.
+The walk is O(n) in the queued loaders. The queue is what is on screen plus a little prefetch - tens of
+entries in a quiet application, two hundred in a chat client with a user list and a hover card per
+message - and a linear scan of that, with the insertion that keeps it ordered, is nothing next to a
+fetch. What that assumption was hiding is not the scan but the *rate*: one change is not one
+notification. A per-host limit of six admits one start per freed slot, and the transport tells every
+handle waiting on that host that its gate may have opened, so a single completion arrived as a hundred
+notifications and produced a hundred scans of a two-hundred-entry queue. Measured on the probe app, a
+session change was ~19,450 walks and ~2.55 million queue reads, 98% of them from those notifications.
 
-Two levers are recorded for that day, not as work: a priority index that starts the scan from the waiter
-that woke it, and coalescing a batch of enqueues into one walk. The second is nearly free already - the
-"walking / walk again" flag (3.8) is exactly the mechanism, and `CanLoadNowChanged` arrives through the
-same path, so the same trick would cover both.
+Two consequences, both shipped. Availability changes are coalesced into one walk per turn (the
+"walking / walk again" flag of 3.8 handles a notification that arrives *during* a walk; a scheduled
+drain handles the burst that arrives between walks), which took that session change to ~640 walks and
+~65,000 queue reads. And a reorder stopped walking, because a walk ends only when nothing queued can
+start, so moving a request within the order cannot make one startable - the order it leaves behind is
+the one the next walk reads.
+
+One lever is recorded for the day the queue's *length* stops being harmless, not as work: replacing the
+scan with an index of what is currently startable, so a walk that can start nothing costs a read rather
+than a pass over the queue ([ASSET-MANAGER-PLAN.md](ASSET-MANAGER-PLAN.md), M4).
 
 ### 3.8 The walk is re-entrancy safe
 
