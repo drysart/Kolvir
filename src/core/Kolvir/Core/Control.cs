@@ -16,6 +16,7 @@ namespace Kolvir;
 public class Control : IDisposable
 {
     private Action<object>? _click;
+    private Action<object>? _doubleClick;
     private Action<object, MouseEventArgs>? _mouseDown;
     private Action<object, MouseEventArgs>? _mouseUp;
     private Action<object, MouseEventArgs>? _mouseMove;
@@ -129,6 +130,10 @@ public class Control : IDisposable
     private Union<SKColor, ThemeColor>? _inheritedBackColor;
     private Union<SKColor, ThemeColor>? _inheritedForeColor;
 
+    // Where the press that may become a click landed, in this control's coordinates, or null when
+    // this control is not the one it landed on.
+    private SKPoint? _pressPoint;
+
     /// <summary>
     /// Creates a control named after its own type, which is what <see cref="Name"/> starts as.
     /// </summary>
@@ -155,6 +160,26 @@ public class Control : IDisposable
     {
         ArgumentNullException.ThrowIfNull(handler);
         _click -= handler;
+    }
+
+    /// <summary>
+    /// Adds a handler that runs when the control is clicked twice in the platform's double-click
+    /// time, which is also a click: the second press raises this *and* <see cref="AddClickHandler"/>.
+    /// </summary>
+    /// <param name="handler">The handler, which receives the control.</param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    public IDisposable AddDoubleClickHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _doubleClick += handler;
+        return new HandlerToken<Action<object>>(RemoveDoubleClickHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddDoubleClickHandler"/> added.</summary>
+    public void RemoveDoubleClickHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _doubleClick -= handler;
     }
 
     /// <summary>Adds a handler that runs when a mouse button goes down on the control.</summary>
@@ -4288,19 +4313,86 @@ public class Control : IDisposable
 
     internal void RaiseMouseDown(MouseEventArgs e)
     {
-        if (!EffectiveInert)
+        if (EffectiveInert)
         {
-            OnMouseDown(e);
+            return;
         }
+
+        // The control the press landed on remembers where it landed: a click is a press and a release
+        // in the same part of the same control, and only this control can say what its own parts are.
+        if (ReferenceEquals(e.Target, this) && e.Button == MouseButtons.Left)
+        {
+            _pressPoint = e.Location;
+        }
+        else
+        {
+            _pressPoint = null;
+        }
+
+        OnMouseDown(e);
     }
 
     internal void RaiseMouseUp(MouseEventArgs e)
     {
-        if (!EffectiveInert)
+        if (EffectiveInert)
         {
-            OnMouseUp(e);
+            return;
+        }
+
+        OnMouseUp(e);
+
+        // Only the target raises the gesture: the event bubbles to the ancestors as well, and a
+        // container is not clicked by a click on its child. The host has already decided that the
+        // press and the release make a click - the release came back to the same control and the
+        // pointer did not travel past the drag threshold - so what is left is this control saying
+        // whether the two points were in the part of it that acts.
+        if (ReferenceEquals(e.Target, this)
+            && e.ClickCount > 0
+            && _pressPoint is { } press
+            && IsClickPoint(press)
+            && IsClickPoint(e.Location))
+        {
+            RaiseClick(e.ClickCount);
+        }
+
+        _pressPoint = null;
+    }
+
+    /// <summary>
+    /// Abandons the click an open press would otherwise complete. A control that decides the press
+    /// no longer means anything - the pointer left it, it lost the focus, it was disabled - calls
+    /// this, so the release that follows raises nothing.
+    /// </summary>
+    protected void CancelClick() => _pressPoint = null;
+
+    /// <summary>
+    /// Raises the click for a gesture that qualifies, and the double click when the press was the
+    /// second of a pair.
+    /// </summary>
+    /// <param name="clickCount">How many consecutive clicks the release represents, from the platform.</param>
+    protected void RaiseClick(int clickCount)
+    {
+        OnClick();
+
+        if (clickCount >= 2)
+        {
+            OnDoubleClick();
         }
     }
+
+    /// <summary>
+    /// Whether a press or release at this point is part of a click, which is what a control with
+    /// regions of its own overrides - a split button whose arrow opens a menu rather than running
+    /// the action.
+    /// </summary>
+    /// <param name="pointInLocal">The point, in this control's coordinates.</param>
+    /// <returns>True when a gesture at this point counts as a click on the control.</returns>
+    /// <remarks>
+    /// A click asks this twice, for the press and for the release, so a press in one region and a
+    /// release in another is no click at all: that is how a gesture that started on a split button's
+    /// arrow and ended on its body does nothing, without either half tracking the other.
+    /// </remarks>
+    protected virtual bool IsClickPoint(SKPoint pointInLocal) => Geometry.Contains(ClientRect, pointInLocal);
 
     internal void RaiseMouseMove(MouseEventArgs e)
     {
@@ -4565,11 +4657,25 @@ public class Control : IDisposable
     protected virtual void OnMouseLeave() => _mouseLeave?.Invoke(this);
 
     /// <summary>
-    /// Called when the control has been activated. The base raises the handlers added with
-    /// <see cref="AddClickHandler"/>; a control decides for itself when that happens - a
-    /// <see cref="Button"/> raises it on release - because the host does not raise it on its own.
+    /// Called when the control has been clicked, or activated from the keyboard. The base raises the
+    /// handlers added with <see cref="AddClickHandler"/>.
     /// </summary>
+    /// <remarks>
+    /// A pointer click reaches this from the gesture every control gets - a press and a release that
+    /// stay inside <see cref="UiHost.DragThreshold"/> and in the same <see cref="IsClickPoint"/> of
+    /// this control - so a control does not work out for itself whether it was clicked. The keyboard
+    /// calls it directly, because a key activation has no pointer gesture to speak for it: Space and
+    /// Enter on a <see cref="Button"/>, Space on a <see cref="ToggleControl"/>. A control that wants
+    /// both roads to agree overrides this, as <see cref="ToggleControl"/> does to apply
+    /// <see cref="ToggleControl.AutoCheck"/> once per activation.
+    /// </remarks>
     protected virtual void OnClick() => _click?.Invoke(this);
+
+    /// <summary>
+    /// Called when the control is clicked twice within the platform's double-click time, after
+    /// <see cref="OnClick"/>. The default raises <see cref="AddDoubleClickHandler"/>.
+    /// </summary>
+    protected virtual void OnDoubleClick() => _doubleClick?.Invoke(this);
 
     /// <summary>
     /// Called when a key goes down while the control has the focus. The default raises

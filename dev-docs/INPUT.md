@@ -1034,6 +1034,38 @@ tree has two definitions of "the ancestors above this control" - the host's for 
 feature's for a drop. Merging them is open work, recorded in section 9; nothing about the shared walk
 depends on it.
 
+### 4.5 The click gesture
+
+A click is not a routed event and not a tier: it is a reading of one press and one release, made once
+by the host and raised once, at the control the press landed on.
+
+**D27. `Click` is raised by every control for a press and a release that make one, and the host
+decides whether they do.** It used to be `Button`'s - and `SplitButton`'s and `ToggleControl`'s -
+private business, while `AddClickHandler` sat on `Control`. That is the shape the virtual DOM cannot
+survive: `ExtensionCatalog.ReadHandlerPairs` builds a node property from any public `Add`/`Remove`
+handler pair on `Control`, so `new VPanel { Click = ... }` compiled, ran, and did nothing at all. A
+gesture that only some controls have is a gesture no caller can rely on, and the failure is silent,
+which is the worst version of it.
+
+What the host contributes is the part no control can know: which press a release belongs to (the
+capture), how far the pointer travelled (a release past `DragThreshold` is the end of a drag, so a
+scrollbar thumb or a splitter does not also click), and how many clicks the platform counted the press
+as (`GetDoubleClickTime` and `SM_CXDOUBLECLK` on Win32, `NSEvent.clickCount` on macOS, the GTK4 press
+count on GTK), which is what the release carries so a control can raise `DoubleClick` without a clock
+of its own. What the control contributes is the part the host cannot know: `IsClickPoint` for a control
+with regions of its own - `SplitButton` excludes its arrow - asked at both ends, so a gesture that
+starts in one region and ends in another is neither; and `CancelClick()` for a control that throws the
+press away, as a button does when the pointer leaves it.
+
+It is raised at the target only, and that is deliberate rather than a gap in the ladder. **D10** says
+enter and leave are state; this says a click is a fact about one control, not a notification to its
+ancestors: a container is not clicked by a click on its child, and a handler that wants a click
+anywhere inside itself asks for it on the child or makes the child `Inert`, which takes it out of the
+hit test so the press reaches the container behind it. The keyboard takes the same road where it has
+one - Space and Enter call `OnClick()` directly, because a key activation has no pointer gesture to
+speak for it - and a control that wants both to agree overrides `OnClick`, which is where
+`ToggleControl` applies `AutoCheck`.
+
 ## 5. Taking part, and who already does
 
 ### 5.1 Three routes in, and which to use

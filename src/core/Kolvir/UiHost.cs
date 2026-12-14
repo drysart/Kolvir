@@ -79,6 +79,14 @@ public sealed class UiHost
     /// <summary>How many <see cref="Route"/> walks are running on this host, nested ones included.</summary>
     private int _inputPathDepth;
     private Control? _captured;
+
+    /// <summary>
+    /// The control the open press landed on, where it landed, and how many clicks the platform
+    /// counted it as - everything the release needs to decide whether it completed a click.
+    /// </summary>
+    private Control? _pressTarget;
+    private SKPoint _pressLocation;
+    private int _pressClickCount = 1;
     private Control? _focused;
     private SKPoint? _mousePosition;
     private Control? _selectionOwner;
@@ -405,6 +413,7 @@ public sealed class UiHost
 
             SetHovered(null);
             _captured = null;
+            _pressTarget = null;
             _selecting = false;
             _draggingSelection = false;
             ClearSelection();
@@ -629,6 +638,13 @@ public sealed class UiHost
     /// into a selection. Keeps plain clicks reaching links, buttons and text boxes.
     /// </summary>
     public float SelectionDragThreshold { get; set; } = 3f;
+
+    /// <summary>
+    /// Distance in logical pixels the pointer may travel between a press and its release and still
+    /// complete a click. A release further than this from its press is the end of a drag, so the
+    /// control under it raises no click for it.
+    /// </summary>
+    public float DragThreshold { get; set; } = 4f;
 
     /// <summary>Updates the logical client size and re-runs layout when it changed.</summary>
     /// <remarks>
@@ -1942,6 +1958,12 @@ public sealed class UiHost
         // answer can change without the pointer moving.
         RefreshCursor();
 
+        // What the release will need to say whether it completed a click: the platform has already
+        // counted this press, and the rest is the pointer not having gone anywhere.
+        _pressTarget = _captured;
+        _pressLocation = location;
+        _pressClickCount = Math.Max(clickCount, 1);
+
         var takesFocus = hit is null || (hit.TabStop && hit.Focusable);
 
         if (button == MouseButtons.Left)
@@ -2075,9 +2097,25 @@ public sealed class UiHost
         var target = _captured ?? HitTest(location);
         _captured = null;
 
+        // A release completes a click only on the control the press landed on, and only where the
+        // pointer has not travelled far enough to have been dragged. The count is the one the
+        // platform gave the press - 0 says this release completed nothing, so a control can raise
+        // the gesture without keeping a clock or remembering where the press was.
+        int clicks = 0;
+        if (target is not null && ReferenceEquals(target, _pressTarget))
+        {
+            var travel = location - _pressLocation;
+            if ((travel.X * travel.X) + (travel.Y * travel.Y) <= DragThreshold * DragThreshold)
+            {
+                clicks = _pressClickCount;
+            }
+        }
+
+        _pressTarget = null;
+
         if (target is not null)
         {
-            Route(new MouseEventArgs(ToLocal(target, location), button, modifiers)
+            Route(new MouseEventArgs(ToLocal(target, location), button, modifiers, clicks)
             {
                 Target = target,
                 Kind = InputEventKind.PointerRelease,
@@ -2221,6 +2259,7 @@ public sealed class UiHost
     public void ProcessCaptureLost() => Guard(() =>
     {
         _captured = null;
+        _pressTarget = null;
         _selecting = false;
         _draggingSelection = false;
         RefreshCursor();

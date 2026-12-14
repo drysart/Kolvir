@@ -29,8 +29,6 @@ public class SplitButton : Button
     private float _arrowWidth = 24f;
     private bool _arrowHot;
     private bool _arrowPressed;
-    private bool _clickOpensMenu;
-    private bool _clickIsCancelled;
     private Popup? _dropDown;
     private bool _dropDownOpen;
     private bool _disposed;
@@ -225,58 +223,33 @@ public class SplitButton : Button
     }
 
     /// <summary>
-    /// Works out which half the press was for - arrow, main area, or neither when it moved between
-    /// the two - so that <see cref="OnClick"/> can act on it.
+    /// Works out which half the press was for: the arrow opens the menu on release, and the main
+    /// area's click is left to the gesture every control gets.
     /// </summary>
+    /// <remarks>
+    /// The arrow's gesture raises no click at all (see <see cref="IsClickPoint"/>), so opening the
+    /// menu is the release handler's own work. A press that began on the arrow and was released
+    /// over the main area therefore does nothing, without either half tracking the other.
+    /// </remarks>
     protected override void OnMouseUp(MouseEventArgs e)
     {
-        bool startedInArrow = _arrowPressed;
+        bool opensMenu = _arrowPressed && e.Button == MouseButtons.Left && IsInArrow(e.Location);
         _arrowPressed = false;
 
-        // A press that started in one half and was released over the other is neither action: the
-        // base class decides whether the release is inside the control at all, and the flags below
-        // decide what that press means when it is.
-        bool inside = IsPressed && Geometry.Contains(ClientRect, e.Location);
-        bool inArrow = IsInArrow(e.Location);
-
-        _clickOpensMenu = startedInArrow && inside && inArrow;
-        _clickIsCancelled = startedInArrow && inside && !inArrow;
-
-        try
-        {
-            base.OnMouseUp(e);
-        }
-        finally
-        {
-            _clickOpensMenu = false;
-            _clickIsCancelled = false;
-        }
-    }
-
-    /// <summary>
-    /// Opens the menu when the click came from the arrow region, swallows a click that started in
-    /// one half and ended in the other, and otherwise runs the default action.
-    /// </summary>
-    protected override void OnClick()
-    {
-        bool opensMenu = _clickOpensMenu;
-        bool cancelled = _clickIsCancelled;
-        _clickOpensMenu = false;
-        _clickIsCancelled = false;
+        base.OnMouseUp(e);
 
         if (opensMenu)
         {
             OpenDropDown();
-            return;
         }
-
-        if (cancelled)
-        {
-            return;
-        }
-
-        base.OnClick();
     }
+
+    /// <summary>
+    /// The arrow is a region of its own, so a gesture inside it is no click on the button's action -
+    /// it opens the menu instead, and the press and the release have to be in the same half.
+    /// </summary>
+    protected override bool IsClickPoint(SKPoint pointInLocal) =>
+        !IsInArrow(pointInLocal) && base.IsClickPoint(pointInLocal);
 
     /// <summary>Tracks whether the pointer is over the arrow, which highlights that half.</summary>
     protected override void OnMouseMove(MouseEventArgs e)
@@ -430,6 +403,12 @@ public class DropDownButton : SplitButton
 
     /// <summary>A drop-down button is one face, so no divider separates a half that does not exist.</summary>
     protected override bool ShowsArrowDivider => false;
+
+    /// <summary>
+    /// The whole face is the menu face, so a gesture anywhere on it - including over the chevron,
+    /// which is decoration here rather than a second region - is a click on the control.
+    /// </summary>
+    protected override bool IsClickPoint(SKPoint pointInLocal) => Geometry.Contains(ClientRect, pointInLocal);
 
     /// <summary>Opens the menu, then raises <see cref="Control.AddClickHandler"/>.</summary>
     protected override void OnClick()

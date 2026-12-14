@@ -312,15 +312,19 @@ public abstract class ToggleControl : Control
         _ => CheckState.Unchecked,
     };
 
-    /// <summary>Applies a click: changes the state when <see cref="AutoCheck"/> is on, then raises the click.</summary>
-    protected virtual void Toggle()
+    /// <summary>
+    /// Applies a click: changes the state when <see cref="AutoCheck"/> is on, then raises the click.
+    /// Every click reaches this - the gesture a press and its release make, and the keyboard's Space,
+    /// which has no pointer gesture to speak for it - so a subclass sees exactly one per activation.
+    /// </summary>
+    protected override void OnClick()
     {
         if (AutoCheck)
         {
             CheckState = NextCheckState();
         }
 
-        OnClick();
+        base.OnClick();
     }
 
     /// <summary>Runs after <see cref="CheckState"/> has changed and this control has been invalidated.</summary>
@@ -343,8 +347,8 @@ public abstract class ToggleControl : Control
     }
 
     /// <summary>
-    /// Ends a left-button gesture: the pressed state and the capture are cleared and, when the
-    /// release happened over the control, the toggle is applied.
+    /// Ends a left-button gesture: the pressed state and the capture are cleared. The toggle itself
+    /// is applied by the click the release raises (see <see cref="Control.OnMouseUp"/>).
     /// </summary>
     protected override void OnMouseUp(MouseEventArgs e)
     {
@@ -355,15 +359,9 @@ public abstract class ToggleControl : Control
             return;
         }
 
-        bool wasPressed = IsPressed;
         IsPressed = false;
         ReleaseMouseCapture();
         Invalidate();
-
-        if (wasPressed && Geometry.Contains(ClientRect, e.Location))
-        {
-            Toggle();
-        }
     }
 
     /// <summary>Repaints so the glyph picks up its hover colours.</summary>
@@ -384,6 +382,7 @@ public abstract class ToggleControl : Control
         if (IsPressed)
         {
             IsPressed = false;
+            CancelClick();
             ReleaseMouseCapture();
         }
 
@@ -413,7 +412,7 @@ public abstract class ToggleControl : Control
             IsPressed = false;
             e.Handled = true;
             Invalidate();
-            Toggle();
+            OnClick();
         }
     }
 
@@ -429,6 +428,7 @@ public abstract class ToggleControl : Control
     {
         base.OnLostFocus();
         IsPressed = false;
+        CancelClick();
         Invalidate();
     }
 
@@ -441,6 +441,7 @@ public abstract class ToggleControl : Control
         if (!EffectiveEnabled)
         {
             IsPressed = false;
+            CancelClick();
             ReleaseMouseCapture();
         }
 
