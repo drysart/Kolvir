@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Kolvir;
 
 namespace Kolvir.Feature.VirtualDom.Tests;
@@ -238,13 +239,93 @@ public sealed class DisposalTests
         return () => disposed;
     }
 
+    /// <summary>
+    /// Tearing down a container full of children lays it out once, not once per child.
+    /// </summary>
+    /// <remarks>
+    /// Every removal re-lays out the container it came from, so a list torn down a row at a time cost
+    /// one pass over the rows that were left for each row that went - quadratic, and thrown away by the
+    /// next removal. Measured on the shape a chat client's user list has, a few thousand rows took
+    /// minutes to unmount with the window frozen and the frame never reaching its paint, because the
+    /// teardown happens inside the frame that drains the render queue. The count is of the moves the
+    /// survivors are given: every removal that laid the container out pushed the rows still there up by
+    /// one, so the old cost shows as a move per row per removal.
+    /// </remarks>
+    [TestMethod]
+    public void UnmountingALargeChildListLaysTheContainerOutOnceInsteadOfOncePerChild()
+    {
+        const int RowCount = 300;
+
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host, 400f, 300f);
+
+        using var mount = VirtualDomRuntime.Mount(host, new VPanel
+        {
+            Children = [new VComponent(new Boxed { Rows = RowCount })],
+        });
+        scene.Frame();
+
+        var container = (Panel)((Panel)mount.Root!).Controls[0];
+        Assert.AreEqual(RowCount, container.Controls.Count, "the rows are mounted");
+
+        int moves = 0;
+        var subscriptions = new List<IDisposable>();
+        foreach (Control row in container.Controls)
+        {
+            subscriptions.Add(row.AddBoundsChangedHandler(_ => moves++));
+        }
+
+        // Dropping the component unmounts the panel and every row under it, which is the teardown a
+        // session switch performs on the channel view it is leaving.
+        mount.Update(new VPanel());
+        scene.Frame();
+
+        foreach (var subscription in subscriptions)
+        {
+            subscription.Dispose();
+        }
+
+        Assert.AreEqual(0, container.Controls.Count, "the rows are gone");
+        Assert.IsTrue(
+            moves < RowCount,
+            $"the container lays out once during teardown, not once per removed row; the survivors were moved {moves} times");
+    }
+
     /// <summary>A component whose render is a panel holding one label, for the mount-wide case.</summary>
     private sealed class Boxed : Component
     {
+        public int Rows { get; set; }
+
+        public override VNode Render()
+        {
+            if (Rows == 0)
+            {
+                return new VPanel
+                {
+                    Dock = DockStyle.Fill,
+                    Children = [new VLabel { Text = "inside" }],
+                };
+            }
+
+            var rows = new List<VNode?>(Rows);
+            for (var i = 0; i < Rows; i++)
+            {
+                rows.Add(new VComponent(new RowBox()) { Key = "r" + i });
+            }
+
+            return new VPanel { Dock = DockStyle.Fill, Children = [.. rows] };
+        }
+    }
+
+    /// <summary>A row of a list, as a component: the shape a chat client's user list is built from.</summary>
+    private sealed class RowBox : Component
+    {
         public override VNode Render() => new VPanel
         {
-            Dock = DockStyle.Fill,
-            Children = [new VLabel { Text = "inside" }],
+            Dock = DockStyle.Top,
+            Height = 20f,
+            Padding = Thickness.Empty,
+            Children = [new VLabel { AutoSize = true, Text = "row" }],
         };
     }
 }
