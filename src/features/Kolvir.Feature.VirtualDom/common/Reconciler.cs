@@ -84,34 +84,53 @@ internal static class Reconciler
     /// </remarks>
     internal static void Unmount(Mounted mounted)
     {
-        // A slot's control may not be the tree's to detach - a borrowed slot's belongs to the control
-        // that made it - so each slot is released its own way before the ordinary teardown runs.
-        DetachSlots(mounted);
-        DetachCollections(mounted);
+        // The container losing these children is suspended for the whole teardown, and the pass it
+        // deferred is dropped rather than run: it is on its way out of the tree, and a pass over what
+        // is left of it is thrown away by the next removal anyway. Without this every child removed
+        // laid the container out again - a channel view whose user list holds a few thousand rows took
+        // minutes to tear down one row at a time, with the window frozen and the frame never reaching
+        // its paint.
+        var container = mounted.Control;
+        container?.SuspendLayout();
 
-        if (mounted.ComponentMount is { } mount)
+        try
         {
-            // Disposing the child's mount removes its controls and unwinds whatever it mounted in turn.
-            mount.Dispose();
-            return;
+            // A slot's control may not be the tree's to detach - a borrowed slot's belongs to the
+            // control that made it - so each slot is released its own way before the ordinary teardown
+            // runs.
+            DetachSlots(mounted);
+            DetachCollections(mounted);
+
+            if (mounted.ComponentMount is { } mount)
+            {
+                // Disposing the child's mount removes its controls and unwinds whatever it mounted in
+                // turn.
+                mount.Dispose();
+                return;
+            }
+
+            foreach (var child in mounted.Children)
+            {
+                Unmount(child);
+            }
+
+            mounted.Children.Clear();
+
+            if (container is not null)
+            {
+                // Detach first and dispose second: RemovedFromTree and then Disposing is the order
+                // Control's own documentation promises a child, and the parent pointer is what makes
+                // the first one fire. Every control that reaches here is being removed for good - a
+                // borrowed slot's control never does, because DetachSlot only calls Unmount for a slot
+                // that is not borrowed - so the disposal is unconditional rather than predicated on a
+                // case.
+                container.Parent?.Controls.Remove(container);
+                container.Dispose();
+            }
         }
-
-        foreach (var child in mounted.Children)
+        finally
         {
-            Unmount(child);
-        }
-
-        mounted.Children.Clear();
-
-        if (mounted.Control is { } control)
-        {
-            // Detach first and dispose second: RemovedFromTree and then Disposing is the order Control's
-            // own documentation promises a child, and the parent pointer is what makes the first one
-            // fire. Every control that reaches here is being removed for good - a borrowed slot's
-            // control never does, because DetachSlot only calls Unmount for a slot that is not
-            // borrowed - so the disposal is unconditional rather than predicated on a case.
-            control.Parent?.Controls.Remove(control);
-            control.Dispose();
+            container?.ResumeLayout(false);
         }
     }
 

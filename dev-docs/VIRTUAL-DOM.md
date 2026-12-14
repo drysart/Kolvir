@@ -425,6 +425,17 @@ keeps its own state (scroll position, caret, a label's built layout) and a conta
 whatever it hangs off a child being added. It never clears and rebuilds a set of siblings, which
 would destroy state and re-run layout for the whole subtree.
 
+Layout is suspended for both halves of the work, and that is not an optimization that can be dropped.
+A control lays its parent out whenever it is added or removed, so an update that touched a container
+once per child would lay that container out once per child - quadratic in the child count, and
+thrown away by the next operation. The reconciler therefore wraps the children of a container in one
+`SuspendLayout`/`ResumeLayout` pair, and `Reconciler.Unmount` does the same for the container it is
+tearing down, where the children are disposed one at a time rather than reconciled. The unmount half
+was missing and is what made a chat client freeze on a session switch: dropping a channel view whose
+user list holds four thousand rows removed each row from a live panel, and each removal laid the
+remaining rows out again. Three hundred rows moved their survivors 44,850 times in one teardown; with
+the teardown suspended they move zero times.
+
 Events: the reconciler keeps the previously attached delegate per (control, event name). A changed
 delegate detaches the old one through the generated `RemoveXxxHandler` and attaches the new one; an
 unchanged delegate does nothing. This matters because attaching twice on every render would leak a
