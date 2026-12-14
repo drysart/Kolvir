@@ -25,6 +25,7 @@ internal abstract class AssetLoadRequest
         OnStarted = onStarted;
         Sequence = sequence;
         CancellationToken = cancellationToken;
+        QueuePriority = loader.Priority;
     }
 
     /// <summary>The handle this request is for.</summary>
@@ -35,6 +36,20 @@ internal abstract class AssetLoadRequest
 
     /// <summary>Submission order, kept across a priority change.</summary>
     public long Sequence { get; }
+
+    /// <summary>
+    /// The priority this request is ordered by: the loader's at submission, and its new one once the
+    /// manager has moved it.
+    /// </summary>
+    /// <remarks>
+    /// Not <c>Loader.Priority</c> read live, and not a micro-optimisation. An ordered structure -
+    /// <see cref="SortedSet{T}"/> in the manager - re-applies its comparer on every mutation to find
+    /// the position to change, so a key that moved underneath it would corrupt the order rather than
+    /// re-sort it. Copying the priority into the request is what makes the key immutable while the
+    /// request is held, which is the one thing such a structure cannot be given. See
+    /// <see cref="Reprioritise"/>, the only way it changes.
+    /// </remarks>
+    public int QueuePriority { get; private set; }
 
     /// <summary>The token the loader is handed when the walk starts this request.</summary>
     public CancellationToken CancellationToken { get; }
@@ -103,6 +118,15 @@ internal abstract class AssetLoadRequest
 
     /// <summary>Answers the caller as cancelled.</summary>
     public abstract void Cancel();
+
+    /// <summary>Takes the loader's current priority as the one this request is ordered by.</summary>
+    /// <param name="priority">The loader's priority, as it is now.</param>
+    /// <remarks>
+    /// The manager calls this only while the request is out of every ordered structure - it removes,
+    /// assigns, and re-inserts - because a key that changed while held would leave the structure
+    /// ordered by something that is no longer true (see <see cref="QueuePriority"/>).
+    /// </remarks>
+    public void Reprioritise(int priority) => QueuePriority = priority;
 
     /// <summary>Removes both handler subscriptions, tolerating one that is already gone.</summary>
     public void DetachHandlers()

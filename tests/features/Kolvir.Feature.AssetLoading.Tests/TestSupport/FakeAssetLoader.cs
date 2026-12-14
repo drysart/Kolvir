@@ -17,6 +17,7 @@ internal sealed class FakeAssetLoader<TResult> : IAssetLoader<TResult>
     private readonly TaskCompletionSource<object?> _completion = new();
     private readonly List<Action<object>> _priorityHandlers = [];
     private readonly List<Action<object>> _canLoadNowHandlers = [];
+    private bool _canLoadNow;
 
     /// <summary>Creates a loader at a priority and with a gate, both the test's to change.</summary>
     /// <param name="priority">Where the request queues.</param>
@@ -24,14 +25,29 @@ internal sealed class FakeAssetLoader<TResult> : IAssetLoader<TResult>
     public FakeAssetLoader(int priority = AssetLoadPriority.Background, bool canLoadNow = true)
     {
         Priority = priority;
-        CanLoadNow = canLoadNow;
+        _canLoadNow = canLoadNow;
     }
 
     /// <inheritdoc/>
     public int Priority { get; set; }
 
     /// <inheritdoc/>
-    public bool CanLoadNow { get; set; }
+    public bool CanLoadNow
+    {
+        get
+        {
+            CanLoadNowReads++;
+            return _canLoadNow;
+        }
+
+        set => _canLoadNow = value;
+    }
+
+    /// <summary>
+    /// How many times the manager has asked this loader whether it may start, which is what a walk
+    /// costs the queue: one read per queued request per pass over it. A test uses it to count walks.
+    /// </summary>
+    public int CanLoadNowReads { get; set; }
 
     /// <summary>
     /// True when <see cref="LoadAsync"/> completes the load before it returns, which is the cache-hit

@@ -1,4 +1,4 @@
-# Asset loading - design note
+﻿# Asset loading - design note
 
 Status: **shipped feature; the manager, the `Image` integration, the HTTP transport, the two decoders
 and the demo page are all in the tree.** Rung: **3**, and there are four packages:
@@ -19,6 +19,16 @@ image if it wanted to (7.1's structural test is the lock on that), and a clip lo
 `Kolvir.Feature.AssetLoading.Audio` against the same manager and the same HTTP transport. The sections
 the split did not touch - the manager, the queue, the control integration - remain descriptions of
 shipped code.
+
+**Amendment: the manager's thread and walk rate are being replaced, in stages.**
+[ASSET-MANAGER-PLAN.md](ASSET-MANAGER-PLAN.md) records what an application with 202 images per channel
+view measured: ~15,600 to ~19,450 queue walks and ~2.2 to ~2.55 million queue scans per session change
+(~90 ms of UI thread), and ~230 first-chance exceptions per change because abandonment cancels a load at a
+time. Three of this note's premises do not survive that workload - 3.7's "a queue that is usually idle",
+3.7's "walks once per notification", and 3.12's UI-thread affinity - and the plan replaces them without
+touching the priority queue, the gates, the limits or the seam. 3.7 has since been rewritten to describe
+what ships and quotes the measured before/after. Where the two documents disagree about the manager, the
+plan is the newer statement; everything else here still describes the tree.
 
 It rests on four things core now has, all merged: `Control`'s tree-lifetime notifications (`AddedToTree`,
 `RemovedFromTree`, `Disposing`); `Image`'s `Source` change notification (#167); the virtual DOM's
@@ -548,26 +558,37 @@ that nudges one image would reorder its whole row.
 
 ### 3.7 The manager never polls
 
-It walks once per enqueue, and once per `CanLoadNow` change. Nothing else - no timer, no per-frame
-scan, no loop that re-tests until nothing changes.
+It walks once per enqueue, once per completion that frees a slot, and once per *turn* for availability
+changes however many of those arrive in that turn. A reorder does not walk at all.
 
 Two reasons. A poll's cost would depend on the queue length, at a rate the application did not choose,
 on the UI thread, for a queue that is usually idle. And the events are sufficient: a gate opens only
 because a load finished or because a limit was raised, and both of those raise
-`CanLoadNowChanged`; a priority changes only because something set it, and that raises
-`PriorityChanged`. There is no state change the manager needs to hear about that has no event.
+`CanLoadNowChanged`. There is no state change the manager needs to hear about that has no event.
 
-The walk is O(n) in the queued loaders, and that is decided rather than tolerated. The queue is what is
-on screen plus a little prefetch - tens of entries, not thousands - and a linear scan of that, with the
-insertion that keeps it ordered, is nothing next to a fetch. The number worth remembering is that the
-cost is per *call* rather than per enqueue: a scroll that submits two hundred loaders in one pass is
-O(n) walks of O(n) each. That is the shape that would break first if the assumption ever stops holding,
-and it is cheaper to name it here than to rediscover it.
+The walk used to be O(n) in the queued loaders, and that is what this note assumed was harmless. The
+queue is what is on screen plus a little prefetch - tens of entries in a quiet application, two hundred in
+a chat client with a user list and a hover card per message - and a linear scan of that, with the insertion
+that keeps it ordered, is nothing next to a fetch. What the assumption was hiding is not the scan but the
+*rate*: one change is not one notification. A per-host limit of six admits one start per freed slot, and
+the transport tells every handle waiting on that host that its gate may have opened, so a single completion
+arrived as a hundred notifications and produced a hundred scans of a two-hundred-entry queue. Measured on
+the probe app, a session change was ~19,450 walks and ~2.55 million queue reads, 98% of them from those
+notifications.
 
-Two levers are recorded for that day, not as work: a priority index that starts the scan from the waiter
-that woke it, and coalescing a batch of enqueues into one walk. The second is nearly free already - the
-"walking / walk again" flag (3.8) is exactly the mechanism, and `CanLoadNowChanged` arrives through the
-same path, so the same trick would cover both.
+Two consequences, both shipped. Availability changes are coalesced into one walk per turn (the
+"walking / walk again" flag of 3.8 handles a notification that arrives *during* a walk; a scheduled
+drain handles the burst that arrives between walks), which took that session change to ~640 walks and
+~65,000 queue reads. And a reorder stopped walking, because a walk ends only when nothing queued can
+start, so moving a request within the order cannot make one startable - the order it leaves behind is
+the one the next walk reads.
+
+One lever was recorded for the day the queue's *length* stops being harmless, and it has since been
+pulled: the walk reads an index of the requests whose gate last said they could start instead of scanning
+the queue, so a walk that can start nothing costs a re-read of the entries offered plus one read of the
+head of the queue - ~42,000 reads for a session change, against 2.55 million for the scan. What remains
+O(n) is the *insertion*, which is once per request rather than once per walk
+([ASSET-MANAGER-PLAN.md](ASSET-MANAGER-PLAN.md), M4).
 
 ### 3.8 The walk is re-entrancy safe
 
@@ -584,6 +605,18 @@ rather than nest, and the queue is what keeps the chain flat
 (`src/features/Kolvir.Feature.Observables/common/ObservableChangeBatch.cs`).
 
 ### 3.9 Cancellation is the manager's guarantee, not the loader's
+
+**Amendment: a cancellation is an outcome the stack reads, not an exception it raises.** Three places
+used to await a task that may be cancelled - the control integration waiting for the manager, the
+manager waiting for its loader, and the loader waiting for its fetch and decode. Each of those throws
+TaskCanceledException on whichever thread resumed the wait, which for the first two is the UI thread,
+and a debugger pays per first-chance exception there: measured on the probe app, ~230 of them per session
+change was what turned a session switch into a multi-second frame. They now wait with Task.WhenAny and
+read IsCanceled / IsFaulted / the result, which is the same outcome with nothing thrown. First-chance
+exceptions per session change fell from ~95-245 to ~18, and the ones on the UI thread from ~113 to ~1.6.
+The work still stops: the token is still cancelled, the connection is still aborted, and a queued request
+still never reaches its loader (see the note below).
+
 
 A loader may ignore the token entirely, and some will - a loader over an already-open stream has
 nothing to cancel. So the manager cannot rely on any loader honouring it. Three things follow, and

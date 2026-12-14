@@ -112,15 +112,18 @@ public sealed class AssetLoadThreadTests : AssetLoadingTestBase
         manager.LoadAsync(first, () => started.Add("first"), CancellationToken.None);
         manager.LoadAsync(second, () => started.Add("second"), CancellationToken.None);
 
-        // Both gates open silently, so the posted priority change is the only thing that can start
-        // anything: it is the notification that walks, and the walk it causes is queued rather than
-        // run on the thread that raised it.
-        first.CanLoadNow = true;
-        second.CanLoadNow = true;
-
+        // Everything that can start anything arrives from other threads in one burst: the reorder that
+        // decides the order, and the gate openings that make a walk worth running. A reorder on its own
+        // does not walk, so this is the shape that proves the reorder is applied before the walk it
+        // shares a turn with.
         OnAnotherThread(() => second.SetPriority(AssetLoadPriority.Visible));
+        OnAnotherThread(() =>
+        {
+            first.SetCanLoadNow(true);
+            second.SetCanLoadNow(true);
+        });
 
-        Assert.AreEqual(0, first.LoadCount, "the notification is still queued, so nothing has walked");
+        Assert.AreEqual(0, first.LoadCount, "the notifications are still queued, so nothing has walked");
         Assert.AreEqual(0, second.LoadCount);
 
         backend.DrainPending();
@@ -128,7 +131,7 @@ public sealed class AssetLoadThreadTests : AssetLoadingTestBase
         CollectionAssert.AreEqual(
             new[] { "second", "first" },
             started,
-            "the UI thread applies the reorder and the walk it asks for starts the visible request first");
+            "the UI thread applies the reorder and the walk it shares a turn with starts the visible request first");
     }
 
     /// <summary>Runs an action on a thread that is not this one, and waits for it to finish.</summary>

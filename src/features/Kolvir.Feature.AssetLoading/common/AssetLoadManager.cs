@@ -5,11 +5,13 @@
 /// </summary>
 /// <remarks>
 /// <para>
-/// Two structures, each doing one job: a dictionary keyed by handle identity, which is how a second
+/// Three structures, each doing one job: a dictionary keyed by handle identity, which is how a second
 /// submission of a live handle is rejected and how a notification that arrives with only a sender is
-/// resolved back to its request, and an ordered list of the queued requests, which is the queue
-/// itself. Running requests live in the dictionary only - they are no longer in the queue, and the
-/// snapshot finds them there too.
+/// resolved back to its request; an ordered list of the queued requests, which is the queue itself;
+/// and an ordered set of the queued requests whose gate last said they could start, which is what the
+/// walk reads instead of scanning. Running requests live in the dictionary only - they are no longer
+/// in the queue - and the snapshot finds them there too. The index is derived state, so every path
+/// that adds to or removes from the queue maintains it too (dev-docs/ASSET-MANAGER-PLAN.md, M4).
 /// </para>
 /// <para>
 /// The walk is the whole of the behaviour, and it is written as an order of operations because the
@@ -20,9 +22,12 @@
 /// the outer walk repeats when it finishes (section 3.8).
 /// </para>
 /// <para>
-/// Nothing here polls: a walk happens on enqueue, on a priority change, on an availability change and
-/// on a completion that frees a slot, and those are the only state changes there are
-/// (section 3.7).
+/// Nothing here polls: a walk happens on enqueue, on an availability change and on a completion that
+/// frees a slot, and those are the only state changes that can change what may start
+/// (section 3.7). A reorder is not one of them - it changes which request starts next, not whether
+/// any can - and availability changes are coalesced into one walk per turn rather than walked one
+/// each (<see cref="ScheduleWalk"/>), because a walk reads the gates as they are when it runs and a
+/// burst of notifications needs reading once.
 /// </para>
 /// <para>
 /// The queue belongs to the UI thread, and both directions respect that. A caller that is not on it
@@ -44,9 +49,33 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     /// <summary>The queued requests, kept in the order the walk considers them.</summary>
     private readonly List<AssetLoadRequest> _queue = [];
 
+    /// <summary>
+    /// The queued requests whose loader last said they could start, in the same order as the queue.
+    /// </summary>
+    /// <remarks>
+    /// What the walk takes from instead of scanning: the first entry is the highest-priority request
+    /// that may start, so the walk's first choice costs one read rather than a pass over the queue.
+    /// Fed by <see cref="OnCanLoadNowChanged"/> and re-read before every start, because the answer is
+    /// advisory - a slot taken or a limit lowered since the notification makes an entry stale, and a
+    /// stale entry is dropped rather than trusted (dev-docs/ASSET-LOADING.md section 4.2).
+    /// </remarks>
+    private readonly SortedSet<AssetLoadRequest> _startable = new(QueueOrder);
+
+    /// <summary>Orders requests the way the queue is ordered: priority descending, then submission.
+    /// </summary>
+    /// <remarks>
+    /// Ambiguity matters here in a way it does not for a list: a sorted set has to be able to tell two
+    /// entries apart to hold both, so the comparer's answer of 0 would be "the same request". The
+    /// sequence number is unique per request, so (priority, sequence) is unique too, and the
+    /// tie-break the list needed for stability is the set's own ordering.
+    /// </remarks>
+    private static IComparer<AssetLoadRequest> QueueOrder { get; } =
+        Comparer<AssetLoadRequest>.Create(static (left, right) => Compare(left, right));
+
     private long _nextSequence;
     private bool _walking;
     private bool _walkAgain;
+    private bool _walkScheduled;
 
     /// <inheritdoc/>
     public Task<TResult> LoadAsync<TResult>(
@@ -76,6 +105,11 @@ internal sealed class AssetLoadManager : IAssetLoadManager
 
         _live.Add(loader, request);
         _queue.Insert(IndexFor(request), request);
+
+        if (loader.CanLoadNow)
+        {
+            _startable.Add(request);
+        }
 
         // A token that is already cancelled runs this callback inline, on the queued path: nothing
         // was started, so there is nothing to stop, and the caller is answered cancelled before this
@@ -157,33 +191,70 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     }
 
     /// <summary>
+    /// Walks for an availability notification: once per turn, however many notifications that turn
+    /// brought.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A walk reads every queued request's gate as it is at the moment it runs, so a second walk over
+    /// unchanged state starts nothing the first did not: coalescing is safe for the same reason the
+    /// walk is not incremental. That redundancy is not hypothetical - a per-host limit of six means one
+    /// freed slot admits one start, and the transport tells <em>every</em> handle waiting on that host
+    /// that its gate may have opened, so one change arrives as a hundred notifications. Each used to be
+    /// its own scan of a queue of two hundred: the harness measured ~19,450 walks per session switch
+    /// for ~200 loads before this, 98% of them these notifications, and 640 after
+    /// (dev-docs/ASSET-MANAGER-PLAN.md, M3).
+    /// </para>
+    /// <para>
+    /// It is the turn, not the thread, that separates one walk from the next. Deferring even on the UI
+    /// thread is what makes a hundred notifications cost one walk, so a caller there does not see the
+    /// effect of its own notification when it returns - it sees it when the loop next turns, which is
+    /// what a real application already lives with for every load that starts as a fetch finishes on a
+    /// pool thread. With no application in the process there is no loop to defer to and the walk runs
+    /// where it is: a test host and a headless render have one thread and no turn to lose.
+    /// </para>
+    /// <para>
+    /// The flag is cleared before the walk runs, so a notification that arrives while the drain is
+    /// walking schedules the next turn's walk instead of being lost to the burst already being served.
+    /// </para>
+    /// </remarks>
+    private void ScheduleWalk()
+    {
+        if (_walkScheduled)
+        {
+            return;
+        }
+
+        if (Application.Current is not { } application)
+        {
+            Walk();
+            return;
+        }
+
+        _walkScheduled = true;
+
+        application.BeginInvoke(() =>
+        {
+            _walkScheduled = false;
+            Walk();
+        });
+    }
+
+    /// <summary>
     /// Starts the highest-priority queued request whose loader says it may start, and repeats until
     /// none can.
     /// </summary>
     /// <remarks>
-    /// The scan restarts from the top of the queue after every start rather than continuing past it.
-    /// That is not a micro-optimisation missed: a start can change the gates - the count moves at
-    /// submission, so the gate read after a start is meant to reflect it (section 4.2) - and a
-    /// completion that happened synchronously inside that start has already changed them again. The
-    /// queue is tens of entries, so the scan is cheap, and it is the shape that is correct first
-    /// (section 3.7 names the index to add if it ever stops being cheap enough).
+    /// The choice restarts from the top after every start rather than continuing past it. That is not a
+    /// micro-optimisation missed: a start can change the gates - the count moves at submission, so the
+    /// gate read after a start is meant to reflect it (section 4.2) - and a completion that happened
+    /// synchronously inside that start has already changed them again.
     /// </remarks>
     private void StartWhatCanStart()
     {
         while (true)
         {
-            AssetLoadRequest? next = null;
-
-            foreach (AssetLoadRequest request in _queue)
-            {
-                // A closed gate says nothing about the next request's gate: with per-domain limits
-                // the next entry is often the one that can start (section 3.2).
-                if (request.Loader.CanLoadNow)
-                {
-                    next = request;
-                    break;
-                }
-            }
+            AssetLoadRequest? next = TakeNextStartable();
 
             if (next is null)
             {
@@ -191,8 +262,57 @@ internal sealed class AssetLoadManager : IAssetLoadManager
             }
 
             _queue.Remove(next);
+            _startable.Remove(next);
             Start(next);
         }
+    }
+
+    /// <summary>
+    /// Takes the best request that may start now, or null when none may.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The index is asked first, and its answer is checked rather than trusted: the gate it was indexed
+    /// on is advisory, so a request whose slot was taken since the notification is dropped here. That
+    /// is what makes a stale entry cost one read instead of a stall.
+    /// </para>
+    /// <para>
+    /// When the index has nothing, the head of the queue is still asked. That is the backstop for a gate
+    /// that opened without a notification at all: the request is either somewhere in the index, in which
+    /// case it was found above, or it is the head, in which case this finds it. What it cannot cover is
+    /// a missed notification for a request that is neither - a request that opened its gate silently and
+    /// is queued behind a closed one waits for the next walk for an unrelated reason. That is narrower
+    /// than what the full scan covered, so it is stated here rather than discovered (section 3.7).
+    /// </para>
+    /// <para>
+    /// The head is asked rather than the whole queue because the whole queue is what this replaces, and
+    /// a walk that ends with "nothing can start" is the common case - it would make every walk a scan
+    /// again, which is the thing being removed.
+    /// </para>
+    /// </remarks>
+    /// <returns>The request to start, which is still in both structures, or null.</returns>
+    private AssetLoadRequest? TakeNextStartable()
+    {
+        while (_startable.Count > 0)
+        {
+            AssetLoadRequest candidate = _startable.Min!;
+
+            if (candidate.Loader.CanLoadNow)
+            {
+                return candidate;
+            }
+
+            _startable.Remove(candidate);
+        }
+
+        if (_queue.Count == 0)
+        {
+            return null;
+        }
+
+        AssetLoadRequest head = _queue[0];
+
+        return head.Loader.CanLoadNow ? head : null;
     }
 
     /// <summary>
@@ -258,13 +378,24 @@ internal sealed class AssetLoadManager : IAssetLoadManager
         object? result = null;
         Exception? error = null;
 
-        try
+        // Waited through WhenAny so the wait cannot throw. Awaiting the loader's task directly throws
+        // its cancellation or failure on whichever thread resumed the await, which in an application is
+        // the UI thread - one first-chance exception per abandoned load, which is what a debugger turns
+        // into a stall (dev-docs/ASSET-MANAGER-PLAN.md, M5). The outcome is a fact about the task, and
+        // it is read rather than caught.
+        await Task.WhenAny(underlying);
+
+        if (underlying.IsFaulted)
         {
-            result = await underlying;
+            error = underlying.Exception!.InnerException ?? underlying.Exception!;
         }
-        catch (Exception exception)
+        else if (underlying.IsCanceled)
         {
-            error = exception;
+            error = new TaskCanceledException("The load was cancelled.", null, request.CancellationToken);
+        }
+        else
+        {
+            result = underlying.Result;
         }
 
         OnUnderlyingCompleted(request, result, error);
@@ -398,6 +529,7 @@ internal sealed class AssetLoadManager : IAssetLoadManager
         request.DetachCancellation();
         request.DetachHandlers();
         _queue.Remove(request);
+        _startable.Remove(request);
         _live.Remove(request.Loader);
     }
 
@@ -458,8 +590,14 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     /// </remarks>
     private void OnPriorityChanged(object sender) => OnUiThread(() => ApplyPriorityChange((IAssetLoader)sender));
 
-    /// <summary>Moves an already-queued request to wherever its new priority puts it, and walks.</summary>
+    /// <summary>Moves an already-queued request to wherever its new priority puts it.</summary>
     /// <param name="loader">The loader whose priority changed.</param>
+    /// <remarks>
+    /// Nothing is started here, and that is not an omission. A walk ends only when no queued request
+    /// could start, so the queue is settled after every walk; moving one of those requests within the
+    /// order cannot make one startable, because a reorder touches no gate. The walk that matters is
+    /// the next one - a freed slot or an opened gate - and it reads the order this leaves behind.
+    /// </remarks>
     private void ApplyPriorityChange(IAssetLoader loader)
     {
         if (!_live.TryGetValue(loader, out AssetLoadRequest? request))
@@ -469,25 +607,60 @@ internal sealed class AssetLoadManager : IAssetLoadManager
 
         if (request.Phase == AssetLoadPhase.Queued)
         {
-            // The sequence number is kept, so a re-prioritised request does not jump ahead of entries
-            // submitted earlier at the priority it moved to (3.6).
-            _queue.Remove(request);
-            _queue.Insert(IndexFor(request), request);
-        }
+            // Out of both structures before the key changes, because the key is what they are ordered
+            // by. The sequence number is kept, so a re-prioritised request does not jump ahead of
+            // entries submitted earlier at the priority it moved to (3.6).
+            bool wasStartable = _startable.Remove(request);
 
-        Walk();
+            _queue.Remove(request);
+            request.Reprioritise(loader.Priority);
+            _queue.Insert(IndexFor(request), request);
+
+            if (wasStartable)
+            {
+                // Put back without asking again: it was startable a moment ago and a reorder does not
+                // touch a gate, so the only thing a fresh read could do here is spend one to reach the
+                // answer already known. If the answer did change, its own notification said so, and a
+                // stale entry is dropped the next time the walk looks at it.
+                _startable.Add(request);
+            }
+        }
     }
 
-    /// <summary>Walks, because a loader said its availability answer had changed.</summary>
-    /// <param name="sender">The loader that raised the notification. Its identity is not needed: a
-    /// walk asks every queued request's loader anyway, which is what makes a notification for one
-    /// gate safe for the rest of the queue.</param>
+    /// <summary>Notes a loader's new availability answer, then asks for the walk it makes worth
+    /// running.</summary>
+    /// <param name="sender">The loader that raised the notification. Its identity is needed here, and
+    /// only here: the index is maintained one request at a time, while the walk it starts reads every
+    /// gate for itself.</param>
+    private void OnCanLoadNowChanged(object sender) =>
+        OnUiThread(() => IndexGateChange((IAssetLoader)sender));
+
+    /// <summary>Adds or removes one request from the index to match the answer its loader just gave.
+    /// </summary>
+    /// <param name="loader">The loader that raised the notification.</param>
     /// <remarks>
-    /// This is the notification a real gate raises from the thread that finished a fetch, so it is
-    /// the one that most often arrives off the UI thread; the walk is therefore queued rather than
-    /// run where the notification landed.
+    /// A running request is ignored: it is in neither the queue nor the index, and the gate it holds
+    /// until its task ends is what this notification is usually about. The index is only an
+    /// acceleration - if this call never happened the walk would still be correct, because it re-reads
+    /// every entry it takes and falls back to the head of the queue - so a missed notification costs
+    /// promptness rather than a load.
     /// </remarks>
-    private void OnCanLoadNowChanged(object sender) => OnUiThread(Walk);
+    private void IndexGateChange(IAssetLoader loader)
+    {
+        if (_live.TryGetValue(loader, out AssetLoadRequest? request) && request.Phase == AssetLoadPhase.Queued)
+        {
+            if (loader.CanLoadNow)
+            {
+                _startable.Add(request);
+            }
+            else
+            {
+                _startable.Remove(request);
+            }
+        }
+
+        ScheduleWalk();
+    }
 
     /// <summary>Finds where a request belongs in the ordered queue.</summary>
     /// <param name="request">The request to place.</param>
@@ -509,18 +682,32 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     /// <param name="left">The request being placed or compared.</param>
     /// <param name="right">The request already in the queue.</param>
     /// <returns>True when <paramref name="left"/> belongs ahead of <paramref name="right"/>.</returns>
-    /// <remarks>
-    /// The second half is not decoration: <c>List&lt;T&gt;.Sort</c> is an introsort and is not stable,
-    /// so equal priorities would otherwise come back in an order that changed with the array's size.
-    /// The tie-break is the sequence number, the same mechanism
-    /// <c>ObservableSortedReadOnlySetView</c> uses for the same problem (3.6).
-    /// </remarks>
-    private static bool ComesBefore(AssetLoadRequest left, AssetLoadRequest right)
-    {
-        int leftPriority = left.Loader.Priority;
-        int rightPriority = right.Loader.Priority;
+    private static bool ComesBefore(AssetLoadRequest left, AssetLoadRequest right) =>
+        Compare(left, right) < 0;
 
-        return leftPriority != rightPriority ? leftPriority > rightPriority : left.Sequence < right.Sequence;
+    /// <summary>
+    /// Orders two requests by the key both structures are ordered by: priority descending, then
+    /// submission order.
+    /// </summary>
+    /// <param name="left">One request.</param>
+    /// <param name="right">The other.</param>
+    /// <returns>
+    /// Negative when <paramref name="left"/> belongs first, positive when <paramref name="right"/> does,
+    /// and never zero - the submission order is unique per request, which is what lets a sorted set
+    /// hold two requests at the same priority.
+    /// </returns>
+    /// <remarks>
+    /// The tie-break is not decoration: <c>List&lt;T&gt;.Sort</c> is an introsort and is not stable, and
+    /// a sorted set needs to distinguish its members, so equal priorities would otherwise come back in
+    /// an order that changed with the collection's size. The tie-break is the sequence number, the same
+    /// mechanism <c>ObservableSortedReadOnlySetView</c> uses for the same problem (3.6), and it is kept
+    /// across a re-prioritisation for that reason.
+    /// </remarks>
+    private static int Compare(AssetLoadRequest left, AssetLoadRequest right)
+    {
+        int byPriority = right.QueuePriority.CompareTo(left.QueuePriority);
+
+        return byPriority != 0 ? byPriority : left.Sequence.CompareTo(right.Sequence);
     }
 
     /// <summary>
