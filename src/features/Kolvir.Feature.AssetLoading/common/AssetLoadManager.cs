@@ -76,6 +76,7 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     private bool _walking;
     private bool _walkAgain;
     private bool _walkScheduled;
+    private bool _gatesDirty;
 
     /// <inheritdoc/>
     public Task<TResult> LoadAsync<TResult>(
@@ -252,6 +253,11 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     /// </remarks>
     private void StartWhatCanStart()
     {
+        if (_gatesDirty)
+        {
+            RebuildIndex();
+        }
+
         while (true)
         {
             AssetLoadRequest? next = TakeNextStartable();
@@ -530,6 +536,7 @@ internal sealed class AssetLoadManager : IAssetLoadManager
         request.DetachHandlers();
         _queue.Remove(request);
         _startable.Remove(request);
+        _gatesDirty = true;
         _live.Remove(request.Loader);
     }
 
@@ -627,39 +634,46 @@ internal sealed class AssetLoadManager : IAssetLoadManager
         }
     }
 
-    /// <summary>Notes a loader's new availability answer, then asks for the walk it makes worth
+    /// <summary>Notes that some gate answers may have changed, then asks for the walk they make worth
     /// running.</summary>
-    /// <param name="sender">The loader that raised the notification. Its identity is needed here, and
-    /// only here: the index is maintained one request at a time, while the walk it starts reads every
-    /// gate for itself.</param>
-    private void OnCanLoadNowChanged(object sender) =>
-        OnUiThread(() => IndexGateChange((IAssetLoader)sender));
-
-    /// <summary>Adds or removes one request from the index to match the answer its loader just gave.
-    /// </summary>
-    /// <param name="loader">The loader that raised the notification.</param>
+    /// <param name="sender">The loader that raised the notification, which is not the only one whose
+    /// answer this changes.</param>
     /// <remarks>
-    /// A running request is ignored: it is in neither the queue nor the index, and the gate it holds
-    /// until its task ends is what this notification is usually about. The index is only an
-    /// acceleration - if this call never happened the walk would still be correct, because it re-reads
-    /// every entry it takes and falls back to the head of the queue - so a missed notification costs
-    /// promptness rather than a load.
+    /// The notification is treated as "some answer changed" rather than "this request's answer
+    /// changed", because that is what it is: a per-host limit is one number shared by every handle
+    /// waiting on the host, and the transport raises from whichever of them it likes. The old scan
+    /// asked every queued request's gate on every walk, which is what made a notification from one
+    /// handle sufficient for the others. An index fed one sender at a time loses that: a queued request
+    /// whose gate opened because another handle raised would be invisible until it happened to be at
+    /// the head of the queue, and a visible request would lose its place to a background one. So the
+    /// index is marked stale and rebuilt from the queue once per walk
+    /// (dev-docs/ASSET-LOADING.md section 4.2).
     /// </remarks>
-    private void IndexGateChange(IAssetLoader loader)
-    {
-        if (_live.TryGetValue(loader, out AssetLoadRequest? request) && request.Phase == AssetLoadPhase.Queued)
+    private void OnCanLoadNowChanged(object sender) =>
+        OnUiThread(() =>
         {
-            if (loader.CanLoadNow)
+            _gatesDirty = true;
+            ScheduleWalk();
+        });
+
+    /// <summary>Re-reads every queued request's gate into the index.</summary>
+    /// <remarks>
+    /// One read per queued request, once per walk that follows a notification - not once per
+    /// notification, which is what the coalesced walk is for. Between notifications the index is
+    /// current, and a walk that starts nothing costs one read per stale entry rather than a pass.
+    /// </remarks>
+    private void RebuildIndex()
+    {
+        _gatesDirty = false;
+        _startable.Clear();
+
+        foreach (AssetLoadRequest request in _queue)
+        {
+            if (request.Loader.CanLoadNow)
             {
                 _startable.Add(request);
             }
-            else
-            {
-                _startable.Remove(request);
-            }
         }
-
-        ScheduleWalk();
     }
 
     /// <summary>Finds where a request belongs in the ordered queue.</summary>

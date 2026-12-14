@@ -1,4 +1,4 @@
-# The asset load manager plan
+﻿# The asset load manager plan
 
 ## Why this document exists
 
@@ -236,6 +236,8 @@ The index is derived state, and that is its risk: if a notification is missed an
 starved request, nothing retries. The mitigation is the same notification contract 3.7 already relies on
 - a gate opens only because a load finished or a limit was raised, and both raise - plus the head
 backstop above, plus a test that opens a gate *without* raising and asserts the head still starts.
+
+**Corrected after review: a notification is about the host, not the sender.** The first version fed the index one sender at a time, which is wrong for the same reason stage 1 was: a per-host limit is one number shared by every handle waiting on the host, and the transport raises from whichever handle it likes. A queued request whose gate opened because *another* handle raised stayed out of the index, so it was only found when it happened to be the head of the queue - which is how a visible request lost its place to a background one. The index is now rebuilt from the queue once per walk that follows a notification (_gatesDirty), which is one read per queued request per notified walk, not per notification.
 
 **Measured.** [Stage 2 below](#stage-2-in-detail-the-startable-index) is implemented and reads as predicted:
 the per-switch queue-entry reads fall from ~2.55 million to ~42,000, in three parts - ~20,200 to re-read the
