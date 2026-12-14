@@ -385,7 +385,10 @@ public sealed class TextLayoutRequestTests : HeadlessTestBase
         using var font = TestFont.Pin();
 
         var label = new Label(Narrow);
-        var root = new Panel { Padding = Thickness.Empty };
+
+        // A rectangle, but no host: the panel has room, so adding the child arranges it, and there
+        // is still no frame for the text assignment to be deferred to.
+        var root = new Panel { Padding = Thickness.Empty, Bounds = new SKRect(0f, 0f, 600f, 200f) };
         root.Controls.Add(label);
 
         // Adding the child laid the panel out once, so the label has the room the first text asked

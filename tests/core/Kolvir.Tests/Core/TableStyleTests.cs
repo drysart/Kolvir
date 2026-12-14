@@ -329,6 +329,10 @@ public sealed class TableStyleTests
         Dock = DockStyle.Fill,
         Padding = Thickness.Empty,
         CellPadding = Thickness.Empty,
+
+        // Room for the table, so a style assignment is a pass this test can count: a control with no
+        // rectangle arranges nothing until one arrives.
+        Bounds = new SKRect(0f, 0f, 300f, 300f),
     };
 
     private static Panel Filling(int column, int row) => new()

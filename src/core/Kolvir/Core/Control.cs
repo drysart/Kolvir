@@ -3425,6 +3425,12 @@ public class Control : IDisposable
     /// pass over a growing child list and a walk up the parent chain each time.
     /// <see cref="SuspendLayout"/> folds those into the one pass and the one repaint that
     /// <see cref="ResumeLayout()"/> does at the end.
+    /// <para>
+    /// A control with no width or no height does not arrange anything: it is clipped to a rectangle
+    /// that cannot show it or its children, and the pass that a container's arrangement runs once it
+    /// has been given a rectangle is the one that matters. The request is left standing, so that
+    /// pass happens.
+    /// </para>
     /// </remarks>
     public void PerformLayout()
     {
@@ -3452,6 +3458,23 @@ public class Control : IDisposable
     /// </remarks>
     private void RunLayout()
     {
+        // A control with no area has nothing to arrange, and it cannot make itself visible by
+        // arranging: it is clipped to a rectangle with no width or no height, so neither it nor
+        // anything below it can be seen. Everything a pass decided here would be discarded by the
+        // pass that runs when a container gives this control a real rectangle (Bounds' setter asks
+        // for one), so the pass is skipped and the request left standing for that pass.
+        //
+        // This is what a subtree built before it is attached looks like: the reconciler creates a
+        // whole tree with no bounds, and every container in it would otherwise arrange its children
+        // against an empty rectangle - measuring nothing, placing everything at zero, and damaging
+        // areas that are not on screen. In a user list of a few thousand rows that was the larger
+        // half of the cost of building the tree.
+        if (_bounds.Width <= 0f || _bounds.Height <= 0f)
+        {
+            _layoutPending = true;
+            return;
+        }
+
         _layoutPasses++;
         try
         {

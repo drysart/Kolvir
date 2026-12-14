@@ -1,3 +1,5 @@
+using SkiaSharp;
+
 namespace Kolvir.Tests;
 
 /// <summary>
@@ -71,7 +73,14 @@ public sealed class RowOrColumnStyleTests
     [TestMethod]
     public void AssigningAnAlignedRowAfterAPlainOneIsAPass()
     {
-        using var table = new CountingTable { Padding = Thickness.Empty, CellPadding = Thickness.Empty };
+        // Room for the table: a control that has not been given a rectangle has nothing to arrange,
+        // so the pass this test counts only exists once the table can hold something.
+        using var table = new CountingTable
+        {
+            Padding = Thickness.Empty,
+            CellPadding = Thickness.Empty,
+            Bounds = new SKRect(0f, 0f, 200f, 200f),
+        };
         table.RowStyles = [new RowStyle(SizeType.AutoSize, 0f)];
 
         int passes = table.Passes;
