@@ -1453,6 +1453,14 @@ something changes that only it can resolve. `OnLayout` is the protected hook a c
 Neither of them is how a caller arranges children: set `Dock`, `Bounds` or `Location` and let the
 control do it.
 
+A `StackPanel` that scrolls arranges only the band of its run that can be seen, one viewport either
+side of it. Every slot is still worked out for every child - the extent, hit testing and the run's
+own searches all use that table - but a child whose slot misses the band is given no rectangle, so it
+does not run the pass it would run over content nothing can paint. The children a scroll brings into
+the band are arranged by a pass the scroll asks for, and one that is already inside the overscan costs
+nothing. A run nested inside such a child culls against the band handed down to it, which is how a
+list of sections inside one scroller is culled twice: once for the section, once for the rows.
+
 A control with no width or no height does not arrange anything. It is clipped to a rectangle that can
 show neither it nor its children, so a pass there could only place everything at zero and damage
 areas that are not on screen; the request is kept, and the pass that runs when a container gives the

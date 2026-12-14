@@ -992,18 +992,49 @@ public sealed class ContainerLayoutTests : HeadlessTestBase
                 1f,
                 $"the extent at {width} px is as tall as the rows it holds, not one line short");
 
-            // And every row is tall enough for the text at the width it was given, or its last line is
-            // drawn outside it and cut off.
+            // And every row that can be seen is tall enough for the text at the width it was given, or
+            // its last line is drawn outside it and cut off. A row below the viewport is not arranged
+            // until a scroll brings it in, so it is the pass that arranges it that has to get this
+            // right - which the scroll at the end of this test checks.
+            var onScreen = new SKRect(0f, 0f, width, 260f);
             foreach (var row in rows.Controls)
             {
-                float needed = row.Measure(new SKSize(row.Bounds.Width, 10000f)).Height;
-                Assert.AreEqual(
-                    needed,
-                    row.Bounds.Height,
-                    1f,
-                    $"a row at {row.Bounds.Width} px wide is tall enough for its text at {width} px");
+                if (!row.Bounds.IntersectsWith(onScreen))
+                {
+                    continue;
+                }
+
+                AssertRowFitsItsText(row, width);
             }
         }
+
+        // The band the panel arranges reaches one viewport past what can be seen, so scrolling to the
+        // end is what puts the last rows in that band: it asks for the pass that arranges them, without
+        // this test having to ask for one.
+        rows.ScrollTo(0f, rows.ScrollExtent.Height);
+        scene.Paint();
+
+        foreach (var row in rows.Controls)
+        {
+            AssertRowFitsItsText(row, 300f);
+        }
+
+        Assert.AreEqual(
+            rows.Controls.Sum(row => row.Bounds.Height),
+            rows.ScrollExtent.Height,
+            1f,
+            "the extent is still the run of the rows once every one of them has been arranged");
+    }
+
+    /// <summary>Asserts that a row is tall enough for its own text at the width it holds.</summary>
+    private static void AssertRowFitsItsText(Control row, float width)
+    {
+        float needed = row.Measure(new SKSize(row.Bounds.Width, 10000f)).Height;
+        Assert.AreEqual(
+            needed,
+            row.Bounds.Height,
+            1f,
+            $"a row at {row.Bounds.Width} px wide is tall enough for its text at {width} px");
     }
 
     [TestMethod]
