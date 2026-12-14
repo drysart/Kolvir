@@ -75,8 +75,13 @@ internal sealed class FakeRequest
     /// <param name="status">The status code to answer with.</param>
     /// <param name="content">The body. A <see cref="StreamContent"/> disposes the stream it wraps when
     /// the response is disposed, which is what makes "the body was closed" observable.</param>
-    public void Respond(HttpStatusCode status, HttpContent content) =>
-        _response.TrySetResult(new HttpResponseMessage(status) { Content = content });
+    /// <param name="configure">Optional response-header setup, for cache headers on a shared response.</param>
+    public void Respond(HttpStatusCode status, HttpContent content, Action<HttpResponseMessage>? configure = null)
+    {
+        var response = new HttpResponseMessage(status) { Content = content };
+        configure?.Invoke(response);
+        _response.TrySetResult(response);
+    }
 
     /// <summary>Stops the request the way an aborted connection does.</summary>
     private void Cancel() => _response.TrySetCanceled(Token);
@@ -132,7 +137,9 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
     /// <summary>Answers one recorded request with a body the test supplies.</summary>
     /// <param name="index">Which request, in arrival order.</param>
     /// <param name="content">The body.</param>
-    public void RespondWith(int index, HttpContent content) => Requests[index].Respond(StatusCode, content);
+    /// <param name="configure">Optional response-header setup.</param>
+    public void RespondWith(int index, HttpContent content, Action<HttpResponseMessage>? configure = null) =>
+        Requests[index].Respond(StatusCode, content, configure);
 
     /// <summary>Answers every request that is still waiting.</summary>
     public void RespondToEverything()

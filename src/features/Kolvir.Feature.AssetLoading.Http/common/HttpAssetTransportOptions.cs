@@ -93,16 +93,18 @@ public sealed class HttpAssetTransportOptions
     /// </summary>
     /// <remarks>
     /// <para>
-    /// A <b>request</b>, and a request is one handle: a transport hands out a stream, and a stream
-    /// cannot be read by two decoders, so two controls asking for the same URI are two requests and
-    /// two slots (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D7 and D8).
+    /// A <b>request</b> is one network request: two controls asking for the same shareable URI share
+    /// one request and therefore one slot, while a non-shareable response keeps one request and one
+    /// slot per handle. Each consumer still gets its own stream over the shared body, so a decoder
+    /// never sees another decoder's position (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D7 and D8).
     /// </para>
     /// <para>
     /// Raising it admits work that is already queued, without a restart. The transport notifies every
     /// waiting handle that its answer may have changed, the manager re-walks its queue, and the
     /// requests that now fit start. Lowering it admits nothing new and aborts nothing that is running:
-    /// a request already in flight keeps its slot until its body is handed over, and the next
-    /// admission waits for the count to fall back under the new limit. Zero is legal and pauses new
+    /// a request already in flight keeps its slot until its body is handed over (or, for a shared
+    /// fetch, fully read), and the next admission waits for the count to fall back under the new
+    /// limit. Zero is legal and pauses new
     /// admissions while running work finishes.
     /// </para>
     /// <para>
@@ -160,9 +162,10 @@ public sealed class HttpAssetTransportOptions
     /// every host.
     /// </para>
     /// <para>
-    /// A slot is given back when the response body stops being the transport's: on the content's
-    /// disposal, or when a decoder detaches the stream. A streamed clip therefore stops counting as
-    /// soon as its decoder has read the prefix it needed, rather than for the length of the track
+    /// A shared fetch gives its slot back when its body has been fully read (or has failed/aborted),
+    /// not when each consumer disposes its content. An unshared response gives its slot back when the
+    /// body stops being the transport's: on the content's disposal, or when a decoder detaches the
+    /// stream, so a streamed clip stops counting as soon as its decoder has read the prefix it needed
     /// (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D8).
     /// </para>
     /// </remarks>

@@ -11,8 +11,9 @@ namespace Kolvir.Feature.AssetLoading.Http;
 /// how a slot being freed can name the waiters it unblocks.
 /// </para>
 /// <para>
-/// A transport vends one of these per request, so two controls asking for one URI get two of them and
-/// two requests: a stream cannot be read by two decoders (D7).
+/// A transport vends one of these per consumer. Two controls asking for one URI get two handles; when
+/// the response is shareable they join one network request and read separate streams over its body,
+/// and when it is not they keep today's one request per handle (D7).
 /// </para>
 /// <para>
 /// <b>The handler lists are locked</b> because a transport raises the availability notification from

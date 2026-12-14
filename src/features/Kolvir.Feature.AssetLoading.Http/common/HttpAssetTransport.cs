@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Net.Http.Headers;
 
 namespace Kolvir.Feature.AssetLoading.Http;
 
@@ -14,18 +15,21 @@ namespace Kolvir.Feature.AssetLoading.Http;
 /// (dev-docs/ASSET-TRANSPORT-SPLIT-PLAN.md D1 and D11).
 /// </para>
 /// <para>
-/// <b>One request per handle, and no map.</b> A transport hands out a stream, a stream has a position,
-/// and two decoders over one would interleave - so there is no in-flight table to share a request
-/// through, and two handles on one URI are two requests. That is a recorded cost rather than an
-/// oversight: the seam for a cache that would undo it is a decorator over
-/// <see cref="IAssetTransport"/>, and it is deliberately not built here (D7).
+/// <b>One request per cacheable URI in flight, with readers over a shared body.</b> A stream has a
+/// position, so two decoders cannot read one stream; a response with a positive caching signal and
+/// no <c>no-store</c>/<c>Vary: *</c> is therefore pumped once into a growing buffer and every consumer
+/// joins with a reader of its own over that buffer. A response without cache headers (or excluded
+/// by those headers) keeps the old behaviour: its own request, its own slot and its own stream. The
+/// in-flight map lives in this transport for stage 1 of dev-docs/ASSET-CACHE-PLAN.md; the disk store
+/// is stage 2.
 /// </para>
 /// <para>
-/// <b>Capacity counts requests, which are now handles, and a slot comes back at the handover.</b>
-/// Nothing here can know when a body has been read - a decoder reads it, and a streamed clip reads it
-/// for as long as it plays - so the slot is released when the content stops being the transport's: on
-/// disposal, or when a decoder detaches the stream. A song therefore stops holding a per-host slot as
-/// soon as its prefix has been read, rather than stalling every image behind it (D8).
+/// <b>Capacity counts network requests, and a shared slot comes back when its body is read.</b> A
+/// shared fetch owns the one slot its initiating request took, and gives it back when the pump
+/// reaches the end of the body, fails or is aborted. An unshared response cannot know when its
+/// body is read - a streamed clip reads it for as long as it plays - so its slot is released when
+/// the content stops being the transport's: on disposal, or when a decoder detaches the stream
+/// (D8).
 /// </para>
 /// <para>
 /// <b>Notifications go to the handles that could have been waiting for the thing that changed.</b> A
@@ -42,6 +46,7 @@ internal sealed class HttpAssetTransport : IAssetTransport
     private readonly object _sync = new();
     private readonly Dictionary<string, int> _perHost = new(StringComparer.Ordinal);
     private readonly List<WeakReference<HttpAssetFetchHandle>> _waiting = [];
+    private readonly Dictionary<string, SharedHttpFetch> _shared = new(StringComparer.Ordinal);
 
     private HttpClient? _client;
     private bool _ownsClient;
@@ -127,13 +132,16 @@ internal sealed class HttpAssetTransport : IAssetTransport
     }
 
     /// <summary>
-    /// Takes a slot for one request, then sends it and hands its body over.
+    /// Joins a shareable fetch already in flight for <paramref name="uri"/>, or takes a slot for a
+    /// new request and sends it.
     /// </summary>
     /// <param name="handle">The handle, so its waiting registration can be withdrawn.</param>
     /// <param name="uri">The canonical URI it asks for.</param>
     /// <param name="host">The host it is counted against.</param>
-    /// <param name="cancellationToken">The caller's token, which aborts the request.</param>
-    /// <returns>The body, owned by the caller until it disposes or detaches it.</returns>
+    /// <param name="cancellationToken">The caller's token, which cancels this consumer and aborts the
+    /// shared request only when it is the last consumer left.</param>
+    /// <returns>The body, owned by the caller until it disposes or detaches it. A joiner reads from
+    /// position zero over the shared body.</returns>
     /// <exception cref="InvalidOperationException">
     /// The gate was not consulted and there is no room. A caller that is not the manager has to ask
     /// <see cref="IAssetFetch.CanLoadNow"/> before submitting, because a load that starts over the cap
@@ -152,6 +160,31 @@ internal sealed class HttpAssetTransport : IAssetTransport
         {
             RemoveWaiter(handle);
 
+            if (_shared.TryGetValue(uri, out SharedHttpFetch? shared))
+            {
+                SharedHttpFetch.JoinOutcome outcome = shared.TryJoin(
+                    cancellationToken,
+                    out Stream? reader,
+                    out SharedHttpFetch.Consumer? consumer);
+
+                if (outcome == SharedHttpFetch.JoinOutcome.Joined)
+                {
+                    return Task.FromResult(new AssetContent(
+                        reader!,
+                        released: null,
+                        detached: () => shared.DetachConsumer(consumer!)));
+                }
+
+                if (outcome == SharedHttpFetch.JoinOutcome.Canceled)
+                {
+                    return Task.FromCanceled<AssetContent>(cancellationToken);
+                }
+
+                // The shared fetch ended between the lookup and the join; drop the stale entry and
+                // start this consumer's own request.
+                _shared.Remove(uri);
+            }
+
             if (_inFlight >= _options.MaxConcurrentRequests
                 || HostCount(host) >= _options.MaxConcurrentRequestsPerHost)
             {
@@ -168,15 +201,17 @@ internal sealed class HttpAssetTransport : IAssetTransport
         return DownloadAsync(uri, host, cancellationToken);
     }
 
-    /// <summary>Sends the request, and hands the body over under a deadline that follows it.</summary>
+    /// <summary>Sends the request, and either starts a shared fetch or hands an unshared body over
+    /// under a deadline that follows it.</summary>
     /// <param name="uri">The canonical URI to ask for.</param>
-    /// <param name="host">The host whose slot this request owns until the handover.</param>
+    /// <param name="host">The host whose slot this request owns until it is released.</param>
     /// <param name="cancellationToken">The caller's token.</param>
-    /// <returns>The body, with the slot released only when the content stops being the transport's.
-    /// </returns>
+    /// <returns>The body. A shared body releases its single slot when the pump finishes reading it;
+    /// an unshared body releases its slot when the content stops being the transport's.</returns>
     /// <remarks>
     /// Every failure releases the slot before it is reported, because a request that produced no
-    /// content has nothing left that could release it later.
+    /// content has nothing left that could release it later. The pump reads a shared body through its
+    /// own <see cref="TimeoutStream"/>, so the deadline and detach semantics are unchanged.
     /// </remarks>
     private async Task<AssetContent> DownloadAsync(string uri, string host, CancellationToken cancellationToken)
     {
@@ -201,7 +236,25 @@ internal sealed class HttpAssetTransport : IAssetTransport
             deadline.CancelAfter(timeout);
         }
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+        SharedHttpFetch? shared = null;
+
+        shared = new SharedHttpFetch(uri, () =>
+        {
+            RemoveShared(uri, shared!);
+            Release();
+        });
+
+        if (!shared.TryAddConsumer(cancellationToken, out SharedHttpFetch.Consumer? firstConsumer))
+        {
+            shared.Abandon();
+            deadline.Dispose();
+            Release();
+            cancellationToken.ThrowIfCancellationRequested();
+
+            throw new OperationCanceledException($"The request for '{uri}' was cancelled.");
+        }
+
+        CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, shared.AbortToken);
 
         HttpResponseMessage response;
 
@@ -211,10 +264,12 @@ internal sealed class HttpAssetTransport : IAssetTransport
             // why the send cannot be allowed to begin on the thread that asked for it.
             response = await Task.Run(() => SendAsync(uri, linked.Token), linked.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !shared.IsAborted)
         {
-            // The caller's cancellation never gets here as a timeout: it cancels this token too, and
-            // the filter tells the two apart.
+            // The caller's cancellation never gets here as a timeout: it aborts the shared fetch too,
+            // and the filter tells the two apart.
+            linked.Dispose();
+            shared.Abandon();
             deadline.Dispose();
             Release();
 
@@ -222,25 +277,85 @@ internal sealed class HttpAssetTransport : IAssetTransport
         }
         catch
         {
+            linked.Dispose();
+            shared.Abandon();
             deadline.Dispose();
             Release();
 
             throw;
         }
 
+        TimeoutStream? timeoutStream = null;
+        bool handedToShared = false;
+
         try
         {
             response.EnsureSuccessStatusCode();
 
-            Stream body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            var stream = new TimeoutStream(body, response, deadline, uri, timeout);
+            Stream body = await response.Content.ReadAsStreamAsync(shared.AbortToken).ConfigureAwait(false);
+            timeoutStream = new TimeoutStream(body, response, deadline, uri, timeout);
 
-            return new AssetContent(stream, released: Release, detached: stream.Disarm);
+            if (!IsShareable(response))
+            {
+                linked.Dispose();
+                shared.Abandon();
+
+                return new AssetContent(timeoutStream, released: Release, detached: timeoutStream.Disarm);
+            }
+
+            bool registered = false;
+
+            lock (_sync)
+            {
+                if (!_shared.TryGetValue(uri, out SharedHttpFetch? existing) || !existing.IsRunning)
+                {
+                    _shared[uri] = shared;
+                    registered = true;
+                }
+            }
+
+            if (!registered)
+            {
+                // Another request became the shared fetch for this URI while this one was still
+                // sending. The bytes already on the wire still belong to this handle; deliver them
+                // on today's unshared path rather than discarding them.
+                linked.Dispose();
+                shared.Abandon();
+
+                return new AssetContent(timeoutStream, released: Release, detached: timeoutStream.Disarm);
+            }
+
+            Stream reader = shared.CreateReader(firstConsumer!);
+            handedToShared = true;
+            shared.Attach(timeoutStream, linked);
+
+            return new AssetContent(
+                reader,
+                released: null,
+                detached: () => shared.DetachConsumer(firstConsumer!));
         }
         catch
         {
-            response.Dispose();
-            deadline.Dispose();
+            if (handedToShared)
+            {
+                shared.Abort();
+
+                throw;
+            }
+
+            linked.Dispose();
+            shared.Abandon();
+
+            if (timeoutStream is not null)
+            {
+                timeoutStream.Dispose();
+            }
+            else
+            {
+                response.Dispose();
+                deadline.Dispose();
+            }
+
             Release();
 
             throw;
@@ -493,6 +608,61 @@ internal sealed class HttpAssetTransport : IAssetTransport
                 return;
             }
         }
+    }
+
+    /// <summary>Forgets a shared fetch once it has ended.</summary>
+    /// <param name="uri">The canonical URI it was registered under.</param>
+    /// <param name="shared">The shared fetch that ended.</param>
+    private void RemoveShared(string uri, SharedHttpFetch shared)
+    {
+        lock (_sync)
+        {
+            if (_shared.TryGetValue(uri, out SharedHttpFetch? existing) && ReferenceEquals(existing, shared))
+            {
+                _shared.Remove(uri);
+            }
+        }
+    }
+
+    /// <summary>Whether a response may be shared with other consumers of the same URI.</summary>
+    /// <param name="response">The response whose headers have just arrived.</param>
+    /// <returns>True when the response carries a positive caching signal and is not
+    /// <c>no-store</c> or <c>Vary: *</c>.</returns>
+    /// <remarks>
+    /// A response with no cache headers stays on the unshared path, which is today's behaviour. This
+    /// is the stage-1 gate for sharing; the disk store's freshness and revalidation rules build on the
+    /// same headers in later stages (dev-docs/ASSET-CACHE-PLAN.md C3).
+    /// </remarks>
+    private static bool IsShareable(HttpResponseMessage response)
+    {
+        CacheControlHeaderValue? cacheControl = response.Headers.CacheControl;
+
+        if (cacheControl?.NoStore == true)
+        {
+            return false;
+        }
+
+        foreach (string value in response.Headers.Vary)
+        {
+            foreach (string token in value.Split(','))
+            {
+                if (token.Trim() == "*")
+                {
+                    return false;
+                }
+            }
+        }
+
+        bool hasCacheControlSignal = cacheControl is not null
+            && (cacheControl.MaxAge.HasValue
+                || cacheControl.Public
+                || cacheControl.Private
+                || cacheControl.NoCache);
+
+        return hasCacheControlSignal
+            || response.Content?.Headers.Expires is not null
+            || response.Headers.ETag is not null
+            || response.Content?.Headers.LastModified is not null;
     }
 
     /// <summary>The number of requests currently counted against one host.</summary>
