@@ -335,6 +335,52 @@ public sealed class RichLabelTests : HeadlessTestBase
         "to be sure of that, and still more words so that a wider face needs more lines again";
 
     [TestMethod]
+    public void ARichLabelPaintsItsGlyphs()
+    {
+        using (TestFont.Pin())
+        {
+            var label = new RichLabel
+            {
+                Font = new Font(TestFont.Family, 13f),
+                BackColor = SKColors.White,
+                ForeColor = SKColors.Black,
+                WrapText = false,
+            };
+            label.AddText("Hello");
+
+            using var scene = HeadlessScene.Create(label, 120f, 40f);
+            using var bitmap = scene.Render();
+
+            int ink = 0;
+            for (int y = 0; y < bitmap.Height; y++)
+            {
+                for (int x = 0; x < bitmap.Width; x++)
+                {
+                    if (IsInk(bitmap.GetPixel(x, y)))
+                    {
+                        ink++;
+                    }
+                }
+            }
+
+            Assert.IsTrue(ink > 20, $"the glyphs should paint ink, found {ink} dark pixels");
+        }
+    }
+
+    [TestMethod]
+    public void TheSkParagraphBackendLoadsWhenItsNativeIsStaged()
+    {
+        if (!File.Exists(Path.Combine(AppContext.BaseDirectory, "kolvir_skparagraph.dll")) &&
+            !File.Exists(Path.Combine(AppContext.BaseDirectory, "libkolvir_skparagraph.so")) &&
+            !File.Exists(Path.Combine(AppContext.BaseDirectory, "libkolvir_skparagraph.dylib")))
+        {
+            Assert.Inconclusive("The SkParagraph companion native is not staged for this test run; the legacy engine is in use.");
+        }
+
+        Assert.IsTrue(RichLabel.SkParagraphActive, $"the native companion should load: {RichLabel.SkParagraphDiagnostic}");
+    }
+
+    [TestMethod]
     public void TheTextPropertyIsTheConcatenationOfItsRuns()
     {
         using var label = new RichLabel { Text = "plain text" };

@@ -1,0 +1,13 @@
+diff --git a/modules/skparagraph/src/Run.h b/modules/skparagraph/src/Run.h
+index b56e7a6..5c41e8d 100644
+--- a/modules/skparagraph/src/Run.h
++++ b/modules/skparagraph/src/Run.h
+@@ -481,7 +481,7 @@ public:
+     }
+ 
+     SkScalar height() const {
+-        return ::round((double)fDescent - fAscent + fLeading);
++        return fDescent - fAscent + fLeading;
+     }
+ 
+     void update(SkScalar a, SkScalar d, SkScalar l) {

@@ -381,3 +381,8 @@ docs/reference/controls/
 # `native/runtimes.txt` is the list of them and `.github/workflows/audio-natives.yml` is what makes
 # them, and a checked-in binary would be one nobody can rebuild from a commit.
 src/features/Kolvir.Feature.Audio/native/runtimes/
+
+# The SkParagraph native build cache and per-RID package inputs. Like the audio artifacts they are
+# rebuilt from `native/kolvir-skparagraph/skia.pin`; only the pin, sources and scripts are checked in.
+native/kolvir-skparagraph/.cache/
+src/core/Kolvir/native/runtimes/

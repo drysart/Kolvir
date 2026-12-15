@@ -31,7 +31,7 @@ namespace Kolvir;
 /// label.AddInlineControl(new Button("Retry"), InlineAlignment.Center);
 /// </code>
 /// </example>
-public class RichLabel : Control
+public partial class RichLabel : Control
 {
     private Action<object, SpanEventArgs>? _spanClick;
     private enum FragmentKind
@@ -73,7 +73,7 @@ public class RichLabel : Control
     private bool _disposed;
 
     /// <summary>Whether a background tokenize is in flight for the current text and font.</summary>
-    internal bool HasPendingPreMeasure => _pendingFragments is not null;
+    internal bool HasPendingPreMeasure => _pendingFragments is not null || _pendingSk is not null;
     private TextSpan? _hoverSpan;
     private TextSpan? _pressedSpan;
     private bool _wrapText = true;
@@ -262,6 +262,17 @@ public class RichLabel : Control
     /// <inheritdoc />
     protected override SKSize MeasureContent(SKSize availableSize)
     {
+        if (SkParagraphActive)
+        {
+            var skLayout = HasInlineControl
+                ? RebuildSkLayout(NormalizeWrapWidth(availableSize.Width))
+                : EnsureSkLayout(availableSize.Width);
+            if (skLayout is not null)
+            {
+                return new SKSize(MathF.Ceiling(skLayout.Width), MathF.Ceiling(skLayout.Height));
+            }
+        }
+
         // A layout is reused for a width because the only other thing it depends on is the text,
         // and a change to that drops it. An inline control is the exception: it is measured as part
         // of the text flow, so its own size at this moment is part of the answer, and a layout built
@@ -308,6 +319,11 @@ public class RichLabel : Control
             return false;
         }
 
+        if (SkParagraphActive && TryGetBaselineSk(content, out baseline))
+        {
+            return true;
+        }
+
         var layout = EnsureLayout(content.Width);
         if (layout is null || layout.Lines.Count == 0)
         {
@@ -327,6 +343,16 @@ public class RichLabel : Control
         {
             _layout = null;
             return;
+        }
+
+        if (SkParagraphActive)
+        {
+            var skLayout = EnsureSkLayout(content.Width);
+            if (skLayout is not null)
+            {
+                PlaceSk(skLayout, content, arrangeControls: true);
+                return;
+            }
         }
 
         // The measure that decided this control's height already built the layout for this width in
@@ -356,6 +382,11 @@ public class RichLabel : Control
     {
         var content = Geometry.Deflate(rect, Padding);
         if (content.Width <= 0f || content.Height <= 0f)
+        {
+            return;
+        }
+
+        if (SkParagraphActive && TryPaintSk(canvas, content))
         {
             return;
         }
@@ -487,6 +518,13 @@ public class RichLabel : Control
         }
 
         base.OnEnabledChanged();
+
+        if (SkParagraphActive)
+        {
+            ClearLayoutCache();
+            Invalidate();
+            TrySchedulePreMeasure();
+        }
     }
 
     internal override void OnControlAdded(Control control)
@@ -583,10 +621,12 @@ public class RichLabel : Control
         _layout = null;
         _fragments = null;
         _pendingFragments = null;
+        DisposeSkLayout();
 
         // Anything tokenized in the background was built from the text and font that are being
         // thrown away here, so its result is dropped rather than adopted: the generation is how
         // the adoption in FragmentsFor tells a stale result from a current one.
+        DiscardPendingSk();
         _premeasureGeneration++;
     }
 
@@ -615,8 +655,18 @@ public class RichLabel : Control
     {
         try
         {
-            if (!PreMeasureEnabled || _disposed || Parent is null || _fragments is not null ||
-                _pendingFragments is not null)
+            if (!PreMeasureEnabled || _disposed || Parent is null)
+            {
+                return;
+            }
+
+            if (SkParagraphActive)
+            {
+                TryScheduleSkPreMeasure();
+                return;
+            }
+
+            if (_fragments is not null || _pendingFragments is not null)
             {
                 return;
             }
@@ -697,6 +747,15 @@ public class RichLabel : Control
             return null;
         }
 
+        if (SkParagraphActive)
+        {
+            var skLayout = EnsureSkPlaced(out _);
+            if (skLayout is not null)
+            {
+                return SpanAtSk(skLayout, pointInLocal);
+            }
+        }
+
         var layout = EnsureLayout(content.Width);
         if (layout is null)
         {
@@ -727,6 +786,12 @@ public class RichLabel : Control
     /// </summary>
     public override float GetSelectionOffset(SKPoint pointInLocal)
     {
+        if (SkParagraphActive)
+        {
+            var skLayout = EnsureSkPlaced(out _);
+            return skLayout is null ? 0f : GetSelectionOffsetSk(skLayout, pointInLocal);
+        }
+
         var layout = EnsurePlaced();
         if (layout is null)
         {
@@ -771,6 +836,16 @@ public class RichLabel : Control
         if (length <= 0)
         {
             return;
+        }
+
+        if (SkParagraphActive)
+        {
+            var skLayout = EnsureSkPlaced(out _);
+            if (skLayout is not null)
+            {
+                GetSelectionRectsSk(skLayout, start, length, output);
+                return;
+            }
         }
 
         var layout = EnsurePlaced();

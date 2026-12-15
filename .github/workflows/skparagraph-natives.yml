@@ -1,0 +1,152 @@
+name: SkParagraph natives
+
+# Builds the SkParagraph companion library from the pinned mono/skia revision (native/kolvir-skparagraph)
+# for the desktop RIDs listed in native/kolvir-skparagraph/runtimes.txt. Each leg stages
+# artifacts/<rid>/ (kolvir_skparagraph.* and, on Windows, icudtl.dat) as an uploaded artifact.
+#
+# Skia itself is large, so this workflow is reusable/manual rather than running on every push. The
+# Tests workflow builds only the host RID so the RichLabel suite exercises the SkParagraph backend
+# with the real native library; this workflow produces the full matrix for packaging.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  list:
+    name: Read the RID list
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.read.outputs.native }}
+      musl: ${{ steps.read.outputs.musl }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Read the RIDs
+        id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          map=native/kolvir-skparagraph/runtimes.txt
+          awk '
+            /^[[:space:]]*(#|$)/ { next }
+            {
+              target = ($1 ~ /-musl-/) ? "musl" : "native"
+              key[target] = key[target] sprintf("%s{\"rid\":\"%s\"}", (count[target]++ ? "," : ""), $1)
+            }
+            END {
+              printf "native=[%s]\n", key["native"]
+              printf "musl=[%s]\n", key["musl"]
+            }
+          ' "$map" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize the RIDs
+        shell: bash
+        run: |
+          echo "### RIDs" >> "$GITHUB_STEP_SUMMARY"
+          sed -n '/^[[:space:]]*[^#[:space:]]/p' native/kolvir-skparagraph/runtimes.txt >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.rid }}
+    needs: list
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.list.outputs.native) }}
+    # Linux x64 builds on the hosted runner; arm64 Linux uses the hosted ARM64 runner. macOS uses
+    # the repository's own runner, matching the audio natives workflow; the macOS toolchain can
+    # target either x64 or arm64. Windows arm64 cross-builds with the arm64 MSVC toolset installed
+    # on windows-latest.
+    runs-on: >-
+      ${{
+        startsWith(matrix.rid, 'win-') && 'windows-latest' ||
+        startsWith(matrix.rid, 'osx-') && fromJSON('["self-hosted", "macOS"]') ||
+        startsWith(matrix.rid, 'linux-arm64') && 'ubuntu-24.04-arm' ||
+        'ubuntu-latest'
+      }}
+    env:
+      RID: ${{ matrix.rid }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld pkg-config python3 git curl ca-certificates \
+            libfontconfig1-dev libfreetype-dev
+
+      - name: Prepare the ARM64 MSVC toolchain
+        if: runner.os == 'Windows' && endsWith(matrix.rid, 'arm64')
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath`) do set "VSPATH=%%i"
+          if not defined VSPATH (
+            echo Could not find a Visual Studio with the ARM64 C++ toolset.
+            exit /b 1
+          )
+          call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x64_arm64 >nul
+          if errorlevel 1 exit /b 1
+          echo PATH=%PATH%>> %GITHUB_ENV%
+          echo LIB=%LIB%>> %GITHUB_ENV%
+          echo INCLUDE=%INCLUDE%>> %GITHUB_ENV%
+
+      - name: Build the companion library (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash native/kolvir-skparagraph/build.sh --rid "$RID"
+
+      - name: Build the companion library (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./native/kolvir-skparagraph/build.ps1 -Rid $env:RID
+
+      - name: Upload the staged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kolvir-skparagraph-${{ matrix.rid }}
+          path: native/kolvir-skparagraph/artifacts/${{ matrix.rid }}/
+          if-no-files-found: error
+
+  build-musl:
+    name: Build ${{ matrix.rid }}
+    needs: list
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.list.outputs.musl) }}
+    # Alpine carries the musl libc and musl-linked fontconfig/freetype; building inside the
+    # container produces a shared library whose dependencies are the target's libc, not the host's.
+    runs-on: ${{ startsWith(matrix.rid, 'linux-musl-arm64') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    container: alpine:3.21
+    env:
+      RID: ${{ matrix.rid }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        shell: sh
+        run: |
+          apk add --no-cache bash git python3 clang lld pkgconf fontconfig-dev freetype-dev \
+            build-base binutils curl ca-certificates
+
+      - name: Build the companion library
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash native/kolvir-skparagraph/build.sh --rid "$RID"
+
+      - name: Upload the staged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kolvir-skparagraph-${{ matrix.rid }}
+          path: native/kolvir-skparagraph/artifacts/${{ matrix.rid }}/
+          if-no-files-found: error

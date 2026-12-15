@@ -1,0 +1,106 @@
+<Project>
+
+  <!-- The SkParagraph companion library, staged per RID under native/kolvir-skparagraph/artifacts in
+       this repository or under runtimes/<rid>/native in a package. A missing artifact is not an
+       error, because RichLabel falls back to its fragment engine when it cannot be loaded. -->
+
+  <PropertyGroup>
+    <_KolvirSkParagraphHostRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_KolvirSkParagraphHostRid>
+    <_KolvirSkParagraphHostRid Condition="'$(_KolvirSkParagraphHostRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_KolvirSkParagraphHostRid>
+    <_KolvirSkParagraphArtifactFileName Condition="$([System.String]::Copy('$(_KolvirSkParagraphHostRid)').StartsWith('win-'))">kolvir_skparagraph.dll</_KolvirSkParagraphArtifactFileName>
+    <_KolvirSkParagraphArtifactFileName Condition="$([System.String]::Copy('$(_KolvirSkParagraphHostRid)').StartsWith('osx-'))">libkolvir_skparagraph.dylib</_KolvirSkParagraphArtifactFileName>
+    <_KolvirSkParagraphArtifactFileName Condition="'$(_KolvirSkParagraphArtifactFileName)' == ''">libkolvir_skparagraph.so</_KolvirSkParagraphArtifactFileName>
+    <_KolvirSkParagraphRepoDirectory>$(MSBuildThisFileDirectory)artifacts/$(_KolvirSkParagraphHostRid)/</_KolvirSkParagraphRepoDirectory>
+    <_KolvirSkParagraphPackageDirectory Condition="'$(_KolvirSkParagraphPackageDirectory)' == ''">$(MSBuildThisFileDirectory)../runtimes/$(_KolvirSkParagraphHostRid)/native/</_KolvirSkParagraphPackageDirectory>
+    <_KolvirSkParagraphDirectory Condition="Exists('$(_KolvirSkParagraphRepoDirectory)$(_KolvirSkParagraphArtifactFileName)')">$(_KolvirSkParagraphRepoDirectory)</_KolvirSkParagraphDirectory>
+    <_KolvirSkParagraphDirectory Condition="'$(_KolvirSkParagraphDirectory)' == '' and Exists('$(_KolvirSkParagraphPackageDirectory)$(_KolvirSkParagraphArtifactFileName)')">$(_KolvirSkParagraphPackageDirectory)</_KolvirSkParagraphDirectory>
+    <_KolvirSkParagraphRunnable Condition="'$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe' or '$(IsTestProject)' == 'true'">true</_KolvirSkParagraphRunnable>
+    <_KolvirSkParagraphEmbedNative Condition="'$(_KolvirSkParagraphEmbedNative)' == '' and '$(PublishAot)' == 'true' and '$(EmbedSkParagraphNative)' != 'false' and '$(RuntimeIdentifier)' != '' and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe') and !$([MSBuild]::IsOSPlatform('osx'))">true</_KolvirSkParagraphEmbedNative>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(_KolvirSkParagraphDirectory)' != ''">
+    <_KolvirSkParagraphNativeSource Include="$(_KolvirSkParagraphDirectory)$(_KolvirSkParagraphArtifactFileName)" />
+    <_KolvirSkParagraphNativeSource Include="$(_KolvirSkParagraphDirectory)icudtl.dat" Condition="Exists('$(_KolvirSkParagraphDirectory)icudtl.dat')" />
+  </ItemGroup>
+
+  <Target Name="_KolvirCopySkParagraphNative"
+          Condition="'$(_KolvirSkParagraphRunnable)' == 'true' and '@(_KolvirSkParagraphNativeSource)' != ''"
+          BeforeTargets="Build">
+    <Copy SourceFiles="@(_KolvirSkParagraphNativeSource)"
+          DestinationFolder="$(OutDir)"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+  <UsingTask TaskName="KolvirSkParagraphGZipFile"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Source ParameterType="System.String" Required="true" />
+      <Destination ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.IO.Compression" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        using (var input = File.OpenRead(Source))
+        using (var output = File.Create(Destination))
+        using (var gzip = new GZipStream(output, CompressionLevel.Optimal))
+        {
+            input.CopyTo(gzip);
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="_KolvirLocateSkParagraphEmbeddedNative"
+          Condition="'$(_KolvirSkParagraphEmbedNative)' == 'true' and '@(_KolvirSkParagraphNativeSource)' != ''"
+          BeforeTargets="CreateManifestResourceNames">
+    <ItemGroup>
+      <_KolvirSkParagraphArchive Include="@(_KolvirSkParagraphNativeSource->'$(IntermediateOutputPath)native/%(Filename)%(Extension).gz')" />
+      <EmbeddedResource Include="@(_KolvirSkParagraphArchive)"
+                        LogicalName="Kolvir.Native.%(Filename)%(Extension).gz">
+        <Type>Non-Resx</Type>
+        <WithCulture>false</WithCulture>
+      </EmbeddedResource>
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_KolvirCompressSkParagraphNative"
+          Condition="'$(_KolvirSkParagraphEmbedNative)' == 'true' and '@(_KolvirSkParagraphNativeSource)' != ''"
+          DependsOnTargets="_KolvirLocateSkParagraphEmbeddedNative"
+          BeforeTargets="CreateManifestResourceNames"
+          Inputs="@(_KolvirSkParagraphNativeSource->'%(FullPath)')"
+          Outputs="@(_KolvirSkParagraphArchive)">
+    <MakeDir Directories="$(IntermediateOutputPath)native" />
+    <KolvirSkParagraphGZipFile Source="%(_KolvirSkParagraphNativeSource.FullPath)"
+                               Destination="$(IntermediateOutputPath)native/%(_KolvirSkParagraphNativeSource.Filename)%(_KolvirSkParagraphNativeSource.Extension).gz" />
+  </Target>
+
+  <Target Name="_KolvirExcludeSkParagraphNativeFromPublish"
+          Condition="'$(_KolvirSkParagraphEmbedNative)' == 'true'"
+          AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+                             Condition="'%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == '$(_KolvirSkParagraphArtifactFileName)' or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'icudtl.dat'" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_KolvirIncludeSkParagraphNativeInPublish"
+          Condition="'$(_KolvirSkParagraphEmbedNative)' != 'true' and '$(_KolvirSkParagraphRunnable)' == 'true' and '@(_KolvirSkParagraphNativeSource)' != ''"
+          AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <_KolvirSkParagraphAlreadyInPublish Include="@(ResolvedFileToPublish)"
+                                           Condition="'%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == '%(_KolvirSkParagraphNativeSource.Filename)%(_KolvirSkParagraphNativeSource.Extension)'" />
+      <_KolvirSkParagraphPublishSource Include="@(_KolvirSkParagraphNativeSource)"
+                                       Exclude="@(_KolvirSkParagraphAlreadyInPublish)" />
+    </ItemGroup>
+    <ItemGroup>
+      <ResolvedFileToPublish Include="@(_KolvirSkParagraphPublishSource)">
+        <RelativePath>%(_KolvirSkParagraphPublishSource.Filename)%(_KolvirSkParagraphPublishSource.Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+
+</Project>

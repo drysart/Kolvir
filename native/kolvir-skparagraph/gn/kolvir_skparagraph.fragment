@@ -1,0 +1,19 @@
+# BEGIN KOLVIR SKPARAGRAPH SHIM
+shared_library("kolvir_skparagraph") {
+  configs += [ ":skia_private" ]
+  sources = [
+    "tools/kolvir_skparagraph/src/kolvir_skparagraph.cpp",
+    "tools/kolvir_skparagraph/include/kolvir_skparagraph.h",
+  ]
+  include_dirs = [
+    "tools/kolvir_skparagraph/include",
+    ".",
+  ]
+  defines = [ "KOLVIR_SKPARAGRAPH_EXPORTS" ]
+  deps = [
+    "//modules/skparagraph:skparagraph",
+    "//modules/skunicode:skunicode",
+    ":skia",
+  ]
+}
+# END KOLVIR SKPARAGRAPH SHIM

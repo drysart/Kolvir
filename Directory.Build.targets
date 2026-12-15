@@ -7,6 +7,11 @@
 
   <Import Project="$(MSBuildThisFileDirectory)src\core\Kolvir\buildTransitive\Kolvir.targets" />
 
+  <!-- The SkParagraph companion native, copied beside runnable projects from a locally staged
+       artifact (native/kolvir-skparagraph/artifacts/<rid>). In a package the same logic lives in
+       Kolvir.targets as runtime assets; a missing artifact falls back to the legacy engine. -->
+  <Import Project="$(MSBuildThisFileDirectory)native\kolvir-skparagraph\kolvir-skparagraph.targets" />
+
   <!-- The union analyzer's own paths. The analyzer ships inside the Kolvir package, but this
        repository's projects reference Kolvir by project, and a ProjectReference imports no package
        assets, so the rule below wires the analyzer for them. This file is evaluated only inside

@@ -22,7 +22,33 @@
   <ItemGroup>
     <None Include="buildTransitive\Kolvir.props" Pack="true" PackagePath="buildTransitive\" />
     <None Include="buildTransitive\Kolvir.targets" Pack="true" PackagePath="buildTransitive\" />
+    <None Include="..\..\..\native\kolvir-skparagraph\kolvir-skparagraph.targets"
+          Pack="true"
+          PackagePath="buildTransitive\Kolvir.SkParagraph.targets" />
+    <None Include="..\..\..\native\kolvir-skparagraph\runtimes.txt"
+          Pack="true"
+          PackagePath="native\kolvir-skparagraph\runtimes.txt" />
   </ItemGroup>
+
+  <!-- The SkParagraph companion native, one folder per RID staged by the packaging workflow under
+       native/runtimes/<rid>/native/. A plain local pack carries whatever RIDs have been staged. -->
+  <ItemGroup>
+    <None Include="native/runtimes/*/native/*"
+          Pack="true"
+          PackagePath="runtimes/"
+          Visible="false"
+          Condition="Exists('native/runtimes')" />
+  </ItemGroup>
+
+  <Target Name="KolvirSkParagraphRequireNativesToPack"
+          BeforeTargets="GenerateNuspec"
+          Condition="'$(KolvirSkParagraphRequireNatives)' == 'true'">
+    <ItemGroup>
+      <_KolvirSkParagraphPackedRuntimes Include="native\runtimes\*\native\*" />
+    </ItemGroup>
+    <Error Condition="'@(_KolvirSkParagraphPackedRuntimes)' == ''"
+           Text="No SkParagraph native artifacts were staged under native\runtimes, so the package would not carry the companion library for any RID. Build them with .github/workflows/skparagraph-natives.yml or by hand with native/kolvir-skparagraph/build.ps1 for each RID in runtimes.txt, staged as native\runtimes\&lt;rid&gt;\native\&lt;artifact&gt;." />
+  </Target>
 
   <!-- The HDR feature switch is internal, so that nothing on a public surface names the trim gate. The
        Win32 backend reads it because that is where the present path lives; the two test assemblies read

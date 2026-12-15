@@ -34,6 +34,16 @@ internal static class Program
         int labelCount = Option(args, "--labels", 200);
         int wordsPerLabel = Option(args, "--words", 100);
         int runs = Option(args, "--runs", 3);
+        int styleSpans = Option(args, "--style-spans", 0);
+        string engine = OptionString(args, "--engine", string.Empty);
+        if (string.Equals(engine, "legacy", StringComparison.OrdinalIgnoreCase))
+        {
+            Environment.SetEnvironmentVariable("KOLVIR_RICHLABEL_SKPARAGRAPH", "0");
+        }
+        else if (string.Equals(engine, "skparagraph", StringComparison.OrdinalIgnoreCase))
+        {
+            Environment.SetEnvironmentVariable("KOLVIR_RICHLABEL_SKPARAGRAPH", "1");
+        }
 
         RegisterFont();
         RichLabel.PreMeasureMinTextLength = 0;
@@ -62,22 +72,25 @@ internal static class Program
             Console.WriteLine();
         }
 
-        Console.WriteLine($"RichLabel pre-measure bench - {labelCount} labels x {wordsPerLabel} words, {runs} runs each");
+        Console.WriteLine($"RichLabel pre-measure bench - {labelCount} labels x {wordsPerLabel} words" +
+            (styleSpans > 0 ? " x " + styleSpans + " alternating style spans" : string.Empty) +
+            (engine.Length > 0 ? " [" + engine + "]" : string.Empty) +
+            $", {runs} runs each");
         Console.WriteLine($"Logical processors: {Environment.ProcessorCount}");
         Console.WriteLine();
 
         // A warm-up run first: the first measurement in a process pays for loading the face and
         // priming Skia, which is not the cost being compared.
-        RunOnce(labelCount, wordsPerLabel, preMeasure: false, run: 0);
-        RunOnce(labelCount, wordsPerLabel, preMeasure: true, run: 0);
+        RunOnce(labelCount, wordsPerLabel, styleSpans, preMeasure: false, run: 0);
+        RunOnce(labelCount, wordsPerLabel, styleSpans, preMeasure: true, run: 0);
 
         var serial = new List<double>();
         var parallel = new List<double>();
 
         for (int run = 1; run <= runs; run++)
         {
-            serial.Add(RunOnce(labelCount, wordsPerLabel, preMeasure: false, run));
-            parallel.Add(RunOnce(labelCount, wordsPerLabel, preMeasure: true, run));
+            serial.Add(RunOnce(labelCount, wordsPerLabel, styleSpans, preMeasure: false, run));
+            parallel.Add(RunOnce(labelCount, wordsPerLabel, styleSpans, preMeasure: true, run));
         }
 
         Console.WriteLine();
@@ -92,7 +105,7 @@ internal static class Program
     /// background tokenize - and times from just before the attaches to the end of measuring every
     /// label at the width it will be drawn at.
     /// </summary>
-    private static double RunOnce(int labelCount, int wordsPerLabel, bool preMeasure, int run)
+    private static double RunOnce(int labelCount, int wordsPerLabel, int styleSpans, bool preMeasure, int run)
     {
         RichLabel.PreMeasureEnabled = preMeasure;
 
@@ -104,10 +117,28 @@ internal static class Program
         for (int i = 0; i < labelCount; i++)
         {
             var label = new RichLabel { Font = new Font(Family, 13f) };
-            // Four spans per message, the way a chat line mixes prose, a mention and a link.
-            for (int span = 0; span < 4; span++)
+            if (styleSpans > 0)
             {
-                label.AddText(Message($"r{run}{mode}s{span}l{i}", wordsPerLabel / 4));
+                for (int span = 0; span < styleSpans; span++)
+                {
+                    var prefix = $"r{run}{mode}s{span}l{i}";
+                    label.AddSpan(new TextSpan($"{prefix}word0 {prefix}word1")
+                    {
+                        Bold = span % 2 == 0,
+                        Italic = span % 3 == 0,
+                        ForeColor = span % 2 == 0
+                            ? new SKColor(0x11, 0x22, 0x33)
+                            : new SKColor(0x88, 0x22, 0x11),
+                    });
+                }
+            }
+            else
+            {
+                // Four spans per message, the way a chat line mixes prose, a mention and a link.
+                for (int span = 0; span < 4; span++)
+                {
+                    label.AddText(Message($"r{run}{mode}s{span}l{i}", wordsPerLabel / 4));
+                }
             }
 
             labels.Add(label);
@@ -123,6 +154,9 @@ internal static class Program
         }
 
         panel.ResumeLayout();
+        double attachMs = stopwatch.Elapsed.TotalMilliseconds;
+        int pendingAfterResume = labels.Count(l => l.HasPendingPreMeasure);
+        var measureWatch = Stopwatch.StartNew();
 
         // The panel arranges unsized children without measuring them, so the first layout of each
         // label is driven explicitly - at the width a chat column would give it - which is the pass
@@ -134,6 +168,7 @@ internal static class Program
             totalHeight += label.Measure(new SKSize(480f, float.PositiveInfinity)).Height;
         }
 
+        measureWatch.Stop();
         stopwatch.Stop();
 
         foreach (var label in labels)
@@ -146,7 +181,7 @@ internal static class Program
         double ms = stopwatch.Elapsed.TotalMilliseconds;
         if (run > 0)
         {
-            Console.WriteLine($"  {(preMeasure ? "parallel  " : "synchronous")} run {run}: {ms,6:F0} ms to lay out {labelCount} labels ({totalHeight:F0} px of text)");
+            Console.WriteLine($"  {(preMeasure ? "parallel  " : "synchronous")} run {run}: {ms,6:F0} ms to lay out {labelCount} labels ({totalHeight:F0} px of text; attach {attachMs:F0} ms, pending {pendingAfterResume}, measure {measureWatch.Elapsed.TotalMilliseconds:F0} ms)");
         }
 
         return ms;
@@ -179,6 +214,19 @@ internal static class Program
             if (args[i] == name && int.TryParse(args[i + 1], out int value))
             {
                 return value;
+            }
+        }
+
+        return fallback;
+    }
+
+    private static string OptionString(string[] args, string name, string fallback)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] == name)
+            {
+                return args[i + 1];
             }
         }
 

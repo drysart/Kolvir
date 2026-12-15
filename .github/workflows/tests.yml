@@ -34,6 +34,7 @@ on:
       - 'src/generators/**'
       - 'tests/**'
       - 'src/demo/**'
+      - 'native/kolvir-skparagraph/**'
       - 'Directory.Build.props'
       - 'Directory.Build.targets'
   workflow_dispatch:
@@ -101,6 +102,37 @@ jobs:
       - name: Install the macOS workload
         if: runner.os == 'macOS'
         run: dotnet workload install macos
+
+      # Skia is compiled from the pinned mono/skia revision for the runner's host RID, so the core
+      # suite exercises the SkParagraph backend with the real native companion instead of silently
+      # staying on the legacy fragment fallback. The Skia checkout is cached by the pin file; the
+      # full RID matrix lives in .github/workflows/skparagraph-natives.yml.
+      - name: Install native build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld pkg-config python3 git curl ca-certificates \
+            libfontconfig1-dev libfreetype-dev
+
+      - name: Cache the Skia checkout
+        uses: actions/cache@v4
+        with:
+          path: native/kolvir-skparagraph/.cache/skia
+          key: skparagraph-skia-${{ runner.os }}-${{ hashFiles('native/kolvir-skparagraph/skia.pin') }}
+
+      - name: Build the SkParagraph native
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash native/kolvir-skparagraph/build.sh
+
+      - name: Build the SkParagraph native
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./native/kolvir-skparagraph/build.ps1
 
       # The crate's own suite, which the managed tests cannot reach: it pins every boundary struct's
       # size and field offsets by hand, and that pinned set is what the C# side is written against. A

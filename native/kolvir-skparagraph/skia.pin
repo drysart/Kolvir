@@ -1,0 +1,9 @@
+# Skia revision pin for kolvir_skparagraph.
+#
+# These values must stay in lockstep with the SkiaSharp package referenced by Kolvir.csproj:
+# a mismatch means shaping or recording may differ from the SkiaSharp native library an app loads.
+skia_sharp_version=4.154.0
+skia_sharp_source_commit=8771a4343c7ca2e5edf18f79a3b7b23c77fff60d
+mono_skia_commit=993e88f35c9d107669824cf5575c002964e4b087
+ku_icu_commit=d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738
+gn_args=is_debug=false is_component_build=false is_official_build=false skia_use_icu=true skia_use_system_icu=false skia_use_harfbuzz=true skia_use_system_harfbuzz=false skia_enable_skparagraph=true skia_enable_skunicode=true skia_enable_skshaper=true skia_enable_ganesh=true skia_enable_graphite=false skia_enable_spirv_validation=false skia_use_gl=false skia_use_vulkan=false skia_use_direct3d=false skia_enable_skottie=false skia_enable_svg=false skia_use_libjpeg_turbo_decode=false skia_use_libjpeg_turbo_encode=false skia_use_libpng_decode=false skia_use_libpng_encode=false skia_use_libwebp_decode=false skia_use_libwebp_encode=false skia_use_zlib=false skia_use_expat=false skia_use_freetype=false skia_enable_fontmgr_win=true skia_enable_fontmgr_win_gdi=false skia_use_partition_alloc=false skia_enable_tools=false skia_enable_fontmgr_custom_empty=false skia_enable_fontmgr_custom_directory=false skia_enable_fontmgr_custom_embedded=false
