@@ -3400,6 +3400,7 @@ When a selection is copied, every control it touches contributes its own piece i
 | Member | Behaviour |
 | --- | --- |
 | `GetSelectionText(start, length)` | The plain-text piece for a slice; override to control what a copy pastes into a text target |
+| `AddSelectionTextHandler(handler)` | Adds a handler that sets `SelectionTextEventArgs.Text` for the slice, so a copy string can be supplied without subclassing the control |
 | `GetSelectionHtml(start, length)` | The HTML piece for the same slice, or `null` (default) to fall back to the escaped plain text |
 | `host.CopySelection()` | Writes both flavours to `Clipboard`; `host.SelectionTextSeparator` joins the pieces |
 | `host.CopySelectionAsPlainText()` | Writes the same characters with no HTML flavour |
