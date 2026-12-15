@@ -4,8 +4,14 @@
 instead of its original fragment tokenizer. SkiaSharp 4.154.0 ships neither managed SkParagraph
 bindings nor native SkParagraph/HarfBuzz/ICU symbols, so Kolvir carries a small companion native
 library, `kolvir_skparagraph`, pinned to the exact mono/skia revision SkiaSharp uses. RichLabel keeps
-its public control API and falls back to the legacy fragment engine whenever the companion library
-cannot be loaded or the feature switch is off.
+its public control API.
+
+The fragment engine remains the default. SkParagraph is opt-in and is used only when the switch is
+on and the companion library loads; otherwise RichLabel uses the fragment engine. The reason is
+measured, not conservative: on the Latin chat labels this control is built for, initial attach with
+SkParagraph is still 2.5–6× slower than the fragment engine even after the native contention fixes
+below, because SkParagraph has to HarfBuzz-shape every style run while the fragment engine reads
+cached glyph advances. See [Performance measurements](#performance-measurements).
 
 ## What changes behind the public API
 
@@ -56,14 +62,21 @@ where SkParagraph has better/defined Unicode behaviour:
 
 `native/kolvir-skparagraph/` contains:
 
-- `include/kolvir_skparagraph.h` — C ABI v1 (pointer-free structs for styles, metrics, rects, glyph
-  info, paint runs, typeface info, build/ABI probes, and a debug live-paragraph counter).
+- `include/kolvir_skparagraph.h` — C ABI v2 (pointer-free structs for styles, metrics, rects, glyph
+  info, paint runs, typeface info, build/ABI probes, bulk line metrics and a debug live-paragraph
+  counter).
 - `src/kolvir_skparagraph.cpp` — SkParagraph/SkShaper/SkUnicode wrapper, per-thread font collection
-  ownership, platform font manager creation, recording `ParagraphPainter`, cached line metrics.
+  ownership, platform font manager creation, recording `ParagraphPainter`, cached line metrics,
+  thread-local Skia strike caches, `fakeMissingFontStyles(false)` to match Kolvir's no-synthetic-
+  bold/italic behaviour, and lazily style-loop-free line metrics.
 - `skia.pin` — SkiaSharp `4.154.0` (`skia_sharp_source_commit`), mono/skia commit
   `993e88f35c9d107669824cf5575c002964e4b087`, ICU commit `d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738`,
   and baseline GN args.
 - `patches/skia-no-round-line-height.patch` — one-line `Run.h` line-height fix.
+- `patches/skia-thread-local-harfbuzz-face-cache.patch` — makes `SkShaper_harfbuzz`'s face cache
+  and its mutex per-thread; the upstream global mutex serialized every style-run shape call.
+- `patches/skia-skip-line-metrics-styles.patch` — skips the per-line style-run map build when the
+  companion only asks for line geometry; the shim requests the full style metrics only when needed.
 - `gn/kolvir_skparagraph.fragment` — shared-library target added to the Skia checkout.
 - `build.ps1` / `build.sh` — checkout, sync, ICU fetch, patch, GN/Ninja build, artifact staging,
   optional package staging.
@@ -72,19 +85,48 @@ where SkParagraph has better/defined Unicode behaviour:
 
 ### Threading and ownership
 
-SkParagraph objects are not shared between threads. `SkParagraphNative` keeps one native
+SkParagraph objects are not accessed concurrently. `SkParagraphNative` keeps one native
 `FontCollection` per thread (`[ThreadStatic]`) keyed by `FontManager.Epoch`, so a font-registry
-change invalidates all thread collections lazily. A paragraph is owned by the thread that builds,
-lays out and disposes it.
+change invalidates all thread collections lazily. Background pre-measure builds and first-lays out a
+paragraph on a ThreadPool worker, then hands that paragraph sequentially to the UI thread, which
+may relayout it at the real width, records/replays paint and disposes it. The underlying
+`FontCollection` is reference-counted by the Skia paragraph, so the sequential handoff stays valid
+after the worker returns to the pool.
 
-Background pre-measure builds its paragraph on a ThreadPool worker, then the UI thread finishes
-layout, replays paint and disposes it. `SkParagraphPreMeasureWidth` is 480 logical pixels (a typical
-chat column width) so pre-measure does real line breaking instead of creating one very long line.
-Measured Skia behaviour: paragraphs with many style runs contend heavily inside Skia when many are
-laid out concurrently. `PrepareForPreMeasure` therefore gates pre-measure: paragraphs with at least
-32 style spans use a pool of 2 concurrent layouts, while ordinary four-span messages use up to
-`ProcessorCount`. This keeps span-heavy parallel pre-measure from regressing below synchronous
-layout.
+`SkParagraphPreMeasureWidth` is 480 logical pixels (a typical chat column width) so pre-measure does
+real line breaking instead of creating one very long line. There is no span-count concurrency gate
+any more; the earlier regression above four workers was not caused by worker count and is fixed at
+the source:
+
+- Skia's glyph strike cache is global by default, and SkParagraph/SkShaper's HarfBuzz callbacks call
+  `SkFont::getBounds`/`getWidth`/`getMetrics` through `SkStrikeCache::fLock`, serializing workers.
+  The shim sets `gSkUseThreadLocalStrikeCaches_IAcknowledgeThisIsIncrediblyExperimental = true`,
+  making strike caches per-thread.
+- `SkShaper_harfbuzz` cached HarfBuzz faces behind a global mutex and created a new sub-font inside
+  the lock for every style run; the thread-local patch removes that shared mutex and cache.
+- `ParagraphStyle::setFakeMissingFontStyles(false)` stops SkParagraph synthesizing bold/italic faces
+  the legacy engine never synthesized, and the line-metrics patch plus the bulk
+  `ksp_paragraph_get_line_metrics_all` call remove a per-line `std::map` build and the managed
+  O(lines × spans) P/Invoke loop.
+- Measuring at a new width now relayouts the existing paragraph in place (`RelayoutSkLayout`)
+  instead of building a new one. SkParagraph's `ParagraphCache` ignores width, so an in-place
+  relayout reuses the shaped runs; measured relayout for 100 heavy labels fell from 134 ms (fresh
+  cold-collection rebuild after parallel pre-measure) to 15–16 ms.
+
+Native probe scaling for 100 labels × 120 alternating style spans × 2 words (16 logical cores,
+per-thread collections, Release; layout sum grows with contention but wall time scales):
+
+| Worker degree | Wall | Layout sum |
+| ---: | ---: | ---: |
+| 1 | 124 ms | 105 ms |
+| 2 | 76 ms | 115 ms |
+| 4 | 44 ms | 120 ms |
+| 8 | 30 ms | 139 ms |
+| 16 | 32 ms | 201 ms |
+
+A shared `FontCollection` was slower than per-thread collections at degree 8 (39 ms versus 30 ms),
+so the per-thread collection design stays. The ThreadPool naturally ramps near the degree-8 optimum;
+degree 16 adds builder/addText work and strike-cache memory pressure without improving wall time.
 
 ### Loading, packaging and fallback
 
@@ -97,25 +139,29 @@ layout.
 - Package packing is controlled by `Kolvir.csproj` (`buildTransitive\Kolvir.SkParagraph.targets`,
   `native\kolvir-skparagraph\runtimes.txt`, and `native\runtimes\*\native\*` staged by
   `build.ps1 -StagePackage` / `build.sh --stage-package`).
-- Fallback switch: `AppContext` switch `Kolvir.RichLabel.SkParagraph=false` or environment variable
-  `KOLVIR_RICHLABEL_SKPARAGRAPH=0` forces the legacy fragment engine. Missing/unloadable native also
-  falls back to the legacy engine automatically.
+- Engine selection: the fragment engine is the default. Set `AppContext` switch
+  `Kolvir.RichLabel.SkParagraph=true` or environment variable `KOLVIR_RICHLABEL_SKPARAGRAPH=1` to
+  opt into SkParagraph. Missing/unloadable native, or a switch value other than `1`/`true`/`on`,
+  falls back to the legacy fragment engine automatically. A process chooses once at static init.
 
 ## Testing and parity
 
-- Existing `tests/core/Kolvir.Tests/Core/RichLabelTests.cs` suite (layout geometry, wrapping, line
-  spacing, alignment, selection, hit testing, inline controls, spans, baselines, painting) runs
-  unchanged against the SkParagraph backend when the native is staged. Targeted run with the native
-  active: 53 passed / 0 skipped; full core suite: 1580 passed / 1 skipped.
+- The default test run exercises the fragment engine (its default) and the native companion's ABI
+  tests: 1,578 passed / 4 skipped (the 3 SkParagraph-engine-only tests and the macOS-only skip).
+- The same RichLabel/SkParagraph integration tests run under `KOLVIR_RICHLABEL_SKPARAGRAPH=1` in CI
+  and locally. Targeted classes with the switch forced: 54 passed / 0 skipped; the focused
+  RichLabel/SkParagraph/layout/input class filter CI runs: 175 passed / 0 skipped. Running the whole
+  core suite with the switch forced passed 1,580 / skipped 1 apart from an unrelated flaky allocation
+  test (`InputRoutingTests.ARoutedPointerMovesAllocationDoesNotGrowWithThePath`) that passes on its
+  own and is not touched by this work.
 - New tests: `ARichLabelPaintsItsGlyphs` verifies actual ink reaches the bitmap;
-  `TheSkParagraphBackendLoadsWhenItsNativeIsStaged` asserts the native loads; and
-  `SkParagraphNativeTests` covers concurrent per-thread paragraph layout/paint, paragraph lifetime
-  via the native live counter, parallel RichLabel layout/selection matching serial layout, and
-  span-heavy pre-measure matching synchronous layout through the heavy-span concurrency gate.
-- Native-absent behavior is tested by running with `KOLVIR_RICHLABEL_SKPARAGRAPH=0` (RichLabel tests
-  excluding the load assertion: 50 passed / 2 skipped), and native tests mark themselves inconclusive
-  when the companion library is missing so local and CI runs without the artifact still exercise the
-  legacy fallback.
+  `TheSkParagraphBackendLoadsWhenItsNativeIsStaged` asserts the native loads and that the engine
+  stays opt-in by default; `SkParagraphNativeTests` covers concurrent per-thread paragraph
+  layout/paint, paragraph lifetime via the native live counter, parallel RichLabel layout/selection
+  matching serial layout, span-heavy pre-measure matching synchronous layout, and in-place relayout
+  at a new width reusing the paragraph without leaking.
+- Native-absent behavior: the native direct tests mark themselves inconclusive when the companion
+  library is missing; the default run exercises the legacy fallback across the whole RichLabel suite.
 - Packaging was validated with `dotnet pack -p:KolvirSkParagraphRequireNatives=true` after staging
   `native/runtimes/win-x64/native/`: the package carries `buildTransitive/Kolvir.SkParagraph.targets`,
   `native/kolvir-skparagraph/runtimes.txt`, and `runtimes/win-x64/native/{kolvir_skparagraph.dll,icudtl.dat}`.
@@ -123,23 +169,68 @@ layout.
 ## Performance measurements
 
 Benchmark: `tools/richlabel-bench` (`--engine skparagraph|legacy`, `--style-spans`, `--labels`,
-`--words`, `--runs`). Results on a 16-logical-core Windows x64 machine, Release, median of 3 runs,
-including attach and first measure at 480 px:
+`--words`, `--span-words`, `--runs`, `--profile`, `--paint`, `--relayout`). Results on a
+16-logical-core Windows x64 machine, Release, median of 3 runs, including attach and first measure
+at 480 px (the startup "Scaling" probe runs before the timer and is not included):
 
-| Workload | Engine | Synchronous | Parallel pre-measure |
-| --- | --- | ---: | ---: |
-| 100 labels × 120 alternating style spans (unique text) | Legacy fragments | 21 ms | 10 ms |
-| 100 labels × 120 alternating style spans (unique text) | SkParagraph | 150 ms | 114 ms |
-| 200 labels × 100 words × 4 spans (unique text) | Legacy fragments | 19 ms | 6 ms |
-| 200 labels × 100 words × 4 spans (unique text) | SkParagraph | 78 ms | 29 ms |
+| Workload | Engine | Synchronous | Parallel pre-measure | Parallel speedup |
+| --- | --- | ---: | ---: | ---: |
+| 100 labels × 120 alternating style spans × 2 words (unique text) | Legacy fragments | 22 ms | 9 ms | 2.6× |
+| 100 labels × 120 alternating style spans × 2 words (unique text) | SkParagraph | 136 ms | 31 ms | 4.4× |
+| 200 labels × 100 words × 4 spans (unique text) | Legacy fragments | 19 ms | 8 ms | 2.4× |
+| 200 labels × 100 words × 4 spans (unique text) | SkParagraph | 73 ms | 20 ms | 3.6× |
 
-Interpretation: SkParagraph improves parallel pre-measure scaling for ordinary multi-span messages
-(2.7× faster than synchronous on the 4-span workload), while span-heavy messages pay HarfBuzz
-shaping per style run and are several times slower than the legacy width-only measure cache (the
-legacy engine does not shape; it measures cached glyph widths). Limiting span-heavy pre-measure
-concurrency keeps SkParagraph's parallel path 1.3× faster than its own synchronous path (10 ms
-attach + 98 ms measure median) instead of 3–4× slower under Skia contention. The benchmark prints
-attach, pending-premeasure and measure phases separately.
+The SkParagraph heavy parallel path improved from 114 ms before the fixes to 31 ms (3.7×), and the
+default 4-span parallel path from 29 ms to 20 ms. It is still 2.5–3.4× slower than legacy parallel
+and 3.8–6.2× slower synchronously, so the fragment engine remains the default.
+
+### Profile breakdown (100 heavy labels, sync first measure)
+
+Managed phase profile for the SkParagraph path (`--profile`, sums over the 100 labels):
+
+| Phase | Heavy 100 × 120 spans × 2 words | Default 200 × 100 words × 4 spans |
+| --- | ---: | ---: |
+| request build | 4.1 ms | 5.7 ms |
+| native builder | 0.2 ms | 0.4 ms |
+| addText (120 / 4 spans per label) | 8.8 ms | 1.5 ms |
+| build() | 1.1 ms | 0.3 ms |
+| layout (shape + break) | 108.0 ms | 62.8 ms |
+| finish (line metrics copy) | 6.1 ms | 5.1 ms |
+| paint (record + replay) | 80 ms (26.7 + 51.9) | 44 ms (13.2 + 29.6) |
+| relayout to 400 px (in-place) | 16 ms (13.2 native layout) | 8 ms (6.3 native layout) |
+| total measure | 130 ms | 77 ms |
+
+Native probe isolation on the same heavy text/width shows where the 108 ms layout goes:
+
+- plain or colour-only spans (one coalesced shaping run): 67–68 ms layout, 9.9 ms addText;
+- alternating weight/italic (120 style runs per label): 104–106 ms layout, 9.8 ms addText;
+- `build()`/metrics: under 1.5 ms; line metrics after the skip-styles patch: ~0 ms.
+
+So the cost is dominated by HarfBuzz shaping all glyphs and re-shaping each style run; per-run
+overhead adds ~36 ms across 12,000 runs and 9–10 ms of `addText`. In parallel, the per-worker phase
+sums inflate (layout sum 315 ms for the heavy case) because shaping is CPU-heavy and Skia has some
+cross-thread cache traffic, but wall time is 26 ms measure + 7–14 ms attach. The legacy engine does
+not shape: it measures cached glyph advances, which is why its sync measure is 18–25 ms and its
+relayout is 2 ms even for the heavy case (paint 56–58 ms). SkParagraph's compact paint replay is
+comparable for ordinary messages (44–53 ms versus 48 ms legacy) and slower for span-heavy paint
+(80 ms versus 58 ms) because each style run becomes a recorded run to replay.
+
+### What was profiled and changed
+
+- Collection/typeface setup was not the bottleneck (per-thread collection create ~0–3 ms, builder
+  ~0.2 ms). Per-thread collections remain best: shared collection was slower under parallel load.
+- The earlier >4-worker regression came from Skia's global glyph strike cache lock and `SkShaper`'s
+  global `HBLockedFaceCache` mutex; both are now thread-local, which is why parallel scaling turned
+  from 3–4× slower than serial to 4.1× faster (native probe degree 8: 30 ms versus 124 ms serial).
+- `getLineMetrics` was rebuilding a per-line map of style parts and calling a P/Invoke per line
+  in managed code; the patch + bulk API cut line metrics from ~110 ms summed to ~6 ms managed finish
+  (native metrics ~0 ms).
+- Relayout at a new width now reuses the existing paragraph instead of rebuilding; parallel relayout
+  dropped from 134 ms to 15 ms and sync relayout from 41 ms to 16 ms.
+- Remaining cost is inherent SkParagraph/HarfBuzz shaping for unique text; it cannot be cached
+  across labels without sharing shaped runs, and the per-thread placement cache is already what
+  makes repeated widths fast. This is why engine selection is opt-in instead of defaulting to
+  SkParagraph.
 
 ## Native library size consequences (SkiaSharp 4.154.0)
 
@@ -160,16 +251,16 @@ Companion and custom-build measurements (win-x64, Release):
 
 | Artifact | Raw bytes | Gzip bytes |
 | --- | ---: | ---: |
-| Companion `kolvir_skparagraph.dll` (Skia subset + SkParagraph/SkShaper/HarfBuzz/ICU) | 4,679,680 | 2,162,280 |
+| Companion `kolvir_skparagraph.dll` (Skia subset + SkParagraph/SkShaper/HarfBuzz/ICU) | 4,682,752 | 2,175,350 |
 | ICU `icudtl.dat` (Windows loose data) | 10,876,560 | 4,618,913 |
 | Custom SkiaSharp replacement with SkParagraph (combined `libSkiaSharp.dll` + `ksp_*` ABI; codecs/SVG/GL/D3D/Vulkan/Skottie enabled, Graphite/Dawn disabled) | 6,608,896 | 2,998,571 |
-| Companion Debug build | 15,212,032 | 4,105,228 |
-| Companion Release optimize-size build (`skia_enable_optimize_size=true`) | 3,812,352 | 1,784,999 |
+| Companion Debug build | 15,216,640 | 4,139,695 |
+| Companion Release optimize-size build (`skia_enable_optimize_size=true`) | 3,803,136 | 1,791,669 |
 
 Consumer footprint (win-x64):
 
-- Official SkiaSharp + companion: 12,903,776 + 4,679,680 + 10,876,560 = **28,460,016 raw /
-  12,002,508 gzip**. The companion needs its own statically linked Skia copy and ICU data.
+- Official SkiaSharp + companion: 12,903,776 + 4,682,752 + 10,876,560 = **28,463,088 raw /
+  12,015,578 gzip**. The companion needs its own statically linked Skia copy and ICU data.
 - Custom SkiaSharp replacement (measured configuration): 6,608,896 + 10,876,560 = **17,485,456 raw /
   7,617,484 gzip** — one native library carrying both SkiaSharp's C ABI and the SkParagraph C ABI,
   with no duplicate Skia copy and no companion DLL. This measured build disables Graphite/Dawn,
@@ -185,7 +276,7 @@ Consumer footprint (win-x64):
   second `kolvir_skparagraph` asset, so the embedded/loose file count is lower as well.
 - Debug builds are much larger because Skia and the shim keep symbols and optimization off (15.2 MB
   raw / 4.1 MB gzip measured). Release optimize-size enables `skia_enable_optimize_size` and measures
-  3.8 MB raw / 1.8 MB gzip (about 18.5% smaller than the normal Release companion), making it the
+  3.8 MB raw / 1.8 MB gzip (about 18.8% smaller than the normal Release companion), making it the
   recommended shipping configuration. Stripping is platform-dependent: on Linux/macOS
   `strip --strip-unneeded`/`strip -x` can be applied to the shared object after link; on Windows the
   PDB is separate and not staged.
@@ -206,5 +297,10 @@ a fallback font manager configuration) and remains the highest-risk RID.
   RIDs; the ABI version is checked at load time.
 - `RecordingPainter::drawPath` is ignored; if SkParagraph starts using paths for decorations in a
   future revision, the bridge must record them.
-- The pre-measure width (480) and heavy-span threshold (32) are empirically chosen; tune with the
-  benchmark if real chat layouts differ.
+- The pre-measure width (480) is empirically chosen; tune with the benchmark if real chat layouts
+  differ. The pre-measure width only affects thread-pool line breaking because the paragraph is
+  relaid out in place at the arranged width; the shape cache still helps repeat widths.
+- SkParagraph is opt-in pending a win on the initial-attach benchmark. If a future Skia revision or
+  a custom SkiaSharp build makes shaping cheaper, revisit the default with the benchmark in this
+  document. Complex-script labels (Arabic/Indic/emoji sequences) are a candidate for opting in
+  per content shape once parity tests for those scripts exist; the current parity suite is ASCII.

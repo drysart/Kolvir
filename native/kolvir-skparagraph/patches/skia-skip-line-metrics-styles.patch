@@ -1,0 +1,53 @@
+diff --git a/modules/skparagraph/src/TextLine.cpp b/modules/skparagraph/src/TextLine.cpp
+index 87679a9..88c43ac 100644
+--- a/modules/skparagraph/src/TextLine.cpp
++++ b/modules/skparagraph/src/TextLine.cpp
+@@ -39,6 +39,7 @@ using namespace skia_private;
+ 
+ namespace skia {
+ namespace textlayout {
++thread_local bool gSkParagraphSkipLineMetricsStyles = false;
+ 
+ namespace {
+ 
+@@ -1185,23 +1186,25 @@ LineMetrics TextLine::getMetrics() const {
+     result.fLineNumber = this - fOwner->lines().data();
+ 
+     // Fill out the style parts
+-    this->iterateThroughVisualRuns(false,
+-        [this, &result]
+-        (const Run* run, SkScalar runOffsetInLine, TextRange textRange, SkScalar* runWidthInLine) {
+-        if (run->placeholderStyle() != nullptr) {
+-            *runWidthInLine = run->advance().fX;
++    if (!gSkParagraphSkipLineMetricsStyles) {
++        this->iterateThroughVisualRuns(false,
++            [this, &result]
++            (const Run* run, SkScalar runOffsetInLine, TextRange textRange, SkScalar* runWidthInLine) {
++            if (run->placeholderStyle() != nullptr) {
++                *runWidthInLine = run->advance().fX;
++                return true;
++            }
++            *runWidthInLine = this->iterateThroughSingleRunByStyles(
++            TextAdjustment::GlyphCluster, run, runOffsetInLine, textRange, StyleType::kForeground,
++            [&result, &run](TextRange textRange, const TextStyle& style, const ClipContext& context) {
++                SkFontMetrics fontMetrics;
++                run->fFont.getMetrics(&fontMetrics);
++                StyleMetrics styleMetrics(&style, fontMetrics);
++                result.fLineMetrics.emplace(textRange.start, styleMetrics);
++            });
+             return true;
+-        }
+-        *runWidthInLine = this->iterateThroughSingleRunByStyles(
+-        TextAdjustment::GlyphCluster, run, runOffsetInLine, textRange, StyleType::kForeground,
+-        [&result, &run](TextRange textRange, const TextStyle& style, const ClipContext& context) {
+-            SkFontMetrics fontMetrics;
+-            run->fFont.getMetrics(&fontMetrics);
+-            StyleMetrics styleMetrics(&style, fontMetrics);
+-            result.fLineMetrics.emplace(textRange.start, styleMetrics);
+         });
+-        return true;
+-    });
++    }
+ 
+     return result;
+ }

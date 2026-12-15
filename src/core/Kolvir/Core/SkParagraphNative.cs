@@ -15,7 +15,7 @@ namespace Kolvir;
 /// </remarks>
 internal static class SkParagraphNative
 {
-    internal const uint SupportedAbiVersion = 1;
+    internal const uint SupportedAbiVersion = 2;
 
     private const string ImportName = "kolvir_skparagraph";
 
@@ -238,6 +238,7 @@ internal static class SkParagraphNative
             _collection = IntPtr.Zero;
         }
 
+        long profileStart = RichLabel.ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         IntPtr collection = ksp_font_collection_create();
         if (collection == IntPtr.Zero)
         {
@@ -252,6 +253,14 @@ internal static class SkParagraphNative
         {
             ksp_font_collection_destroy(collection);
             throw;
+        }
+
+        if (RichLabel.ProfileTimings)
+        {
+            System.Threading.Interlocked.Add(
+                ref RichLabel.ProfileCollectionCreateTicks,
+                System.Diagnostics.Stopwatch.GetTimestamp() - profileStart);
+            System.Threading.Interlocked.Increment(ref RichLabel.ProfileCollectionCreateCount);
         }
 
         _collection = collection;
@@ -521,6 +530,12 @@ internal static class SkParagraphNative
 
     [DllImport(ImportName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern int ksp_paragraph_get_line_metrics(IntPtr paragraph, int index, out KspLineMetrics metrics);
+
+    [DllImport(ImportName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int ksp_paragraph_get_line_metrics_all(
+        IntPtr paragraph,
+        [Out] KspLineMetrics[] metrics,
+        nuint capacity);
 
     [DllImport(ImportName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern int ksp_paragraph_get_placeholder_rects(IntPtr paragraph, [Out] KspRect[]? rects, nuint capacity);

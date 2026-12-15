@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define KSP_ABI_VERSION 1u
+#define KSP_ABI_VERSION 2u
 
 typedef struct ksp_font_collection ksp_font_collection;
 typedef struct ksp_paragraph_builder ksp_paragraph_builder;
@@ -159,6 +159,10 @@ KSP_API int32_t ksp_paragraph_get_line_metrics(
     ksp_paragraph* paragraph,
     int32_t index,
     ksp_line_metrics* metrics);
+KSP_API int32_t ksp_paragraph_get_line_metrics_all(
+    ksp_paragraph* paragraph,
+    ksp_line_metrics* metrics,
+    size_t capacity);
 KSP_API int32_t ksp_paragraph_get_placeholder_rects(
     ksp_paragraph* paragraph,
     ksp_rect* rects,

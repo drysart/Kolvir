@@ -1,0 +1,15 @@
+diff --git a/modules/skshaper/src/SkShaper_harfbuzz.cpp b/modules/skshaper/src/SkShaper_harfbuzz.cpp
+index b75d5aa..8aa495c 100644
+--- a/modules/skshaper/src/SkShaper_harfbuzz.cpp
++++ b/modules/skshaper/src/SkShaper_harfbuzz.cpp
+@@ -1415,8 +1415,8 @@ private:
+     SkMutex& fMutex;
+ };
+ static HBLockedFaceCache get_hbFace_cache() {
+-    static SkMutex gHBFaceCacheMutex;
+-    static SkLRUCache<SkTypefaceID, HBFont> gHBFaceCache(100);
++    static thread_local SkMutex gHBFaceCacheMutex;
++    static thread_local SkLRUCache<SkTypefaceID, HBFont> gHBFaceCache(100);
+     return HBLockedFaceCache(gHBFaceCache, gHBFaceCacheMutex);
+ }
+ 

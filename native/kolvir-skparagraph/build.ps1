@@ -5,8 +5,8 @@ Builds the SkParagraph companion native library from the pinned mono/skia revisi
 .DESCRIPTION
 This is a local developer entry point and the body of the Windows CI leg. It checks out the pinned
 Skia commit into a cache (default native/kolvir-skparagraph/.cache/skia), syncs dependencies,
-fetches ICU at the pinned revision, applies the line-height compatibility patch, copies the C ABI
-shim into the checkout and builds the GN target `kolvir_skparagraph`. The resulting library (and
+fetches ICU at the pinned revision, applies the Skia compatibility/threading patches, copies the
+C ABI shim into the checkout and builds the GN target `kolvir_skparagraph`. The resulting library (and
 icudtl.dat on Windows) is staged under native/kolvir-skparagraph/artifacts/<rid>/.
 
 The cache and artifacts directories are ignored by git. A clean checkout needs network access once;
@@ -122,11 +122,12 @@ function Ensure-SkiaCheckout {
 }
 
 function Apply-Shim {
-    # Reset the one patched source to the pin before applying the patch so repeated runs are clean.
-    Invoke-Native git @('-C', $SkiaCache, 'checkout', '--force', '--', 'modules/skparagraph/src/Run.h', 'BUILD.gn')
+    # Reset the patched sources to the pin before applying the patches so repeated runs are clean.
+    Invoke-Native git @('-C', $SkiaCache, 'checkout', '--force', '--', 'modules/skparagraph/src/Run.h', 'modules/skparagraph/src/TextLine.cpp', 'modules/skshaper/src/SkShaper_harfbuzz.cpp', 'BUILD.gn')
 
-    $patch = Join-Path $scriptDir 'patches\skia-no-round-line-height.patch'
-    Invoke-Native git @('-C', $SkiaCache, 'apply', $patch)
+    Invoke-Native git @('-C', $SkiaCache, 'apply', (Join-Path $scriptDir 'patches\skia-no-round-line-height.patch'))
+    Invoke-Native git @('-C', $SkiaCache, 'apply', (Join-Path $scriptDir 'patches\skia-thread-local-harfbuzz-face-cache.patch'))
+    Invoke-Native git @('-C', $SkiaCache, 'apply', (Join-Path $scriptDir 'patches\skia-skip-line-metrics-styles.patch'))
 
     $toolDir = Join-Path $SkiaCache 'tools\kolvir_skparagraph'
     New-Item -ItemType Directory -Force -Path (Join-Path $toolDir 'include'), (Join-Path $toolDir 'src') | Out-Null

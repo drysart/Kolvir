@@ -17,9 +17,9 @@ public sealed class SkParagraphNativeTests
     [TestMethod]
     public void ConcurrentParagraphsOnPerThreadCollectionsShapeAndPaint()
     {
-        if (!RichLabel.SkParagraphActive)
+        if (!SkParagraphNative.IsAvailable)
         {
-            Assert.Inconclusive($"The SkParagraph companion native is not staged: {RichLabel.SkParagraphDiagnostic}");
+            Assert.Inconclusive($"The SkParagraph companion native is not staged: {SkParagraphNative.Diagnostic}");
         }
 
         TestFont.Register();
@@ -95,9 +95,9 @@ public sealed class SkParagraphNativeTests
     [TestMethod]
     public void DestroyingAParagraphReleasesTheNativeHandle()
     {
-        if (!RichLabel.SkParagraphActive)
+        if (!SkParagraphNative.IsAvailable)
         {
-            Assert.Inconclusive($"The SkParagraph companion native is not staged: {RichLabel.SkParagraphDiagnostic}");
+            Assert.Inconclusive($"The SkParagraph companion native is not staged: {SkParagraphNative.Diagnostic}");
         }
 
         TestFont.Register();
@@ -127,6 +127,11 @@ public sealed class SkParagraphNativeTests
     [TestMethod]
     public void ParallelRichLabelLayoutsAgreeWithSerialLayouts()
     {
+        if (!RichLabel.SkParagraphActive)
+        {
+            Assert.Inconclusive($"The SkParagraph engine is off by default; set KOLVIR_RICHLABEL_SKPARAGRAPH=1 to exercise it: {RichLabel.SkParagraphDiagnostic}");
+        }
+
         using var culture = CultureScope.English();
         using var pin = TestFont.Pin();
 
@@ -181,6 +186,11 @@ public sealed class SkParagraphNativeTests
     [TestMethod]
     public void ManyStyleSpanPreMeasureAgreesWithSynchronousLayout()
     {
+        if (!RichLabel.SkParagraphActive)
+        {
+            Assert.Inconclusive($"The SkParagraph engine is off by default; set KOLVIR_RICHLABEL_SKPARAGRAPH=1 to exercise it: {RichLabel.SkParagraphDiagnostic}");
+        }
+
         using var culture = CultureScope.English();
         using (TestFont.Pin())
         {
@@ -216,6 +226,56 @@ public sealed class SkParagraphNativeTests
             panel.Dispose();
             label.Dispose();
         }
+    }
+
+    [TestMethod]
+    public void RelayoutAtANewWidthReusesTheParagraphAndMatchesAFreshLayout()
+    {
+        if (!RichLabel.SkParagraphActive)
+        {
+            Assert.Inconclusive($"The SkParagraph engine is off by default; set KOLVIR_RICHLABEL_SKPARAGRAPH=1 to exercise it: {RichLabel.SkParagraphDiagnostic}");
+        }
+
+        using var culture = CultureScope.English();
+        using var pin = TestFont.Pin();
+        long paragraphsBefore = SkParagraphNative.ksp_debug_live_paragraph_count();
+
+        var label = new RichLabel
+        {
+            Font = new Font(TestFont.Family, 13f),
+            WrapText = true,
+        };
+        label.AddSpan(new TextSpan("styled words that wrap across lines ") { Bold = true });
+        label.AddText("followed by more plain words and a final piece of the sentence");
+        var first = label.Measure(new SKSize(320f, float.PositiveInfinity));
+        long paragraphsAfterFirst = SkParagraphNative.ksp_debug_live_paragraph_count();
+        Assert.AreEqual(paragraphsBefore + 1, paragraphsAfterFirst, "the first measure should build one paragraph");
+
+        var relaid = label.Measure(new SKSize(190f, float.PositiveInfinity));
+        Assert.AreEqual(paragraphsAfterFirst, SkParagraphNative.ksp_debug_live_paragraph_count(),
+            "measuring at a new width should relayout the existing paragraph instead of allocating another");
+        Assert.IsTrue(relaid.Height > first.Height, "the narrower width should wrap to more lines");
+
+        var fresh = new RichLabel
+        {
+            Font = new Font(TestFont.Family, 13f),
+            WrapText = true,
+        };
+        fresh.AddSpan(new TextSpan("styled words that wrap across lines ") { Bold = true });
+        fresh.AddText("followed by more plain words and a final piece of the sentence");
+        var expected = fresh.Measure(new SKSize(190f, float.PositiveInfinity));
+        Assert.AreEqual(expected.Width, relaid.Width, 0.01f);
+        Assert.AreEqual(expected.Height, relaid.Height, 0.01f);
+
+        label.Bounds = new SKRect(0f, 0f, relaid.Width, relaid.Height);
+        var rects = new List<SKRect>();
+        label.GetSelectionRects(0, 12, rects);
+        Assert.IsTrue(rects.Count > 0, "selection rects should be recomputed for the relaid layout");
+
+        label.Dispose();
+        fresh.Dispose();
+        Assert.AreEqual(paragraphsBefore, SkParagraphNative.ksp_debug_live_paragraph_count(),
+            "disposing the layouts should release every paragraph");
     }
 
     private static void AddManyStyledSpans(RichLabel label)

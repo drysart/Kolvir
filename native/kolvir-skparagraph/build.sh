@@ -99,8 +99,10 @@ if [ ! -f "$icu_dir/common/icudtl.dat" ]; then
   fi
 fi
 
-git -C "$skia_cache" checkout --force -- modules/skparagraph/src/Run.h BUILD.gn
+git -C "$skia_cache" checkout --force -- modules/skparagraph/src/Run.h modules/skparagraph/src/TextLine.cpp modules/skshaper/src/SkShaper_harfbuzz.cpp BUILD.gn
 git -C "$skia_cache" apply "$script_dir/patches/skia-no-round-line-height.patch"
+git -C "$skia_cache" apply "$script_dir/patches/skia-thread-local-harfbuzz-face-cache.patch"
+git -C "$skia_cache" apply "$script_dir/patches/skia-skip-line-metrics-styles.patch"
 
 tool_dir="$skia_cache/tools/kolvir_skparagraph"
 mkdir -p "$tool_dir/include" "$tool_dir/src"

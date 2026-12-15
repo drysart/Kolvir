@@ -214,6 +214,22 @@ jobs:
             --collect:"Kolvir Code Coverage" \
             --blame-hang-timeout 5m 2>&1 | tee "$RUNNER_TEMP/test.log"
 
+      # The fragment engine is RichLabel's default because it wins the chat-label attach benchmark;
+      # the SkParagraph backend is opt-in through the environment switch. Run the core suite again
+      # with that switch forced on so the managed SkParagraph path (layout, painting, selection,
+      # pre-measure and in-place relayout) stays covered on every leg, not just its native ABI.
+      - name: Test with the SkParagraph engine forced
+        shell: bash
+        env:
+          KOLVIR_RICHLABEL_SKPARAGRAPH: "1"
+        run: |
+          set -o pipefail
+          dotnet test tests/core/Kolvir.Tests/Kolvir.Tests.csproj --no-restore --nologo \
+            --filter "(FullyQualifiedName~RichLabelTests|FullyQualifiedName~SkParagraphNativeTests|FullyQualifiedName~BaselineAlignmentTests|FullyQualifiedName~ContainerLayoutTests|FullyQualifiedName~InputControlTests|FullyQualifiedName~TablePercentMeasureTests)&TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
+            --logger "trx;LogFileName=tests-skparagraph.trx" \
+            --results-directory "$RUNNER_TEMP/test-results" \
+            --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+
       # The feature suite is a second assembly because a rung-3 feature is a package of its own: an
       # application that never calls AddDragDrop() ships none of it, so it gets its own tests rather
       # than a folder inside the core suite. It runs under the same category filter, so a

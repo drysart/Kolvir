@@ -18,6 +18,10 @@ public partial class RichLabel
     private Task<SkPrepared?>? _pendingSk;
     private int _pendingSkGeneration;
 
+    // The fragment engine stays the default because measured initial attach is 2-6x faster on the
+    // Latin chat labels this control is built for: SkParagraph has to HarfBuzz-shape every style run,
+    // while the fragment engine reads cached glyph advances. SkParagraph is opt-in until it wins that
+    // benchmark; the companion native and the full parity suite are exercised through this switch.
     private static bool ReadSkParagraphSwitch()
     {
         if (AppContext.TryGetSwitch("Kolvir.RichLabel.SkParagraph", out bool configured))
@@ -26,20 +30,69 @@ public partial class RichLabel
         }
 
         string? environment = Environment.GetEnvironmentVariable("KOLVIR_RICHLABEL_SKPARAGRAPH");
-        if (environment is not null &&
-            (string.Equals(environment, "0", StringComparison.Ordinal) ||
-             string.Equals(environment, "false", StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(environment, "off", StringComparison.OrdinalIgnoreCase)))
+        if (environment is null)
         {
             return false;
         }
 
-        return true;
+        return string.Equals(environment, "1", StringComparison.Ordinal) ||
+               string.Equals(environment, "true", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(environment, "on", StringComparison.OrdinalIgnoreCase);
     }
+
+    internal static bool SkParagraphRequested => SkParagraphSwitch;
 
     internal static bool SkParagraphActive => SkParagraphSwitch && SkParagraphNative.IsAvailable;
 
     internal static string? SkParagraphDiagnostic => SkParagraphNative.Diagnostic;
+
+    // Internal profiling knobs used by tools/richlabel-bench --profile. All accumulators are no-ops
+    // unless ProfileTimings is turned on, so the shipping path pays only one predictable branch.
+    internal static bool ProfileTimings;
+    internal static long ProfileRequestTicks;
+    internal static long ProfileCollectionTicks;
+    internal static long ProfileCollectionCreateTicks;
+    internal static long ProfileBuilderTicks;
+    internal static long ProfileAddTicks;
+    internal static long ProfileBuildTicks;
+    internal static long ProfileLayoutTicks;
+    internal static long ProfileFinishTicks;
+    internal static long ProfilePaintRecordTicks;
+    internal static long ProfilePaintReplayTicks;
+    internal static long ProfilePlaceTicks;
+    internal static int ProfileRequestCount;
+    internal static int ProfileCollectionCreateCount;
+    internal static int ProfileCompletionCount;
+    internal static int ProfileSpanCount;
+    internal static int ProfileLineCount;
+
+    internal static void ResetSkParagraphProfile()
+    {
+        ProfileRequestTicks = 0;
+        ProfileCollectionTicks = 0;
+        ProfileCollectionCreateTicks = 0;
+        ProfileBuilderTicks = 0;
+        ProfileAddTicks = 0;
+        ProfileBuildTicks = 0;
+        ProfileLayoutTicks = 0;
+        ProfileFinishTicks = 0;
+        ProfilePaintRecordTicks = 0;
+        ProfilePaintReplayTicks = 0;
+        ProfilePlaceTicks = 0;
+        ProfileRequestCount = 0;
+        ProfileCollectionCreateCount = 0;
+        ProfileCompletionCount = 0;
+        ProfileSpanCount = 0;
+        ProfileLineCount = 0;
+    }
+
+    private static void AddProfileTicks(ref long field, long start)
+    {
+        if (ProfileTimings)
+        {
+            System.Threading.Interlocked.Add(ref field, System.Diagnostics.Stopwatch.GetTimestamp() - start);
+        }
+    }
 
     private void DisposeSkLayout()
     {
@@ -126,9 +179,24 @@ public partial class RichLabel
         }
 
         float wrapWidth = NormalizeWrapWidth(width);
-        if (_skLayout is not null && !HasInlineControl && _skLayout.WrapWidth.Equals(wrapWidth))
+        if (_skLayout is not null && !HasInlineControl)
         {
-            return _skLayout;
+            if (_skLayout.WrapWidth.Equals(wrapWidth))
+            {
+                return _skLayout;
+            }
+
+            if (_skLayout.Paragraph != IntPtr.Zero)
+            {
+                DiscardPendingSk();
+                var relaid = RelayoutSkLayout(_skLayout, wrapWidth);
+                if (relaid is not null)
+                {
+                    return relaid;
+                }
+
+                DisposeSkLayout();
+            }
         }
 
         if (HasInlineControl)
@@ -152,7 +220,7 @@ public partial class RichLabel
 
             if (prepared is not null)
             {
-                return ReplaceSkLayout(FinishSkLayout(prepared, prepared.Request, wrapWidth));
+                return ReplaceSkLayout(FinishSkLayoutProfiled(prepared, prepared.Request, wrapWidth));
             }
         }
         else if (pending is not null)
@@ -167,7 +235,7 @@ public partial class RichLabel
             return null;
         }
 
-        return ReplaceSkLayout(FinishSkLayout(built, request, wrapWidth));
+        return ReplaceSkLayout(FinishSkLayoutProfiled(built, request, wrapWidth));
     }
 
     private SkLayout? RebuildSkLayout(float wrapWidth)
@@ -185,7 +253,7 @@ public partial class RichLabel
             return null;
         }
 
-        return ReplaceSkLayout(FinishSkLayout(prepared, request, wrapWidth));
+        return ReplaceSkLayout(FinishSkLayoutProfiled(prepared, request, wrapWidth));
     }
 
     private SkLayout? ReplaceSkLayout(SkLayout? layout)
@@ -220,6 +288,7 @@ public partial class RichLabel
 
     private SkRequest BuildSkRequest(float wrapWidth, bool measureControls, bool forPreMeasure)
     {
+        long profileStart = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         var effective = EffectiveFont;
         var spans = new List<SkRequestSpan>(_spans.Count);
         int totalSourceLength = 0;
@@ -308,7 +377,7 @@ public partial class RichLabel
             });
         }
 
-        return new SkRequest
+        var request = new SkRequest
         {
             DefaultFamily = effective.FamilyName,
             DefaultSize = effective.Size,
@@ -318,6 +387,29 @@ public partial class RichLabel
             ParaToSource = paraCharSource.ToArray(),
             SourceLength = totalSourceLength,
         };
+
+        if (ProfileTimings)
+        {
+            AddProfileTicks(ref ProfileRequestTicks, profileStart);
+            System.Threading.Interlocked.Increment(ref ProfileRequestCount);
+            System.Threading.Interlocked.Add(ref ProfileSpanCount, spans.Count);
+        }
+
+        return request;
+    }
+
+    private SkLayout? FinishSkLayoutProfiled(SkPrepared prepared, SkRequest request, float wrapWidth)
+    {
+        long start = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        var result = FinishSkLayout(prepared, request, wrapWidth);
+        AddProfileTicks(ref ProfileFinishTicks, start);
+        if (ProfileTimings && result is not null)
+        {
+            System.Threading.Interlocked.Increment(ref ProfileCompletionCount);
+            System.Threading.Interlocked.Add(ref ProfileLineCount, result.Lines.Length);
+        }
+
+        return result;
     }
 
     private SkLayout? FinishSkLayout(SkPrepared prepared, SkRequest request, float wrapWidth)
@@ -327,79 +419,45 @@ public partial class RichLabel
         {
             if (!prepared.LayoutWidth.Equals(wrapWidth))
             {
+                long layoutStart = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 SkParagraphNative.ksp_paragraph_layout(paragraph, wrapWidth);
+                AddProfileTicks(ref ProfileLayoutTicks, layoutStart);
                 prepared.LayoutWidth = wrapWidth;
             }
 
-            if (SkParagraphNative.ksp_paragraph_get_metrics(paragraph, out var metrics) == 0)
+            if (!ReadSkLines(paragraph, out float width, out float height, out var lines))
             {
                 prepared.Dispose();
                 return null;
             }
 
-            int lineCount = Math.Max(0, metrics.LineCount);
-            var lines = new SkLine[lineCount];
-            float y = 0f;
-            float widest = 0f;
-            for (int i = 0; i < lineCount; i++)
+            var rawPlaceholders = Array.Empty<SKRect>();
+            if (lines.Length > 0)
             {
-                if (SkParagraphNative.ksp_paragraph_get_line_metrics(paragraph, i, out var line) == 0)
+                bool hasControl = false;
+                foreach (var span in request.Spans)
                 {
-                    prepared.Dispose();
-                    return null;
+                    if (span.IsControl)
+                    {
+                        hasControl = true;
+                        break;
+                    }
                 }
 
-                var placed = new SkLine
+                if (hasControl)
                 {
-                    Start = (int)line.Start,
-                    End = (int)line.End,
-                    EndExcludingWhitespace = (int)line.EndExcludingWhitespace,
-                    EndIncludingNewline = (int)line.EndIncludingNewline,
-                    HardBreak = line.HardBreak != 0,
-                    Ascent = line.Ascent,
-                    Descent = line.Descent,
-                    Height = line.Height,
-                    Width = line.Width,
-                    NativeLeft = line.Left,
-                    NativeTop = line.Baseline - line.Ascent,
-                    NativeBaseline = line.Baseline,
-                    Top = y,
-                };
-
-                y += placed.Height + _lineSpacing;
-                widest = MathF.Max(widest, placed.Width);
-                lines[i] = placed;
-            }
-
-            float height = lineCount > 0 ? y - _lineSpacing : 0f;
-            float width = widest;
-            if (widest <= 0f && metrics.LongestLine > 0f)
-            {
-                width = metrics.LongestLine;
-            }
-
-            int placeholderCount = SkParagraphNative.ksp_paragraph_get_placeholder_rects(paragraph, null, 0);
-            var rawPlaceholders = new SKRect[Math.Max(0, placeholderCount)];
-            if (placeholderCount > 0)
-            {
-                var rects = new SkParagraphNative.KspRect[placeholderCount];
-                SkParagraphNative.ksp_paragraph_get_placeholder_rects(paragraph, rects, (nuint)rects.Length);
-                for (int i = 0; i < placeholderCount; i++)
-                {
-                    rawPlaceholders[i] = new SKRect(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom);
+                    int placeholderCount = SkParagraphNative.ksp_paragraph_get_placeholder_rects(paragraph, null, 0);
+                    rawPlaceholders = new SKRect[Math.Max(0, placeholderCount)];
+                    if (placeholderCount > 0)
+                    {
+                        var rects = new SkParagraphNative.KspRect[placeholderCount];
+                        SkParagraphNative.ksp_paragraph_get_placeholder_rects(paragraph, rects, (nuint)rects.Length);
+                        for (int i = 0; i < placeholderCount; i++)
+                        {
+                            rawPlaceholders[i] = new SKRect(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom);
+                        }
+                    }
                 }
-            }
-
-            var spanInfos = new List<SkSpanInfo>(request.Spans.Count);
-            int placeholderIndex = 0;
-            foreach (var span in request.Spans)
-            {
-                spanInfos.Add(new SkSpanInfo
-                {
-                    Span = span.Span,
-                    Request = span,
-                    PlaceholderIndex = span.IsControl ? placeholderIndex++ : -1,
-                });
             }
 
             return new SkLayout
@@ -410,7 +468,7 @@ public partial class RichLabel
                 Width = width,
                 Height = height,
                 Lines = lines,
-                Spans = spanInfos,
+                Spans = BuildSkSpanInfos(request),
                 PlaceholderRects = rawPlaceholders,
             };
         }
@@ -419,6 +477,112 @@ public partial class RichLabel
             prepared.Dispose();
             return null;
         }
+    }
+
+    private SkLayout? RelayoutSkLayout(SkLayout layout, float wrapWidth)
+    {
+        try
+        {
+            long layoutStart = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            SkParagraphNative.ksp_paragraph_layout(layout.Paragraph, wrapWidth);
+            AddProfileTicks(ref ProfileLayoutTicks, layoutStart);
+
+            if (!ReadSkLines(layout.Paragraph, out float width, out float height, out var lines))
+            {
+                return null;
+            }
+
+            layout.WrapWidth = wrapWidth;
+            layout.Width = width;
+            layout.Height = height;
+            layout.Lines = lines;
+            layout.PlaceholderRects = Array.Empty<SKRect>();
+            layout.PlacedValid = false;
+            layout.PlacementVersion++;
+            layout.PaintRecorded = false;
+            layout.PaintRuns = Array.Empty<SkPaintRun>();
+            layout.PaintRects = Array.Empty<SkPaintRect>();
+            layout.PaintLines = Array.Empty<SkPaintLine>();
+            layout.Typefaces.Clear();
+            return layout;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private bool ReadSkLines(IntPtr paragraph, out float width, out float height, out SkLine[] lines)
+    {
+        width = 0f;
+        height = 0f;
+        lines = Array.Empty<SkLine>();
+        if (SkParagraphNative.ksp_paragraph_get_metrics(paragraph, out var metrics) == 0)
+        {
+            return false;
+        }
+
+        int lineCount = Math.Max(0, metrics.LineCount);
+        lines = new SkLine[lineCount];
+        if (lineCount <= 0)
+        {
+            return true;
+        }
+
+        var nativeLines = new SkParagraphNative.KspLineMetrics[lineCount];
+        SkParagraphNative.ksp_paragraph_get_line_metrics_all(paragraph, nativeLines, (nuint)lineCount);
+        float y = 0f;
+        float widest = 0f;
+        for (int i = 0; i < lineCount; i++)
+        {
+            ref readonly var line = ref nativeLines[i];
+            var placed = new SkLine
+            {
+                Start = (int)line.Start,
+                End = (int)line.End,
+                EndExcludingWhitespace = (int)line.EndExcludingWhitespace,
+                EndIncludingNewline = (int)line.EndIncludingNewline,
+                HardBreak = line.HardBreak != 0,
+                Ascent = line.Ascent,
+                Descent = line.Descent,
+                Height = line.Height,
+                Width = line.Width,
+                NativeLeft = line.Left,
+                NativeTop = line.Baseline - line.Ascent,
+                NativeBaseline = line.Baseline,
+                Top = y,
+            };
+
+            y += placed.Height + _lineSpacing;
+            widest = MathF.Max(widest, placed.Width);
+            lines[i] = placed;
+        }
+
+        height = y - _lineSpacing;
+        width = widest;
+        if (widest <= 0f && metrics.LongestLine > 0f)
+        {
+            width = metrics.LongestLine;
+        }
+
+        return true;
+    }
+
+    private static List<SkSpanInfo> BuildSkSpanInfos(SkRequest request)
+    {
+        var spanInfos = new List<SkSpanInfo>(request.Spans.Count);
+        int placeholderIndex = 0;
+        foreach (var span in request.Spans)
+        {
+            spanInfos.Add(new SkSpanInfo
+            {
+                Span = span.Span,
+                Request = span,
+                PlaceholderIndex = span.IsControl ? placeholderIndex++ : -1,
+            });
+        }
+
+        return spanInfos;
     }
 
     private void PlaceSk(SkLayout layout, SKRect content, bool arrangeControls)
@@ -548,7 +712,9 @@ public partial class RichLabel
             return false;
         }
 
+        long placeStart = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         PlaceSk(layout, placed, arrangeControls: false);
+        AddProfileTicks(ref ProfilePlaceTicks, placeStart);
 
         using var fill = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill };
         foreach (var info in layout.Spans)
@@ -573,7 +739,9 @@ public partial class RichLabel
         }
 
         layout.EnsurePaint();
+        long replayStart = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         DrawSkPaintCommands(canvas, layout, placed);
+        AddProfileTicks(ref ProfilePaintReplayTicks, replayStart);
         return true;
     }
 
@@ -950,6 +1118,18 @@ public partial class RichLabel
                 return;
             }
 
+            long profileStart = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            EnsurePaintCore();
+            AddProfileTicks(ref ProfilePaintRecordTicks, profileStart);
+        }
+
+        private void EnsurePaintCore()
+        {
+            if (PaintRecorded)
+            {
+                return;
+            }
+
             PaintRecorded = true;
             if (Paragraph == IntPtr.Zero)
             {
@@ -1101,39 +1281,22 @@ public partial class RichLabel
         private static readonly object TypefaceGate = new();
         private static readonly Dictionary<string, SKTypeface?> TypefaceCache = new(StringComparer.Ordinal);
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (IntPtr Pointer, int Length)> FamilyPointers = new(StringComparer.Ordinal);
-        private const int HeavyPreMeasureSpanThreshold = 32;
-        private const int HeavyPreMeasureConcurrency = 2;
-        private static readonly System.Threading.SemaphoreSlim HeavyPreMeasureGate =
-            new(HeavyPreMeasureConcurrency, HeavyPreMeasureConcurrency);
-        private static readonly System.Threading.SemaphoreSlim LightPreMeasureGate =
-            new(Math.Max(1, Environment.ProcessorCount), Math.Max(1, Environment.ProcessorCount));
+        private static readonly uint KspTextStyleSize = (uint)Marshal.SizeOf<SkParagraphNative.KspTextStyle>();
 
-        public static SkPrepared? PrepareForPreMeasure(SkRequest request, float layoutWidth)
-        {
-            // SkParagraph layout for paragraphs with many style runs contends heavily inside Skia:
-            // beyond about two concurrent layouts wall time rises sharply, so those requests use a
-            // small pool while ordinary four-span messages still spread across all cores.
-            var gate = request.Spans.Count >= HeavyPreMeasureSpanThreshold
-                ? HeavyPreMeasureGate
-                : LightPreMeasureGate;
-            gate.Wait();
-            try
-            {
-                return Prepare(request, layoutWidth);
-            }
-            finally
-            {
-                gate.Release();
-            }
-        }
+        public static SkPrepared? PrepareForPreMeasure(SkRequest request, float layoutWidth) =>
+            Prepare(request, layoutWidth);
 
         public static SkPrepared? Prepare(SkRequest request, float layoutWidth)
         {
+            long profileNow = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             IntPtr collection = SkParagraphNative.GetCollection();
             if (collection == IntPtr.Zero)
             {
                 return null;
             }
+
+            long profileCollection = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            AddProfileTicks(ref ProfileCollectionTicks, profileNow);
 
             IntPtr builder = SkParagraphNative.CreateBuilder(
                 collection,
@@ -1145,6 +1308,9 @@ public partial class RichLabel
             {
                 return null;
             }
+
+            long profileBuilder = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            AddProfileTicks(ref ProfileBuilderTicks, profileCollection);
 
             ushort[]? paragraphText = null;
             GCHandle paragraphHandle = default;
@@ -1160,6 +1326,7 @@ public partial class RichLabel
                     ? paragraphHandle.AddrOfPinnedObject()
                     : IntPtr.Zero;
 
+                long profileAdd = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 foreach (var span in request.Spans)
                 {
                     if (span.IsControl)
@@ -1184,7 +1351,7 @@ public partial class RichLabel
                     var style = span.Style!;
                     var nativeStyle = new SkParagraphNative.KspTextStyle
                     {
-                        StructSize = (uint)Marshal.SizeOf<SkParagraphNative.KspTextStyle>(),
+                        StructSize = KspTextStyleSize,
                         FontSize = style.Size,
                         Weight = style.Weight,
                         Italic = style.Italic ? 1 : 0,
@@ -1211,11 +1378,17 @@ public partial class RichLabel
                     }
                 }
 
+                long profileBuild = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                AddProfileTicks(ref ProfileAddTicks, profileAdd);
+
                 IntPtr paragraph = SkParagraphNative.ksp_builder_build(builder);
                 if (paragraph == IntPtr.Zero)
                 {
                     return null;
                 }
+
+                long profileLayout = ProfileTimings ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                AddProfileTicks(ref ProfileBuildTicks, profileBuild);
 
                 try
                 {
@@ -1226,6 +1399,8 @@ public partial class RichLabel
                     SkParagraphNative.ksp_paragraph_destroy(paragraph);
                     throw;
                 }
+
+                AddProfileTicks(ref ProfileLayoutTicks, profileLayout);
 
                 return new SkPrepared
                 {

@@ -35,7 +35,11 @@ internal static class Program
         int wordsPerLabel = Option(args, "--words", 100);
         int runs = Option(args, "--runs", 3);
         int styleSpans = Option(args, "--style-spans", 0);
-        string engine = OptionString(args, "--engine", string.Empty);
+        int spanWords = Option(args, "--span-words", 2);
+        bool profile = HasFlag(args, "--profile");
+        bool paint = HasFlag(args, "--paint");
+        bool relayout = HasFlag(args, "--relayout");
+        string engine = OptionString(args, "--engine", "legacy");
         if (string.Equals(engine, "legacy", StringComparison.OrdinalIgnoreCase))
         {
             Environment.SetEnvironmentVariable("KOLVIR_RICHLABEL_SKPARAGRAPH", "0");
@@ -47,6 +51,7 @@ internal static class Program
 
         RegisterFont();
         RichLabel.PreMeasureMinTextLength = 0;
+        RichLabel.ProfileTimings = profile;
 
         int totalWords = labelCount * wordsPerLabel;
 
@@ -73,7 +78,7 @@ internal static class Program
         }
 
         Console.WriteLine($"RichLabel pre-measure bench - {labelCount} labels x {wordsPerLabel} words" +
-            (styleSpans > 0 ? " x " + styleSpans + " alternating style spans" : string.Empty) +
+            (styleSpans > 0 ? " x " + styleSpans + " alternating style spans x " + spanWords + " words" : string.Empty) +
             (engine.Length > 0 ? " [" + engine + "]" : string.Empty) +
             $", {runs} runs each");
         Console.WriteLine($"Logical processors: {Environment.ProcessorCount}");
@@ -81,16 +86,16 @@ internal static class Program
 
         // A warm-up run first: the first measurement in a process pays for loading the face and
         // priming Skia, which is not the cost being compared.
-        RunOnce(labelCount, wordsPerLabel, styleSpans, preMeasure: false, run: 0);
-        RunOnce(labelCount, wordsPerLabel, styleSpans, preMeasure: true, run: 0);
+        RunOnce(labelCount, wordsPerLabel, styleSpans, spanWords, preMeasure: false, run: 0, profile, paint, relayout);
+        RunOnce(labelCount, wordsPerLabel, styleSpans, spanWords, preMeasure: true, run: 0, profile, paint, relayout);
 
         var serial = new List<double>();
         var parallel = new List<double>();
 
         for (int run = 1; run <= runs; run++)
         {
-            serial.Add(RunOnce(labelCount, wordsPerLabel, styleSpans, preMeasure: false, run));
-            parallel.Add(RunOnce(labelCount, wordsPerLabel, styleSpans, preMeasure: true, run));
+            serial.Add(RunOnce(labelCount, wordsPerLabel, styleSpans, spanWords, preMeasure: false, run, profile, paint, relayout));
+            parallel.Add(RunOnce(labelCount, wordsPerLabel, styleSpans, spanWords, preMeasure: true, run, profile, paint, relayout));
         }
 
         Console.WriteLine();
@@ -105,9 +110,22 @@ internal static class Program
     /// background tokenize - and times from just before the attaches to the end of measuring every
     /// label at the width it will be drawn at.
     /// </summary>
-    private static double RunOnce(int labelCount, int wordsPerLabel, int styleSpans, bool preMeasure, int run)
+    private static double RunOnce(
+        int labelCount,
+        int wordsPerLabel,
+        int styleSpans,
+        int spanWords,
+        bool preMeasure,
+        int run,
+        bool profile,
+        bool paint,
+        bool relayout)
     {
         RichLabel.PreMeasureEnabled = preMeasure;
+        if (profile)
+        {
+            RichLabel.ResetSkParagraphProfile();
+        }
 
         // The mode is part of every word so the parallel run cannot free-ride on widths the
         // synchronous run cached - the two runs must pay for shaping the same amount of text.
@@ -122,7 +140,10 @@ internal static class Program
                 for (int span = 0; span < styleSpans; span++)
                 {
                     var prefix = $"r{run}{mode}s{span}l{i}";
-                    label.AddSpan(new TextSpan($"{prefix}word0 {prefix}word1")
+                    var spanText = spanWords == 1
+                        ? $"{prefix}word0"
+                        : string.Join(" ", Enumerable.Range(0, spanWords).Select(w => $"{prefix}word{w}"));
+                    label.AddSpan(new TextSpan(spanText)
                     {
                         Bold = span % 2 == 0,
                         Italic = span % 3 == 0,
@@ -163,12 +184,58 @@ internal static class Program
         // whose cost is being compared. Resuming layout first means the measurement cannot hide
         // inside a deferred pass.
         double totalHeight = 0;
-        foreach (var label in labels)
+        var sizes = new SKSize[labelCount];
+        for (int i = 0; i < labelCount; i++)
         {
-            totalHeight += label.Measure(new SKSize(480f, float.PositiveInfinity)).Height;
+            sizes[i] = labels[i].Measure(new SKSize(480f, float.PositiveInfinity));
+            totalHeight += sizes[i].Height;
         }
 
         measureWatch.Stop();
+        double measureMs = measureWatch.Elapsed.TotalMilliseconds;
+        string measureProfile = profile ? ProfileReport() : string.Empty;
+
+        string paintReport = string.Empty;
+        if (paint)
+        {
+            if (profile)
+            {
+                RichLabel.ResetSkParagraphProfile();
+            }
+
+            float maxHeight = MathF.Max(1f, sizes.Max(s => s.Height));
+            using var bitmap = new SKBitmap(480, (int)MathF.Ceiling(maxHeight));
+            using var canvas = new SKCanvas(bitmap);
+            bitmap.Erase(SKColors.White);
+            var paintWatch = Stopwatch.StartNew();
+            for (int i = 0; i < labelCount; i++)
+            {
+                labels[i].Bounds = new SKRect(0f, 0f, 480f, sizes[i].Height);
+                labels[i].Render(canvas);
+            }
+
+            paintWatch.Stop();
+            paintReport = $" paint {paintWatch.Elapsed.TotalMilliseconds:F0} ms" + (profile ? ProfileReport("paint") : string.Empty);
+        }
+
+        string relayoutReport = string.Empty;
+        if (relayout)
+        {
+            if (profile)
+            {
+                RichLabel.ResetSkParagraphProfile();
+            }
+
+            var relayoutWatch = Stopwatch.StartNew();
+            foreach (var label in labels)
+            {
+                label.Measure(new SKSize(400f, float.PositiveInfinity));
+            }
+
+            relayoutWatch.Stop();
+            relayoutReport = $" relayout {relayoutWatch.Elapsed.TotalMilliseconds:F0} ms" + (profile ? ProfileReport("relayout") : string.Empty);
+        }
+
         stopwatch.Stop();
 
         foreach (var label in labels)
@@ -181,7 +248,11 @@ internal static class Program
         double ms = stopwatch.Elapsed.TotalMilliseconds;
         if (run > 0)
         {
-            Console.WriteLine($"  {(preMeasure ? "parallel  " : "synchronous")} run {run}: {ms,6:F0} ms to lay out {labelCount} labels ({totalHeight:F0} px of text; attach {attachMs:F0} ms, pending {pendingAfterResume}, measure {measureWatch.Elapsed.TotalMilliseconds:F0} ms)");
+            Console.WriteLine($"  {(preMeasure ? "parallel  " : "synchronous")} run {run}: {ms,6:F0} ms to lay out {labelCount} labels ({totalHeight:F0} px of text; attach {attachMs:F0} ms, pending {pendingAfterResume}, measure {measureMs:F0} ms{paintReport}{relayoutReport})");
+            if (profile)
+            {
+                Console.WriteLine($"    measure phases: {measureProfile}");
+            }
         }
 
         return ms;
@@ -197,6 +268,31 @@ internal static class Program
         action();
         stopwatch.Stop();
         return stopwatch.Elapsed.TotalMilliseconds;
+    }
+
+    private static string ProfileReport(string prefix = "profile")
+    {
+        double Ms(long ticks) => ticks / (double)Stopwatch.Frequency * 1000.0;
+        return $"{prefix} (sum ms): req {Ms(RichLabel.ProfileRequestTicks):F1}/{RichLabel.ProfileRequestCount}, " +
+               $"collect {Ms(RichLabel.ProfileCollectionTicks):F1} (create {Ms(RichLabel.ProfileCollectionCreateTicks):F1}/{RichLabel.ProfileCollectionCreateCount}), " +
+               $"builder {Ms(RichLabel.ProfileBuilderTicks):F1}, add {Ms(RichLabel.ProfileAddTicks):F1}, " +
+               $"build {Ms(RichLabel.ProfileBuildTicks):F1}, layout {Ms(RichLabel.ProfileLayoutTicks):F1}, " +
+               $"finish {Ms(RichLabel.ProfileFinishTicks):F1}/{RichLabel.ProfileCompletionCount} lines {RichLabel.ProfileLineCount}, " +
+               $"spans {RichLabel.ProfileSpanCount}, place {Ms(RichLabel.ProfilePlaceTicks):F1}, " +
+               $"paintRec {Ms(RichLabel.ProfilePaintRecordTicks):F1}, paintReplay {Ms(RichLabel.ProfilePaintReplayTicks):F1}";
+    }
+
+    private static bool HasFlag(string[] args, string name)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == name)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static double Median(List<double> values)

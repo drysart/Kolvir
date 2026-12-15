@@ -57,6 +57,19 @@ using skia::textlayout::TextDirection;
 using skia::textlayout::TextStyle;
 using skia::textlayout::TypefaceFontProvider;
 
+namespace skia::textlayout {
+extern thread_local bool gSkParagraphSkipLineMetricsStyles;
+}
+
+extern bool gSkUseThreadLocalStrikeCaches_IAcknowledgeThisIsIncrediblyExperimental;
+namespace {
+// SkParagraph shapes each style run through SkShaper, whose HarfBuzz callbacks ask SkFont for
+// glyph bounds/metrics. With a global strike cache those lookups serialize every worker on one
+// mutex; per-thread strike caches keep paragraph layout concurrency-safe and scalable.
+const bool kThreadLocalStrikeCaches =
+    (gSkUseThreadLocalStrikeCaches_IAcknowledgeThisIsIncrediblyExperimental = true);
+}  // namespace
+
 struct ksp_font_collection {
     sk_sp<FontCollection> collection;
     sk_sp<TypefaceFontProvider> assetManager;
@@ -543,6 +556,7 @@ KSP_API ksp_paragraph_builder* ksp_builder_create(
         defaultStyle.setFontFamilies(std::move(families));
     }
     style.setTextStyle(defaultStyle);
+    style.setFakeMissingFontStyles(false);
 
     if (line_spacing > 0.0f) {
         StrutStyle strut;
@@ -671,7 +685,9 @@ KSP_API int32_t ksp_paragraph_get_line_metrics(
     }
     if (!paragraph->linesValid) {
         paragraph->cachedLines.clear();
+        skia::textlayout::gSkParagraphSkipLineMetricsStyles = true;
         paragraph->paragraph->getLineMetrics(paragraph->cachedLines);
+        skia::textlayout::gSkParagraphSkipLineMetricsStyles = false;
         paragraph->linesValid = true;
     }
     const auto& lines = paragraph->cachedLines;
@@ -691,6 +707,44 @@ KSP_API int32_t ksp_paragraph_get_line_metrics(
     metrics->left = static_cast<float>(line.fLeft);
     metrics->baseline = static_cast<float>(line.fBaseline);
     return 1;
+}
+
+KSP_API int32_t ksp_paragraph_get_line_metrics_all(
+    ksp_paragraph* paragraph,
+    ksp_line_metrics* metrics,
+    size_t capacity) {
+    if (paragraph == nullptr || paragraph->paragraph == nullptr) {
+        return 0;
+    }
+    if (!paragraph->linesValid) {
+        paragraph->cachedLines.clear();
+        skia::textlayout::gSkParagraphSkipLineMetricsStyles = true;
+        paragraph->paragraph->getLineMetrics(paragraph->cachedLines);
+        skia::textlayout::gSkParagraphSkipLineMetricsStyles = false;
+        paragraph->linesValid = true;
+    }
+    const auto& lines = paragraph->cachedLines;
+    const int32_t count = static_cast<int32_t>(lines.size());
+    if (metrics == nullptr || capacity == 0) {
+        return count;
+    }
+    const size_t writeCount = std::min(capacity, lines.size());
+    for (size_t i = 0; i < writeCount; ++i) {
+        const LineMetrics& line = lines[i];
+        ksp_line_metrics& out = metrics[i];
+        out.start = static_cast<uint32_t>(line.fStartIndex);
+        out.end = static_cast<uint32_t>(line.fEndIndex);
+        out.end_excluding_whitespace = static_cast<uint32_t>(line.fEndExcludingWhitespaces);
+        out.end_including_newline = static_cast<uint32_t>(line.fEndIncludingNewline);
+        out.hard_break = line.fHardBreak ? 1 : 0;
+        out.ascent = static_cast<float>(line.fAscent);
+        out.descent = static_cast<float>(line.fDescent);
+        out.height = static_cast<float>(line.fHeight);
+        out.width = static_cast<float>(line.fWidth);
+        out.left = static_cast<float>(line.fLeft);
+        out.baseline = static_cast<float>(line.fBaseline);
+    }
+    return count;
 }
 
 KSP_API int32_t ksp_paragraph_get_placeholder_rects(

@@ -377,7 +377,15 @@ public sealed class RichLabelTests : HeadlessTestBase
             Assert.Inconclusive("The SkParagraph companion native is not staged for this test run; the legacy engine is in use.");
         }
 
-        Assert.IsTrue(RichLabel.SkParagraphActive, $"the native companion should load: {RichLabel.SkParagraphDiagnostic}");
+        Assert.IsTrue(SkParagraphNative.IsAvailable, $"the native companion should load: {SkParagraphNative.Diagnostic}");
+        if (RichLabel.SkParagraphRequested)
+        {
+            Assert.IsTrue(RichLabel.SkParagraphActive, $"the opted-in SkParagraph engine should be active: {RichLabel.SkParagraphDiagnostic}");
+        }
+        else
+        {
+            Assert.IsFalse(RichLabel.SkParagraphActive, "the fragment engine should remain the default");
+        }
     }
 
     [TestMethod]
