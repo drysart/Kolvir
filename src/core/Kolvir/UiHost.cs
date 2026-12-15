@@ -628,8 +628,10 @@ public sealed class UiHost
     public Selection Selection => _selection;
 
     /// <summary>
-    /// Text inserted between the pieces that different controls contribute when a selection is
-    /// copied. Defaults to a newline, so a selection spanning three labels copies as three lines.
+    /// Text inserted at a block boundary between pieces that different controls contribute when a
+    /// selection is copied. Defaults to a newline. Inline controls contribute no separator; a block
+    /// control inserts one separator next to each adjacent selected control, with a single
+    /// separator between two adjacent blocks.
     /// </summary>
     public string SelectionTextSeparator { get; set; } = "\n";
 
@@ -3410,10 +3412,10 @@ public sealed class UiHost
 
     /// <summary>
     /// Copies the current selection to the clipboard. Every control the selection touches
-    /// contributes its own piece of the text, in visual order, joined with
-    /// <see cref="SelectionTextSeparator"/>. Controls that can describe their formatting also
-    /// contribute an HTML flavour, so rich targets paste the formatting.
-    /// Returns true when text was copied.
+    /// contributes its own piece of the text, in visual order; inline pieces concatenate and
+    /// block pieces are separated with <see cref="SelectionTextSeparator"/>. Controls that can
+    /// describe their formatting also contribute an HTML flavour, so rich targets paste the
+    /// formatting. Returns true when text was copied.
     /// </summary>
     /// <remarks>
     /// This is what <see cref="CopySelectionShortcut"/> presses and what the Copy row of

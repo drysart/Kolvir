@@ -2168,8 +2168,15 @@ public class Control : IDisposable
 
     /// <summary>
     /// How the control takes part in a selection. Only meaningful when <see cref="Selectable"/> is
-    /// true; the default, <see cref="SelectionStyle.Whole"/>, selects the control as a unit.
+    /// true; the default, <see cref="SelectionStyle.Whole"/>, selects the control as a unit and
+    /// joins it inline with neighbouring controls.
     /// </summary>
+    /// <remarks>
+    /// The values are flags: combine <see cref="SelectionStyle.Partial"/> with
+    /// <see cref="SelectionStyle.Block"/> to make a partially selectable control separate its
+    /// copied text with the selection separator. Without <see cref="SelectionStyle.Block"/> a
+    /// control is <see cref="SelectionStyle.Inline"/> and adds no separator of its own.
+    /// </remarks>
     public SelectionStyle SelectionStyle
     {
         get => _selectionStyle;
@@ -2186,13 +2193,22 @@ public class Control : IDisposable
         }
     }
 
+    /// <summary>True when the control selects its content partially rather than as a whole.</summary>
+    internal bool IsPartialSelection => (_selectionStyle & SelectionStyle.Partial) != 0;
+
+    /// <summary>
+    /// True when the control separates its copied text from adjacent selected controls with the
+    /// selection separator.
+    /// </summary>
+    internal bool IsBlockSelection => (_selectionStyle & SelectionStyle.Block) != 0;
+
     /// <summary>
     /// Number of selectable units in the control: 0 when it is not selectable, 1 for a whole
     /// control and the content length for a partial one.
     /// </summary>
     public virtual int SelectionUnitCount => !_selectable
         ? 0
-        : _selectionStyle == SelectionStyle.Whole ? 1 : Text.Length;
+        : IsPartialSelection ? Text.Length : 1;
 
     /// <summary>The slice of this control covered by the host's selection, or an empty range.</summary>
     public SelectionRange SelectionRange => Host?.Selection.RangeOf(this) ?? default;
@@ -2213,7 +2229,7 @@ public class Control : IDisposable
             return 0f;
         }
 
-        if (_selectionStyle == SelectionStyle.Whole)
+        if (!IsPartialSelection)
         {
             return 0.5f;
         }
@@ -2242,7 +2258,7 @@ public class Control : IDisposable
             return;
         }
 
-        if (_selectionStyle == SelectionStyle.Whole || (start <= 0 && length >= SelectionUnitCount))
+        if (!IsPartialSelection || (start <= 0 && length >= SelectionUnitCount))
         {
             output.Add(ClientRect);
         }
@@ -2323,7 +2339,7 @@ public class Control : IDisposable
             return string.Empty;
         }
 
-        if (_selectionStyle == SelectionStyle.Whole)
+        if (!IsPartialSelection)
         {
             return text;
         }

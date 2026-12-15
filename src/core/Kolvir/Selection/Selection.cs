@@ -73,8 +73,10 @@ public sealed class Selection
     public bool Contains(Control control) => !RangeOf(control).IsEmpty;
 
     /// <summary>
-    /// The text the selection contributes to the clipboard: each control's own contribution,
-    /// in visual order, joined with <paramref name="separator"/>.
+    /// The text the selection contributes to the clipboard: each control's own contribution, in
+    /// visual order. Inline contributions concatenate with no separator; a block contribution is
+    /// separated from its adjacent selected controls by <paramref name="separator"/>, with a single
+    /// separator between two adjacent blocks.
     /// </summary>
     public string GetText(string separator = "\n")
     {
@@ -84,20 +86,23 @@ public sealed class Selection
         }
 
         var builder = new StringBuilder();
+        Control? previous = null;
         foreach (var range in _ranges)
         {
-            var piece = range.Control!.GetSelectionText(range.Start, range.Length);
+            var control = range.Control!;
+            var piece = control.GetSelectionText(range.Start, range.Length);
             if (piece.Length == 0)
             {
                 continue;
             }
 
-            if (builder.Length > 0)
+            if (builder.Length > 0 && IsSeparated(previous!, control))
             {
                 builder.Append(separator);
             }
 
             builder.Append(piece);
+            previous = control;
         }
 
         return builder.ToString();
@@ -105,8 +110,8 @@ public sealed class Selection
 
     /// <summary>
     /// The selection as an HTML fragment: each control's own markup for its slice, in visual
-    /// order, joined with <paramref name="separator"/>. Controls that have no markup of their
-    /// own contribute their text, escaped.
+    /// order, with the same block separation as <see cref="GetText"/>. Controls that have no
+    /// markup of their own contribute their text, escaped.
     /// </summary>
     public string GetHtml(string separator = "\n")
     {
@@ -116,12 +121,14 @@ public sealed class Selection
         }
 
         var builder = new StringBuilder();
+        Control? previous = null;
         foreach (var range in _ranges)
         {
-            var piece = range.Control!.GetSelectionHtml(range.Start, range.Length);
+            var control = range.Control!;
+            var piece = control.GetSelectionHtml(range.Start, range.Length);
             if (string.IsNullOrEmpty(piece))
             {
-                piece = Html.Escape(range.Control.GetSelectionText(range.Start, range.Length));
+                piece = Html.Escape(control.GetSelectionText(range.Start, range.Length));
             }
 
             if (piece.Length == 0)
@@ -129,16 +136,20 @@ public sealed class Selection
                 continue;
             }
 
-            if (builder.Length > 0)
+            if (builder.Length > 0 && IsSeparated(previous!, control))
             {
                 builder.Append(Html.Escape(separator));
             }
 
             builder.Append(piece);
+            previous = control;
         }
 
         return builder.ToString();
     }
+
+    private static bool IsSeparated(Control previous, Control current) =>
+        previous.IsBlockSelection || current.IsBlockSelection;
 
     /// <summary>Clears the selection.</summary>
     public void Clear()
@@ -216,7 +227,7 @@ public sealed class Selection
         {
             int units = control.SelectionUnitCount;
 
-            if (control.SelectionStyle == SelectionStyle.Whole)
+            if (!control.IsPartialSelection)
             {
                 // A whole control is in or out as a whole, and it joins the selection as soon as
                 // the selection reaches into it from either side. Touching an edge is not enough,
