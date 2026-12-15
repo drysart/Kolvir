@@ -39,6 +39,7 @@ public class Control : IDisposable
     private Action<object>? _removedFromTree;
     private Action<object>? _disposing;
     private Action<ContextMenuEventArgs>? _contextMenuOpening;
+    private Action<object, SelectionTextEventArgs>? _selectionText;
     private SKRect _bounds;
     private SKSize _desiredSize;
     private SKSize _minimumSize;
@@ -2248,8 +2249,53 @@ public class Control : IDisposable
     }
 
     /// <summary>
+    /// Adds a handler that chooses what this control contributes to the clipboard when a selection
+    /// covering it is copied, without subclassing the control to override
+    /// <see cref="GetSelectionText"/>.
+    /// </summary>
+    /// <param name="handler">The handler, which receives the control and the selection slice.</param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    /// <remarks>
+    /// <para>
+    /// The event data starts with the text the control would contribute on its own - its
+    /// <see cref="Text"/>, sliced for <see cref="SelectionStyle"/> - so a handler can replace that
+    /// answer or transform it. Assigning <see cref="SelectionTextEventArgs.Text"/> to
+    /// <see cref="string.Empty"/> contributes nothing from this control.
+    /// </para>
+    /// <para>
+    /// Handlers run in registration order, each seeing the text the previous one left. The event is
+    /// raised by <see cref="GetSelectionText"/>; a subclass that overrides it without calling the
+    /// base implementation bypasses these handlers, just as it bypasses the built-in answer.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="handler"/> is null.</exception>
+    public IDisposable AddSelectionTextHandler(Action<object, SelectionTextEventArgs> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _selectionText += handler;
+        return new HandlerToken<Action<object, SelectionTextEventArgs>>(RemoveSelectionTextHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddSelectionTextHandler"/> added.</summary>
+    /// <param name="handler">The handler to remove.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="handler"/> is null.</exception>
+    public void RemoveSelectionTextHandler(Action<object, SelectionTextEventArgs> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _selectionText -= handler;
+    }
+
+    /// <summary>
     /// The text this control contributes to the clipboard for the given selection slice.
     /// </summary>
+    /// <remarks>
+    /// When no handler added with <see cref="AddSelectionTextHandler"/> is installed the answer is
+    /// the control's <see cref="Text"/> - whole for <see cref="SelectionStyle.Whole"/>, or the
+    /// requested slice for <see cref="SelectionStyle.Partial"/>. With a handler installed, the event
+    /// data is seeded with that answer and the handler's <see cref="SelectionTextEventArgs.Text"/>
+    /// is what this method returns, so a control with no <see cref="Text"/> of its own can still
+    /// supply a copy string.
+    /// </remarks>
     public virtual string GetSelectionText(int start, int length)
     {
         if (length <= 0)
@@ -2257,6 +2303,20 @@ public class Control : IDisposable
             return string.Empty;
         }
 
+        var args = new SelectionTextEventArgs(start, length, DefaultSelectionText(start, length));
+        OnSelectionText(args);
+        return args.Text;
+    }
+
+    /// <summary>
+    /// Raises the selection-text event, allowing a handler to choose what this control contributes
+    /// to the clipboard.
+    /// </summary>
+    /// <param name="e">The event data carrying the selection slice and the text being chosen.</param>
+    protected virtual void OnSelectionText(SelectionTextEventArgs e) => _selectionText?.Invoke(this, e);
+
+    private string DefaultSelectionText(int start, int length)
+    {
         var text = Text;
         if (string.IsNullOrEmpty(text))
         {
