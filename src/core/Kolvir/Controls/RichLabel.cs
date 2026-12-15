@@ -47,7 +47,7 @@ public class RichLabel : Control
     private readonly TextSpanCollection _spans;
 
     /// <summary>Fonts derived from a span's style, by the description they were derived at.</summary>
-    private readonly Dictionary<string, Font> _derivedFonts = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Family, float Size, int Weight, bool Italic), Font> _derivedFonts = new();
     private Layout? _layout;
     private List<Fragment>? _fragments;
 
@@ -1545,11 +1545,11 @@ public class RichLabel : Control
     }
 
     /// <summary>
-    /// How many same-font fragments a tokenize buffers before measuring them in one batch: long
-    /// native calls are what scale across threadpool threads, so a label of many short spans
-    /// measures its spans' words together rather than a quarter-span at a time. At ~120 fragments
-    /// a label's parallel calls were still short enough to contend; a few hundred fragments is
-    /// where the parallel calls stop losing to the serial ones on this platform.
+    /// How many fragments a tokenize buffers before measuring them in one batch: long native calls
+    /// are what scale across threadpool threads, so a label of many short spans measures its spans'
+    /// words together rather than a span at a time. At ~120 fragments a label's parallel calls were
+    /// still short enough to contend; a few hundred fragments is where the parallel calls stop
+    /// losing to the serial ones on this platform.
     /// </summary>
     private const int PendingFragmentBatch = 600;
 
@@ -1565,19 +1565,21 @@ public class RichLabel : Control
     /// thread, and the two paths cannot disagree about what a fragment holds.
     /// </para>
     /// <para>
-    /// Word and space fragments stay buffered until the batch fills, the font changes, or a break
-    /// or inline control must come next: those flush first, so fragments always land in the output
-    /// in reading order. Consecutive same-font fragments measure as one batch however many spans
-    /// they came from, which is what makes the native measuring calls long enough to run in
-    /// parallel - many short calls made at once from threadpool threads collapse inside Skia.
+    /// Word and space fragments stay buffered until the batch fills or a break or inline control
+    /// must come next: those flush first, so fragments always land in the output in reading order.
+    /// Within a flush, fragments are measured grouped by the font they are drawn in, not in runs of
+    /// consecutive same-font spans: a label that alternates bold and regular word by word is the
+    /// common case in rich chat text, and flushing at every font change would measure two fragments
+    /// at a time - one short native call per word, which is the slow path this exists to avoid.
+    /// Grouping lets every fragment of a font share one long measuring call however many spans of
+    /// another font sit between them, which is what makes the native work scale across threads.
     /// </para>
     /// </remarks>
     private sealed class FragmentBuilder
     {
         private readonly List<Fragment> _output;
         private readonly List<Fragment> _pending = new();
-        private readonly List<string> _pendingRuns = new();
-        private Font? _pendingFont;
+        private readonly List<FontBatch> _batches = new();
 
         public FragmentBuilder(List<Fragment> output) => _output = output;
 
@@ -1628,13 +1630,7 @@ public class RichLabel : Control
 
                 var run = text[start..index];
 
-                if (_pendingFont is not null && !ReferenceEquals(_pendingFont, font))
-                {
-                    Flush();
-                }
-
-                _pendingFont = font;
-                _pending.Add(new Fragment
+                var fragment = new Fragment
                 {
                     Span = span,
                     Kind = space ? FragmentKind.Space : FragmentKind.Word,
@@ -1642,8 +1638,10 @@ public class RichLabel : Control
                     Shift = shift,
                     Start = offset,
                     Text = run,
-                });
-                _pendingRuns.Add(run);
+                };
+
+                BatchFor(font).Add(fragment, run);
+                _pending.Add(fragment);
                 offset += run.Length;
 
                 if (_pending.Count >= PendingFragmentBatch)
@@ -1668,30 +1666,84 @@ public class RichLabel : Control
                 return;
             }
 
-            var font = _pendingFont ?? throw new InvalidOperationException("Buffered fragments have no font.");
-            var widths = MeasurePending(_pendingRuns, font);
+            foreach (var batch in _batches)
+            {
+                batch.Measure();
+            }
+
             for (int i = 0; i < _pending.Count; i++)
             {
-                _pending[i].Width = widths[i];
                 _output.Add(_pending[i]);
             }
 
             _pending.Clear();
-            _pendingRuns.Clear();
-            _pendingFont = null;
+            foreach (var batch in _batches)
+            {
+                batch.Clear();
+            }
+        }
+
+        private FontBatch BatchFor(Font font)
+        {
+            foreach (var batch in _batches)
+            {
+                if (ReferenceEquals(batch.Font, font))
+                {
+                    return batch;
+                }
+            }
+
+            var created = new FontBatch(font);
+            _batches.Add(created);
+            return created;
+        }
+
+        private sealed class FontBatch
+        {
+            private readonly List<string> _runs = new();
+            private readonly List<Fragment> _fragments = new();
+
+            public FontBatch(Font font) => Font = font;
+
+            public Font Font { get; }
+
+            public void Add(Fragment fragment, string run)
+            {
+                _fragments.Add(fragment);
+                _runs.Add(run);
+            }
+
+            public void Measure()
+            {
+                if (_fragments.Count == 0)
+                {
+                    return;
+                }
+
+                var widths = MeasurePending(_runs, Font);
+                for (int i = 0; i < _fragments.Count; i++)
+                {
+                    _fragments[i].Width = widths[i];
+                }
+            }
+
+            public void Clear()
+            {
+                _runs.Clear();
+                _fragments.Clear();
+            }
         }
 
         /// <summary>
-        /// The widths of the buffered fragments, measured as one batch: the fragments' own text is
-        /// concatenated and the batch measures that, so a flush of 120 fragments costs one long
-        /// native measuring call however short the spans it came from.
+        /// The widths of one batch's fragments, measured as one run: the fragments' own text is
+        /// concatenated and the batch measures that, so a flush of hundreds of fragments costs one
+        /// long native measuring call however short the spans it came from.
         /// </summary>
         /// <remarks>
-        /// Measuring the concatenated runs gives each fragment the neighbours it has in the label,
-        /// which is the same approximation measuring a whole span's words together already accepts:
-        /// a width can differ from the isolated-word measurement by shaping across a fragment
-        /// boundary. A fragment split at a span boundary only occurs where the label itself puts a
-        /// formatting change, and there the painted width is the batched one either way.
+        /// Measuring the concatenated runs is an approximation the label already accepts: a
+        /// fragment's width can differ from measuring it alone by shaping across a fragment
+        /// boundary, and the batched width is the one that is painted. Fragments in one batch share
+        /// a font; a formatting change that overlaps them is at most a span away.
         /// </remarks>
         private static float[] MeasurePending(List<string> runs, Font font)
         {
@@ -1815,27 +1867,28 @@ public class RichLabel : Control
             return span.Font;
         }
 
-        int weight = span.Bold ? Math.Max(700, EffectiveFont.Weight) : EffectiveFont.Weight;
-        bool italic = span.Italic || EffectiveFont.Italic;
-        float size = span.FontSize is { } spanSize ? spanSize : EffectiveFont.Size;
+        var effective = EffectiveFont;
+        int weight = span.Bold ? Math.Max(700, effective.Weight) : effective.Weight;
+        bool italic = span.Italic || effective.Italic;
+        float size = span.FontSize is { } spanSize ? spanSize : effective.Size;
         string? family = span.FontFamily;
 
-        if (weight == EffectiveFont.Weight
-            && italic == EffectiveFont.Italic
-            && MathF.Abs(size - EffectiveFont.Size) < 0.01f
-            && (family is null || string.Equals(family, EffectiveFont.FamilyName, StringComparison.Ordinal)))
+        if (weight == effective.Weight
+            && italic == effective.Italic
+            && MathF.Abs(size - effective.Size) < 0.01f
+            && (family is null || string.Equals(family, effective.FamilyName, StringComparison.Ordinal)))
         {
-            return EffectiveFont;
+            return effective;
         }
 
-        string key = string.Concat(family ?? EffectiveFont.FamilyName, "|", size.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture), "|", weight.ToString(), "|", italic ? "1" : "0");
+        var key = (family ?? effective.FamilyName, MathF.Round(size, 2, MidpointRounding.AwayFromZero), weight, italic);
         if (!_derivedFonts.TryGetValue(key, out var font))
         {
             // A span that names a family asks for a different family and is resolved by name. A span
             // that only changes weight, slant or size is derived from the label's own font, so a face
             // loaded from a file stays on that face instead of being looked up on the machine.
             font = family is null
-                ? EffectiveFont.Derive(size, weight, italic)
+                ? effective.Derive(size, weight, italic)
                 : new Font(family, size, weight, italic);
             _derivedFonts[key] = font;
         }
