@@ -164,7 +164,7 @@ Companion and custom-build measurements (win-x64, Release):
 | ICU `icudtl.dat` (Windows loose data) | 10,876,560 | 4,618,913 |
 | Custom SkiaSharp replacement with SkParagraph (combined `libSkiaSharp.dll` + `ksp_*` ABI; codecs/SVG/GL/D3D/Vulkan/Skottie enabled, Graphite/Dawn disabled) | 6,608,896 | 2,998,571 |
 | Companion Debug build | 15,212,032 | 4,105,228 |
-| Companion Release optimize-size build (`skia_enable_optimize_size=true`) | 3,802,112 | 1,781,706 |
+| Companion Release optimize-size build (`skia_enable_optimize_size=true`) | 3,812,352 | 1,784,999 |
 
 Consumer footprint (win-x64):
 
@@ -185,7 +185,7 @@ Consumer footprint (win-x64):
   second `kolvir_skparagraph` asset, so the embedded/loose file count is lower as well.
 - Debug builds are much larger because Skia and the shim keep symbols and optimization off (15.2 MB
   raw / 4.1 MB gzip measured). Release optimize-size enables `skia_enable_optimize_size` and measures
-  3.8 MB raw / 1.8 MB gzip (about 19% smaller than the normal Release companion), making it the
+  3.8 MB raw / 1.8 MB gzip (about 18.5% smaller than the normal Release companion), making it the
   recommended shipping configuration. Stripping is platform-dependent: on Linux/macOS
   `strip --strip-unneeded`/`strip -x` can be applied to the shared object after link; on Windows the
   PDB is separate and not staged.
