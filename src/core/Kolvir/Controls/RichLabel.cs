@@ -1578,8 +1578,8 @@ public class RichLabel : Control
     private sealed class FragmentBuilder
     {
         private readonly List<Fragment> _output;
-        private readonly List<Fragment> _pending = new();
         private readonly List<FontBatch> _batches = new();
+        private int _pendingCount;
 
         public FragmentBuilder(List<Fragment> output) => _output = output;
 
@@ -1640,11 +1640,12 @@ public class RichLabel : Control
                     Text = run,
                 };
 
-                BatchFor(font).Add(fragment, run);
-                _pending.Add(fragment);
+                BatchFor(font).Add(fragment);
+                _output.Add(fragment);
                 offset += run.Length;
+                _pendingCount++;
 
-                if (_pending.Count >= PendingFragmentBatch)
+                if (_pendingCount >= PendingFragmentBatch)
                 {
                     Flush();
                 }
@@ -1658,10 +1659,10 @@ public class RichLabel : Control
             _output.Add(fragment);
         }
 
-        /// <summary>Measures whatever is buffered, in reading order, and appends it to the output.</summary>
+        /// <summary>Measures whatever is buffered and clears the batches.</summary>
         public void Flush()
         {
-            if (_pending.Count == 0)
+            if (_pendingCount == 0)
             {
                 return;
             }
@@ -1671,16 +1672,12 @@ public class RichLabel : Control
                 batch.Measure();
             }
 
-            for (int i = 0; i < _pending.Count; i++)
-            {
-                _output.Add(_pending[i]);
-            }
-
-            _pending.Clear();
             foreach (var batch in _batches)
             {
                 batch.Clear();
             }
+
+            _pendingCount = 0;
         }
 
         private FontBatch BatchFor(Font font)
@@ -1700,64 +1697,69 @@ public class RichLabel : Control
 
         private sealed class FontBatch
         {
-            private readonly List<string> _runs = new();
             private readonly List<Fragment> _fragments = new();
+            private readonly StringBuilder _joined = new();
+            private int[] _starts = new int[16];
+            private int[] _lengths = new int[16];
+            private float[] _widths = new float[16];
 
             public FontBatch(Font font) => Font = font;
 
             public Font Font { get; }
 
-            public void Add(Fragment fragment, string run)
-            {
-                _fragments.Add(fragment);
-                _runs.Add(run);
-            }
+            public void Add(Fragment fragment) => _fragments.Add(fragment);
 
+            /// <summary>
+            /// Measures the buffered fragments as one run: their text is concatenated and the run
+            /// measured once, so a flush of hundreds of fragments costs one long native measuring
+            /// call however short the spans it came from.
+            /// </summary>
+            /// <remarks>
+            /// Measuring the concatenated runs is an approximation the label already accepts: a
+            /// fragment's width can differ from measuring it alone by shaping across a fragment
+            /// boundary, and the batched width is the one that is painted. Fragments in one batch
+            /// share a font; a formatting change that overlaps them is at most a span away.
+            /// </remarks>
             public void Measure()
             {
-                if (_fragments.Count == 0)
+                int count = _fragments.Count;
+                if (count == 0)
                 {
                     return;
                 }
 
-                var widths = MeasurePending(_runs, Font);
-                for (int i = 0; i < _fragments.Count; i++)
+                if (_starts.Length < count)
                 {
-                    _fragments[i].Width = widths[i];
+                    int size = Math.Max(count, _starts.Length * 2);
+                    _starts = new int[size];
+                    _lengths = new int[size];
+                    _widths = new float[size];
+                }
+
+                _joined.Clear();
+                int total = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    var text = _fragments[i].Text;
+                    _starts[i] = total;
+                    _lengths[i] = text.Length;
+                    total += text.Length;
+                }
+
+                _joined.EnsureCapacity(total);
+                for (int i = 0; i < count; i++)
+                {
+                    _joined.Append(_fragments[i].Text);
+                }
+
+                Font.MeasureRunWidths(_joined.ToString(), _starts, _lengths, count, _widths);
+                for (int i = 0; i < count; i++)
+                {
+                    _fragments[i].Width = _widths[i];
                 }
             }
 
-            public void Clear()
-            {
-                _runs.Clear();
-                _fragments.Clear();
-            }
-        }
-
-        /// <summary>
-        /// The widths of one batch's fragments, measured as one run: the fragments' own text is
-        /// concatenated and the batch measures that, so a flush of hundreds of fragments costs one
-        /// long native measuring call however short the spans it came from.
-        /// </summary>
-        /// <remarks>
-        /// Measuring the concatenated runs is an approximation the label already accepts: a
-        /// fragment's width can differ from measuring it alone by shaping across a fragment
-        /// boundary, and the batched width is the one that is painted. Fragments in one batch share
-        /// a font; a formatting change that overlaps them is at most a span away.
-        /// </remarks>
-        private static float[] MeasurePending(List<string> runs, Font font)
-        {
-            var joined = new System.Text.StringBuilder();
-            var starts = new int[runs.Count];
-            var lengths = new int[runs.Count];
-            for (int i = 0; i < runs.Count; i++)
-            {
-                starts[i] = joined.Length;
-                lengths[i] = runs[i].Length;
-                joined.Append(runs[i]);
-            }
-
-            return font.MeasureRunWidths(joined.ToString(), starts, lengths);
+            public void Clear() => _fragments.Clear();
         }
     }
 

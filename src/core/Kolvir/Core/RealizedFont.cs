@@ -380,39 +380,59 @@ internal sealed class RealizedFont
     /// <para>
     /// Measuring fragments one by one is a native call per word, and many short calls made at once
     /// from threadpool threads collapse inside Skia - an order of magnitude slower than the same work
-    /// done serially. One call per face-run over the whole span, read back as glyph positions, is a
-    /// long call each, and long calls are what scale across threads. The two routes agree to within
-    /// float noise: each fragment's width is where the next fragment starts minus where it starts, and
-    /// the last is the run's total minus its start, so no kerning is invented or lost between adjacent
-    /// words - the boundary kerning a word measured alone would not have is exactly what keeping the
-    /// run intact preserves.
+    /// done serially. One call per face-run over the whole span, read back as per-glyph advances, is
+    /// a long call each, and long calls are what scale across threads. The two routes agree: a run's
+    /// advances are the same whether it is measured as a whole or word by word, so summing each
+    /// fragment's glyph advances gives the width that fragment occupies in that run.
     /// </para>
     /// <para>
-    /// The batched route is used only when it is provably the same measurement: the glyphs come back
-    /// one per code point (a ligature or a shaped cluster would break the correspondence with the
-    /// fragment offsets), the walk never runs against them, and the read-back positions are monotone.
-    /// Anything odd - an emoji, a combining cluster, a control character that shaped away - falls
-    /// back to measuring each fragment on its own. Widths from the batched route are not put in the
-    /// per-word cache: it is the cache a resize hits, and uncached-but-batched is still cheaper than a
-    /// dictionary lookup per word for text being measured for the first time.
+    /// The batched route is used only when it is provably the same measurement: the advances come
+    /// back one per code point (a ligature or a shaped cluster would break the correspondence with
+    /// the fragment offsets) and every advance is positive (a combining mark or a control character
+    /// that shaped away has none). Anything odd falls back to measuring each fragment on its own.
+    /// Widths from the batched route are not put in the per-word cache: it is the cache a resize
+    /// hits, and uncached-but-batched is still cheaper than a dictionary lookup per word for text
+    /// being measured for the first time.
     /// </para>
     /// </remarks>
     internal float[] MeasureRunWidths(string text, int[] starts, int[] lengths)
     {
         var widths = new float[starts.Length];
-        if (starts.Length < BatchMinFragmentCount)
+        MeasureRunWidths(text, starts, lengths, starts.Length, widths);
+        return widths;
+    }
+
+    /// <summary>
+    /// The same measurement writing into <paramref name="widths"/> for the first
+    /// <paramref name="count"/> entries of the fragment arrays, so repeated batches can reuse the
+    /// buffers instead of allocating them per flush.
+    /// </summary>
+    internal void MeasureRunWidths(string text, int[] starts, int[] lengths, int count, float[] widths)
+    {
+        if (count < BatchMinFragmentCount)
         {
-            FillWidthsSingularly(text, starts, lengths, widths, 0, starts.Length);
-            return widths;
+            FillWidthsSingularly(text, starts, lengths, widths, 0, count);
+            return;
         }
 
-        var runs = TextRuns(text);
+        // Text the primary face covers needs no run split. The runs are also not cached here: the
+        // text was assembled for this one measurement, so a cache entry would never be read again.
+        if (_coversAscii && IsAscii(text))
+        {
+            if (text.IndexOf('\r') >= 0 ||
+                !TryMeasureRun(_font, text, starts, lengths, widths, 0, count, 0))
+            {
+                FillWidthsSingularly(text, starts, lengths, widths, 0, count);
+            }
+
+            return;
+        }
+
+        var runs = BuildTextRuns(text);
         for (int i = 0; i < runs.Length; i++)
         {
-            MeasureRunBatch(text, runs[i], starts, lengths, widths);
+            MeasureRunBatch(text, runs[i], starts, lengths, count, widths);
         }
-
-        return widths;
     }
 
     private void FillWidthsSingularly(string text, int[] starts, int[] lengths, float[] widths, int first, int count)
@@ -424,17 +444,17 @@ internal sealed class RealizedFont
     }
 
     /// <summary>
-    /// Fills the widths of the fragments that fall in one face-run, from a single glyph-position call
+    /// Fills the widths of the fragments that fall in one face-run, from a single glyph-advance call
     /// over that run's slice of the text, or measurement-by-measurement where the run cannot be read
     /// back that way.
     /// </summary>
-    private void MeasureRunBatch(string text, TextRun run, int[] starts, int[] lengths, float[] widths)
+    private void MeasureRunBatch(string text, TextRun run, int[] starts, int[] lengths, int total, float[] widths)
     {
         int runStart = run.Start;
         int runEnd = runStart + run.Length;
-        int first = IndexOfStart(starts, runStart);
+        int first = IndexOfStart(starts, total, runStart);
         int count = 0;
-        while (first + count < starts.Length && starts[first + count] < runEnd)
+        while (first + count < total && starts[first + count] < runEnd)
         {
             count++;
         }
@@ -468,26 +488,24 @@ internal sealed class RealizedFont
     }
 
     /// <summary>
-    /// Reads the widths of <paramref name="count"/> fragments out of one glyph-positions call over
-    /// their face-run, or returns false where the positions cannot be read that way.
+    /// Reads the widths of <paramref name="count"/> fragments out of one glyph-advance call over
+    /// their face-run, or returns false where the advances cannot be read that way.
     /// </summary>
     /// <remarks>
-    /// Fragment boundaries are offsets in UTF-16 code units while glyph positions are per code
-    /// point, so the walk advances through both together, once: glyphs[i] is the position of the
-    /// i-th code point, and a surrogate pair is one glyph spanning two code units. Each fragment's
-    /// width is the x just past its last glyph minus where it starts, and the last fragment's end
-    /// is the run's measured total. A carriage return in the run also fails here - it shapes to a
-    /// glyph of its own, whose advance belongs to no fragment - and the caller measures singly.
+    /// Fragment boundaries are offsets in UTF-16 code units while advances are per code point, so
+    /// the walk advances through both together, once: advances[i] is the advance of the i-th code
+    /// point, and a surrogate pair is one glyph spanning two code units. A fragment's width is the
+    /// sum of the advances its code points cover. A carriage return in the run also fails here - it
+    /// is not part of any fragment - and the caller measures singly.
     /// </remarks>
     private static bool TryMeasureRun(SKFont font, string runText, int[] starts, int[] lengths, float[] widths, int first, int count, int runStart)
     {
-        var positions = font.GetGlyphPositions(runText);
-        if (positions.Length != CodePointCount(runText) || !PositionsReadCleanly(positions))
+        var advances = font.GetGlyphWidths(runText);
+        if (advances.Length != CodePointCount(runText) || !AllAdvancesPositive(advances))
         {
             return false;
         }
 
-        float total = font.MeasureText(runText);
         int glyph = 0;
         int offset = 0;
 
@@ -496,21 +514,24 @@ internal sealed class RealizedFont
             int fragmentStart = starts[first + i] - runStart;
             int fragmentEnd = fragmentStart + lengths[first + i];
 
-            if (glyph >= positions.Length ||
-                !AdvanceGlyphs(runText, positions.Length, fragmentStart, ref glyph, ref offset))
+            if (!AdvanceGlyphs(runText, advances.Length, fragmentStart, ref glyph, ref offset))
             {
                 return false;
             }
 
-            float x = positions[glyph].X;
-
-            if (!AdvanceGlyphs(runText, positions.Length, fragmentEnd, ref glyph, ref offset))
+            int glyphStart = glyph;
+            if (!AdvanceGlyphs(runText, advances.Length, fragmentEnd, ref glyph, ref offset))
             {
                 return false;
             }
 
-            float next = glyph < positions.Length ? positions[glyph].X : total;
-            widths[first + i] = next - x;
+            float width = 0f;
+            for (int g = glyphStart; g < glyph; g++)
+            {
+                width += advances[g];
+            }
+
+            widths[first + i] = width;
         }
 
         return true;
@@ -537,11 +558,11 @@ internal sealed class RealizedFont
         return offset == target;
     }
 
-    /// <summary>The index of the first fragment starting at <paramref name="offset"/>, or the length if there is none.</summary>
-    private static int IndexOfStart(int[] starts, int offset)
+    /// <summary>The index of the first fragment starting at <paramref name="offset"/>, or <paramref name="count"/> if there is none.</summary>
+    private static int IndexOfStart(int[] starts, int count, int offset)
     {
         int lo = 0;
-        int hi = starts.Length;
+        int hi = count;
         while (lo < hi)
         {
             int mid = (lo + hi) / 2;
@@ -574,20 +595,15 @@ internal sealed class RealizedFont
     }
 
     /// <summary>
-    /// Whether glyph positions can be read as a left-to-right walk: they start at zero and never run
-    /// backwards. Anything shaped - a cluster reordered, a glyph with no advance - fails here and the
-    /// run is measured fragment by fragment instead.
+    /// Whether every glyph in a run has a positive advance. A zero advance - a combining mark, a
+    /// control character that shaped away - means the code point does not occupy room of its own and
+    /// the run is measured fragment by fragment instead.
     /// </summary>
-    private static bool PositionsReadCleanly(SKPoint[] positions)
+    private static bool AllAdvancesPositive(float[] advances)
     {
-        if (positions.Length == 0 || positions[0].X != 0f)
+        for (int i = 0; i < advances.Length; i++)
         {
-            return false;
-        }
-
-        for (int i = 1; i < positions.Length; i++)
-        {
-            if (positions[i].X <= positions[i - 1].X)
+            if (advances[i] <= 0f)
             {
                 return false;
             }
