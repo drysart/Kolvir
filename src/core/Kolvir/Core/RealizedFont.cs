@@ -771,6 +771,19 @@ internal sealed class RealizedFont
         return true;
     }
 
+    private static bool IsAscii(string text, int start, int length)
+    {
+        for (int i = start; i < start + length; i++)
+        {
+            if (text[i] >= 0x80)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static bool CoversAscii(SKFont font)
     {
         var glyphs = font.GetGlyphs(AsciiProbe);
@@ -984,6 +997,63 @@ internal sealed class RealizedFont
             canvas.DrawText(run.Text, x, baseline, SKTextAlign.Left, run.Font, paint);
             x += run.Font.MeasureText(run.Text);
         }
+    }
+
+    /// <summary>
+    /// Draws the slice <paramref name="source"/>[<paramref name="start"/>..<paramref name="start"/> +
+    /// <paramref name="length"/>] without cutting a string out of it for the glyph path.
+    /// </summary>
+    /// <remarks>
+    /// A fragment of a rich label is a word or a space inside a span's text, and most of them are
+    /// plain ASCII in the primary face. That case goes through the glyph run directly - the same
+    /// positions the string overload would build - so laying a label out does not have to allocate a
+    /// string per word just to paint it. Anything else falls back to the string overload, which
+    /// splits across fallback faces and handles alignment.
+    /// </remarks>
+    internal void DrawText(SKCanvas canvas, string source, int start, int length, float x, float baseline, SKPaint paint)
+    {
+        if (length <= 0)
+        {
+            return;
+        }
+
+        if (_coversAscii && IsAscii(source, start, length) &&
+            DrawAsciiSlice(canvas, source, start, length, x, baseline, paint))
+        {
+            return;
+        }
+
+        DrawText(canvas, source.Substring(start, length), x, baseline, paint);
+    }
+
+    private bool DrawAsciiSlice(SKCanvas canvas, string source, int start, int length, float x, float baseline, SKPaint paint)
+    {
+        const int StackLimit = 128;
+        Span<ushort> glyphStorage = length <= StackLimit ? stackalloc ushort[StackLimit] : new ushort[length];
+        Span<SKPoint> positionStorage = length <= StackLimit ? stackalloc SKPoint[StackLimit] : new SKPoint[length];
+        var glyphs = glyphStorage[..length];
+        var positions = positionStorage[..length];
+
+        _font.GetGlyphs(source.AsSpan(start, length), glyphs);
+        for (int i = 0; i < glyphs.Length; i++)
+        {
+            if (glyphs[i] == 0)
+            {
+                return false;
+            }
+        }
+
+        _font.GetGlyphPositions(glyphs, positions, SKPoint.Empty);
+        var builder = new SKTextBlobBuilder();
+        builder.AddPositionedRun(glyphs, _font, positions);
+        using var blob = builder.Build();
+        if (blob is null)
+        {
+            return false;
+        }
+
+        canvas.DrawText(blob, x, baseline, paint);
+        return true;
     }
 
     /// <summary>
