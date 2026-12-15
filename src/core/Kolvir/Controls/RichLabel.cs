@@ -47,7 +47,7 @@ public class RichLabel : Control
     private readonly TextSpanCollection _spans;
 
     /// <summary>Fonts derived from a span's style, by the description they were derived at.</summary>
-    private readonly Dictionary<string, Font> _derivedFonts = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Family, float Size, int Weight, bool Italic), Font> _derivedFonts = new();
     private Layout? _layout;
     private List<Fragment>? _fragments;
 
@@ -373,21 +373,30 @@ public class RichLabel : Control
 
         foreach (var line in layout.Lines)
         {
-            DrawSpanHighlights(canvas, line, fill);
+            DrawSpanHighlights(canvas, layout, line, fill);
 
-            foreach (var fragment in line.Fragments)
+            int end = line.Start + line.Count;
+            for (int i = line.Start; i < end; i++)
             {
-                if (fragment.Kind is FragmentKind.Control or FragmentKind.Space || fragment.Text.Length == 0)
+                var fragment = layout.Fragments[i];
+                if (fragment.Kind is FragmentKind.Control or FragmentKind.Space || fragment.Length == 0)
                 {
                     continue;
                 }
 
                 float baseline = fragment.Baseline;
                 textPaint.Color = ResolveSpanColor(fragment.Span);
-                fragment.Font.Realize().DrawText(canvas, fragment.Text, fragment.Bounds.Left, baseline, textPaint);
+                fragment.Font.Realize().DrawText(
+                    canvas,
+                    fragment.Source ?? string.Empty,
+                    fragment.SourceStart,
+                    fragment.Length,
+                    fragment.Bounds.Left,
+                    baseline,
+                    textPaint);
             }
 
-            DrawSpanDecorations(canvas, line, fill);
+            DrawSpanDecorations(canvas, layout, line, fill);
         }
     }
 
@@ -699,9 +708,9 @@ public class RichLabel : Control
         for (int i = layout.Lines.Count - 1; i >= 0; i--)
         {
             var line = layout.Lines[i];
-            for (int j = line.Fragments.Count - 1; j >= 0; j--)
+            for (int j = line.Start + line.Count - 1; j >= line.Start; j--)
             {
-                var fragment = line.Fragments[j];
+                var fragment = layout.Fragments[j];
                 if (fragment.Kind != FragmentKind.Control && Geometry.Contains(fragment.Bounds, pointInLocal))
                 {
                     return fragment.Span;
@@ -724,12 +733,13 @@ public class RichLabel : Control
             return 0f;
         }
 
-        Line? nearest = null;
+        int nearest = -1;
         float nearestDistance = float.MaxValue;
 
-        foreach (var line in layout.Lines)
+        for (int i = 0; i < layout.Lines.Count; i++)
         {
-            if (!TryGetLineBounds(line, out var bounds))
+            var line = layout.Lines[i];
+            if (!TryGetLineBounds(layout, line, out var bounds))
             {
                 continue;
             }
@@ -743,11 +753,11 @@ public class RichLabel : Control
             if (distance < nearestDistance)
             {
                 nearestDistance = distance;
-                nearest = line;
+                nearest = i;
             }
         }
 
-        return nearest is null ? 0f : OffsetInLine(nearest, pointInLocal.X);
+        return nearest < 0 ? 0f : OffsetInLine(layout, layout.Lines[nearest], pointInLocal.X);
     }
 
     /// <summary>
@@ -787,8 +797,10 @@ public class RichLabel : Control
                 }
             }
 
-            foreach (var fragment in line.Fragments)
+            int lineEnd = line.Start + line.Count;
+            for (int i = line.Start; i < lineEnd; i++)
             {
+                var fragment = layout.Fragments[i];
                 if (fragment.Kind == FragmentKind.Control)
                 {
                     // A control carries no text, so it only counts as selected when the selection
@@ -803,7 +815,7 @@ public class RichLabel : Control
                 }
 
                 int from = Math.Max(start, fragment.Start) - fragment.Start;
-                int to = Math.Min(end, fragment.Start + fragment.Text.Length) - fragment.Start;
+                int to = Math.Min(end, fragment.Start + fragment.Length) - fragment.Start;
 
                 if (to <= from)
                 {
@@ -1005,18 +1017,18 @@ public class RichLabel : Control
         return layout;
     }
 
-    private static float OffsetInLine(Line line, float x)
+    private static float OffsetInLine(Layout layout, Line line, float x)
     {
-        var fragments = line.Fragments;
-        if (fragments.Count == 0)
+        if (line.Count == 0)
         {
             return 0f;
         }
 
-        for (int i = 0; i < fragments.Count; i++)
+        int end = line.Start + line.Count;
+        for (int i = line.Start; i < end; i++)
         {
-            var fragment = fragments[i];
-            if (x <= fragment.Bounds.Right || i == fragments.Count - 1)
+            var fragment = layout.Fragments[i];
+            if (x <= fragment.Bounds.Right || i == end - 1)
             {
                 return OffsetInFragment(fragment, x);
             }
@@ -1027,7 +1039,7 @@ public class RichLabel : Control
 
     private static float OffsetInFragment(Fragment fragment, float x)
     {
-        if (fragment.Kind == FragmentKind.Control || fragment.Text.Length == 0)
+        if (fragment.Kind == FragmentKind.Control || fragment.Length == 0)
         {
             return fragment.Start;
         }
@@ -1058,16 +1070,18 @@ public class RichLabel : Control
             return 0f;
         }
 
-        return count >= fragment.Text.Length ? fragment.Width : fragment.Font.MeasureWidth(fragment.Text[..count]);
+        return count >= fragment.Length ? fragment.Width : fragment.Font.MeasureWidth(fragment.Text[..count]);
     }
 
-    private static bool TryGetLineBounds(Line line, out SKRect bounds)
+    private static bool TryGetLineBounds(Layout layout, Line line, out SKRect bounds)
     {
         bounds = default;
         bool any = false;
+        int end = line.Start + line.Count;
 
-        foreach (var fragment in line.Fragments)
+        for (int i = line.Start; i < end; i++)
         {
+            var fragment = layout.Fragments[i];
             bounds = any ? SKRect.Union(bounds, fragment.Bounds) : fragment.Bounds;
             any = true;
         }
@@ -1103,8 +1117,10 @@ public class RichLabel : Control
     {
         foreach (var line in layout.Lines)
         {
-            foreach (var fragment in line.Fragments)
+            int end = line.Start + line.Count;
+            for (int i = line.Start; i < end; i++)
             {
+                var fragment = layout.Fragments[i];
                 if (fragment.Kind == FragmentKind.Control && fragment.Span.Control is { } control)
                 {
                     control.SetArrangedBounds(fragment.Bounds);
@@ -1149,8 +1165,10 @@ public class RichLabel : Control
                 _ => 0f,
             });
 
-            foreach (var fragment in line.Fragments)
+            int end = line.Start + line.Count;
+            for (int i = line.Start; i < end; i++)
             {
+                var fragment = layout.Fragments[i];
                 fragment.Bounds = fragment.Kind == FragmentKind.Control
                     ? new SKRect(x, lineTop + line.Lead + fragment.OffsetY, x + fragment.Width, lineTop + line.Lead + fragment.OffsetY + fragment.Height)
                     : new SKRect(x, lineTop, x + fragment.Width, lineTop + line.Height);
@@ -1171,10 +1189,11 @@ public class RichLabel : Control
     /// highlighted span reads as one continuous shape instead of one rounded box per word and
     /// space.
     /// </summary>
-    private void DrawSpanHighlights(SKCanvas canvas, Line line, SKPaint paint)
+    private void DrawSpanHighlights(SKCanvas canvas, Layout layout, Line line, SKPaint paint)
     {
-        var fragments = line.Fragments;
-        for (int i = 0; i < fragments.Count; i++)
+        var fragments = layout.Fragments;
+        int end = line.Start + line.Count;
+        for (int i = line.Start; i < end; i++)
         {
             var first = fragments[i];
             var span = first.Span;
@@ -1190,7 +1209,7 @@ public class RichLabel : Control
                 continue;
             }
 
-            i = FindRunEnd(fragments, i, out float left, out float right);
+            i = FindRunEnd(fragments, i, end, out float left, out float right);
 
             paint.Color = span.IsPressed ? WithAlpha(hoverBack, 0x33) : hoverBack;
             var rect = new SKRect(left, first.Bounds.Top, right, first.Bounds.Bottom);
@@ -1202,10 +1221,11 @@ public class RichLabel : Control
     /// Draws underlines and strike-throughs once per run of adjacent fragments of the same span,
     /// so a decoration continues across the spaces between words instead of restarting per word.
     /// </summary>
-    private void DrawSpanDecorations(SKCanvas canvas, Line line, SKPaint paint)
+    private void DrawSpanDecorations(SKCanvas canvas, Layout layout, Line line, SKPaint paint)
     {
-        var fragments = line.Fragments;
-        for (int i = 0; i < fragments.Count; i++)
+        var fragments = layout.Fragments;
+        int end = line.Start + line.Count;
+        for (int i = line.Start; i < end; i++)
         {
             var first = fragments[i];
             var span = first.Span;
@@ -1214,7 +1234,7 @@ public class RichLabel : Control
                 continue;
             }
 
-            i = FindRunEnd(fragments, i, out float left, out float right);
+            i = FindRunEnd(fragments, i, end, out float left, out float right);
 
             DrawDecorations(canvas, left, right, first.Baseline, first.Font, span, ResolveSpanColor(span), paint);
         }
@@ -1234,14 +1254,14 @@ public class RichLabel : Control
     /// same span as <paramref name="start"/>, along with the run's horizontal extent. Spaces inside
     /// a run are part of it, so decorations and highlights continue across the gaps between words.
     /// </summary>
-    private static int FindRunEnd(List<Fragment> fragments, int start, out float left, out float right)
+    private static int FindRunEnd(List<Fragment> fragments, int start, int limit, out float left, out float right)
     {
         var first = fragments[start];
         left = first.Bounds.Left;
         right = first.Bounds.Right;
 
         int end = start;
-        while (end + 1 < fragments.Count)
+        while (end + 1 < limit)
         {
             var next = fragments[end + 1];
             if (!ReferenceEquals(next.Span, first.Span) ||
@@ -1312,28 +1332,32 @@ public class RichLabel : Control
         }
 
         var layout = new Layout { WrapWidth = wrapWidth };
+        var placed = layout.Fragments;
         bool wrap = float.IsFinite(wrapWidth);
 
-        var line = new Line();
         float x = 0f;
+        int lineStart = 0;
+        int lineCount = 0;
 
         void Commit()
         {
-            while (line.Fragments.Count > 0 && line.Fragments[^1].Kind == FragmentKind.Space)
+            while (lineCount > 0 && placed[placed.Count - 1].Kind == FragmentKind.Space)
             {
-                x -= line.Fragments[^1].Width;
-                line.Fragments.RemoveAt(line.Fragments.Count - 1);
+                x -= placed[placed.Count - 1].Width;
+                placed.RemoveAt(placed.Count - 1);
+                lineCount--;
             }
 
-            if (line.Fragments.Count == 0)
+            if (lineCount == 0)
             {
+                lineStart = placed.Count;
                 x = 0f;
                 return;
             }
 
-            line.Width = x;
-            layout.Lines.Add(line);
-            line = new Line();
+            layout.Lines.Add(new Line { Start = lineStart, Count = lineCount, Width = x });
+            lineStart = placed.Count;
+            lineCount = 0;
             x = 0f;
         }
 
@@ -1348,36 +1372,38 @@ public class RichLabel : Control
                     if (layout.Lines.Count == before)
                     {
                         // A blank line keeps the paragraph spacing of an empty line.
-                        layout.Lines.Add(new Line { Ascent = EffectiveFont.BaselineOffset, Height = EffectiveFont.LineHeight });
+                        layout.Lines.Add(new Line { Start = placed.Count, Ascent = EffectiveFont.BaselineOffset, Height = EffectiveFont.LineHeight });
                     }
 
                     break;
                 }
 
                 case FragmentKind.Control:
-                    if (wrap && x + fragment.Width > wrapWidth && line.Fragments.Count > 0)
+                    if (wrap && x + fragment.Width > wrapWidth && lineCount > 0)
                     {
                         Commit();
                     }
 
-                    line.Fragments.Add(fragment);
+                    placed.Add(fragment);
+                    lineCount++;
                     x += fragment.Width;
                     break;
 
                 case FragmentKind.Space:
-                    if (line.Fragments.Count == 0)
+                    if (lineCount == 0)
                     {
                         break;
                     }
 
-                    line.Fragments.Add(fragment);
+                    placed.Add(fragment);
+                    lineCount++;
                     x += fragment.Width;
                     break;
 
                 default:
                     if (wrap && x + fragment.Width > wrapWidth)
                     {
-                        if (line.Fragments.Count > 0)
+                        if (lineCount > 0)
                         {
                             Commit();
                         }
@@ -1402,10 +1428,13 @@ public class RichLabel : Control
                                     Shift = fragment.Shift,
                                     Start = fragment.Start + consumed,
                                     Text = remaining[..take],
+                                    FontBaselineOffset = fragment.FontBaselineOffset,
+                                    FontLineHeight = fragment.FontLineHeight,
                                 };
                                 piece.Width = fragment.Font.MeasureWidth(piece.Text);
 
-                                line.Fragments.Add(piece);
+                                placed.Add(piece);
+                                lineCount++;
                                 x += piece.Width;
                                 remaining = remaining[take..];
                                 consumed += take;
@@ -1420,7 +1449,8 @@ public class RichLabel : Control
                         }
                     }
 
-                    line.Fragments.Add(fragment);
+                    placed.Add(fragment);
+                    lineCount++;
                     x += fragment.Width;
                     break;
             }
@@ -1429,19 +1459,21 @@ public class RichLabel : Control
         Commit();
 
         float y = 0f;
-        foreach (var current in layout.Lines)
+        for (int i = 0; i < layout.Lines.Count; i++)
         {
-            MeasureLine(current);
+            MeasureLine(layout, i);
+            var current = layout.Lines[i];
             current.Top = y;
+            layout.Lines[i] = current;
             y += current.Height + _lineSpacing;
         }
 
         layout.Height = layout.Lines.Count > 0 ? y - _lineSpacing : 0f;
 
         float width = 0f;
-        foreach (var current in layout.Lines)
+        for (int i = 0; i < layout.Lines.Count; i++)
         {
-            width = MathF.Max(width, current.Width);
+            width = MathF.Max(width, layout.Lines[i].Width);
         }
 
         layout.Width = width;
@@ -1545,11 +1577,11 @@ public class RichLabel : Control
     }
 
     /// <summary>
-    /// How many same-font fragments a tokenize buffers before measuring them in one batch: long
-    /// native calls are what scale across threadpool threads, so a label of many short spans
-    /// measures its spans' words together rather than a quarter-span at a time. At ~120 fragments
-    /// a label's parallel calls were still short enough to contend; a few hundred fragments is
-    /// where the parallel calls stop losing to the serial ones on this platform.
+    /// How many fragments a tokenize buffers before measuring them in one batch: long native calls
+    /// are what scale across threadpool threads, so a label of many short spans measures its spans'
+    /// words together rather than a span at a time. At ~120 fragments a label's parallel calls were
+    /// still short enough to contend; a few hundred fragments is where the parallel calls stop
+    /// losing to the serial ones on this platform.
     /// </summary>
     private const int PendingFragmentBatch = 600;
 
@@ -1565,19 +1597,21 @@ public class RichLabel : Control
     /// thread, and the two paths cannot disagree about what a fragment holds.
     /// </para>
     /// <para>
-    /// Word and space fragments stay buffered until the batch fills, the font changes, or a break
-    /// or inline control must come next: those flush first, so fragments always land in the output
-    /// in reading order. Consecutive same-font fragments measure as one batch however many spans
-    /// they came from, which is what makes the native measuring calls long enough to run in
-    /// parallel - many short calls made at once from threadpool threads collapse inside Skia.
+    /// Word and space fragments stay buffered until the batch fills or a break or inline control
+    /// must come next: those flush first, so fragments always land in the output in reading order.
+    /// Within a flush, fragments are measured grouped by the font they are drawn in, not in runs of
+    /// consecutive same-font spans: a label that alternates bold and regular word by word is the
+    /// common case in rich chat text, and flushing at every font change would measure two fragments
+    /// at a time - one short native call per word, which is the slow path this exists to avoid.
+    /// Grouping lets every fragment of a font share one long measuring call however many spans of
+    /// another font sit between them, which is what makes the native work scale across threads.
     /// </para>
     /// </remarks>
     private sealed class FragmentBuilder
     {
         private readonly List<Fragment> _output;
-        private readonly List<Fragment> _pending = new();
-        private readonly List<string> _pendingRuns = new();
-        private Font? _pendingFont;
+        private readonly List<FontBatch> _batches = new();
+        private int _pendingCount;
 
         public FragmentBuilder(List<Fragment> output) => _output = output;
 
@@ -1626,27 +1660,29 @@ public class RichLabel : Control
                     }
                 }
 
-                var run = text[start..index];
+                int length = index - start;
 
-                if (_pendingFont is not null && !ReferenceEquals(_pendingFont, font))
-                {
-                    Flush();
-                }
-
-                _pendingFont = font;
-                _pending.Add(new Fragment
+                var batch = BatchFor(font);
+                var fragment = new Fragment
                 {
                     Span = span,
                     Kind = space ? FragmentKind.Space : FragmentKind.Word,
                     Font = font,
                     Shift = shift,
                     Start = offset,
-                    Text = run,
-                });
-                _pendingRuns.Add(run);
-                offset += run.Length;
+                    Source = text,
+                    SourceStart = start,
+                    SourceLength = length,
+                    FontBaselineOffset = batch.BaselineOffset,
+                    FontLineHeight = batch.LineHeight,
+                };
 
-                if (_pending.Count >= PendingFragmentBatch)
+                batch.Add(fragment);
+                _output.Add(fragment);
+                offset += length;
+                _pendingCount++;
+
+                if (_pendingCount >= PendingFragmentBatch)
                 {
                     Flush();
                 }
@@ -1660,52 +1696,123 @@ public class RichLabel : Control
             _output.Add(fragment);
         }
 
-        /// <summary>Measures whatever is buffered, in reading order, and appends it to the output.</summary>
+        /// <summary>Measures whatever is buffered and clears the batches.</summary>
         public void Flush()
         {
-            if (_pending.Count == 0)
+            if (_pendingCount == 0)
             {
                 return;
             }
 
-            var font = _pendingFont ?? throw new InvalidOperationException("Buffered fragments have no font.");
-            var widths = MeasurePending(_pendingRuns, font);
-            for (int i = 0; i < _pending.Count; i++)
+            foreach (var batch in _batches)
             {
-                _pending[i].Width = widths[i];
-                _output.Add(_pending[i]);
+                batch.Measure();
             }
 
-            _pending.Clear();
-            _pendingRuns.Clear();
-            _pendingFont = null;
+            foreach (var batch in _batches)
+            {
+                batch.Clear();
+            }
+
+            _pendingCount = 0;
         }
 
-        /// <summary>
-        /// The widths of the buffered fragments, measured as one batch: the fragments' own text is
-        /// concatenated and the batch measures that, so a flush of 120 fragments costs one long
-        /// native measuring call however short the spans it came from.
-        /// </summary>
-        /// <remarks>
-        /// Measuring the concatenated runs gives each fragment the neighbours it has in the label,
-        /// which is the same approximation measuring a whole span's words together already accepts:
-        /// a width can differ from the isolated-word measurement by shaping across a fragment
-        /// boundary. A fragment split at a span boundary only occurs where the label itself puts a
-        /// formatting change, and there the painted width is the batched one either way.
-        /// </remarks>
-        private static float[] MeasurePending(List<string> runs, Font font)
+        private FontBatch BatchFor(Font font)
         {
-            var joined = new System.Text.StringBuilder();
-            var starts = new int[runs.Count];
-            var lengths = new int[runs.Count];
-            for (int i = 0; i < runs.Count; i++)
+            foreach (var batch in _batches)
             {
-                starts[i] = joined.Length;
-                lengths[i] = runs[i].Length;
-                joined.Append(runs[i]);
+                if (ReferenceEquals(batch.Font, font))
+                {
+                    return batch;
+                }
             }
 
-            return font.MeasureRunWidths(joined.ToString(), starts, lengths);
+            var created = new FontBatch(font);
+            _batches.Add(created);
+            return created;
+        }
+
+        private sealed class FontBatch
+        {
+            private readonly List<Fragment> _fragments = new();
+            private readonly StringBuilder _joined = new();
+            private int[] _starts = new int[16];
+            private int[] _lengths = new int[16];
+            private float[] _widths = new float[16];
+
+            public FontBatch(Font font)
+            {
+                Font = font;
+                var realized = font.Realize();
+                BaselineOffset = realized.BaselineOffset;
+                LineHeight = realized.LineHeight;
+            }
+
+            public Font Font { get; }
+
+            /// <summary>The font's baseline offset, read once when the batch is created.</summary>
+            public float BaselineOffset { get; }
+
+            /// <summary>The font's line height, read once when the batch is created.</summary>
+            public float LineHeight { get; }
+
+            public void Add(Fragment fragment) => _fragments.Add(fragment);
+
+            /// <summary>
+            /// Measures the buffered fragments as one run: their text is concatenated and the run
+            /// measured once, so a flush of hundreds of fragments costs one long native measuring
+            /// call however short the spans it came from.
+            /// </summary>
+            /// <remarks>
+            /// Measuring the concatenated runs is an approximation the label already accepts: a
+            /// fragment's width can differ from measuring it alone by shaping across a fragment
+            /// boundary, and the batched width is the one that is painted. Fragments in one batch
+            /// share a font; a formatting change that overlaps them is at most a span away.
+            /// </remarks>
+            public void Measure()
+            {
+                int count = _fragments.Count;
+                if (count == 0)
+                {
+                    return;
+                }
+
+                if (_starts.Length < count)
+                {
+                    int size = Math.Max(count, _starts.Length * 2);
+                    _starts = new int[size];
+                    _lengths = new int[size];
+                    _widths = new float[size];
+                }
+
+                _joined.Clear();
+                int total = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    var fragment = _fragments[i];
+                    _starts[i] = total;
+                    _lengths[i] = fragment.Length;
+                    total += fragment.Length;
+                }
+
+                _joined.EnsureCapacity(total);
+                for (int i = 0; i < count; i++)
+                {
+                    var fragment = _fragments[i];
+                    if (fragment.Source is { } source)
+                    {
+                        _joined.Append(source, fragment.SourceStart, fragment.SourceLength);
+                    }
+                }
+
+                Font.MeasureRunWidths(_joined.ToString(), _starts, _lengths, count, _widths);
+                for (int i = 0; i < count; i++)
+                {
+                    _fragments[i].Width = _widths[i];
+                }
+            }
+
+            public void Clear() => _fragments.Clear();
         }
     }
 
@@ -1719,18 +1826,22 @@ public class RichLabel : Control
     /// ascent and a drop the descent, which is how the box comes to contain the moved run instead of
     /// clipping it. Resolution is not repeated at paint time, which is what keeps the two in step.
     /// </remarks>
-    private void MeasureLine(Line line)
+    private void MeasureLine(Layout layout, int lineIndex)
     {
+        var line = layout.Lines[lineIndex];
+        var fragments = layout.Fragments;
+        int end = line.Start + line.Count;
         float textAscent = 0f;
         float textDescent = 0f;
 
-        foreach (var fragment in line.Fragments)
+        for (int i = line.Start; i < end; i++)
         {
+            var fragment = fragments[i];
             if (fragment.Kind is FragmentKind.Word or FragmentKind.Space)
             {
                 fragment.BaselineShift = ResolveBaselineShift(fragment);
-                textAscent = MathF.Max(textAscent, fragment.Font.BaselineOffset + fragment.BaselineShift);
-                textDescent = MathF.Max(textDescent, fragment.Font.LineHeight - fragment.Font.BaselineOffset - fragment.BaselineShift);
+                textAscent = MathF.Max(textAscent, fragment.FontBaselineOffset + fragment.BaselineShift);
+                textDescent = MathF.Max(textDescent, fragment.FontLineHeight - fragment.FontBaselineOffset - fragment.BaselineShift);
             }
         }
 
@@ -1738,8 +1849,9 @@ public class RichLabel : Control
         float top = 0f;
         float bottom = textHeight;
 
-        foreach (var fragment in line.Fragments)
+        for (int i = line.Start; i < end; i++)
         {
+            var fragment = fragments[i];
             if (fragment.Kind != FragmentKind.Control)
             {
                 continue;
@@ -1759,6 +1871,7 @@ public class RichLabel : Control
         line.Ascent = textAscent - top;
         line.Lead = -top;
         line.Height = MathF.Max(bottom - top, textHeight);
+        layout.Lines[lineIndex] = line;
     }
 
     /// <summary>
@@ -1815,27 +1928,28 @@ public class RichLabel : Control
             return span.Font;
         }
 
-        int weight = span.Bold ? Math.Max(700, EffectiveFont.Weight) : EffectiveFont.Weight;
-        bool italic = span.Italic || EffectiveFont.Italic;
-        float size = span.FontSize is { } spanSize ? spanSize : EffectiveFont.Size;
+        var effective = EffectiveFont;
+        int weight = span.Bold ? Math.Max(700, effective.Weight) : effective.Weight;
+        bool italic = span.Italic || effective.Italic;
+        float size = span.FontSize is { } spanSize ? spanSize : effective.Size;
         string? family = span.FontFamily;
 
-        if (weight == EffectiveFont.Weight
-            && italic == EffectiveFont.Italic
-            && MathF.Abs(size - EffectiveFont.Size) < 0.01f
-            && (family is null || string.Equals(family, EffectiveFont.FamilyName, StringComparison.Ordinal)))
+        if (weight == effective.Weight
+            && italic == effective.Italic
+            && MathF.Abs(size - effective.Size) < 0.01f
+            && (family is null || string.Equals(family, effective.FamilyName, StringComparison.Ordinal)))
         {
-            return EffectiveFont;
+            return effective;
         }
 
-        string key = string.Concat(family ?? EffectiveFont.FamilyName, "|", size.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture), "|", weight.ToString(), "|", italic ? "1" : "0");
+        var key = (family ?? effective.FamilyName, MathF.Round(size, 2, MidpointRounding.AwayFromZero), weight, italic);
         if (!_derivedFonts.TryGetValue(key, out var font))
         {
             // A span that names a family asks for a different family and is resolved by name. A span
             // that only changes weight, slant or size is derived from the label's own font, so a face
             // loaded from a file stays on that face instead of being looked up on the machine.
             font = family is null
-                ? EffectiveFont.Derive(size, weight, italic)
+                ? effective.Derive(size, weight, italic)
                 : new Font(family, size, weight, italic);
             _derivedFonts[key] = font;
         }
@@ -1856,7 +1970,17 @@ public class RichLabel : Control
     {
         public TextSpan Span = null!;
         public FragmentKind Kind;
-        public string Text = string.Empty;
+
+        /// <summary>The string the fragment's text was cut from; null when it has no text.</summary>
+        public string? Source;
+
+        /// <summary>Where the fragment's text starts in <see cref="Source"/>.</summary>
+        public int SourceStart;
+
+        /// <summary>How many characters of <see cref="Source"/> the fragment covers.</summary>
+        public int SourceLength;
+
+        private string? _text;
 
         /// <summary>Assigned while the text is tokenized, from the label's effective font.</summary>
         public Font Font = null!;
@@ -1879,13 +2003,47 @@ public class RichLabel : Control
 
         public SKRect Bounds;
 
-        /// <summary>Offset of <see cref="Text"/> in the label's <see cref="Text"/>.</summary>
+        /// <summary>Offset of the fragment's text in the label's <see cref="Text"/>.</summary>
         public int Start;
+
+        /// <summary>The font's baseline offset, captured while the font is realized on whichever thread tokenizes.</summary>
+        public float FontBaselineOffset;
+
+        /// <summary>The font's line height, captured with <see cref="FontBaselineOffset"/>.</summary>
+        public float FontLineHeight;
+
+        /// <summary>
+        /// The fragment's text, cut out of <see cref="Source"/> on first use.
+        /// </summary>
+        /// <remarks>
+        /// Tokenizing and measuring work on the slice in <see cref="Source"/> directly, and painting
+        /// draws the slice, so a laid-out label never needs the string. Hit testing, selection and
+        /// the rare word split at a wrap boundary ask for it, and pay for it once here.
+        /// </remarks>
+        public string Text
+        {
+            get => _text ??= Source is null || SourceLength == 0 ? string.Empty : Source.Substring(SourceStart, SourceLength);
+            set
+            {
+                _text = value;
+                Source = value;
+                SourceStart = 0;
+                SourceLength = value.Length;
+            }
+        }
+
+        /// <summary>How many characters the fragment covers.</summary>
+        public int Length => SourceLength;
     }
 
-    private sealed class Line
+    private struct Line
     {
-        public List<Fragment> Fragments { get; } = new();
+        /// <summary>Index of the line's first fragment in <see cref="Layout.Fragments"/>.</summary>
+        public int Start;
+
+        /// <summary>How many of <see cref="Layout.Fragments"/> belong to this line.</summary>
+        public int Count;
+
         public float Width;
         public float Ascent;
         public float Height;
@@ -1897,6 +2055,9 @@ public class RichLabel : Control
 
     private sealed class Layout
     {
+        /// <summary>The placed fragments of every line, in reading order; each <see cref="Line"/> is a range here.</summary>
+        public List<Fragment> Fragments { get; } = new();
+
         public List<Line> Lines { get; } = new();
         public float Width;
         public float Height;

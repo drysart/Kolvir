@@ -217,6 +217,15 @@ public sealed class Font : IEquatable<Font>
     internal float[] MeasureRunWidths(string text, int[] starts, int[] lengths) =>
         Realize().MeasureRunWidths(text, starts, lengths);
 
+    /// <summary>The same measurement, filling a caller-supplied width buffer so repeated batches reuse it.</summary>
+    /// <param name="text">The text the fragments came from splitting.</param>
+    /// <param name="starts">The start offset of each fragment within <paramref name="text"/>.</param>
+    /// <param name="lengths">The length of each fragment.</param>
+    /// <param name="count">How many leading entries of the fragment arrays are in use.</param>
+    /// <param name="widths">The buffer the widths are written to; at least <paramref name="count"/> long.</param>
+    internal void MeasureRunWidths(string text, int[] starts, int[] lengths, int count, float[] widths) =>
+        Realize().MeasureRunWidths(text, starts, lengths, count, widths);
+
     /// <summary>A font with the same family, weight and italic at another size.</summary>
     /// <param name="size">The size for the new font, in logical pixels.</param>
     /// <returns>A new description; this one is unchanged.</returns>
