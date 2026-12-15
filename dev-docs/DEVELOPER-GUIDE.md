@@ -3388,9 +3388,11 @@ replaces `args.Menu` still replaces all of it, Undo and Redo included.
 
 ### Selection and the clipboard
 
-`Selectable` opts a control into pointer selection; `SelectionStyle` chooses between selecting
-the control as a whole (`Whole`) and selecting the text inside it (`Partial`). A drag can start
-in one control and finish in another, so the selection lives on the host
+`Selectable` opts a control into pointer selection; `SelectionStyle` is a flags enum that chooses
+between selecting the control as a whole (`Whole`) and selecting the text inside it (`Partial`),
+and between joining copied text inline (`Inline`, the default) and separating it as a block
+(`Block`). A partial block control uses `SelectionStyle.Partial | SelectionStyle.Block`. A drag
+can start in one control and finish in another, so the selection lives on the host
 (`host.Selection`) rather than in a control, and `host.ClearSelection()` plus
 `control.ClaimSelection()` keep exactly one selection - of any kind, including a text box's own
 caret and selection - alive at a time.
@@ -3402,14 +3404,17 @@ When a selection is copied, every control it touches contributes its own piece i
 | `GetSelectionText(start, length)` | The plain-text piece for a slice; override to control what a copy pastes into a text target |
 | `AddSelectionTextHandler(handler)` | Adds a handler that sets `SelectionTextEventArgs.Text` for the slice, so a copy string can be supplied without subclassing the control |
 | `GetSelectionHtml(start, length)` | The HTML piece for the same slice, or `null` (default) to fall back to the escaped plain text |
-| `host.CopySelection()` | Writes both flavours to `Clipboard`; `host.SelectionTextSeparator` joins the pieces |
+| `host.CopySelection()` | Writes both flavours to `Clipboard`; `host.SelectionTextSeparator` separates adjacent pieces when either control is `Block` |
 | `host.CopySelectionAsPlainText()` | Writes the same characters with no HTML flavour |
 | `host.ProcessContextMenu(point)` | Builds the menu: the control's own handler, then its `ContextMenu`, then the `AddContextMenuOpeningHandler` handlers on the host, then a default **Copy** / **Copy as plain text** pair |
 
 `RichLabel` overrides `GetSelectionHtml` so a copy keeps its formatting: `<b>`, `<i>`,
 `<u>`, `<s>` and a `<span style="...">` for colour and size overrides, wrapped around the
 *selected slice* of each span - a selection that starts mid-span gets markup for just those
-characters. A selection spanning several controls joins their pieces with a line break.
+characters. Inline controls' pieces concatenate with no separator; a selection touching a block
+control inserts `host.SelectionTextSeparator` (a newline by default) between its piece and each
+adjacent selected control, with a single separator between two adjacent block controls. Both the
+plain-text and HTML flavours follow the same block boundaries.
 
 `Ctrl+C` and `Ctrl+Shift+C` copy the selection the same way those two rows do - each key calls the
 same method its row does, so a hint and the key that fires it cannot drift apart. Both are asked
@@ -3428,12 +3433,12 @@ Clipboard.SetHtml(rich.GetSelectionText(12, 4), html);   // both flavours at onc
 
 | Control | Defaults | Notes |
 | --- | --- | --- |
-| `Label`, `RichLabel` | `Selectable = false`, `Partial` | Set `Selectable`; a drag selects character by character |
-| `TextBox` | `Selectable = true`, `Partial` | Its own caret and anchor answer for a drag that *starts* inside it; a drag that merely passes through it selects its text and drops the caret |
-| `Button`, `Image` | `Selectable = false`, `Whole` | Set `Selectable`; a drag over the control selects it as one unit |
-| `CheckBox`, `RadioButton`, `ProgressBar` | `Selectable = false`, `Whole` | Only the check state of a toggle is its own; the label is not selectable text |
-| `ListBox` | `Selectable = false`, `Whole` | Its row selection is its own; the host selection is not involved |
-| `Panel` and other containers | `Selectable = false`, `Whole` | A selectable container hides its children from the selection, so leave containers off unless the container itself is what should be selected |
+| `Label`, `RichLabel` | `Selectable = false`, `Partial` inline | Set `Selectable`; a drag selects character by character. Add `Block` to separate its copy from neighbours |
+| `TextBox` | `Selectable = true`, `Partial` inline | Its own caret and anchor answer for a drag that *starts* inside it; a drag that merely passes through it selects its text and drops the caret |
+| `Button`, `Image` | `Selectable = false`, `Whole` inline | Set `Selectable`; a drag over the control selects it as one unit |
+| `CheckBox`, `RadioButton`, `ProgressBar` | `Selectable = false`, `Whole` inline | Only the check state of a toggle is its own; the label is not selectable text |
+| `ListBox` | `Selectable = false`, `Whole` inline | Its row selection is its own; the host selection is not involved |
+| `Panel` and other containers | `Selectable = false`, `Whole` inline | A selectable container hides its children from the selection, so leave containers off unless the container itself is what should be selected |
 
 A text box is selectable by default and does not paint a second overlay: `GetSelectionOffset` and
 `GetSelectionRects` bridge the host's selection into the same `IndexFromX`/`MeasureX` axis the

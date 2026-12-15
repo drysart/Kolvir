@@ -957,9 +957,9 @@ public sealed class RichLabelTests : HeadlessTestBase
         Clipboard.Current = null!;
 
         var panel = new Panel { Dock = DockStyle.Fill };
-        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
-        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
-        var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true };
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+        var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
 
         panel.Controls.Add(one);
         panel.Controls.Add(two);
@@ -995,9 +995,9 @@ public sealed class RichLabelTests : HeadlessTestBase
             Clipboard.Current = null!;
 
             var panel = new Panel { Dock = DockStyle.Fill };
-            var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
-            var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
-            var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true };
+            var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+            var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+            var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
             var box = new TextBox { Text = "box text", Dock = DockStyle.Top };
 
             panel.Controls.Add(one);
@@ -1033,9 +1033,9 @@ public sealed class RichLabelTests : HeadlessTestBase
         Clipboard.Current = null!;
 
         var panel = new Panel { Dock = DockStyle.Fill };
-        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
-        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
-        var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true };
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+        var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
         var box = new TextBox { Text = "box text", Dock = DockStyle.Top };
 
         panel.Controls.Add(one);

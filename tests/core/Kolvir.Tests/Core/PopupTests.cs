@@ -1985,9 +1985,9 @@ public sealed class PopupTests : HeadlessTestBase
 
         // A selection behind the popup, spanning three controls, is the owner's to copy - and the
         // owner's Host, bubble is the last tier on the popup's ladder.
-        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
-        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
-        var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true };
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+        var three = new Label { Text = "Three", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
         var owner = new KeySpy(handlesKeys: false) { Bounds = new SKRect(240f, 240f, 340f, 270f) };
 
         root.Controls.Add(one);
@@ -2034,8 +2034,8 @@ public sealed class PopupTests : HeadlessTestBase
         // A selection inside the popup, spanning two of its controls, belongs to the popup's own
         // host - the tier just inside the owner's, which is what makes a multi-control selection in
         // a popup copyable from the keyboard at all.
-        var one = new Label { Text = "Pop", Dock = DockStyle.Top, Selectable = true };
-        var two = new Label { Text = "Up", Dock = DockStyle.Top, Selectable = true };
+        var one = new Label { Text = "Pop", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+        var two = new Label { Text = "Up", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
         var popupSpy = new KeySpy(handlesKeys: false);
 
         var content = new Panel { Padding = Thickness.Empty };
@@ -2178,8 +2178,8 @@ public sealed class PopupTests : HeadlessTestBase
         var service = new RecordingPopupService(new SKRect(0f, 0f, 480f, 320f), serveWindows: true);
         OverridePopupService(scene, service);
 
-        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
-        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
         root.Controls.Add(one);
         root.Controls.Add(two);
         scene.Host.PerformLayout();
@@ -2210,8 +2210,8 @@ public sealed class PopupTests : HeadlessTestBase
 
         // No popup service is overridden here, so this popup is drawn in the window's overlay layer
         // - the second presentation of the same thing, and it has to answer the same way.
-        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
-        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
         root.Controls.Add(one);
         root.Controls.Add(two);
         scene.Host.PerformLayout();
@@ -2307,8 +2307,8 @@ public sealed class PopupTests : HeadlessTestBase
         var service = new RecordingPopupService(new SKRect(0f, 0f, 480f, 320f), serveWindows: true);
         OverridePopupService(scene, service);
 
-        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true };
-        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true };
+        var one = new Label { Text = "One", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
+        var two = new Label { Text = "Two", Dock = DockStyle.Top, Selectable = true, SelectionStyle = SelectionStyle.Partial | SelectionStyle.Block };
         var owner = new KeySpy(handlesKeys: false) { Bounds = new SKRect(240f, 240f, 340f, 270f) };
         root.Controls.Add(one);
         root.Controls.Add(two);
