@@ -61,6 +61,10 @@ internal sealed class ScrollBars
     private bool _displayOwned;
     private Func<ScrollRequest, bool>? _scrollRequested;
 
+    // Raised after any of the four offsets changed, so the owner can announce the change once the
+    // new values have been assigned and applied.
+    private Action? _offsetsChanged;
+
     public ScrollBars(Control owner)
     {
         ArgumentNullException.ThrowIfNull(owner);
@@ -168,6 +172,13 @@ internal sealed class ScrollBars
     /// <summary>The translation scrolled content is painted at, which is the negated offset.</summary>
     public SKPoint ChildOffset => _childOffset;
 
+    /// <summary>Called after any of the assigned or displayed offsets changed.</summary>
+    public Action? OffsetsChanged
+    {
+        get => _offsetsChanged;
+        set => _offsetsChanged = value;
+    }
+
     public bool CanScrollVertically => _verticalOffset < MaxVerticalOffset - Epsilon;
 
     public bool CanScrollHorizontally => _horizontalOffset < MaxHorizontalOffset - Epsilon;
@@ -217,6 +228,7 @@ internal sealed class ScrollBars
             return;
         }
 
+        bool finished = false;
         _layingOut = true;
         try
         {
@@ -235,6 +247,7 @@ internal sealed class ScrollBars
                 _hasLayout = true;
                 _childOffset = new SKPoint(-_displayHorizontal, -_displayVertical);
                 PlaceBars();
+                finished = true;
                 return;
             }
 
@@ -312,10 +325,16 @@ internal sealed class ScrollBars
             {
                 settleTarget.OnContentSettled(area);
             }
+
+            finished = true;
         }
         finally
         {
             _layingOut = false;
+            if (finished)
+            {
+                NotifyOffsetsChanged();
+            }
         }
     }
 
@@ -361,6 +380,7 @@ internal sealed class ScrollBars
         if (!_layingOut && _scrollRequested is not null && _scrollRequested(new ScrollRequest(cause, horizontal, vertical)))
         {
             _displayOwned = true;
+            NotifyOffsetsChanged();
             return;
         }
 
@@ -387,6 +407,7 @@ internal sealed class ScrollBars
 
         if (_displayHorizontal == _horizontalOffset && _displayVertical == _verticalOffset)
         {
+            NotifyOffsetsChanged();
             return;
         }
 
@@ -404,10 +425,12 @@ internal sealed class ScrollBars
             _owner.PerformLayout();
             _owner.Invalidate();
             NotifyScrolled();
+            NotifyOffsetsChanged();
             return;
         }
 
         MoveDisplay();
+        NotifyOffsetsChanged();
     }
 
     /// <summary>
@@ -484,10 +507,24 @@ internal sealed class ScrollBars
             _owner.PerformLayout();
             _owner.Invalidate();
             NotifyScrolled();
+            NotifyOffsetsChanged();
             return;
         }
 
         MoveDisplay();
+        NotifyOffsetsChanged();
+    }
+
+    /// <summary>
+    /// Tells the owner that one of the assigned or displayed offsets changed. Suppressed during a
+    /// layout pass, which sends the notification once when the pass completes.
+    /// </summary>
+    private void NotifyOffsetsChanged()
+    {
+        if (!_layingOut)
+        {
+            _offsetsChanged?.Invoke();
+        }
     }
 
     /// <summary>

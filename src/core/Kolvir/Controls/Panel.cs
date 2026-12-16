@@ -42,6 +42,12 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     private bool _layingOut;
     private float _scaleFactor = 1f;
 
+    private Action<object>? _scrolled;
+    private float _reportedHorizontalOffset;
+    private float _reportedVerticalOffset;
+    private float _reportedDisplayHorizontalOffset;
+    private float _reportedDisplayVerticalOffset;
+
     // The theme assigned here, and what the ancestors answered for it. A panel owns bars, so it holds
     // the state itself rather than the helper doing it: the helper's bars read it back through this
     // control, which is what keeps the walk going up and never back down into the helper.
@@ -75,7 +81,10 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     /// </summary>
     public Panel()
     {
-        _scroll = new ScrollBars(this);
+        _scroll = new ScrollBars(this)
+        {
+            OffsetsChanged = NotifyScrolledIfChanged,
+        };
     }
 
     /// <summary>
@@ -124,6 +133,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
             _scaleFactor = value;
             PerformLayout();
             Invalidate();
+            NotifyScrolledIfChanged();
         }
     }
 
@@ -458,6 +468,8 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
         {
             _layingOut = false;
         }
+
+        NotifyScrolledIfChanged();
     }
 
     /// <summary>
@@ -545,6 +557,79 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     /// <param name="handler">The handler to remove.</param>
     public void RemoveScrollRequestedHandler(Func<ScrollRequest, bool> handler) =>
         _scroll.RemoveScrollRequestedHandler(handler);
+
+    /// <summary>
+    /// Adds a handler that runs whenever <see cref="HorizontalOffset"/>,
+    /// <see cref="VerticalOffset"/>, <see cref="DisplayHorizontalOffset"/> or
+    /// <see cref="DisplayVerticalOffset"/> changes.
+    /// </summary>
+    /// <param name="handler">The handler, which receives the panel.</param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    /// <remarks>
+    /// <para>
+    /// The event is raised once for a change that moves more than one of the properties together -
+    /// a snap moves both the assigned and the displayed pair - and after the new values have been
+    /// applied to the paint and the bars. A displayed motion raises it for each frame that moves the
+    /// displayed pair, while a taken hand-over raises it as soon as the assigned pair changes.
+    /// </para>
+    /// <para>
+    /// Clamping during a layout pass that moves an offset raises it once the pass completes, with
+    /// the offsets the pass settled on. Handlers run in the order they were added.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="handler"/> is null.</exception>
+    public IDisposable AddScrolledHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _scrolled += handler;
+        return new HandlerToken<Action<object>>(RemoveScrolledHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddScrolledHandler"/> added.</summary>
+    /// <param name="handler">The handler to remove.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="handler"/> is null.</exception>
+    public void RemoveScrolledHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _scrolled -= handler;
+    }
+
+    /// <summary>
+    /// Raises the scrolled event, allowing a handler to react to a change in any of the panel's
+    /// scroll offsets.
+    /// </summary>
+    protected virtual void OnScrolled() => _scrolled?.Invoke(this);
+
+    /// <summary>
+    /// Raises the scrolled event when any offset differs from the one last reported, and remembers
+    /// the current values. Suppressed during a layout pass, which reports once it completes.
+    /// </summary>
+    private void NotifyScrolledIfChanged()
+    {
+        if (_layingOut)
+        {
+            return;
+        }
+
+        var horizontal = HorizontalOffset;
+        var vertical = VerticalOffset;
+        var displayHorizontal = DisplayHorizontalOffset;
+        var displayVertical = DisplayVerticalOffset;
+
+        if (horizontal == _reportedHorizontalOffset &&
+            vertical == _reportedVerticalOffset &&
+            displayHorizontal == _reportedDisplayHorizontalOffset &&
+            displayVertical == _reportedDisplayVerticalOffset)
+        {
+            return;
+        }
+
+        _reportedHorizontalOffset = horizontal;
+        _reportedVerticalOffset = vertical;
+        _reportedDisplayHorizontalOffset = displayHorizontal;
+        _reportedDisplayVerticalOffset = displayVertical;
+        OnScrolled();
+    }
 
     /// <summary>
     /// The scroll translation applied to a child, in the child's own (content) space. The
