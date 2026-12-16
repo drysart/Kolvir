@@ -188,6 +188,33 @@ public sealed class ObservableComponentTests
     }
 
     [TestMethod]
+    public void AReusedChildGivenANewModelDuringItsParentsRenderRendersInTheSameFrame()
+    {
+        // The reuse pattern a session switch uses: the parent owns a child component and assigns it a
+        // new model from inside its own render. The child should join the frame the parent is in, not
+        // wait for the next one.
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+        var firstModel = new PageModel();
+        var secondModel = new PageModel();
+        secondModel.Text.Value = "second";
+        var child = new TwoLabelPage { DataModel = firstModel };
+        var parent = new ModelSwitchingParent(child) { DataModel = firstModel };
+        using var mount = VirtualDomRuntime.Mount(host, parent);
+
+        Assert.AreEqual(1, child.Renders);
+        var childPanel = (Panel)((Panel)mount.Root!).Controls[0];
+        Assert.AreEqual("", childPanel.Controls.OfType<Label>().First().Text);
+
+        parent.DataModel = secondModel;
+        scene.Frame();
+
+        Assert.AreEqual(2, parent.Renders);
+        Assert.AreEqual(2, child.Renders, "the reused child rendered in the frame its parent rendered");
+        Assert.AreEqual("second", childPanel.Controls.OfType<Label>().First().Text, "and the screen shows the new model");
+    }
+
+    [TestMethod]
     public void SettingTheSameModelInstanceDoesNotRender()
     {
         // A change inside a model arrives through that model's own observables, so replacing the instance
@@ -748,6 +775,28 @@ public sealed class ObservableComponentTests
     {
         protected override VNode RenderWithDataModel(RenderArgs<PageModel> args) =>
             new VPanel { Dock = DockStyle.Fill };
+    }
+
+    /// <summary>Reuses one child component and assigns it the parent's model during the parent's render.</summary>
+    private sealed class ModelSwitchingParent : ObservableComponent<PageModel>
+    {
+        private readonly ObservableComponent<PageModel> _child;
+
+        internal int Renders { get; private set; }
+
+        internal ModelSwitchingParent(ObservableComponent<PageModel> child) => _child = child;
+
+        protected override VNode RenderWithDataModel(RenderArgs<PageModel> args)
+        {
+            Renders++;
+            _child.DataModel = args.DataModel;
+
+            return new VPanel
+            {
+                Dock = DockStyle.Fill,
+                Children = [new VComponent(_child)],
+            };
+        }
     }
 
     /// <summary>Changes the model from inside the render its own data model produced.</summary>

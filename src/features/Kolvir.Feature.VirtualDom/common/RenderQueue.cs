@@ -11,6 +11,17 @@ namespace Kolvir.Feature.VirtualDom;
 /// once, and the tree is touched once, instead of five times.
 /// </para>
 /// <para>
+/// A frame drains in passes. Each pass takes a snapshot of the queue, renders what it finds, and then
+/// the frame looks at the queue again, repeating until a pass does no work. A render that queues
+/// another mount - assigning a reused component a new model, for example - therefore joins the same
+/// frame instead of waiting for the next one.
+/// </para>
+/// <para>
+/// A mount renders at most once per frame. If it is queued again after its turn has passed, it is left
+/// in the queue for the next frame; a mount skipped for that reason does not count as work, so a pass
+/// that only finds already-rendered mounts is where the frame stops.
+/// </para>
+/// <para>
 /// The queue is process-wide because a mount can exist before any window holds it: a page builds its
 /// components and mounts them while the window is still being assembled. Rendering is UI-thread work,
 /// like everything else here, and a second window painting drains the same queue, which is why a mount
@@ -20,6 +31,8 @@ namespace Kolvir.Feature.VirtualDom;
 internal static class RenderQueue
 {
     private static readonly List<ComponentMount> Pending = [];
+    private static readonly List<ComponentMount> Deferred = [];
+    private static readonly HashSet<ComponentMount> RenderedThisFrame = [];
     private static bool _subscribed;
     private static bool _draining;
 
@@ -33,14 +46,34 @@ internal static class RenderQueue
 
     /// <summary>Drops a mount that was disposed before its turn came.</summary>
     /// <param name="mount">The mount to forget.</param>
-    internal static void Forget(ComponentMount mount) => Pending.Remove(mount);
+    internal static void Forget(ComponentMount mount)
+    {
+        Pending.Remove(mount);
+        Deferred.Remove(mount);
+        RenderedThisFrame.Remove(mount);
+    }
 
-    /// <summary>Renders everything queued, once each, in the order the state changed.</summary>
+    /// <summary>Records that a mount rendered during the frame being drained.</summary>
+    /// <param name="mount">The mount that rendered.</param>
+    internal static void RecordMountRender(ComponentMount mount)
+    {
+        if (_draining)
+        {
+            RenderedThisFrame.Add(mount);
+        }
+    }
+
+    /// <summary>Renders everything queued, in passes, until a pass does no work.</summary>
     /// <remarks>
     /// <para>
-    /// The batch is taken before any render runs, because a render can dispose a mount that is still
-    /// waiting its turn - a list that removes a row while both are queued. A disposed mount renders
-    /// nothing, so the batch stays simple.
+    /// Each pass takes its batch before any render in it runs, because a render can dispose a mount
+    /// that is still waiting its turn - a list that removes a row while both are queued. A disposed
+    /// mount, and one whose controls are no longer in the control tree, renders nothing.
+    /// </para>
+    /// <para>
+    /// A mount that already rendered during this frame is put aside for the next frame instead of
+    /// rendering again. That skip is not work: it is why the loop can terminate when the only entries
+    /// left are mounts that have had their turn.
     /// </para>
     /// <para>
     /// A render that throws is largely the mount's to handle - <see cref="ComponentMount"/> swaps in
@@ -59,36 +92,81 @@ internal static class RenderQueue
             return;
         }
 
-        var batch = Pending.ToArray();
-        Pending.Clear();
         _draining = true;
-
-        int next = 0;
+        RenderedThisFrame.Clear();
+        Deferred.Clear();
 
         try
         {
-            for (; next < batch.Length; next++)
+            while (true)
             {
+                var batch = Pending.ToArray();
+                Pending.Clear();
+
+                var didWork = false;
+                int next = 0;
+
                 try
                 {
-                    batch[next].RenderQueued();
+                    for (; next < batch.Length; next++)
+                    {
+                        var mount = batch[next];
+
+                        if (RenderedThisFrame.Contains(mount))
+                        {
+                            Deferred.Add(mount);
+                            continue;
+                        }
+
+                        bool rendered;
+
+                        try
+                        {
+                            rendered = mount.RenderQueued();
+                        }
+                        catch (Exception exception)
+                        {
+                            // The mount cleared its pending flag and tried to render before throwing,
+                            // so it still counts as this frame's one render.
+                            rendered = true;
+                            Application.HandleNativeBoundary(exception);
+                        }
+
+                        if (rendered)
+                        {
+                            RenderedThisFrame.Add(mount);
+                            didWork = true;
+                        }
+                    }
                 }
-                catch (Exception exception)
+                finally
                 {
-                    Application.HandleNativeBoundary(exception);
+                    // If a boundary chose to rethrow, the mounts the loop never reached are still
+                    // marked pending, so they have to go back on the queue or the flag would keep
+                    // them off it.
+                    for (int i = next + 1; i < batch.Length; i++)
+                    {
+                        Pending.Add(batch[i]);
+                    }
+                }
+
+                if (!didWork)
+                {
+                    break;
                 }
             }
         }
         finally
         {
-            _draining = false;
-
-            // If a boundary chose to rethrow, the mounts the loop never reached are still marked
-            // pending, so they have to go back on the queue or the flag would keep them off it.
-            for (int i = next + 1; i < batch.Length; i++)
+            // Mounts skipped because they already rendered this frame belong to the next frame.
+            if (Deferred.Count > 0)
             {
-                Pending.Add(batch[i]);
+                Pending.AddRange(Deferred);
+                Deferred.Clear();
             }
+
+            RenderedThisFrame.Clear();
+            _draining = false;
         }
     }
 

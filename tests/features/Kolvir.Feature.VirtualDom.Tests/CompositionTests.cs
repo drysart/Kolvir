@@ -353,6 +353,107 @@ public sealed class CompositionTests
     }
 
     [TestMethod]
+    public void WorkQueuedDuringAFrameDrainsInTheSameFrame()
+    {
+        // Passing the queue again after each pass is what lets a render that hands another component a
+        // new model show up in the same frame, instead of one frame per component boundary.
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+        var first = new Trigger();
+        var second = new Trigger();
+        var leaf = new Child("before");
+        var holder = new Holder(first, second, leaf);
+        using var mount = VirtualDomRuntime.Mount(host, holder);
+
+        first.OnRender = () => second.SetState();
+        second.OnRender = () => leaf.Change("after");
+        first.SetState();
+
+        scene.Frame();
+
+        Assert.AreEqual(2, first.Renders, "the queued trigger rendered");
+        Assert.AreEqual(2, second.Renders, "the mount it queued rendered in the same frame");
+        Assert.AreEqual(2, leaf.Renders, "and so did the one that was queued in turn");
+        Assert.AreEqual("after", Texts(mount)[2], "the frame shows the work from every pass");
+    }
+
+    [TestMethod]
+    public void AMountQueuedAgainAfterItRenderedWaitsForTheNextFrame()
+    {
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+        var first = new Child("before");
+        var trigger = new Trigger();
+        var late = new Child("late");
+        var holder = new Holder(first, trigger, late);
+        using var mount = VirtualDomRuntime.Mount(host, holder);
+
+        trigger.OnRender = () =>
+        {
+            first.Change("again");
+            late.Change("late again");
+        };
+
+        first.Change("first");
+        trigger.SetState();
+
+        scene.Frame();
+
+        Assert.AreEqual(2, first.Renders, "a mount queued after its turn rendered only once this frame");
+        Assert.AreEqual(2, trigger.Renders);
+        Assert.AreEqual(2, late.Renders, "work queued for a mount that had not rendered yet still ran");
+        Assert.AreEqual("first", Texts(mount)[0], "the skipped mount has to wait for its new state");
+        Assert.AreEqual("late again", Texts(mount)[2]);
+
+        scene.Frame();
+
+        Assert.AreEqual(3, first.Renders, "and the skipped mount renders on the next frame");
+        Assert.AreEqual("again", Texts(mount)[0]);
+    }
+
+    [TestMethod]
+    public void AFreshMountRenderedDuringTheFrameIsNotRenderedAgainInIt()
+    {
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+        var parent = new FreshMountParent();
+        using var mount = VirtualDomRuntime.Mount(host, parent);
+        scene.Frame();
+
+        parent.Show();
+        scene.Frame();
+
+        Assert.AreEqual(1, parent.First!.Renders, "the fresh mount rendered once when it was mounted, and waited on its second request");
+        Assert.AreEqual(1, parent.Second!.Renders);
+
+        scene.Frame();
+
+        Assert.AreEqual(2, parent.First.Renders, "and it renders on the next frame");
+    }
+
+    [TestMethod]
+    public void AMountWhoseControlLeftTheTreeIsANoOp()
+    {
+        var host = new Panel { Dock = DockStyle.Fill };
+        using var scene = Scene.Create(host);
+        var child = new Child("one");
+        var parent = new Parent(child);
+        using var mount = VirtualDomRuntime.Mount(host, parent);
+
+        var control = ChildControls(mount).Single();
+        child.Change("two");
+        Stage(mount).Controls.Remove(control);
+
+        scene.Frame();
+
+        Assert.AreEqual(1, child.Renders, "a mount whose controls are no longer in the tree renders nothing");
+
+        scene.Frame();
+
+        Assert.AreEqual(1, child.Renders, "and it stays forgotten");
+    }
+
+    [TestMethod]
     public void ATextBoxChangeRendersOnlyTheComponentThatOwnsIt()
     {
         // The demo's row in miniature: a child component whose state is a text box's text. Typing
@@ -726,6 +827,62 @@ public sealed class CompositionTests
     /// <summary>What each child is showing, in order, read back from the controls.</summary>
     private static string[] Texts(ComponentMount mount) =>
         [.. Stage(mount).Controls.Select(control => ((Panel)control).Controls.OfType<Label>().First().Text ?? string.Empty)];
+
+    /// <summary>A parent that creates and mounts two components together when shown, once.</summary>
+    private sealed class FreshMountParent : Component
+    {
+        private bool _show;
+
+        internal Trigger? First { get; private set; }
+
+        internal Trigger? Second { get; private set; }
+
+        public override VNode Render()
+        {
+            if (!_show)
+            {
+                return new VPanel { Dock = DockStyle.Fill };
+            }
+
+            var first = new Trigger();
+            var second = new Trigger();
+            second.OnRender = () => first.SetState();
+            First = first;
+            Second = second;
+
+            return new VPanel
+            {
+                Dock = DockStyle.Fill,
+                Children = [new VComponent(first), new VComponent(second)],
+            };
+        }
+
+        internal void Show()
+        {
+            _show = true;
+            SetState();
+        }
+    }
+
+    /// <summary>A component that runs an action each time it renders, so a render can queue another.</summary>
+    private sealed class Trigger : Component
+    {
+        internal Action? OnRender { get; set; }
+
+        internal int Renders { get; private set; }
+
+        public override VNode Render()
+        {
+            Renders++;
+            OnRender?.Invoke();
+
+            return new VPanel
+            {
+                Dock = DockStyle.Top,
+                Children = [new VLabel { Text = "trigger" }],
+            };
+        }
+    }
 
     /// <summary>A component whose whole state is the text it shows.</summary>
     private sealed class Child : Component

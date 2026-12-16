@@ -639,8 +639,10 @@ Three things this gets for free:
 
 - **A data change is a re-render on the next frame, not inside the raise.** The handler calls
   `ComponentMount.Invalidate`, which marks the component and asks for a frame; the render happens at
-  the top of the next frame (`VIRTUAL-DOM.md` section 7.1). So the glitches in section 3.5 cannot reach
-  the screen, and a handler that changes five model values still costs one render.
+  the top of the next frame (`VIRTUAL-DOM.md` section 7.1). A change raised while a frame is already
+  rendering joins that frame's later pass, unless the component has already rendered in it, in which
+  case it waits for the next frame. So the glitches in section 3.5 cannot reach the screen, and a
+  handler that changes five model values still costs one render.
 - **A write during the render cannot loop.** `Invalidate` is refused from inside a render, which
   `IComponent.Render` already states: a render that changed the state has described a tree that is
   already out of date. Changing a *model* from inside a render is not refused by the observables layer
