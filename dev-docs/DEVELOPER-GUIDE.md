@@ -1228,6 +1228,14 @@ panel moves them as a whole: hit testing, focus, selection and drag and drop all
 - Content is measured from the top-left of the viewport, so a child positioned to the left of or
   above it is clipped rather than scrolled to. Lay content out from the origin.
 
+A panel can also notify its owner when it scrolls: `AddScrolledHandler` /
+`RemoveScrolledHandler` (raised by the overridable `OnScrolled()`) runs whenever
+`HorizontalOffset`, `VerticalOffset`, `DisplayHorizontalOffset` or `DisplayVerticalOffset`
+changes. A change that moves several of them together - a snap moves both the assigned and
+displayed pairs - reports once, after the new values have been applied; each frame of a
+displayed motion reports separately. A layout pass that clamps an offset reports once when the
+pass completes, with the offsets it settled on.
+
 `ScrollBar` is also usable on its own, exactly like the WinForms `ScrollBar`. It reports
 `Minimum`, `Maximum`, `Value`, `SmallChange` and `LargeChange`, and distinguishes a change the user
 made (`AddScrollHandler`, raised by the arrows, the track, the thumb and the keyboard) from one the
