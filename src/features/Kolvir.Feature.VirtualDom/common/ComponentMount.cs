@@ -70,6 +70,8 @@ public sealed class ComponentMount : IDisposable
             component.Detach(this);
             throw;
         }
+
+        RenderQueue.RecordMountRender(this);
     }
 
     /// <summary>The component this mount renders.</summary>
@@ -162,14 +164,20 @@ public sealed class ComponentMount : IDisposable
     internal void PlaceIn(int index) => _handle.PlaceIn(index);
 
     /// <summary>Renders the component now, because the frame it was queued for has started.</summary>
-    internal void RenderQueued()
+    /// <returns>True when the mount rendered, false when it had nothing to render.</returns>
+    internal bool RenderQueued()
     {
         if (_disposed || !_pending)
         {
-            return;
+            return false;
         }
 
         _pending = false;
+
+        if (!_handle.IsPresentInTree)
+        {
+            return false;
+        }
 
         try
         {
@@ -187,6 +195,8 @@ public sealed class ComponentMount : IDisposable
             _handle.Update(new RenderFailureNode(exception.Message));
             ReportFailure(exception);
         }
+
+        return true;
     }
 
     private VNode RenderWithFallback()

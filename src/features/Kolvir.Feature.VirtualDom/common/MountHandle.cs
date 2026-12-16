@@ -60,6 +60,33 @@ public sealed class MountHandle : IDisposable
     /// </remarks>
     public bool IsMounted => _isMounted;
 
+    /// <summary>True while the mounted tree's controls are still in the parent they were placed in.</summary>
+    /// <remarks>
+    /// A tree with no controls - an empty fragment, which holds its place for a later render - counts
+    /// as present while it is mounted. One whose controls have been taken out of the parent by
+    /// something else no longer is, and a queued render has nothing left to patch.
+    /// </remarks>
+    internal bool IsPresentInTree
+    {
+        get
+        {
+            if (!_isMounted)
+            {
+                return false;
+            }
+
+            foreach (var root in _roots)
+            {
+                if (root.Control is { } control && !ReferenceEquals(control.Parent, _parent))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+
     /// <summary>How many controls this tree owns in its parent.</summary>
     internal int ControlCount
     {
