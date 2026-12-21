@@ -446,13 +446,12 @@ internal sealed class ScrollBars
         {
             _owner.PerformLayout();
             _owner.Invalidate();
-            NotifyScrolled();
             NotifyOffsetsChanged();
+            NotifyScrolled();
             return;
         }
 
         MoveDisplay();
-        NotifyOffsetsChanged();
     }
 
     /// <summary>
@@ -528,13 +527,12 @@ internal sealed class ScrollBars
         {
             _owner.PerformLayout();
             _owner.Invalidate();
-            NotifyScrolled();
             NotifyOffsetsChanged();
+            NotifyScrolled();
             return;
         }
 
         MoveDisplay();
-        NotifyOffsetsChanged();
     }
 
     /// <summary>
@@ -568,6 +566,13 @@ internal sealed class ScrollBars
         }
 
         _owner.Invalidate();
+
+        // The geometry notification runs before the layout-completed notification because a
+        // handler of the latter may lay out synchronously (lazy layout becoming live does). An
+        // application anchor that keeps its state current from ScrollGeometryChanged must see the
+        // new position before that nested layout captures it, or its restore would put the old
+        // position back and undo exactly the scroll that made the content live.
+        NotifyOffsetsChanged();
         NotifyScrolled();
     }
 
