@@ -673,10 +673,10 @@ public sealed class ScrollAnimationTests : AnimationsTestBase
 
         Assert.AreEqual(190f, panel.VerticalOffset, 0.01f, "the anchor moved the assigned target");
         Assert.AreEqual(
-            beforeLayout,
+            beforeLayout + 40f,
             panel.DisplayVerticalOffset,
             0.01f,
-            "the paint stayed where the glide actually was instead of snapping");
+            "the displayed position moved by the same layout correction, so the visible content did not jump");
         Assert.IsTrue(panel.IsScrollAnimating, "the glide was retargeted, not abandoned");
 
         scene.Harness.Frame(200);
