@@ -645,6 +645,61 @@ public sealed class ScrollAnimationTests : AnimationsTestBase
     // ---- Helpers. ----
 
     /// <summary>A panel with one band of content in it, scrollable on the vertical axis only.</summary>
+    [TestMethod]
+    public void ALayoutAnchorCorrectionRetargetsAnInFlightGlideInsteadOfSnappingOrDrifting()
+    {
+        var band = new Band(300f);
+        var anchor = new ShiftOnLayoutAnchor();
+        var panel = new Panel
+        {
+            Padding = Thickness.Empty,
+            VerticalScroll = ScrollStyle.Automatic,
+            ScrollAnchor = anchor,
+        };
+        panel.Controls.Add(band);
+
+        using var scene = Scene.Create(panel, TwoHundred);
+
+        scene.Wheel(-150f);
+        scene.Harness.Frame(100);
+
+        var beforeLayout = panel.DisplayVerticalOffset;
+        Assert.IsTrue(panel.IsScrollAnimating);
+        Assert.IsTrue(beforeLayout > 0f && beforeLayout < 150f);
+
+        anchor.Shift = 40f;
+        band.Bounds = new SKRect(0f, 0f, 100f, 320f);
+        panel.PerformLayout();
+
+        Assert.AreEqual(190f, panel.VerticalOffset, 0.01f, "the anchor moved the assigned target");
+        Assert.AreEqual(
+            beforeLayout,
+            panel.DisplayVerticalOffset,
+            0.01f,
+            "the paint stayed where the glide actually was instead of snapping");
+        Assert.IsTrue(panel.IsScrollAnimating, "the glide was retargeted, not abandoned");
+
+        scene.Harness.Frame(200);
+
+        Assert.AreEqual(190f, panel.DisplayVerticalOffset, 0.01f, "and it lands on the corrected anchor target");
+        Assert.IsFalse(panel.IsScrollAnimating);
+    }
+
+    private sealed class ShiftOnLayoutAnchor : ScrollAnchor
+    {
+        public float Shift { get; set; }
+
+        public override object? Capture(Panel panel) => null;
+
+        public override void Restore(Panel panel, object? state)
+        {
+            if (Shift != 0f)
+            {
+                panel.ScrollTo(panel.HorizontalOffset, panel.VerticalOffset + Shift);
+            }
+        }
+    }
+
     private static Panel Panel()
     {
         var panel = new Panel

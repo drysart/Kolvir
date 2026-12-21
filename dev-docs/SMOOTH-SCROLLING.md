@@ -310,10 +310,13 @@ twice. The motion's last frame may be deduped as unchanged; that is intended, an
 frame - is what announces the landing.
 
 **D9. No takeover happens inside a layout pass.** While `_layingOut` is set
-(`ScrollBars.cs:218`), `ScrollTo` does not invoke the handler and snaps as today. That is what
-keeps `ScrollAnchor` correct without teaching the anchor anything: its `Restore` runs inside
-`Layout`'s `settled` callback (`:296`) and calls the public `ScrollTo`, so it lands on the assigned
-position and the display follows, and prepending content to a bottom-pinned log does not glide.
+(`ScrollBars.cs:218`), `ScrollTo` does not invoke the handler. With no display owner it snaps as
+today, so an anchor restore lands on its assigned position and the display follows. When a display
+owner is already active, the pass updates only the assigned target and leaves the displayed pair
+where the glide actually is; `ScrollGeometryChanged` lets `ScrollAnimationState` retarget from that
+displayed position to the corrected target on the next frames. This keeps `ScrollAnchor` correct
+during an in-flight glide without snapping the paint or letting the old glide drag it off the
+corrected anchor.
 
 The same rule covers the plain clamp at the end of `Layout` (`:298-304`): there is no request to
 raise there, so after clamping the assigned pair the container clamps the displayed pair into the

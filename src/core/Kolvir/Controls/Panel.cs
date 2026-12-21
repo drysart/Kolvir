@@ -43,6 +43,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     private float _scaleFactor = 1f;
 
     private Action<object>? _scrolled;
+    private Action<object>? _scrollGeometryChanged;
     private float _reportedHorizontalOffset;
     private float _reportedVerticalOffset;
     private float _reportedDisplayHorizontalOffset;
@@ -83,7 +84,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     {
         _scroll = new ScrollBars(this)
         {
-            OffsetsChanged = NotifyScrolledIfChanged,
+            OffsetsChanged = NotifyScrollGeometryChangedAfterMovement,
         };
     }
 
@@ -262,6 +263,55 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
 
     /// <summary>The client area left over once the visible scrollbars are accounted for.</summary>
     public SKRect ViewportRect => _scroll.Viewport;
+
+    /// <summary>The maximum horizontal scroll offset, in the content space the children are laid out in.</summary>
+    public float HorizontalScrollRange => MaxHorizontalOffset;
+
+    /// <summary>The maximum vertical scroll offset, in the content space the children are laid out in.</summary>
+    public float VerticalScrollRange => MaxVerticalOffset;
+
+    /// <summary>
+    /// The part of the scrolled content currently visible through the viewport, in the content
+    /// coordinate space the children are laid out in.
+    /// </summary>
+    /// <remarks>
+    /// The rectangle uses the displayed offsets, so it describes what is painted now, including
+    /// <see cref="ScaleFactor"/>, the frame, padding and the scrollbar gutters. It is empty before
+    /// the panel has been laid out.
+    /// </remarks>
+    public SKRect VisibleContentRect => GetVisibleContentRect(DisplayHorizontalOffset, DisplayVerticalOffset);
+
+    /// <summary>
+    /// The part of the scrolled content that would be visible through the viewport at the given
+    /// offsets, in the content coordinate space the children are laid out in.
+    /// </summary>
+    /// <param name="horizontalOffset">The horizontal offset, in content space.</param>
+    /// <param name="verticalOffset">The vertical offset, in content space.</param>
+    /// <remarks>
+    /// The result is in the same space as a child's arranged bounds and a <see cref="StackPanel"/>'s
+    /// layout slots. Passing <see cref="HorizontalOffset"/> and <see cref="VerticalOffset"/> asks
+    /// where the viewport would be at the assigned target without waiting for a displayed motion to
+    /// arrive there.
+    /// </remarks>
+    public SKRect GetVisibleContentRect(float horizontalOffset, float verticalOffset)
+    {
+        var viewport = _scroll.Viewport;
+
+        if (_scaleFactor == 1f)
+        {
+            return new SKRect(
+                viewport.Left + horizontalOffset,
+                viewport.Top + verticalOffset,
+                viewport.Right + horizontalOffset,
+                viewport.Bottom + verticalOffset);
+        }
+
+        return new SKRect(
+            viewport.Left / _scaleFactor + horizontalOffset,
+            viewport.Top / _scaleFactor + verticalOffset,
+            viewport.Right / _scaleFactor + horizontalOffset,
+            viewport.Bottom / _scaleFactor + verticalOffset);
+    }
 
     /// <summary>
     /// The size of the area the scrolled content is shown through: the client area with the padding
@@ -470,6 +520,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
         }
 
         NotifyScrolledIfChanged();
+        OnScrollGeometryChanged();
     }
 
     /// <summary>
@@ -595,6 +646,46 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     }
 
     /// <summary>
+    /// Adds a handler that runs after a layout pass settles or a scroll changes the panel's scroll
+    /// geometry.
+    /// </summary>
+    /// <param name="handler">The handler, which receives the panel.</param>
+    /// <returns>A subscription that removes the handler when it is disposed.</returns>
+    /// <remarks>
+    /// <para>
+    /// This is the notification for callers that need to know the viewport or content geometry may
+    /// have changed, not only an offset. It runs after the panel has arranged its content, restored
+    /// or clamped its offsets, refreshed scrollbar visibility and repaired the arranged band, and
+    /// after any non-layout scroll including each frame of a displayed motion.
+    /// </para>
+    /// <para>
+    /// A completed layout reports even when offsets, viewport size and extent happen to be unchanged,
+    /// because the content within them may have changed size or order. A non-layout update reports
+    /// only when an assigned or displayed offset changed. A pass reports once; handlers run in the
+    /// order they were added and after the new values are in place, so they may read the panel's
+    /// geometry and request another layout without seeing a half-arranged tree.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="handler"/> is null.</exception>
+    public IDisposable AddScrollGeometryChangedHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _scrollGeometryChanged += handler;
+        return new HandlerToken<Action<object>>(RemoveScrollGeometryChangedHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddScrollGeometryChangedHandler"/> added.</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="handler"/> is null.</exception>
+    public void RemoveScrollGeometryChangedHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _scrollGeometryChanged -= handler;
+    }
+
+    /// <summary>Raises the scroll geometry changed event.</summary>
+    protected virtual void OnScrollGeometryChanged() => _scrollGeometryChanged?.Invoke(this);
+
+    /// <summary>
     /// Raises the scrolled event, allowing a handler to react to a change in any of the panel's
     /// scroll offsets.
     /// </summary>
@@ -604,11 +695,12 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     /// Raises the scrolled event when any offset differs from the one last reported, and remembers
     /// the current values. Suppressed during a layout pass, which reports once it completes.
     /// </summary>
-    private void NotifyScrolledIfChanged()
+    /// <returns>True when the offsets changed and <see cref="OnScrolled"/> ran.</returns>
+    private bool NotifyScrolledIfChanged()
     {
         if (_layingOut)
         {
-            return;
+            return false;
         }
 
         var horizontal = HorizontalOffset;
@@ -621,7 +713,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
             displayHorizontal == _reportedDisplayHorizontalOffset &&
             displayVertical == _reportedDisplayVerticalOffset)
         {
-            return;
+            return false;
         }
 
         _reportedHorizontalOffset = horizontal;
@@ -629,6 +721,16 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
         _reportedDisplayHorizontalOffset = displayHorizontal;
         _reportedDisplayVerticalOffset = displayVertical;
         OnScrolled();
+        return true;
+    }
+
+    /// <summary>Reports a non-layout scroll that changed an offset, including the richer geometry notification.</summary>
+    private void NotifyScrollGeometryChangedAfterMovement()
+    {
+        if (NotifyScrolledIfChanged())
+        {
+            OnScrollGeometryChanged();
+        }
     }
 
     /// <summary>
