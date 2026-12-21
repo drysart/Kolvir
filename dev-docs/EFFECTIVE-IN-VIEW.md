@@ -269,7 +269,37 @@ until a feature subscribes to it. In packaging it is rung 3: the implementation 
 all. Section 4 of FEATURE-COST-POLICY.md requires a rung-3 feature's surface to be extension members,
 which is exactly what this is - an extension property and a pair of handler methods.
 
-## 9. Tests
+## 9. Lazy layout wrapper
+
+`LazyLayout` is the feature's control: a single-child wrapper that keeps its child out of measure,
+layout and painting until the wrapper's `EffectiveInView` is first true. The wrapper reports
+`SpeculativeSize` while it is lazy, so its container can give it a rectangle to be seen in before the
+child has been measured. Once a completed pass settles the wrapper in view, the child is made live
+for good: the wrapper measures as the child and arranges and paints it, and scrolling the wrapper
+back out does not put it back to sleep.
+
+The wrapper registers with the feature's own watched set when it is constructed. The watched
+dispatch has an internal observed callback that also fires for the first pass that establishes the
+wrapper in view - the public change handler stays silent for that baseline as it always does. The
+callback makes the wrapper live and runs one layout pass so the wrapper's new size and the child's
+arrangement land immediately; while that pass runs, the other wrappers the same dispatch found in
+view transition through the pending flag in one pass rather than one pass each. A wrapper painted
+after a bounds or visibility change without a whole-tree pass checks the property at paint time as a
+fallback.
+
+Core gained one internal seam for it: `Control.DefersChild(Control)`, asked before a pass walks a
+child's subtree or resolves its length requests. A deferred child is still an ordinary member of
+`Controls` - host attachment, inheritance, disposal and `Parent` all work - but its request lengths
+cannot measure it behind the wrapper's back, and it is excluded from hit testing, the Tab order and
+painting by the wrapper's overrides.
+
+On the virtual-DOM side, `LazyLayout.Child` is a settable control-typed property, which the
+generator already treats as a creating property slot: `VLazyLayout.Child` is
+`IVNodeFor<Control>?`, so any generated control node can be assigned to it. The reconciler creates
+that node's control, assigns it to `Child`, and patches it in place on later renders; the wrapper's
+setter is what adds the control to its own `Controls`.
+
+## 10. Tests
 
 `tests/features/Kolvir.Feature.EffectiveInView.Tests` runs on every platform and needs no display.
 It covers, among others:
@@ -294,7 +324,7 @@ none for a paint with nothing to arrange, one for a queued arrangement, one for 
 none for the pass a handler starts, and the two no-root cases - nothing for a host with neither a
 tree nor a menu bar, one for a menu bar with no tree below it.
 
-## 10. Decisions
+## 11. Decisions
 
 - The window's shown and closed state is not part of the answer; `IsDisplayed` is the window-manager
   question and the docs say to combine them.

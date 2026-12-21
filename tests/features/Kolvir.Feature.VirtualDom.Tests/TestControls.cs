@@ -1,4 +1,5 @@
 using Kolvir;
+using Kolvir.Feature.InView;
 
 namespace Kolvir.Feature.VirtualDom.Tests;
 
@@ -23,4 +24,5 @@ namespace Kolvir.Feature.VirtualDom.Tests;
 [VirtualDom(typeof(NoteControl), Name = "Note")]
 [VirtualDom(typeof(SlotControl), Name = "Slot")]
 [VirtualDom(typeof(HostControl), Name = "Host")]
+[VirtualDom(typeof(LazyLayout))]
 internal partial class TestControls;

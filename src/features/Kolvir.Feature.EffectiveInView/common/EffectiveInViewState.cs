@@ -46,7 +46,9 @@ internal sealed class EffectiveInViewState
     private long _epoch;
     private bool _hasBaseline;
     private bool _reported;
+    private bool _pending;
     private Action<object>? _changed;
+    private Action<object>? _observed;
 
     private EffectiveInViewState(Control control) =>
         control.AddBoundsChangedHandler(OnBoundsChanged);
@@ -60,7 +62,7 @@ internal sealed class EffectiveInViewState
         // last pass said, and a control with no host has no geometry to reason about.
         var host = control.Host;
 
-        if (host is null || !control.EffectiveVisible)
+        if (host is null || !control.EffectiveVisible || IsDeferredByAncestor(control))
         {
             return false;
         }
@@ -124,7 +126,7 @@ internal sealed class EffectiveInViewState
 
         state._changed -= handler;
 
-        if (state._changed is null)
+        if (!state.IsWatched)
         {
             // With nobody listening there is no baseline to compare against: the next registration
             // observes afresh rather than reporting everything that happened in the gap.
@@ -133,6 +135,70 @@ internal sealed class EffectiveInViewState
             _hasWatchers = !IsWatchedEmpty();
         }
     }
+
+    /// <summary>
+    /// Adds an internal observer that is told whenever a pass settles with the control in view,
+    /// including the first pass that establishes it - unlike the public change handler, which is
+    /// silent for that baseline. A lazy wrapper uses this to learn that its speculative rectangle
+    /// was actually on screen so it can make its child live.
+    /// </summary>
+    /// <param name="control">The control to watch.</param>
+    /// <param name="handler">The handler to add; it receives the control.</param>
+    /// <returns>A token that removes the handler when disposed.</returns>
+    internal static IDisposable AddObservedHandler(Control control, Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+
+        var state = States.GetValue(control, static owner => new EffectiveInViewState(owner));
+        state._observed += handler;
+
+        if (!Watched.TryGetValue(control, out _))
+        {
+            Watched.Add(control, state);
+        }
+
+        _hasWatchers = true;
+        EnsureSubscribed();
+
+        if (control.Host is { } host)
+        {
+            EnsureHostWatch(host);
+        }
+
+        return new HandlerToken<Action<object>>(removed => RemoveObservedHandler(control, removed), handler);
+    }
+
+    /// <summary>Removes an observer added by <see cref="AddObservedHandler"/>.</summary>
+    /// <param name="control">The control watched by the observer.</param>
+    /// <param name="handler">The observer to remove.</param>
+    internal static void RemoveObservedHandler(Control control, Action<object> handler)
+    {
+        if (!States.TryGetValue(control, out var state))
+        {
+            return;
+        }
+
+        state._observed -= handler;
+
+        if (!state.IsWatched)
+        {
+            state._hasBaseline = false;
+            Watched.Remove(control);
+            _hasWatchers = !IsWatchedEmpty();
+        }
+    }
+
+    /// <summary>Whether the last completed pass settled <paramref name="control"/> in view while it is being observed.</summary>
+    /// <param name="control">The control to ask about.</param>
+    /// <returns>
+    /// True from the moment a pass computes the control's value until the observer for that pass has
+    /// run. A layout pass the observer itself starts can read it to make every other newly-visible
+    /// control live in the same pass rather than one pass each.
+    /// </returns>
+    internal static bool IsPendingObserved(Control control) =>
+        States.TryGetValue(control, out var state) && state._pending;
+
+    private bool IsWatched => _changed is not null || _observed is not null;
 
     /// <summary>Drops every cached answer and every subscription. For the test suite only.</summary>
     internal static void ResetForTests()
@@ -156,6 +222,25 @@ internal sealed class EffectiveInViewState
 
         var snapshot = InViewSnapshot.Build(host, [control]);
         return snapshot.Evaluate(control);
+    }
+
+    /// <summary>
+    /// True when a lazy ancestor is deliberately keeping <paramref name="control"/> out of layout
+    /// and painting, so it cannot be on screen yet whatever its own rectangle says.
+    /// </summary>
+    private static bool IsDeferredByAncestor(Control control)
+    {
+        var child = control;
+
+        for (var parent = control.Parent; parent is not null; child = parent, parent = parent.Parent)
+        {
+            if (parent.DefersChild(child))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void OnBoundsChanged(object sender)
@@ -216,7 +301,7 @@ internal sealed class EffectiveInViewState
 
             foreach (var pair in Watched)
             {
-                if (pair.Value._changed is null)
+                if (!pair.Value.IsWatched)
                 {
                     stale.Add((pair.Key, pair.Value));
                     continue;
@@ -266,17 +351,24 @@ internal sealed class EffectiveInViewState
 
             var snapshot = InViewSnapshot.Build(host, targets);
             var changes = new List<(Control Control, EffectiveInViewState State)>();
+            var observed = new List<(Control Control, EffectiveInViewState State)>();
 
             // Every value is settled before any handler runs, so a handler that reads another watched
             // control sees the same pass, and one handler cannot change the inputs of another.
             foreach (var (control, state) in states)
             {
-                bool value = snapshot.Evaluate(control);
+                bool value = !IsDeferredByAncestor(control) && snapshot.Evaluate(control);
 
                 state._value = value;
                 state._hasValue = true;
                 state._epoch = _geometryEpoch;
                 _computeCount++;
+
+                if (measurable && value && state._observed is not null)
+                {
+                    state._pending = true;
+                    observed.Add((control, state));
+                }
 
                 if (!state._hasBaseline)
                 {
@@ -302,6 +394,7 @@ internal sealed class EffectiveInViewState
                 state._value = false;
                 state._hasValue = true;
                 state._epoch = _geometryEpoch;
+                state._pending = false;
                 changes.Add((control, state));
             }
 
@@ -325,6 +418,26 @@ internal sealed class EffectiveInViewState
                 }
 
                 state._changed?.Invoke(control);
+            }
+
+            try
+            {
+                foreach (var (control, state) in observed)
+                {
+                    if (control.Host is null || !ReferenceEquals(control.Host, host))
+                    {
+                        continue;
+                    }
+
+                    state._observed?.Invoke(control);
+                }
+            }
+            finally
+            {
+                foreach (var (_, state) in observed)
+                {
+                    state._pending = false;
+                }
             }
         }
         finally
