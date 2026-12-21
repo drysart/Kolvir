@@ -555,6 +555,14 @@ internal sealed class ScrollBars
     {
         _childOffset = new SKPoint(-_displayHorizontal, -_displayVertical);
         PlaceBars();
+        _owner.Invalidate();
+
+        // The geometry notification runs first because both of the calls below can lay out
+        // synchronously - band repair here, and lazy layout becoming live from the layout-completed
+        // handler. An application anchor that keeps its state current from ScrollGeometryChanged
+        // must see the new position before either pass captures it, or its restore would put the
+        // old position back and undo exactly the scroll that made the content visible.
+        NotifyOffsetsChanged();
 
         // The content moved under a fixed viewport, which is not a layout pass: a container that
         // arranges only what can be seen hears about it here, so the children the scroll brought
@@ -565,14 +573,6 @@ internal sealed class ScrollBars
             panel.OnContentMoved();
         }
 
-        _owner.Invalidate();
-
-        // The geometry notification runs before the layout-completed notification because a
-        // handler of the latter may lay out synchronously (lazy layout becoming live does). An
-        // application anchor that keeps its state current from ScrollGeometryChanged must see the
-        // new position before that nested layout captures it, or its restore would put the old
-        // position back and undo exactly the scroll that made the content live.
-        NotifyOffsetsChanged();
         NotifyScrolled();
     }
 

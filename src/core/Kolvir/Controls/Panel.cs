@@ -655,8 +655,10 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     /// <para>
     /// This is the notification for callers that need to know the viewport or content geometry may
     /// have changed, not only an offset. It runs after the panel has arranged its content, restored
-    /// or clamped its offsets, refreshed scrollbar visibility and repaired the arranged band, and
-    /// after any non-layout scroll including each frame of a displayed motion.
+    /// or clamped its offsets and refreshed scrollbar visibility, and after a layout has repaired
+    /// its arranged band. A non-layout scroll reports after the new displayed offset and bars are in
+    /// place, including each frame of a displayed motion, and before any band-repair layout that
+    /// movement starts.
     /// </para>
     /// <para>
     /// A completed layout reports even when offsets, viewport size and extent happen to be unchanged,
@@ -666,9 +668,10 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     /// geometry and request another layout without seeing a half-arranged tree.
     /// </para>
     /// <para>
-    /// A non-layout scroll reports geometry before the host raises the layout-completed notification.
-    /// That lets an anchor refresh its stored position here before a layout-completed handler - lazy
-    /// layout becoming live, for example - runs a synchronous layout that captures the anchor.
+    /// A non-layout scroll reports geometry before any synchronous layout its movement can start:
+    /// before a container repairs its arranged band, and before the host raises the layout-completed
+    /// notification. That lets an anchor refresh its stored position here before such a pass captures
+    /// it. If the band repair runs a layout, that pass reports geometry again when it settles.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="handler"/> is null.</exception>

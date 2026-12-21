@@ -258,7 +258,11 @@ public sealed class ScrollAnchorTests : HeadlessTestBase
     [TestMethod]
     public void AScrollThatMakesLazyContentLiveKeepsItsAnchorStateCurrent()
     {
-        var panel = Scrolling();
+        var panel = new StackPanel
+        {
+            Padding = Thickness.Empty,
+            VerticalScroll = ScrollStyle.Automatic,
+        };
         panel.Controls.Add(Block(600f));
 
         var anchor = new GeometryFollowingAnchor();
@@ -266,9 +270,9 @@ public sealed class ScrollAnchorTests : HeadlessTestBase
 
         using var scene = HeadlessScene.Create(panel, 200f, 100f);
 
-        panel.ScrollTo(0f, 500f);
         anchor.Offset = 500f;
         panel.AddScrollGeometryChangedHandler(_ => anchor.Offset = panel.VerticalOffset);
+        panel.ScrollTo(0f, 500f);
 
         bool nestedLayoutPending = true;
         using var layoutSubscription = UiHost.AddLayoutCompletedHandler(_ =>
@@ -290,9 +294,13 @@ public sealed class ScrollAnchorTests : HeadlessTestBase
     }
 
     [TestMethod]
-    public void ATrackClickThatMakesLazyContentLiveDoesNotGetUndoneByTheNestedLayout()
+    public void ATrackClickThatCrossesTheArrangedBandDoesNotSnapBack()
     {
-        var panel = Scrolling();
+        var panel = new StackPanel
+        {
+            Padding = Thickness.Empty,
+            VerticalScroll = ScrollStyle.Automatic,
+        };
         panel.Controls.Add(Block(600f));
 
         var anchor = new GeometryFollowingAnchor();
@@ -300,30 +308,60 @@ public sealed class ScrollAnchorTests : HeadlessTestBase
 
         using var scene = HeadlessScene.Create(panel, 200f, 100f);
 
-        panel.ScrollTo(0f, 500f);
         anchor.Offset = 500f;
         panel.AddScrollGeometryChangedHandler(_ => anchor.Offset = panel.VerticalOffset);
+        panel.ScrollTo(0f, 500f);
 
         var bar = panel.VerticalScrollBar!;
         var origin = bar.GetPositionInHost();
 
-        bool nestedLayoutPending = true;
-        using var layoutSubscription = UiHost.AddLayoutCompletedHandler(_ =>
-        {
-            if (nestedLayoutPending)
-            {
-                nestedLayoutPending = false;
-                scene.Host.PerformLayout();
-            }
-        });
+        var pagePoint = new SKPoint(origin.X + (bar.Width / 2f), origin.Y + bar.TrackRect.Top + 4f);
 
-        scene.ClickAt(new SKPoint(origin.X + (bar.Width / 2f), origin.Y + bar.TrackRect.Top + 4f));
+        scene.ClickAt(pagePoint);
+        Assert.AreEqual(400f, panel.VerticalOffset, 0.5f, "the first page moves within the arranged band");
 
+        scene.ClickAt(pagePoint);
         Assert.AreEqual(
-            400f,
+            300f,
             panel.VerticalOffset,
             0.5f,
-            "the page click must survive the lazy-layout pass its own notification starts");
+            "the next page crosses the band, and the band-repair layout must keep the updated anchor");
+    }
+
+    [TestMethod]
+    public void AThumbDragThatCrossesTheArrangedBandDoesNotSnapBack()
+    {
+        var panel = new StackPanel
+        {
+            Padding = Thickness.Empty,
+            VerticalScroll = ScrollStyle.Automatic,
+        };
+        panel.Controls.Add(Block(600f));
+
+        var anchor = new GeometryFollowingAnchor();
+        panel.ScrollAnchor = anchor;
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+
+        anchor.Offset = 500f;
+        panel.AddScrollGeometryChangedHandler(_ => anchor.Offset = panel.VerticalOffset);
+        panel.ScrollTo(0f, 500f);
+
+        var bar = panel.VerticalScrollBar!;
+        var origin = bar.GetPositionInHost();
+        var start = new SKPoint(origin.X + bar.ThumbRect.MidX, origin.Y + bar.ThumbRect.MidY);
+        var dragged = new SKPoint(start.X, start.Y - 30f);
+
+        scene.Host.ProcessMouseMove(start);
+        scene.Host.ProcessMouseDown(start);
+        scene.Host.ProcessMouseMove(dragged);
+
+        var afterMove = panel.VerticalOffset;
+        Assert.IsTrue(afterMove < 400f, $"the drag should cross the arranged band, got {afterMove}");
+
+        scene.Host.ProcessMouseUp(dragged);
+
+        Assert.AreEqual(afterMove, panel.VerticalOffset, 0.5f, "the thumb must stay where the drag put it");
     }
 
     [TestMethod]
