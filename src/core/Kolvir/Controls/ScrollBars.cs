@@ -376,8 +376,20 @@ internal sealed class ScrollBars
         _verticalOffset = vertical;
 
         // In a layout pass there is no hand-over: an anchor restoring the offset inside one lands on
-        // the target and the paint follows it, because a pass cannot wait for a motion.
-        if (!_layingOut && _scrollRequested is not null && _scrollRequested(new ScrollRequest(cause, horizontal, vertical)))
+        // the target. If an owner is already driving the display, the pass only moves the assigned
+        // target and leaves the displayed pair alone so the owner can retarget from what is on
+        // screen. With no owner the paint follows the target immediately, as it always did.
+        if (_layingOut)
+        {
+            if (!_displayOwned)
+            {
+                SnapDisplay();
+            }
+
+            return;
+        }
+
+        if (_scrollRequested is not null && _scrollRequested(new ScrollRequest(cause, horizontal, vertical)))
         {
             _displayOwned = true;
             NotifyOffsetsChanged();

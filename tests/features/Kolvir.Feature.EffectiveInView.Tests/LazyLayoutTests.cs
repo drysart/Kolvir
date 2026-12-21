@@ -269,6 +269,87 @@ public sealed class LazyLayoutTests : InViewTestBase
         Assert.AreEqual(0, child.MeasureCount);
     }
 
+    [TestMethod]
+    public void ALazyActivationReportsSettledStackGeometry()
+    {
+        var stack = new StackPanel
+        {
+            Padding = new Thickness(0f),
+            VerticalScroll = ScrollStyle.Always,
+            BackColor = SKColors.White,
+        };
+
+        var rows = new List<SpyControl>();
+        for (int index = 0; index < 50; index++)
+        {
+            var child = new SpyControl { PreferredSize = new SKSize(80f, 100f) };
+            rows.Add(child);
+            stack.Controls.Add(new LazyLayout
+            {
+                Child = child,
+                SpeculativeSize = new SKSize(100f, 40f),
+            });
+        }
+
+        using var scene = new InViewScene(stack, 200f, 100f);
+
+        var liveBefore = rows.Count(child => child.MeasureCount > 0);
+        var events = 0;
+        stack.AddScrollGeometryChangedHandler(_ => events++);
+
+        // Bring fresh rows into the viewport. They become live in the follow-up layout that the
+        // EffectiveInView dispatch starts, which the host's global notification suppresses.
+        stack.ScrollTo(0f, 500f);
+
+        Assert.IsTrue(
+            rows.Count(child => child.MeasureCount > 0) > liveBefore,
+            "new rows entered view and became live");
+        Assert.IsTrue(events > 0, "the panel reported geometry after the nested layout pass settled");
+        Assert.IsTrue(
+            stack.ScrollExtent.Height > 50 * 40f,
+            $"the live rows should have grown past the speculative extent: {stack.ScrollExtent.Height}");
+    }
+
+    [TestMethod]
+    public void ALiveLazyWrapperFollowsALabelHeightChange()
+    {
+        var root = new Panel
+        {
+            Padding = new Thickness(0f),
+            VerticalScroll = ScrollStyle.Always,
+        };
+
+        var label = new Label
+        {
+            Width = 80f,
+            WrapText = true,
+            Text = "short",
+        };
+
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 0f, 100f, 30f),
+            Child = label,
+            SpeculativeSize = new SKSize(100f, 30f),
+        };
+
+        root.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(root, 200f, 150f);
+
+        Assert.IsTrue(wrapper.IsLive);
+        var initialHeight = wrapper.Bounds.Height;
+        Assert.IsTrue(initialHeight > 0f);
+
+        label.Text = string.Join(' ', Enumerable.Repeat("wrapping", 80));
+        scene.Layout();
+
+        Assert.IsTrue(
+            wrapper.Bounds.Height > initialHeight,
+            $"the live wrapper should take the label's new height: {wrapper.Bounds.Height} vs {initialHeight}");
+    }
+
     private sealed class SpyControl : Control
     {
         public SKSize PreferredSize { get; set; }

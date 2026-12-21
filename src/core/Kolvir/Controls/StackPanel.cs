@@ -184,6 +184,95 @@ public class StackPanel : Panel
     }
 
     /// <summary>
+    /// The full layout box the last completed run gave <paramref name="child"/>, including its margin,
+    /// in the stack's content coordinates.
+    /// </summary>
+    /// <remarks>
+    /// The run works out a slot for every visible, non-docked child before band culling decides
+    /// whether to arrange that child's subtree. This reads the run's own slot, so it is correct even
+    /// when the child was skipped by culling and its <see cref="Control.Bounds"/> is stale. Returns
+    /// false before the first completed arrangement and when the child is not part of the run.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="child"/> is null.</exception>
+    public bool TryGetChildBounds(Control child, out SKRect bounds)
+    {
+        ArgumentNullException.ThrowIfNull(child);
+        bounds = default;
+
+        if (!_runValid)
+        {
+            return false;
+        }
+
+        for (int slot = 0; slot < _run.Count; slot++)
+        {
+            if (ReferenceEquals(Controls[_run[slot]], child))
+            {
+                bounds = OuterBoundsOf(slot);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Finds the bottom-most vertical run child whose outer top is before <paramref name="contentY"/>.
+    /// </summary>
+    /// <param name="contentY">A vertical position in the stack's content coordinates.</param>
+    /// <param name="child">The selected child, or null when the position is before the first child.</param>
+    /// <param name="bounds">The selected child's full run box, including its margin.</param>
+    /// <returns>True when a child was found; false for a horizontal stack, before layout, or before the first child.</returns>
+    /// <remarks>
+    /// The top comparison is strict, so an item starting exactly at <paramref name="contentY"/> is
+    /// not selected. A position in the spacing after an item selects the preceding item, which is
+    /// what an anchor needs to preserve a viewport whose bottom lies in that gap. The search is over
+    /// the run's own slots, so it works for children band culling left unarranged.
+    /// </remarks>
+    public bool TryGetChildAtOrBefore(float contentY, out Control? child, out SKRect bounds)
+    {
+        child = null;
+        bounds = default;
+
+        if (!_runValid || Orientation != StackOrientation.Vertical || _run.Count == 0)
+        {
+            return false;
+        }
+
+        int low = 0;
+        int high = _run.Count - 1;
+        int found = -1;
+
+        while (low <= high)
+        {
+            int mid = low + ((high - low) / 2);
+            var outer = OuterBoundsOf(mid);
+
+            if (outer.Top < contentY)
+            {
+                found = mid;
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid - 1;
+            }
+        }
+
+        if (found < 0)
+        {
+            return false;
+        }
+
+        child = Controls[_run[found]];
+        bounds = OuterBoundsOf(found);
+        return true;
+    }
+
+    private SKRect OuterBoundsOf(int runSlot) =>
+        Geometry.Inflate(_runSlots[runSlot], Controls[_run[runSlot]].Margin);
+
+    /// <summary>
     /// Reports where the line this stack puts its children on would sit at <paramref name="size"/>,
     /// measured from the stack's top edge, so a flagged container around this stack lines the
     /// nested row's text up with the siblings beside it.

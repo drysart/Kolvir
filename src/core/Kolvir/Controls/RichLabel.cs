@@ -566,6 +566,7 @@ public class RichLabel : Control
     private void InvalidateLayout()
     {
         ClearLayoutCache();
+        RequestLayout();
         PerformLayout();
         Invalidate();
     }

@@ -172,6 +172,90 @@ public sealed class ScrollAnchorTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void AChatStyleAnchorKeepsItsMessageEvenWhenTheMessageMovesOutOfTheArrangedBand()
+    {
+        var stream = new StackPanel
+        {
+            Padding = Thickness.Empty,
+            VerticalScroll = ScrollStyle.Automatic,
+        };
+
+        var rows = new List<Control>();
+        for (int i = 0; i < 60; i++)
+        {
+            var row = Block(50f);
+            rows.Add(row);
+            stream.Controls.Add(row);
+        }
+
+        var anchor = new MessageAnchor();
+        stream.ScrollAnchor = anchor;
+
+        using var scene = HeadlessScene.Create(stream, 200f, 100f);
+
+        stream.ScrollTo(0f, 1440f);
+        Assert.IsTrue(stream.TryGetChildBounds(rows[30], out var initialBounds));
+        Assert.AreEqual(10f, initialBounds.Bottom - stream.VisibleContentRect.Bottom, 0.5f, "the anchor row is clipped by 10 px");
+
+        anchor.Message = rows[30];
+        anchor.Delta = 10f;
+
+        var inserted = Block(50f);
+        stream.Controls.Insert(0, inserted);
+
+        for (int i = 0; i < 9; i++)
+        {
+            stream.Controls.Insert(0, Block(50f));
+        }
+
+        stream.PerformLayout();
+
+        Assert.AreEqual(
+            1940f,
+            stream.VerticalOffset,
+            0.5f,
+            "the message shifted 500 px out of the old band, but its slot was still current");
+        Assert.IsTrue(stream.TryGetChildBounds(rows[30], out var anchoredBounds));
+        Assert.AreEqual(
+            10f,
+            anchoredBounds.Bottom - stream.VisibleContentRect.Bottom,
+            0.5f,
+            "and the same clipped amount is preserved");
+    }
+
+    [TestMethod]
+    public void AChatStyleAnchorGoesToTheTopWhenItsMessageIsGone()
+    {
+        var stream = new StackPanel
+        {
+            Padding = Thickness.Empty,
+            VerticalScroll = ScrollStyle.Automatic,
+        };
+
+        var rows = new List<Control>();
+        for (int i = 0; i < 30; i++)
+        {
+            var row = Block(50f);
+            rows.Add(row);
+            stream.Controls.Add(row);
+        }
+
+        var anchor = new MessageAnchor();
+        stream.ScrollAnchor = anchor;
+
+        using var scene = HeadlessScene.Create(stream, 200f, 100f);
+
+        stream.ScrollTo(0f, 700f);
+        anchor.Message = rows[15];
+        anchor.Delta = 10f;
+
+        stream.Controls.Remove(rows[15]);
+        stream.PerformLayout();
+
+        Assert.AreEqual(0f, stream.VerticalOffset, 0.5f);
+    }
+
+    [TestMethod]
     public void ClientSizeIsTheContentAreaInTheChildrensSpace()
     {
         var panel = Scrolling();
@@ -277,6 +361,34 @@ public sealed class ScrollAnchorTests : HeadlessTestBase
             var width = MathF.Max(1f, MathF.Min(900f, availableSize.Width));
             var lines = MathF.Max(1f, MathF.Ceiling(900f / width));
             return new SKSize(width, lines * 100f);
+        }
+    }
+
+    /// <summary>A minimal application-owned anchor that resolves its row through the stack's slots.</summary>
+    private sealed class MessageAnchor : ScrollAnchor
+    {
+        public Control? Message { get; set; }
+
+        public float Delta { get; set; }
+
+        public override object? Capture(Panel panel) => (Message, Delta);
+
+        public override void Restore(Panel panel, object? state)
+        {
+            if (state is not (Control message, float delta) || panel is not StackPanel stack)
+            {
+                return;
+            }
+
+            if (message.Parent is not StackPanel || !stack.TryGetChildBounds(message, out var bounds))
+            {
+                panel.ScrollTo(panel.HorizontalOffset, 0f);
+                return;
+            }
+
+            var visibleBottom = panel.GetVisibleContentRect(panel.HorizontalOffset, panel.VerticalOffset).Bottom;
+            var desiredBottom = bounds.Bottom - delta;
+            panel.ScrollTo(panel.HorizontalOffset, panel.VerticalOffset + desiredBottom - visibleBottom);
         }
     }
 }

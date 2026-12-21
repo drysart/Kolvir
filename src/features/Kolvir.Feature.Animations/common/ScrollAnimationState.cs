@@ -51,10 +51,13 @@ internal sealed class ScrollAnimationState
 
     private readonly IScrollHost? _host;
     private readonly Func<ScrollRequest, bool> _onRequest;
+    private readonly Action<object> _onGeometryChanged;
 
     private TimeSpan? _duration;
     private Func<double, double>? _easing;
     private AnimationSet? _set;
+    private SKPoint _target;
+    private IDisposable? _geometrySubscription;
     private bool _attached;
     private ScrollCause _attachedCauses;
 
@@ -64,6 +67,7 @@ internal sealed class ScrollAnimationState
         // label is a no-op on a no-op, not a failure.
         _host = control as IScrollHost;
         _onRequest = OnScrollRequested;
+        _onGeometryChanged = OnGeometryChanged;
 
         control.AddDisposingHandler(OnDisposing);
     }
@@ -175,6 +179,11 @@ internal sealed class ScrollAnimationState
         host.AddScrollRequestedHandler(_onRequest);
         _attached = true;
         _attachedCauses = causes;
+
+        if (_geometrySubscription is null && _host is Panel panel)
+        {
+            _geometrySubscription = panel.AddScrollGeometryChangedHandler(_onGeometryChanged);
+        }
     }
 
     /// <summary>Stops whatever is moving and puts the paint exactly on the assigned pair.</summary>
@@ -269,10 +278,49 @@ internal sealed class ScrollAnimationState
         set.AddFinishedHandler(_ => Settle());
 
         _set = set;
+        _target = to;
 
         // Zero duration finishes inside Start, which the guard above excludes; every other duration
         // waits for the clock.
         set.Start();
+    }
+
+    /// <summary>
+    /// A layout or anchor correction moved the assigned target while a glide was in flight. Retarget
+    /// from the position actually on screen so subsequent frames cannot drag the paint back off the
+    /// corrected anchor.
+    /// </summary>
+    private void OnGeometryChanged(object sender)
+    {
+        if (_set is null || _host is not Panel panel)
+        {
+            return;
+        }
+
+        var target = new SKPoint(panel.HorizontalOffset, panel.VerticalOffset);
+
+        if (MathF.Abs(target.X - _target.X) < Epsilon && MathF.Abs(target.Y - _target.Y) < Epsilon)
+        {
+            return;
+        }
+
+        var from = new SKPoint(panel.DisplayHorizontalOffset, panel.DisplayVerticalOffset);
+
+        if (MathF.Abs(from.X - target.X) < Epsilon && MathF.Abs(from.Y - target.Y) < Epsilon)
+        {
+            Settle();
+            return;
+        }
+
+        var (duration, easing) = Resolve();
+
+        if (duration <= TimeSpan.Zero || AnimationScheduler.FindRegistered() is not { } scheduler)
+        {
+            Settle();
+            return;
+        }
+
+        Begin(scheduler, from, target, duration, easing);
     }
 
     private void Apply(SKPoint offset) => _host?.SetDisplayOffset(offset.X, offset.Y);
@@ -291,6 +339,9 @@ internal sealed class ScrollAnimationState
     private void OnDisposing(object sender)
     {
         Stop();
+
+        _geometrySubscription?.Dispose();
+        _geometrySubscription = null;
 
         if (_attached && _host is { } host)
         {

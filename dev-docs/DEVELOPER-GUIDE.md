@@ -1236,6 +1236,19 @@ displayed pairs - reports once, after the new values have been applied; each fra
 displayed motion reports separately. A layout pass that clamps an offset reports once when the
 pass completes, with the offsets it settled on.
 
+When the caller needs layout changes and not only offsets, use `AddScrollGeometryChangedHandler` /
+`RemoveScrollGeometryChangedHandler`: it fires once after a completed layout pass, including one
+where offsets, extent and viewport size are unchanged because content inside the viewport changed,
+and after each non-layout scroll that moves an offset. `HorizontalScrollRange` and
+`VerticalScrollRange` report the maximum content-space offsets, and `VisibleContentRect` /
+`GetVisibleContentRect(horizontalOffset, verticalOffset)` give the visible portion of the content in
+the children's coordinate space (accounting for `ScaleFactor`, chrome and scrollbar gutters).
+`StackPanel.TryGetChildBounds` and `TryGetChildAtOrBefore` read the last run's layout slots,
+including children that band culling left unarranged; use them rather than `Control.Bounds` when an
+anchor has to follow an item that may have moved outside the arranged band. A `ScrollAnchor.Restore`
+that changes the assigned target during an in-flight animated scroll leaves the displayed pair for
+the animation feature to retarget from where it actually is.
+
 `ScrollBar` is also usable on its own, exactly like the WinForms `ScrollBar`. It reports
 `Minimum`, `Maximum`, `Value`, `SmallChange` and `LargeChange`, and distinguishes a change the user
 made (`AddScrollHandler`, raised by the arrows, the track, the thumb and the keyboard) from one the

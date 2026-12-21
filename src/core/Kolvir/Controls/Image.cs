@@ -148,6 +148,7 @@ public class Image : Control
             }
 
             UpdateFrames();
+            RequestLayout();
             PerformLayout();
             Invalidate();
 

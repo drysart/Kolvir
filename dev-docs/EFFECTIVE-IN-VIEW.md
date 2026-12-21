@@ -283,7 +283,10 @@ dispatch has an internal observed callback that also fires for the first pass th
 wrapper in view - the public change handler stays silent for that baseline as it always does. The
 callback makes the wrapper live and runs one layout pass so the wrapper's new size and the child's
 arrangement land immediately; while that pass runs, the other wrappers the same dispatch found in
-view transition through the pending flag in one pass rather than one pass each. A wrapper painted
+view transition through the pending flag in one pass rather than one pass each. That follow-up pass
+runs while `UiHost` is dispatching the layout-completed notification, so the global notification is
+suppressed for it; a panel-level `ScrollGeometryChanged` still fires when the panel's layout settles,
+which is what lets a scroll anchor observe the new size and extent. A wrapper painted
 after a bounds or visibility change without a whole-tree pass checks the property at paint time as a
 fallback.
 
