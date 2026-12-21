@@ -66,6 +66,36 @@ public sealed class ScrollBarTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void ADragKeepsTheThumbUnderThePointerWhenTheRangeGrows()
+    {
+        var bar = HorizontalBar(value: 50f);
+
+        using var scene = HeadlessScene.Create(bar, 220f, 20f);
+
+        var origin = bar.GetPositionInHost();
+        var start = new SKPoint(origin.X + bar.ThumbRect.MidX, origin.Y + bar.ThumbRect.MidY);
+
+        scene.Host.ProcessMouseMove(start);
+        scene.Host.ProcessMouseDown(start);
+
+        var thumbLeft = bar.ThumbRect.Left;
+
+        // Content above a lazy message measured taller: the range grows while the thumb is held.
+        bar.Maximum = 200f;
+
+        var pointer = new SKPoint(start.X - 20f, start.Y);
+        scene.Host.ProcessMouseMove(pointer);
+
+        Assert.AreEqual(
+            thumbLeft - 20f,
+            bar.ThumbRect.Left,
+            0.5f,
+            "the thumb follows the pointer even though the range changed under the drag");
+
+        scene.Host.ProcessMouseUp(pointer);
+    }
+
+    [TestMethod]
     public void ADragStopsAtTheMaximum()
     {
         var bar = HorizontalBar(value: 50f);
