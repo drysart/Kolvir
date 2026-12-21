@@ -1,0 +1,255 @@
+using SkiaSharp;
+
+namespace Kolvir.Feature.InView.Tests;
+
+/// <summary>
+/// The lazy layout wrapper: a child stays unmeasured, unarranged and unpainted until the wrapper is
+/// first genuinely on screen, and stays live after that even when it scrolls back out.
+/// </summary>
+[TestClass]
+[TestCategory("Feature")]
+[TestCategory("EffectiveInView")]
+public sealed class LazyLayoutTests : InViewTestBase
+{
+    [TestMethod]
+    public void AnOutOfViewWrapperDoesNotMeasureLayoutOrPaintItsChild()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 250f, 100f, 290f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+        };
+
+        panel.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.IsFalse(wrapper.EffectiveInView, "the wrapper is below the viewport");
+        Assert.IsFalse(wrapper.IsLive);
+        Assert.AreEqual(0, child.MeasureCount, "a deferred child is never measured");
+        Assert.AreEqual(0, child.LayoutCount, "nor laid out");
+        Assert.AreEqual(new SKSize(100f, 40f), wrapper.Size, "the wrapper measures as its speculative size");
+
+        scene.Paint();
+
+        Assert.AreEqual(0, child.PaintCount, "and the frame paints none of it");
+    }
+
+    [TestMethod]
+    public void AWrapperThatComesIntoViewMakesItsChildLiveAndSizesToIt()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 250f, 100f, 290f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+        };
+
+        panel.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.IsFalse(wrapper.IsLive);
+        Assert.AreEqual(0, child.MeasureCount);
+
+        panel.ScrollTo(0f, 190f);
+
+        Assert.IsTrue(wrapper.IsLive, "scrolling the wrapper into the viewport makes it live");
+        Assert.AreEqual(1, child.MeasureCount, "the child is measured once when it goes live");
+        Assert.AreEqual(1, child.LayoutCount, "and laid out once");
+        Assert.AreEqual(new SKSize(80f, 30f), wrapper.DesiredSize, "the wrapper now uses the child's measure");
+        Assert.AreEqual(new SKSize(80f, 30f), wrapper.Size);
+        Assert.AreEqual(new SKRect(0f, 0f, 80f, 30f), child.Bounds, "the child fills the wrapper's content area");
+
+        scene.Paint();
+
+        Assert.AreEqual(1, child.PaintCount, "and the frame paints the live child");
+
+        panel.ScrollTo(0f, 0f);
+        scene.Layout();
+
+        Assert.IsTrue(wrapper.IsLive, "once live the wrapper never returns to the lazy state");
+        Assert.IsTrue(child.MeasureCount > 1, "and its child keeps taking part in later passes");
+    }
+
+    [TestMethod]
+    public void AWrapperFullyCoveredByAnOpaqueSiblingStaysLazyUntilUncovered()
+    {
+        var root = Root();
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(20f, 20f, 120f, 60f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+        };
+
+        var cover = Cover(new SKRect(20f, 20f, 120f, 60f));
+
+        root.Controls.Add(wrapper);
+        root.Controls.Add(cover);
+
+        using var scene = new InViewScene(root, 200f, 100f);
+
+        Assert.IsFalse(wrapper.EffectiveInView, "an opaque control above covers the wrapper");
+        Assert.IsFalse(wrapper.IsLive);
+        Assert.AreEqual(0, child.MeasureCount, "so the child stays deferred");
+
+        scene.Paint();
+        Assert.AreEqual(0, child.PaintCount, "and nothing inside the wrapper is painted");
+
+        cover.Bounds = new SKRect(300f, 300f, 340f, 340f);
+        scene.Layout();
+
+        Assert.IsTrue(wrapper.IsLive, "uncovering the wrapper makes it live");
+        Assert.AreEqual(1, child.MeasureCount);
+        Assert.AreEqual(1, child.LayoutCount);
+        Assert.AreEqual(new SKSize(80f, 30f), wrapper.DesiredSize);
+    }
+
+    [TestMethod]
+    public void AWrapperScrolledIntoAStackPanelsBandGoesLive()
+    {
+        var stack = new StackPanel
+        {
+            Padding = new Thickness(0f),
+            VerticalScroll = ScrollStyle.Always,
+            BackColor = SKColors.White,
+        };
+
+        for (int index = 0; index < 5; index++)
+        {
+            stack.Controls.Add(new Panel { Height = 50f, Padding = new Thickness(0f) });
+        }
+
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+        };
+
+        stack.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(stack, 200f, 100f);
+
+        Assert.IsFalse(wrapper.IsLive, "the stack leaves a child beyond its band unarranged");
+        Assert.AreEqual(0, child.MeasureCount);
+
+        stack.ScrollTo(0f, 190f);
+
+        Assert.IsTrue(wrapper.IsLive, "scrolling the wrapper into the band makes it live");
+        Assert.AreEqual(1, child.MeasureCount);
+        Assert.AreEqual(1, child.LayoutCount);
+    }
+
+    [TestMethod]
+    public void ASpeculativeSizeIsUsedUntilTheChildIsLiveEvenWithoutAParent()
+    {
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        using var wrapper = new LazyLayout(child, new SKSize(120f, 45f));
+
+        Assert.AreEqual(new SKSize(120f, 45f), wrapper.Measure(new SKSize(300f, 200f)));
+        Assert.AreEqual(0, child.MeasureCount, "measuring the lazy wrapper never measures the child");
+        Assert.AreSame(wrapper, child.Parent);
+        Assert.AreEqual(1, wrapper.Controls.Count);
+    }
+
+    [TestMethod]
+    public void AWrapperInViewOnTheFirstPassGoesLive()
+    {
+        var root = Root();
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(10f, 10f, 110f, 50f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+        };
+
+        root.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(root, 200f, 100f);
+
+        Assert.IsTrue(wrapper.IsLive, "the wrapper is in view on the first completed pass");
+        Assert.AreEqual(1, child.MeasureCount);
+        Assert.AreEqual(1, child.LayoutCount);
+        Assert.AreEqual(new SKSize(80f, 30f), wrapper.Size);
+    }
+
+    [TestMethod]
+    public void AWiderSpeculativeChangeBeforeGoingLiveResizesTheWrapper()
+    {
+        var root = Root();
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var cover = Cover(new SKRect(10f, 10f, 160f, 50f));
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(10f, 10f, 110f, 50f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+        };
+
+        root.Controls.Add(wrapper);
+        root.Controls.Add(cover);
+
+        using var scene = new InViewScene(root, 200f, 100f);
+
+        Assert.IsFalse(wrapper.IsLive);
+        Assert.AreEqual(new SKSize(100f, 40f), wrapper.Size);
+
+        wrapper.SpeculativeSize = new SKSize(150f, 40f);
+        scene.Layout();
+
+        Assert.IsFalse(wrapper.IsLive, "still covered, so still lazy");
+        Assert.AreEqual(new SKSize(150f, 40f), wrapper.Size, "the new speculative size took effect");
+        Assert.AreEqual(0, child.MeasureCount);
+    }
+
+    private sealed class SpyControl : Control
+    {
+        public SKSize PreferredSize { get; set; }
+
+        public int MeasureCount { get; private set; }
+
+        public int LayoutCount { get; private set; }
+
+        public int PaintCount { get; private set; }
+
+        protected override SKSize MeasureContent(SKSize availableSize)
+        {
+            MeasureCount++;
+            return PreferredSize;
+        }
+
+        protected override void OnLayout() => LayoutCount++;
+
+        protected override void OnPaintBackground(SKCanvas canvas, SKRect rect)
+        {
+            PaintCount++;
+            base.OnPaintBackground(canvas, rect);
+        }
+    }
+}

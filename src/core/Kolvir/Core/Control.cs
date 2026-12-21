@@ -3244,10 +3244,22 @@ public class Control : IDisposable
         {
             for (int i = 0; i < children.Count; i++)
             {
-                children[i].PerformLayoutTree();
+                if (!DefersChild(children[i]))
+                {
+                    children[i].PerformLayoutTree();
+                }
             }
         }
     }
+
+    /// <summary>
+    /// True for a child this control is deliberately leaving unmeasured and unarranged for now - the
+    /// lazy-layout wrapper holds its child out of layout until the wrapper is first in view. The pass
+    /// asks before walking into a child's own layout or resolving its length requests, so a deferred
+    /// child keeps whatever state it has without being measured or laid out.
+    /// </summary>
+    /// <param name="child">The child about to be measured or arranged.</param>
+    internal virtual bool DefersChild(Control child) => false;
 
     /// <summary>
     /// The frame drawn around this control, and the space it takes out of the control's content.
@@ -3621,7 +3633,7 @@ public class Control : IDisposable
         {
             var child = children[i];
 
-            if (!child.Visible || child.Dock != DockStyle.None)
+            if (!child.Visible || child.Dock != DockStyle.None || DefersChild(child))
             {
                 continue;
             }

@@ -167,6 +167,21 @@ jobs:
           dotnet restore tests/generators/Kolvir.Analyzers.Tests/Kolvir.Analyzers.Tests.csproj --nologo
           dotnet restore tests/demo/Kolvir.Demo.App.Tests/Kolvir.Demo.App.Tests.csproj --nologo
 
+      # .NET 10.0.16 ships a macOS libclrgc.dylib whose embedded signing time is 182 seconds out of
+      # step with its Apple timestamp, so the macOS workload's ad-hoc re-signing of the demo app
+      # bundle rejects it with "timestamps differ by 182 seconds". The mismatch is in Microsoft's
+      # signed copy, not the runner's clock; removing the old signature lets codesign replace it.
+      # Remove this step once a fixed .NET runtime patch is available (dotnet/dotnet#11831).
+      - name: Strip the inconsistent .NET runtime signature on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore src/demo/Kolvir.Demo.App/Kolvir.Demo.App.csproj --nologo
+          while IFS= read -r library; do
+            codesign --remove-signature "$library" >/dev/null 2>&1 || true
+          done < <(find "${DOTNET_ROOT:-$HOME/.dotnet}" "$HOME/.nuget/packages" -name libclrgc.dylib -type f 2>/dev/null)
+
       # The filter is the category contract: a test that can only run on one platform carries
       # Platform.Win32, Platform.AppKit or Platform.Gtk4 and the portable job skips it. Everything
       # the matrix runs is Core, Headless, Pixels or a feature's own category. Keep this expression

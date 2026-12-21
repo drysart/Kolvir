@@ -56,6 +56,12 @@ public sealed class EveryPagePaintsTheSameColourInBothSurfaces
     private static readonly string[] Animated = ["animated-gif", "animated-webp"];
 
     /// <summary>
+    /// Pages whose content carries the wall clock, so two captures at different moments are different
+    /// pictures by design. The lazy layout page stamps each row with the time it first laid out.
+    /// </summary>
+    private static readonly string[] TimeDependent = ["lazy-layout"];
+
+    /// <summary>
     /// Pages whose content is the answer about the working surface, so they are required to differ: this
     /// one draws the present negotiation it is running on, which is a different picture by design.
     /// </summary>
@@ -73,9 +79,9 @@ public sealed class EveryPagePaintsTheSameColourInBothSurfaces
             {
                 string page = Kolvir.Demo.DemoUi.Pages[index];
 
-                if (Animated.Contains(page) || DrawnFromTheSurface.Contains(page))
+                if (Animated.Contains(page) || DrawnFromTheSurface.Contains(page) || TimeDependent.Contains(page))
                 {
-                    excluded.Add($"{page}: {(Animated.Contains(page) ? "frames move between captures" : "draws the surface it is running on")}");
+                    excluded.Add($"{page}: {(Animated.Contains(page) ? "frames move between captures" : TimeDependent.Contains(page) ? "timestamps are taken when each row first lays out" : "draws the surface it is running on")}");
                     continue;
                 }
 
