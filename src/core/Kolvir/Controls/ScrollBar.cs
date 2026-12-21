@@ -39,8 +39,7 @@ public class ScrollBar : Control, ISelectionBarrier, IHasScrollbarTheme
     private Part _hoverPart;
     private Part _pressedPart;
     private bool _draggingThumb;
-    private float _dragOrigin;
-    private float _dragOriginValue;
+    private float _dragPointerOffset;
 
     private SKRect _decrementRect;
     private SKRect _trackRect;
@@ -343,8 +342,7 @@ public class ScrollBar : Control, ISelectionBarrier, IHasScrollbarTheme
             case Part.Thumb:
                 _pressedPart = Part.Thumb;
                 _draggingThumb = true;
-                _dragOrigin = AxisCoordinate(e.Location);
-                _dragOriginValue = _value;
+                _dragPointerOffset = AxisCoordinate(e.Location) - AxisStart(_thumbRect);
                 CaptureMouse();
                 break;
         }
@@ -370,9 +368,15 @@ public class ScrollBar : Control, ISelectionBarrier, IHasScrollbarTheme
             float travel = AxisLength(_trackRect) - AxisLength(_thumbRect);
             if (travel > 0f)
             {
+                // Track the pointer against the thumb's place on the track rather than against the
+                // value the press started at. Lazy content changes the range and the thumb's length
+                // mid-drag; mapping a fixed value through the new range would make the thumb leap
+                // ahead of the pointer. The same offset within the thumb stays under the pointer.
                 var range = _maximum - _minimum;
-                var delta = (AxisCoordinate(e.Location) - _dragOrigin) * range / travel;
-                SetValue(_dragOriginValue + delta, userInitiated: true);
+                var pointerOffset = MathF.Min(_dragPointerOffset, AxisLength(_thumbRect));
+                var thumbStart = AxisCoordinate(e.Location) - pointerOffset - AxisStart(_trackRect);
+                var offset = Math.Clamp(thumbStart, 0f, travel);
+                SetValue(_minimum + (offset / travel) * range, userInitiated: true);
             }
 
             return;
@@ -644,6 +648,8 @@ public class ScrollBar : Control, ISelectionBarrier, IHasScrollbarTheme
     }
 
     private float AxisCoordinate(SKPoint point) => _orientation == Orientation.Vertical ? point.Y : point.X;
+
+    private float AxisStart(SKRect rect) => _orientation == Orientation.Vertical ? rect.Top : rect.Left;
 
     private float AxisLength(SKRect rect) => _orientation == Orientation.Vertical ? rect.Height : rect.Width;
 
