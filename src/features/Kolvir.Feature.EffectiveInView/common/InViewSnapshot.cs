@@ -165,7 +165,12 @@ internal sealed class InViewSnapshot
             return;
         }
 
-        Visit(root, client, visible: true, root.GetPositionInHost(), root.EffectiveScaleMultiplier);
+        Visit(
+            root,
+            client,
+            visible: true,
+            new SKPoint(root.Bounds.Left, root.Bounds.Top),
+            root.EffectiveScaleMultiplier);
     }
 
     /// <summary>Applies this parent's per-child transform and recurses into one child.</summary>
@@ -183,14 +188,15 @@ internal sealed class InViewSnapshot
 
         var (offset, multiplier) = parent.GetChildTransform(child);
         float childScale = hostScale * multiplier;
+        var bounds = child.Bounds;
 
         Visit(
             child,
             clip,
             visible: true,
             new SKPoint(
-                hostOrigin.X + ((child.Left + offset.X) * childScale),
-                hostOrigin.Y + ((child.Top + offset.Y) * childScale)),
+                hostOrigin.X + ((bounds.Left + offset.X) * childScale),
+                hostOrigin.Y + ((bounds.Top + offset.Y) * childScale)),
             childScale);
     }
 
@@ -201,12 +207,13 @@ internal sealed class InViewSnapshot
             return _nextRank - 1;
         }
 
+        var bounds = control.Bounds;
         var rect = InViewGeometry.Intersect(
             new SKRect(
                 hostOrigin.X,
                 hostOrigin.Y,
-                hostOrigin.X + (control.Width * hostScale),
-                hostOrigin.Y + (control.Height * hostScale)),
+                hostOrigin.X + (bounds.Width * hostScale),
+                hostOrigin.Y + (bounds.Height * hostScale)),
             clip);
         if (InViewGeometry.IsEmpty(rect))
         {
@@ -232,7 +239,7 @@ internal sealed class InViewSnapshot
         // zoom) is what VisitChild applies to them below.
         var contentClip = rect;
 
-        if (control is Panel panel && !panel.ViewportRect.IsEmpty)
+        if (control is Panel panel && !InViewGeometry.IsEmpty(panel.ViewportRect))
         {
             var viewport = panel.ViewportRect;
             contentClip = InViewGeometry.Intersect(

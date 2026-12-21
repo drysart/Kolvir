@@ -128,6 +128,47 @@ public sealed class LazyLayoutTests : InViewTestBase
     }
 
     [TestMethod]
+    public void APercentSizedStackOnlyLivesInTheRowsItsBandArranges()
+    {
+        var host = new Panel { Dock = DockStyle.Fill, Padding = new Thickness(0f) };
+        var stack = new StackPanel
+        {
+            Width = "100%",
+            Height = "100%",
+            Padding = new Thickness(0f),
+            VerticalScroll = ScrollStyle.Automatic,
+            Orientation = StackOrientation.Vertical,
+            ScrollAnchor = new BottomScrollAnchor(),
+            BackColor = SKColors.White,
+        };
+
+        const int rows = 100;
+        var children = new List<SpyControl>(rows);
+
+        for (int index = 0; index < rows; index++)
+        {
+            var child = new SpyControl { PreferredSize = new SKSize(80f, 60f) };
+            children.Add(child);
+            stack.Controls.Add(new LazyLayout
+            {
+                Child = child,
+                SpeculativeSize = new SKSize(100f, 60f),
+            });
+        }
+
+        host.Controls.Add(stack);
+
+        using var scene = new InViewScene(host, 800f, 600f);
+        scene.Layout();
+
+        Assert.IsTrue(children[^1].MeasureCount > 0, "the row at the visible bottom is live");
+        Assert.AreEqual(0, children[50].MeasureCount, "a row in the middle of the stack stays deferred");
+        Assert.IsTrue(
+            children.Count(child => child.MeasureCount > 0) < rows,
+            "a percent-sized container must not make every lazy child appear in view");
+    }
+
+    [TestMethod]
     public void AWrapperScrolledIntoAStackPanelsBandGoesLive()
     {
         var stack = new StackPanel
