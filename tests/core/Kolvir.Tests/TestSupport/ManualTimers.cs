@@ -81,6 +81,9 @@ internal sealed class TestApplicationBackend : IApplicationBackend
     /// <summary>The timer the library was given. Every request returns it, so a test drives one.</summary>
     public ManualTimerBackend Timer { get; } = new();
 
+    /// <summary>How many times the application asked the backend for an idle callback.</summary>
+    public int IdleRequests { get; private set; }
+
     /// <summary>The wrapped headless backend, for anything a test wants to reach directly.</summary>
     public HeadlessApplicationBackend Headless => _inner;
 
@@ -110,6 +113,10 @@ internal sealed class TestApplicationBackend : IApplicationBackend
     public void Quit(int exitCode) => _inner.Quit(exitCode);
 
     public void Invoke(Action action, bool synchronous) => _inner.Invoke(action, synchronous);
+
+    public bool HasPendingWork => _inner.HasPendingWork;
+
+    public void RequestIdle() => IdleRequests++;
 
     public IWindowBackend CreateWindow(Window window) => _inner.CreateWindow(window);
 

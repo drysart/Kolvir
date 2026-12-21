@@ -35,6 +35,7 @@ public class LazyLayout : Control
     private Control? _child;
     private SKSize _speculativeSize;
     private bool _live;
+    private bool _proactive;
     private bool _laidOutLive;
     private IDisposable? _observation;
 
@@ -156,6 +157,48 @@ public class LazyLayout : Control
     /// </summary>
     public bool IsLive => _live;
 
+    /// <summary>
+    /// When true, this wrapper asks to become live in the background, one wrapper at a time, while
+    /// the application is idle. Defaults to false, so an application that does not opt in keeps the
+    /// exact behavior of bringing a wrapper live only when it is effective-in-view.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The proactive path never replaces the in-view one: a wrapper that comes into view is still
+    /// made live synchronously during the normal layout pass, and only wrappers that have not yet
+    /// become live are picked up by idle passes. Each idle pass makes at most one wrapper live and
+    /// asks for the layout frame that applies its real size, so the cost is spread across frames
+    /// instead of paid in one pass.
+    /// </para>
+    /// <para>
+    /// Wrappers are considered in control-tree order, skipping hidden subtrees and the deferred
+    /// contents of a wrapper that is not live yet. Once live, or when the property is cleared or
+    /// the wrapper is disposed, it leaves the idle queue.
+    /// </para>
+    /// </remarks>
+    public bool ProactiveLayout
+    {
+        get => _proactive;
+        set
+        {
+            if (_proactive == value)
+            {
+                return;
+            }
+
+            _proactive = value;
+
+            if (value && !_live)
+            {
+                LazyLayoutProactiveManager.Register(this);
+            }
+            else
+            {
+                LazyLayoutProactiveManager.Unregister(this);
+            }
+        }
+    }
+
     /// <summary>A lazy wrapper shows nothing inside it until its child is live.</summary>
     protected internal override bool IsContentReachable => _live;
 
@@ -171,6 +214,11 @@ public class LazyLayout : Control
     {
         if (!_live && !MaybeBecomeLive())
         {
+            if (_proactive)
+            {
+                LazyLayoutProactiveManager.NoteAttached(this);
+            }
+
             return _speculativeSize;
         }
 
@@ -182,6 +230,11 @@ public class LazyLayout : Control
     {
         if (!_live && !MaybeBecomeLive())
         {
+            if (_proactive)
+            {
+                LazyLayoutProactiveManager.NoteAttached(this);
+            }
+
             return;
         }
 
@@ -277,6 +330,7 @@ public class LazyLayout : Control
     {
         if (disposing)
         {
+            LazyLayoutProactiveManager.Unregister(this);
             _observation?.Dispose();
             _observation = null;
             _child = null;
@@ -334,6 +388,23 @@ public class LazyLayout : Control
         }
     }
 
+    /// <summary>
+    /// Makes this wrapper live from an idle pass. The normal in-view path keeps its synchronous
+    /// layout; this one only changes state, invalidates, and requests the frame that will lay the
+    /// child out, so the idle callback returns quickly.
+    /// </summary>
+    internal bool BecomeLiveProactively()
+    {
+        if (_live || !_proactive)
+        {
+            return false;
+        }
+
+        BecomeLive();
+        RequestLayout();
+        return true;
+    }
+
     private void BecomeLive()
     {
         if (_live)
@@ -343,6 +414,7 @@ public class LazyLayout : Control
 
         _live = true;
 
+        LazyLayoutProactiveManager.Unregister(this);
         _observation?.Dispose();
         _observation = null;
 

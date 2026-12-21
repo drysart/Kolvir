@@ -36,6 +36,17 @@ namespace Kolvir;
 /// </remarks>
 public interface IFrameRequestManager
 {
+    /// <summary>
+    /// True while at least one handler is registered, meaning some consumer is still asking for
+    /// frames on this window.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Application.IsWorkPending"/> reads this so an active animation or another
+    /// frame-driven consumer keeps the UI thread from being treated as idle. A manager with no
+    /// registrations to report can leave the default, which reports false.
+    /// </remarks>
+    bool HasRegisteredHandlers => false;
+
     /// <summary>Registers a handler that runs before each frame the window shows.</summary>
     /// <param name="handler">The handler. It receives nothing and must not block.</param>
     /// <returns>

@@ -350,6 +350,173 @@ public sealed class LazyLayoutTests : InViewTestBase
             $"the live wrapper should take the label's new height: {wrapper.Bounds.Height} vs {initialHeight}");
     }
 
+    [TestMethod]
+    public void AProactiveWrapperStaysLazyUntilAnIdlePassAndThenRequestsItsLayout()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 250f, 100f, 290f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+            ProactiveLayout = true,
+        };
+
+        panel.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.IsFalse(wrapper.EffectiveInView, "the wrapper is below the viewport");
+        Assert.IsFalse(wrapper.IsLive, "being off screen leaves it lazy until the application is idle");
+        Assert.AreEqual(0, child.MeasureCount);
+
+        Assert.IsTrue(scene.PumpIdle(), "the idle pass runs for the proactive wrapper");
+        Assert.IsTrue(wrapper.IsLive, "the idle pass makes the wrapper live");
+        Assert.AreEqual(0, child.MeasureCount, "the idle pass only requests the frame that lays it out");
+        Assert.IsTrue(scene.Host.IsUpdatePending, "the requested layout is pending work");
+
+        scene.Layout();
+        Assert.AreEqual(1, child.MeasureCount, "the next layout measures the now-live child");
+        Assert.AreEqual(1, child.LayoutCount);
+
+        scene.Paint();
+
+        if (scene.Host.IsUpdatePending)
+        {
+            scene.Paint();
+        }
+
+        Assert.IsFalse(scene.Host.IsUpdatePending, "painting settled the requested frame");
+    }
+
+    [TestMethod]
+    public void AProactiveWrapperIsOffByDefault()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 250f, 100f, 290f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+        };
+
+        panel.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.IsFalse(scene.PumpIdle(), "no wrapper opted in, so there is no idle handler");
+        Assert.IsFalse(wrapper.IsLive);
+        Assert.AreEqual(0, child.MeasureCount);
+    }
+
+    [TestMethod]
+    public void AClearedProactivePropertyRemovesTheWrapperFromTheIdleQueue()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 250f, 100f, 290f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+            ProactiveLayout = true,
+        };
+
+        panel.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+        wrapper.ProactiveLayout = false;
+
+        Assert.IsFalse(scene.PumpIdle(), "no wrapper is left in the idle queue");
+        Assert.IsFalse(wrapper.IsLive);
+        Assert.AreEqual(0, child.MeasureCount);
+    }
+
+    [TestMethod]
+    public void ProactiveWrappersBecomeLiveOnePerIdlePassInTreeOrder()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var wrappers = new List<LazyLayout>();
+        var children = new List<SpyControl>();
+
+        for (var i = 0; i < 3; i++)
+        {
+            var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+            var wrapper = new LazyLayout
+            {
+                AutoSize = true,
+                Bounds = new SKRect(0f, 250f + i * 60f, 100f, 290f + i * 60f),
+                Child = child,
+                SpeculativeSize = new SKSize(100f, 40f),
+                ProactiveLayout = true,
+            };
+
+            children.Add(child);
+            wrappers.Add(wrapper);
+            panel.Controls.Add(wrapper);
+        }
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.IsTrue(scene.PumpIdle());
+        Assert.IsTrue(wrappers[0].IsLive, "the first wrapper in tree order goes live first");
+        Assert.IsFalse(wrappers[1].IsLive);
+        Assert.IsFalse(wrappers[2].IsLive);
+
+        scene.Layout();
+        scene.Paint();
+        Assert.IsTrue(children[0].MeasureCount > 0, "the first child is laid out after its idle pass");
+        Assert.AreEqual(0, children[1].MeasureCount);
+        Assert.AreEqual(0, children[2].MeasureCount);
+
+        Assert.IsTrue(scene.PumpIdle());
+        Assert.IsTrue(wrappers[1].IsLive, "the next pass takes the next wrapper");
+        Assert.IsFalse(wrappers[2].IsLive);
+
+        scene.Layout();
+        scene.Paint();
+        Assert.IsTrue(children[1].MeasureCount > 0, "the second child follows its own frame");
+        Assert.AreEqual(0, children[2].MeasureCount);
+
+        Assert.IsTrue(scene.PumpIdle());
+        Assert.IsTrue(wrappers[2].IsLive, "the last wrapper follows on the third pass");
+
+        scene.Layout();
+        scene.Paint();
+
+        Assert.IsFalse(scene.PumpIdle(), "with every wrapper live there is nothing left for idle");
+        Assert.IsTrue(children[2].MeasureCount > 0, "and its child is laid out too");
+    }
+
     private sealed class SpyControl : Control
     {
         public SKSize PreferredSize { get; set; }

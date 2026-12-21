@@ -31,6 +31,7 @@ public sealed partial class Application : IDisposable
     private Action<object, WindowEventArgs>? _windowOpened;
     private Action<object, WindowEventArgs>? _windowClosed;
     private Action<object>? _themeChanged;
+    private Action<object>? _idle;
     private Action<object, ActivatedEventArgs>? _activated;
     private Action<object, SecondInstanceEventArgs>? _secondInstance;
     private Action<object, UnhandledExceptionEventArgs>? _unhandledException;
@@ -46,6 +47,7 @@ public sealed partial class Application : IDisposable
 
     private readonly ServiceProvider _provider;
     private readonly List<Window> _windows = [];
+    private readonly Dictionary<Window, IDisposable> _framePaintedTokens = [];
     private readonly IApplicationHook[] _applicationHooks;
     private ExceptionDispatchInfo? _fault;
     private ExceptionDispatchInfo? _handlerFault;
@@ -56,6 +58,7 @@ public sealed partial class Application : IDisposable
     private bool _exitRequested;
     private bool _exitInProgress;
     private bool _running;
+    private bool _idleDispatching;
     private bool _runCalled;
     private bool _primaryInstance = true;
     private bool _tornDown;
@@ -373,6 +376,46 @@ public sealed partial class Application : IDisposable
     /// <summary>The open windows. A snapshot, so it is safe to enumerate while closing windows.</summary>
     public IReadOnlyList<Window> Windows => _windows.ToArray();
 
+    /// <summary>
+    /// True when the UI thread has known work waiting: a dirty or unlaid-out window, a queued
+    /// <see cref="Invoke"/> callback, a frame-driven consumer such as a running animation, or a
+    /// paint already in progress.
+    /// </summary>
+    /// <remarks>
+    /// This is the portable half of the idle question. Native input that has not been dispatched
+    /// is the backend's own business: a backend calls the idle handlers only when its message queue
+    /// is empty, so a callback asking this during an idle pass sees the work Kolvir itself has
+    /// scheduled and nothing else. Read it on the UI thread.
+    /// </remarks>
+    public bool IsWorkPending
+    {
+        get
+        {
+            if (UiHost.IsPainting || Backend.HasPendingWork)
+            {
+                return true;
+            }
+
+            foreach (var window in _windows)
+            {
+                if (window.Host.IsUpdatePending)
+                {
+                    return true;
+                }
+
+                if (window.Services.GetService(typeof(IFrameRequestManager)) is IFrameRequestManager
+                    {
+                        HasRegisteredHandlers: true,
+                    })
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
     /// <summary>The displays attached to the machine, as the backend reports them.</summary>
     public IReadOnlyList<Screen> Screens => _screens ??= Backend.GetScreens();
 
@@ -468,6 +511,38 @@ public sealed partial class Application : IDisposable
     {
         ArgumentNullException.ThrowIfNull(handler);
         _themeChanged -= handler;
+    }
+
+    /// <summary>
+    /// Adds a handler that runs on the UI thread when the application has no work to do and is
+    /// about to wait for a native message or event.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Handlers run in registration order, and only while <see cref="IsWorkPending"/> is false; a
+    /// handler that starts layout, paint, or queued work stops the rest of that idle pass so the
+    /// UI can settle before another one runs. A handler should do a bounded amount of work and
+    /// arrange for the work it creates to be laid out or painted; doing that schedules the next
+    /// idle pass after the frame, rather than looping inside this one.
+    /// </para>
+    /// <para>
+    /// The callback runs through the same fault boundary as the other application handlers, so an
+    /// exception reached <see cref="AddUnhandledExceptionHandler"/> (or ends the application when
+    /// nothing handled it).
+    /// </para>
+    /// </remarks>
+    public IDisposable AddIdleHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _idle += handler;
+        return new HandlerToken<Action<object>>(RemoveIdleHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddIdleHandler"/> added.</summary>
+    public void RemoveIdleHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _idle -= handler;
     }
 
     /// <summary>
@@ -744,6 +819,7 @@ public sealed partial class Application : IDisposable
         if (!_windows.Contains(window))
         {
             _windows.Add(window);
+            _framePaintedTokens[window] = window.Host.AddFramePaintedHandler(OnWindowFramePainted);
         }
     }
 
@@ -754,11 +830,82 @@ public sealed partial class Application : IDisposable
             return;
         }
 
+        if (_framePaintedTokens.Remove(window, out var token))
+        {
+            token.Dispose();
+        }
+
         Guard(() =>
         {
             _windowClosed?.Invoke(this, new WindowEventArgs(window));
             CheckShutdownMode(window);
         });
+    }
+
+    /// <summary>
+    /// Runs one idle pass if the application has nothing pending. Called by backends when their
+    /// message queue is empty and by the headless backend's explicit idle pump.
+    /// </summary>
+    internal bool RunIdle()
+    {
+        if (_idleDispatching || _exitRequested || _tornDown)
+        {
+            return false;
+        }
+
+        var handlers = _idle;
+
+        if (handlers is null || IsWorkPending)
+        {
+            return false;
+        }
+
+        _idleDispatching = true;
+
+        try
+        {
+            foreach (var handler in handlers.GetInvocationList())
+            {
+                if (_exitRequested || IsWorkPending)
+                {
+                    break;
+                }
+
+                Guard(() => ((Action<object>)handler)(this));
+            }
+        }
+        finally
+        {
+            _idleDispatching = false;
+        }
+
+        return true;
+    }
+
+    /// <summary>True while at least one handler is waiting for an idle callback.</summary>
+    internal bool HasIdleHandlers => _idle is not null;
+
+    /// <summary>Arms the backend's next idle callback, if anything is listening for idle time.</summary>
+    internal void RequestIdle()
+    {
+        if (_idle is null || _exitRequested || _tornDown)
+        {
+            return;
+        }
+
+        Backend.RequestIdle();
+    }
+
+    private void OnWindowFramePainted(object sender)
+    {
+        // A painted frame settles whatever layout the idle pass started, so ask the backend for
+        // the next idle opportunity only after that, and only when nothing else is still pending.
+        if (_idle is null || !_running || _exitRequested || _tornDown || IsWorkPending)
+        {
+            return;
+        }
+
+        Backend.RequestIdle();
     }
 
     internal void NotifyWindowShown(Window window)
@@ -1146,6 +1293,13 @@ public sealed partial class Application : IDisposable
             // A fault is never reported as success, whatever Exiting left behind.
             _exitCode = args.ExitCode == 0 && _fault is not null ? FaultExitCode : args.ExitCode;
         }
+
+        foreach (var token in _framePaintedTokens.Values)
+        {
+            token.Dispose();
+        }
+
+        _framePaintedTokens.Clear();
 
         foreach (var window in _windows.ToArray())
         {

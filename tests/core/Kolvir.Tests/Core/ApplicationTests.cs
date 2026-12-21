@@ -257,6 +257,131 @@ public sealed class ApplicationTests : HeadlessTestBase
     private static Application NewApplication(ApplicationOptions? options = null) =>
         new(new HeadlessApplicationBackend(), options ?? new ApplicationOptions { ApplicationName = "tests" });
 
+    [TestMethod]
+    public void AnIdleHandlerRunsOnlyWhenNoUiWorkIsPending()
+    {
+        using var app = NewApplication();
+        var window = new Window("idle", new Panel()) { ClientSize = new SKSize(120f, 80f) };
+        int calls = 0;
+        app.AddIdleHandler(_ => calls++);
+
+        window.Show();
+        window.Host.Invalidate();
+
+        Assert.IsTrue(app.IsWorkPending, "the invalidated host has a frame waiting");
+        Assert.IsFalse(app.RunIdle(), "an idle pass is refused while work is pending");
+        Assert.AreEqual(0, calls);
+
+        PaintWindow(window);
+
+        Assert.IsFalse(app.IsWorkPending, "painting settles the host");
+        Assert.IsTrue(app.RunIdle());
+        Assert.AreEqual(1, calls);
+    }
+
+    [TestMethod]
+    public void AnIdleHandlerThatStartsWorkStopsTheRestOfThePass()
+    {
+        using var app = NewApplication();
+        var window = new Window("idle", new Panel()) { ClientSize = new SKSize(120f, 80f) };
+        int first = 0, second = 0;
+
+        window.Show();
+        PaintWindow(window);
+
+        app.AddIdleHandler(_ =>
+        {
+            first++;
+            window.Host.Invalidate();
+        });
+        app.AddIdleHandler(_ => second++);
+
+        Assert.IsTrue(app.RunIdle());
+        Assert.AreEqual(1, first);
+        Assert.AreEqual(0, second, "the pass stops once a handler leaves work pending");
+        Assert.IsTrue(app.IsWorkPending);
+    }
+
+    [TestMethod]
+    public void QueuedBackendWorkCountsAsPendingUntilItDrains()
+    {
+        using var app = NewApplication();
+        bool ran = false;
+        app.AddIdleHandler(_ => ran = true);
+
+        app.BeginInvoke(() => { });
+
+        Assert.IsTrue(app.IsWorkPending, "the backend queue has a callback waiting");
+        Assert.IsFalse(app.RunIdle());
+        Assert.IsFalse(ran);
+
+        ((HeadlessApplicationBackend)app.Backend).DrainPending();
+
+        Assert.IsFalse(app.IsWorkPending);
+        Assert.IsTrue(app.RunIdle());
+        Assert.IsTrue(ran);
+    }
+
+    [TestMethod]
+    public void ARegisteredFrameConsumerKeepsTheApplicationFromBeingIdle()
+    {
+        var frames = new FakeFrameRequestManager();
+        using var app = NewApplication(new ApplicationOptions
+        {
+            ApplicationName = "idle-frames",
+            ConfigureServices = services => services.AddSingleton<IFrameRequestManager>(frames),
+        });
+        var window = new Window("frames", new Panel()) { ClientSize = new SKSize(120f, 80f) };
+        window.Show();
+        PaintWindow(window);
+
+        Assert.IsFalse(app.IsWorkPending);
+
+        var request = frames.AddFrameRequestedHandler(() => { });
+
+        Assert.IsTrue(app.IsWorkPending, "a frame-driven consumer is active");
+
+        request.Dispose();
+
+        Assert.IsFalse(app.IsWorkPending);
+    }
+
+    [TestMethod]
+    public void RequestIdleReachesTheBackendOnlyWhileSomethingIsListening()
+    {
+        var backend = new TestApplicationBackend();
+        using var app = new Application(backend, new ApplicationOptions { ApplicationName = "idle-request" });
+
+        app.RequestIdle();
+        Assert.AreEqual(0, backend.IdleRequests, "there is no idle handler to serve yet");
+
+        using var token = app.AddIdleHandler(_ => { });
+        app.RequestIdle();
+
+        Assert.AreEqual(1, backend.IdleRequests);
+    }
+
+    private static void PaintWindow(Window window)
+    {
+        var size = new SKSizeI(
+            Math.Max(1, (int)MathF.Round(window.ClientSize.Width)),
+            Math.Max(1, (int)MathF.Round(window.ClientSize.Height)));
+        using var surface = SKSurface.Create(new SKImageInfo(
+            size.Width,
+            size.Height,
+            SKColorType.Bgra8888,
+            SKAlphaType.Premul));
+
+        window.Host.Paint(surface.Canvas);
+
+        // A first paint after a theme font generation change asks for a second frame, so settle it
+        // too before the test calls the host idle.
+        if (window.Host.IsUpdatePending)
+        {
+            window.Host.Paint(surface.Canvas);
+        }
+    }
+
     /// <summary>A service with no dependencies, so the container's plumbing is the thing under test.</summary>
     private sealed class Marker;
 }

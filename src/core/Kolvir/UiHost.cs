@@ -993,7 +993,8 @@ public sealed class UiHost
     /// the work of asking the platform for a repaint when it would only be handed a complete frame
     /// back, and lets a pump paint the frame a deferred layout is waiting for.
     /// </summary>
-    public bool IsUpdatePending => _dirtyAll || !_dirty.IsEmpty || _frameRequested || _layoutPending;
+    public bool IsUpdatePending => _dirtyAll || !_dirty.IsEmpty || _frameRequested || _layoutPending ||
+        _arrangeQueue.Count > 0;
 
     /// <summary>The whole drawable area, rounded out to whole pixels.</summary>
     private SKRectI SurfaceBounds =>

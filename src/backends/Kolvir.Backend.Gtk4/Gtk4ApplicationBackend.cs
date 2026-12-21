@@ -35,9 +35,11 @@ public sealed class Gtk4ApplicationBackend : IApplicationBackend, IGtk4Accelerat
     private readonly List<GLib.MainLoop> _modalLoops = [];
     private readonly GLib.SourceFunc _drain;
     private readonly GLib.SourceFunc _poll;
+    private readonly GLib.SourceFunc _idle;
 
     private Gtk.Application? _native;
     private uint _pollSource;
+    private uint _idleSource;
     private Gtk4WindowBackend? _activeWindow;
     private int _uiThreadId;
     private int _exitCode;
@@ -52,6 +54,7 @@ public sealed class Gtk4ApplicationBackend : IApplicationBackend, IGtk4Accelerat
         _uiThreadId = Environment.CurrentManagedThreadId;
         _drain = DrainIdle;
         _poll = OnPoll;
+        _idle = OnIdle;
     }
 
     /// <summary>The application this backend belongs to, or null before <see cref="Initialize"/>.</summary>
@@ -201,6 +204,32 @@ public sealed class Gtk4ApplicationBackend : IApplicationBackend, IGtk4Accelerat
     {
         ArgumentNullException.ThrowIfNull(handler);
         _secondInstance -= handler;
+    }
+
+    /// <inheritdoc />
+    public bool HasPendingWork
+    {
+        get
+        {
+            lock (_pendingGate)
+            {
+                return _pending.Count > 0;
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public void RequestIdle()
+    {
+        if (!_initialized || _shutDown || _idleSource != 0)
+        {
+            return;
+        }
+
+        // GLib's default idle priority is 200 (G_PRIORITY_DEFAULT_IDLE): below redraw, layout and
+        // input, so a frame the idle pass just requested runs before the next pass. One-shot: the
+        // frame-painted hand-off asks for the next one after the UI has settled.
+        _idleSource = GLib.Functions.IdleAdd(200, _idle);
     }
 
     /// <inheritdoc />
@@ -456,6 +485,12 @@ public sealed class Gtk4ApplicationBackend : IApplicationBackend, IGtk4Accelerat
         _shutDown = true;
 
         StopPollTimer();
+
+        if (_idleSource != 0)
+        {
+            GLib.Functions.SourceRemove(_idleSource);
+            _idleSource = 0;
+        }
 
         lock (_pendingGate)
         {
@@ -797,6 +832,31 @@ public sealed class Gtk4ApplicationBackend : IApplicationBackend, IGtk4Accelerat
     private bool DrainIdle()
     {
         Drain();
+        return false;
+    }
+
+    private bool OnIdle()
+    {
+        _idleSource = 0;
+
+        if (Application?.RunIdle() == false && Application is { IsWorkPending: true, HasIdleHandlers: true })
+        {
+            bool pending;
+
+            lock (_pendingGate)
+            {
+                pending = _pending.Count > 0;
+            }
+
+            // Only a queued callback is still ours to wait for; a dirty window or an active frame
+            // consumer will ask for the next idle pass when its frame paints. Re-arming the idle
+            // source while those were pending would spin below their priority.
+            if (pending)
+            {
+                RequestIdle();
+            }
+        }
+
         return false;
     }
 

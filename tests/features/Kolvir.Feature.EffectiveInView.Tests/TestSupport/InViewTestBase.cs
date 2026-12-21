@@ -17,6 +17,7 @@ public abstract class InViewTestBase
     public void ResetFeature()
     {
         EffectiveInViewState.ResetForTests();
+        LazyLayoutProactiveManager.ResetForTests();
         Theme.Palette = Palette.Light;
     }
 

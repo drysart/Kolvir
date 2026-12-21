@@ -302,6 +302,39 @@ generator already treats as a creating property slot: `VLazyLayout.Child` is
 that node's control, assigns it to `Child`, and patches it in place on later renders; the wrapper's
 setter is what adds the control to its own `Controls`.
 
+### 9.1 Proactive layout while idle
+
+Bringing a batch of off-screen wrappers live during one layout pass can still be expensive, so
+`LazyLayout.ProactiveLayout` opts a wrapper into background bring-live work instead. The default is
+false: the in-view path above is unchanged and remains synchronous during the normal layout pass,
+and a wrapper that becomes effective-in-view never waits for an idle pass.
+
+The application loop now exposes the idle seam the feature uses:
+
+- `Application.AddIdleHandler` registers a UI-thread callback for the moment the platform loop has
+  an empty native queue and is about to block. `Application.IsWorkPending` reports pending window
+  layout, arrangement and paint, queued backend work, frame-driven consumers (an active animation
+  registers an `IFrameRequestManager` handler), and a paint already in progress. A pass stops after
+  any handler leaves work pending.
+- `IApplicationBackend.RequestIdle`/`HasPendingWork` are the platform half. Win32 peeks its queue
+  before blocking in `GetMessage` (including the nested modal loop); GTK4 arms a one-shot GLib idle
+  source at `G_PRIORITY_DEFAULT_IDLE` (below redraw/input); AppKit arms a one-shot main-run-loop
+  timer; the headless backend exposes `PumpIdle` for tests and offers one pass from `Run`. The next
+  idle pass is requested after a frame paints and no work remains, so a layout frame settles before
+  the following wrapper is brought live.
+- `IFrameRequestManager.HasRegisteredHandlers` lets core count active frame-driven work without
+  depending on the animations feature.
+
+`LazyLayoutProactiveManager` (internal to the feature) keeps the opted-in, non-live wrappers in a
+set. On each idle pass it walks the open windows' control trees in tree order (and any pending
+wrapper's own host, for a tree laid out before its window is shown), skipping hidden subtrees and
+the deferred contents of a non-live wrapper. It makes at most one wrapper live, invalidates and
+requests the layout frame that measures and arranges the child, and removes the wrapper from the
+queue. A wrapper that becomes live in view, clears `ProactiveLayout`, or is disposed leaves the
+queue immediately; when the queue is empty the manager drops its application idle subscription.
+An idle pass never loops bringing the whole queue live: each wrapper costs one frame, with normal
+message processing and paint between them.
+
 ## 10. Tests
 
 `tests/features/Kolvir.Feature.EffectiveInView.Tests` runs on every platform and needs no display.
@@ -320,7 +353,15 @@ It covers, among others:
   settling on false;
 - the cache computing once for repeated reads, and one computation per pass per watched control;
 - a child added after the pass and a cover shown again, both without a forced pass;
-- the weak table not keeping a detached control alive.
+- the weak table not keeping a detached control alive;
+- proactive layout: off by default, one wrapper per idle pass in tree order, the idle pass only
+  requesting its layout frame, clearing the property removing the wrapper from the queue, and the
+  headless idle pump settling work between passes.
+
+`tests/core/Kolvir.Tests/Core/ApplicationTests.cs` covers the idle seam: a handler runs only when
+`IsWorkPending` is false, a handler that starts work stops the rest of the pass, a queued backend
+callback and a registered frame consumer both count as pending work, and `RequestIdle` reaches the
+backend only while a handler is registered.
 
 `tests/core/Kolvir.Tests/Core/LayoutCompletedTests.cs` covers the seam itself: one event per pass,
 none for a paint with nothing to arrange, one for a queued arrangement, one for a scroll that moved,

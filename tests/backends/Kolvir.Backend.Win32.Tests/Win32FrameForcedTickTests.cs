@@ -111,6 +111,8 @@ public sealed class Win32FrameForcedTickTests
 
         internal TestManager() => _handlers = new FrameRequestHandlers(this);
 
+        public bool HasRegisteredHandlers => _handlers.Count > 0;
+
         public FrameRequest AddFrameRequestedHandler(Action handler) => _handlers.Add(handler);
 
         public void RemoveFrameRequestedHandler(FrameRequest request) => _handlers.Remove(request);

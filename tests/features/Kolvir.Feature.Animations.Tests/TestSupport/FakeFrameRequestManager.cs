@@ -16,6 +16,9 @@ internal sealed class FakeFrameRequestManager : IFrameRequestManager, IDisposabl
 
     public FakeFrameRequestManager() => _handlers = new FrameRequestHandlers(this);
 
+    /// <inheritdoc />
+    public bool HasRegisteredHandlers => _handlers.Count > 0;
+
     /// <summary>How many registrations the manager holds.</summary>
     public int Registrations => _handlers.Count;
 

@@ -75,6 +75,9 @@ internal sealed class Gtk4FrameRequestManager : IFrameRequestManager, IDisposabl
     }
 
     /// <inheritdoc />
+    public bool HasRegisteredHandlers => _handlers.Count > 0;
+
+    /// <inheritdoc />
     public FrameRequest AddFrameRequestedHandler(Action handler)
     {
         bool first = _handlers.Count == 0;

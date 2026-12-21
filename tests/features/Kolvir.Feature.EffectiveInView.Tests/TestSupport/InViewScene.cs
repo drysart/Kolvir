@@ -24,13 +24,23 @@ internal sealed class InViewScene : IDisposable
     /// <param name="height">Client height in logical pixels.</param>
     public InViewScene(Control? root = null, float width = 400f, float height = 300f)
     {
-        _application = new Application(new HeadlessApplicationBackend());
+        Backend = new HeadlessApplicationBackend();
+        _application = new Application(Backend);
         Window = new Window("effective in view", root) { ClientSize = new SKSize(width, height) };
         Host = Window.Host;
         ClientSize = new SKSize(width, height);
 
         Host.PerformLayout();
     }
+
+    /// <summary>The application the window belongs to.</summary>
+    public Application Application => _application;
+
+    /// <summary>The headless backend, whose idle pump the proactive-layout tests drive.</summary>
+    public HeadlessApplicationBackend Backend { get; }
+
+    /// <summary>Offers one idle pass to the application.</summary>
+    public bool PumpIdle() => Backend.PumpIdle();
 
     /// <summary>The window the tree is shown in.</summary>
     public Window Window { get; }

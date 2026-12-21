@@ -74,6 +74,11 @@ internal sealed class PumpingHeadlessBackend : IApplicationBackend
                 RunQueuedWork();
                 PaintDirtyWindows();
 
+                if (_inner.PumpIdle())
+                {
+                    PaintDirtyWindows();
+                }
+
                 // The queue is drained on this thread and filled by timers and by whatever a command
                 // queues, so a short wait is the difference between a busy spin and a loop. A headless
                 // session has no work to do between requests, which is why this is not a frame cadence.
@@ -232,6 +237,22 @@ internal sealed class PumpingHeadlessBackend : IApplicationBackend
             }
 
             work();
+        }
+    }
+
+    public bool HasPendingWork
+    {
+        get
+        {
+            lock (_workGate)
+            {
+                if (_work.Count > 0)
+                {
+                    return true;
+                }
+            }
+
+            return _inner.HasPendingWork;
         }
     }
 
