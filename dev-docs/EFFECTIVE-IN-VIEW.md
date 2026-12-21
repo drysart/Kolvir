@@ -335,6 +335,12 @@ queue immediately; when the queue is empty the manager drops its application idl
 An idle pass never loops bringing the whole queue live: each wrapper costs one frame, with normal
 message processing and paint between them.
 
+Both paths raise the same pair of events. `LazyLayout.AddBecomingLiveHandler` runs before `IsLive`
+turns true, while the child is still deferred; `LazyLayout.AddBecameLiveHandler` runs once the
+wrapper is live, its observation is released, and it has invalidated its measure and paint. Both
+fire once per wrapper, whichever path made it live. On the virtual-DOM side the generator's
+handler-pair discovery exposes them as `VLazyLayout.BecomingLive` and `VLazyLayout.BecameLive`.
+
 ## 10. Tests
 
 `tests/features/Kolvir.Feature.EffectiveInView.Tests` runs on every platform and needs no display.

@@ -35,9 +35,12 @@ public class LazyLayout : Control
     private Control? _child;
     private SKSize _speculativeSize;
     private bool _live;
+    private bool _enteringLive;
     private bool _proactive;
     private bool _laidOutLive;
     private IDisposable? _observation;
+    private Action<object>? _becomingLive;
+    private Action<object>? _becameLive;
 
     /// <summary>Creates an empty lazy wrapper with no child and an empty speculative size.</summary>
     public LazyLayout()
@@ -156,6 +159,53 @@ public class LazyLayout : Control
     /// and painted. Once true it never becomes false again.
     /// </summary>
     public bool IsLive => _live;
+
+    /// <summary>
+    /// Adds a handler that runs just before the wrapper becomes live, while
+    /// <see cref="IsLive"/> is still false and its child is still deferred.
+    /// </summary>
+    /// <remarks>
+    /// The event is raised once, whichever path makes the wrapper live: effective-in-view layout
+    /// or a proactive idle pass. Handlers run in registration order. Throwing from a handler leaves
+    /// the wrapper lazy and propagates the exception through the normal layout or idle fault path.
+    /// </remarks>
+    public IDisposable AddBecomingLiveHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _becomingLive += handler;
+        return new HandlerToken<Action<object>>(RemoveBecomingLiveHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddBecomingLiveHandler"/> added.</summary>
+    public void RemoveBecomingLiveHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _becomingLive -= handler;
+    }
+
+    /// <summary>
+    /// Adds a handler that runs once the wrapper has become live, when <see cref="IsLive"/> is
+    /// true and its observation has been released.
+    /// </summary>
+    /// <remarks>
+    /// The wrapper has invalidated its measure and paint by the time this runs, so its child is
+    /// included in the next measure pass; on the proactive path the layout request follows once
+    /// this event returns. Handlers run in registration order and the event fires at most once per
+    /// wrapper.
+    /// </remarks>
+    public IDisposable AddBecameLiveHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _becameLive += handler;
+        return new HandlerToken<Action<object>>(RemoveBecameLiveHandler, handler);
+    }
+
+    /// <summary>Removes a handler that <see cref="AddBecameLiveHandler"/> added.</summary>
+    public void RemoveBecameLiveHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _becameLive -= handler;
+    }
 
     /// <summary>
     /// When true, this wrapper asks to become live in the background, one wrapper at a time, while
@@ -407,18 +457,36 @@ public class LazyLayout : Control
 
     private void BecomeLive()
     {
-        if (_live)
+        if (_live || _enteringLive)
         {
             return;
         }
 
-        _live = true;
+        _enteringLive = true;
 
-        LazyLayoutProactiveManager.Unregister(this);
-        _observation?.Dispose();
-        _observation = null;
+        try
+        {
+            _becomingLive?.Invoke(this);
 
-        InvalidateMeasure();
-        Invalidate();
+            if (_live)
+            {
+                return;
+            }
+
+            _live = true;
+
+            LazyLayoutProactiveManager.Unregister(this);
+            _observation?.Dispose();
+            _observation = null;
+
+            InvalidateMeasure();
+            Invalidate();
+
+            _becameLive?.Invoke(this);
+        }
+        finally
+        {
+            _enteringLive = false;
+        }
     }
 }
