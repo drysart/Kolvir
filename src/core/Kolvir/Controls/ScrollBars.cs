@@ -372,16 +372,26 @@ internal sealed class ScrollBars
             return;
         }
 
+        var targetDeltaHorizontal = horizontal - _horizontalOffset;
+        var targetDeltaVertical = vertical - _verticalOffset;
+
         _horizontalOffset = horizontal;
         _verticalOffset = vertical;
 
         // In a layout pass there is no hand-over: an anchor restoring the offset inside one lands on
-        // the target. If an owner is already driving the display, the pass only moves the assigned
-        // target and leaves the displayed pair alone so the owner can retarget from what is on
-        // screen. With no owner the paint follows the target immediately, as it always did.
+        // the target. If an owner is already driving the display, move both the assigned target and
+        // the displayed position by the same layout correction: content sizes changing during a
+        // layout shift the whole coordinate space for both, so the paint keeps showing the same
+        // content while the owner retargets the remainder of its motion. With no owner the paint
+        // follows the target immediately, as it always did.
         if (_layingOut)
         {
-            if (!_displayOwned)
+            if (_displayOwned)
+            {
+                _displayHorizontal += targetDeltaHorizontal;
+                _displayVertical += targetDeltaVertical;
+            }
+            else
             {
                 SnapDisplay();
             }

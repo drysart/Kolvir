@@ -1246,8 +1246,9 @@ the children's coordinate space (accounting for `ScaleFactor`, chrome and scroll
 `StackPanel.TryGetChildBounds` and `TryGetChildAtOrBefore` read the last run's layout slots,
 including children that band culling left unarranged; use them rather than `Control.Bounds` when an
 anchor has to follow an item that may have moved outside the arranged band. A `ScrollAnchor.Restore`
-that changes the assigned target during an in-flight animated scroll leaves the displayed pair for
-the animation feature to retarget from where it actually is.
+that changes the assigned target during an in-flight animated scroll moves the displayed pair by
+the same layout correction so the visible content does not jump, and the animation feature retargets
+the remaining motion from that corrected displayed position.
 
 `ScrollBar` is also usable on its own, exactly like the WinForms `ScrollBar`. It reports
 `Minimum`, `Maximum`, `Value`, `SmallChange` and `LargeChange`, and distinguishes a change the user
