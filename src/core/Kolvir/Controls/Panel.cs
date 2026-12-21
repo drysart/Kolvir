@@ -665,6 +665,11 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     /// order they were added and after the new values are in place, so they may read the panel's
     /// geometry and request another layout without seeing a half-arranged tree.
     /// </para>
+    /// <para>
+    /// A non-layout scroll reports geometry before the host raises the layout-completed notification.
+    /// That lets an anchor refresh its stored position here before a layout-completed handler - lazy
+    /// layout becoming live, for example - runs a synchronous layout that captures the anchor.
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="handler"/> is null.</exception>
     public IDisposable AddScrollGeometryChangedHandler(Action<object> handler)

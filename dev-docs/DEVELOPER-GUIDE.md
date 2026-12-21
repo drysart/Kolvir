@@ -1239,7 +1239,10 @@ pass completes, with the offsets it settled on.
 When the caller needs layout changes and not only offsets, use `AddScrollGeometryChangedHandler` /
 `RemoveScrollGeometryChangedHandler`: it fires once after a completed layout pass, including one
 where offsets, extent and viewport size are unchanged because content inside the viewport changed,
-and after each non-layout scroll that moves an offset. `HorizontalScrollRange` and
+and after each non-layout scroll that moves an offset. For a non-layout scroll it runs before the
+host's layout-completed notification, so an anchor's stored state is current before a listener such
+as lazy layout can start another synchronous pass; use it to refresh application anchor state.
+`HorizontalScrollRange` and
 `VerticalScrollRange` report the maximum content-space offsets, and `VisibleContentRect` /
 `GetVisibleContentRect(horizontalOffset, verticalOffset)` give the visible portion of the content in
 the children's coordinate space (accounting for `ScaleFactor`, chrome and scrollbar gutters).

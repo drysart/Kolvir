@@ -256,6 +256,77 @@ public sealed class ScrollAnchorTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void AScrollThatMakesLazyContentLiveKeepsItsAnchorStateCurrent()
+    {
+        var panel = Scrolling();
+        panel.Controls.Add(Block(600f));
+
+        var anchor = new GeometryFollowingAnchor();
+        panel.ScrollAnchor = anchor;
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+
+        panel.ScrollTo(0f, 500f);
+        anchor.Offset = 500f;
+        panel.AddScrollGeometryChangedHandler(_ => anchor.Offset = panel.VerticalOffset);
+
+        bool nestedLayoutPending = true;
+        using var layoutSubscription = UiHost.AddLayoutCompletedHandler(_ =>
+        {
+            if (nestedLayoutPending)
+            {
+                nestedLayoutPending = false;
+                scene.Host.PerformLayout();
+            }
+        });
+
+        panel.ScrollTo(0f, 200f, ScrollCause.Thumb);
+
+        Assert.AreEqual(
+            200f,
+            panel.VerticalOffset,
+            0.5f,
+            "geometry must reach the anchor before the layout-completed handler can lay out again");
+    }
+
+    [TestMethod]
+    public void ATrackClickThatMakesLazyContentLiveDoesNotGetUndoneByTheNestedLayout()
+    {
+        var panel = Scrolling();
+        panel.Controls.Add(Block(600f));
+
+        var anchor = new GeometryFollowingAnchor();
+        panel.ScrollAnchor = anchor;
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+
+        panel.ScrollTo(0f, 500f);
+        anchor.Offset = 500f;
+        panel.AddScrollGeometryChangedHandler(_ => anchor.Offset = panel.VerticalOffset);
+
+        var bar = panel.VerticalScrollBar!;
+        var origin = bar.GetPositionInHost();
+
+        bool nestedLayoutPending = true;
+        using var layoutSubscription = UiHost.AddLayoutCompletedHandler(_ =>
+        {
+            if (nestedLayoutPending)
+            {
+                nestedLayoutPending = false;
+                scene.Host.PerformLayout();
+            }
+        });
+
+        scene.ClickAt(new SKPoint(origin.X + (bar.Width / 2f), origin.Y + bar.TrackRect.Top + 4f));
+
+        Assert.AreEqual(
+            400f,
+            panel.VerticalOffset,
+            0.5f,
+            "the page click must survive the lazy-layout pass its own notification starts");
+    }
+
+    [TestMethod]
     public void ClientSizeIsTheContentAreaInTheChildrensSpace()
     {
         var panel = Scrolling();
@@ -361,6 +432,22 @@ public sealed class ScrollAnchorTests : HeadlessTestBase
             var width = MathF.Max(1f, MathF.Min(900f, availableSize.Width));
             var lines = MathF.Max(1f, MathF.Ceiling(900f / width));
             return new SKSize(width, lines * 100f);
+        }
+    }
+
+    /// <summary>An application anchor whose remembered position follows scroll geometry.</summary>
+    private sealed class GeometryFollowingAnchor : ScrollAnchor
+    {
+        public float Offset { get; set; }
+
+        public override object? Capture(Panel panel) => Offset;
+
+        public override void Restore(Panel panel, object? state)
+        {
+            if (state is float offset && MathF.Abs(panel.VerticalOffset - offset) > 0.01f)
+            {
+                panel.ScrollTo(panel.HorizontalOffset, offset);
+            }
         }
     }
 
