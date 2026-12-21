@@ -28,7 +28,15 @@ internal static class InViewGeometry
 
     /// <summary>True when the rectangle has no area, which is the answer every failed intersection gives.</summary>
     /// <param name="rect">The rectangle to test.</param>
-    public static bool IsEmpty(SKRect rect) => rect.Right <= rect.Left || rect.Bottom <= rect.Top;
+    /// <remarks>
+    /// A non-finite rectangle counts as empty: a <c>NaN</c> edge compares false to everything, so without
+    /// this check it would look like a rectangle with area and turn every control it touches into
+    /// "visible".
+    /// </remarks>
+    public static bool IsEmpty(SKRect rect) =>
+        !float.IsFinite(rect.Left) || !float.IsFinite(rect.Top) ||
+        !float.IsFinite(rect.Right) || !float.IsFinite(rect.Bottom) ||
+        rect.Right <= rect.Left || rect.Bottom <= rect.Top;
 
     /// <summary>
     /// Appends <paramref name="source"/> minus <paramref name="cut"/> to <paramref name="pieces"/>:

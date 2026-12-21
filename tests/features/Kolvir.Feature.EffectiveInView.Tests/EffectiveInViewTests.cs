@@ -95,6 +95,34 @@ public sealed class EffectiveInViewTests : InViewTestBase
     }
 
     [TestMethod]
+    public void APercentSizedContainerUsesItsArrangedBoundsForVisibility()
+    {
+        var root = Root();
+        var container = new Panel
+        {
+            Width = "100%",
+            Height = "100%",
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+        var row = Item(new SKRect(0f, 250f, 60f, 290f));
+        container.Controls.Add(row);
+        root.Controls.Add(container);
+
+        using var scene = new InViewScene(root, 200f, 100f);
+
+        Assert.IsFalse(row.EffectiveInView, "the container's arranged bounds clip the row below the viewport");
+    }
+
+    [TestMethod]
+    public void ANonFiniteRectangleIsEmpty()
+    {
+        Assert.IsTrue(InViewGeometry.IsEmpty(new SKRect(0f, 0f, float.NaN, 10f)));
+        Assert.IsTrue(InViewGeometry.IsEmpty(new SKRect(0f, 0f, 10f, float.PositiveInfinity)));
+        Assert.IsFalse(InViewGeometry.IsEmpty(new SKRect(0f, 0f, 10f, 10f)));
+    }
+
+    [TestMethod]
     public void AControlFullyCoveredByAnOpaqueSiblingIsNotInView()
     {
         var root = Root();
