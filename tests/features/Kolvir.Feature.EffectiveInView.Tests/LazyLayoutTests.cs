@@ -517,6 +517,187 @@ public sealed class LazyLayoutTests : InViewTestBase
         Assert.IsTrue(children[2].MeasureCount > 0, "and its child is laid out too");
     }
 
+    [TestMethod]
+    public void AProactivelyLaidOutWrapperStillRaisesEffectiveInViewChangedWhenItScrollsIntoView()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 250f, 100f, 290f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+            ProactiveLayout = true,
+        };
+
+        var inViewChanges = 0;
+        wrapper.AddEffectiveInViewChangedHandler(o =>
+        {
+            if (((LazyLayout)o).EffectiveInView)
+            {
+                inViewChanges++;
+            }
+        });
+
+        panel.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.IsTrue(scene.PumpIdle());
+        scene.Layout();
+        scene.Paint();
+
+        if (scene.Host.IsUpdatePending)
+        {
+            scene.Paint();
+        }
+
+        Assert.IsTrue(wrapper.IsLive, "proactive layout made it live while off screen");
+        Assert.IsTrue(child.MeasureCount > 0, "and measured its child");
+        Assert.AreEqual(0, inViewChanges, "being live off screen is not the same as being in view");
+
+        panel.ScrollTo(0f, 190f);
+
+        Assert.AreEqual(1, inViewChanges, "scrolling it into view still raises the in-view event");
+        Assert.IsTrue(wrapper.IsLive);
+    }
+
+    [TestMethod]
+    public void BecomingLiveAndBecameLiveSurroundTheTransition()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 250f, 100f, 290f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+            ProactiveLayout = true,
+        };
+
+        var events = new List<string>();
+        wrapper.AddBecomingLiveHandler(o => events.Add($"becoming:{((LazyLayout)o).IsLive}"));
+        wrapper.AddBecameLiveHandler(o => events.Add($"became:{((LazyLayout)o).IsLive}"));
+
+        panel.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.AreEqual(0, events.Count, "nothing fires while the wrapper is lazy");
+
+        Assert.IsTrue(scene.PumpIdle());
+
+        CollectionAssert.AreEqual(
+            new[] { "becoming:False", "became:True" },
+            events,
+            "BecomingLive runs while IsLive is still false, then BecameLive while it is true");
+        Assert.IsTrue(wrapper.IsLive);
+
+        scene.Layout();
+        scene.Paint();
+        panel.ScrollTo(0f, 190f);
+
+        Assert.AreEqual(2, events.Count, "both events fire once and never again");
+    }
+
+    [TestMethod]
+    public void BecomingLiveAndBecameLiveAlsoFireOnTheInViewPath()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 0f, 100f, 40f),
+            Child = child,
+            SpeculativeSize = new SKSize(100f, 40f),
+        };
+
+        var events = new List<string>();
+        wrapper.AddBecomingLiveHandler(o => events.Add($"becoming:{((LazyLayout)o).IsLive}"));
+        wrapper.AddBecameLiveHandler(o => events.Add($"became:{((LazyLayout)o).IsLive}"));
+
+        panel.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.IsTrue(wrapper.IsLive);
+        CollectionAssert.AreEqual(
+            new[] { "becoming:False", "became:True" },
+            events);
+    }
+
+    [TestMethod]
+    public void AThrowingBecomingLiveHandlerLeavesTheWrapperLazy()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var wrapper = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 250f, 100f, 290f),
+            Child = new SpyControl { PreferredSize = new SKSize(80f, 30f) },
+            SpeculativeSize = new SKSize(100f, 40f),
+            ProactiveLayout = true,
+        };
+
+        var attempts = 0;
+        var becameLive = 0;
+        Action<object> throwingHandler = _ =>
+        {
+            attempts++;
+            throw new InvalidOperationException("boom");
+        };
+        wrapper.AddBecomingLiveHandler(throwingHandler);
+        wrapper.AddBecameLiveHandler(_ => becameLive++);
+
+        panel.Controls.Add(wrapper);
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+        Exception? reported = null;
+        scene.Application.AddUnhandledExceptionHandler((_, e) =>
+        {
+            reported = e.Exception;
+            e.Handled = true;
+        });
+
+        Assert.IsTrue(scene.PumpIdle());
+        Assert.IsInstanceOfType<InvalidOperationException>(reported);
+        Assert.IsFalse(wrapper.IsLive);
+        Assert.AreEqual(1, attempts);
+        Assert.AreEqual(0, becameLive);
+
+        wrapper.RemoveBecomingLiveHandler(throwingHandler);
+        Assert.IsTrue(scene.PumpIdle());
+        Assert.IsTrue(wrapper.IsLive);
+        Assert.AreEqual(1, becameLive);
+    }
+
     private sealed class SpyControl : Control
     {
         public SKSize PreferredSize { get; set; }
