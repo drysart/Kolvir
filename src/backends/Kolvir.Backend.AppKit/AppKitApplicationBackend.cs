@@ -39,6 +39,7 @@ public sealed class AppKitApplicationBackend : IApplicationBackend, IAppKitAccel
     private AppKitAppDelegate? _appDelegate;
     private InstanceLock? _instanceLock;
     private NSTimer? _pollTimer;
+    private NSTimer? _idleTimer;
     private AppKitWindowBackend? _activeWindow;
     private int _uiThreadId;
     private int _exitCode;
@@ -169,6 +170,33 @@ public sealed class AppKitApplicationBackend : IApplicationBackend, IAppKitAccel
     {
         ArgumentNullException.ThrowIfNull(handler);
         _secondInstance -= handler;
+    }
+
+    /// <inheritdoc />
+    public bool HasPendingWork
+    {
+        get
+        {
+            lock (_pendingGate)
+            {
+                return _pending.Count > 0;
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public void RequestIdle()
+    {
+        if (!_initialized || _shutDown || _idleTimer is not null)
+        {
+            return;
+        }
+
+        // One-shot in effect: the timer invalidates itself the first time it fires. A 1 ms delay
+        // lets the run loop deliver queued input and any frame the previous idle pass requested
+        // first; RunIdle also refuses to run while Kolvir still has work pending.
+        _idleTimer = NSTimer.CreateRepeatingTimer(TimeSpan.FromMilliseconds(1), _ => OnIdleTimer());
+        NSRunLoop.Main.AddTimer(_idleTimer, NSRunLoopMode.Common);
     }
 
     /// <inheritdoc />
@@ -451,6 +479,7 @@ public sealed class AppKitApplicationBackend : IApplicationBackend, IAppKitAccel
         _instanceLock = null;
 
         StopPollTimer();
+        StopIdleTimer();
 
         lock (_pendingGate)
         {
@@ -791,6 +820,40 @@ public sealed class AppKitApplicationBackend : IApplicationBackend, IAppKitAccel
         _pollTimer.Invalidate();
         _pollTimer.Dispose();
         _pollTimer = null;
+    }
+
+    private void StopIdleTimer()
+    {
+        if (_idleTimer is null)
+        {
+            return;
+        }
+
+        _idleTimer.Invalidate();
+        _idleTimer.Dispose();
+        _idleTimer = null;
+    }
+
+    private void OnIdleTimer()
+    {
+        StopIdleTimer();
+
+        if (Application?.RunIdle() == false && Application is { IsWorkPending: true, HasIdleHandlers: true })
+        {
+            bool pending;
+
+            lock (_pendingGate)
+            {
+                pending = _pending.Count > 0;
+            }
+
+            // The run loop can service this timer before the queued callbacks it just posted; keep
+            // one short retry alive for those. A pending frame asks for the next pass after it paints.
+            if (pending)
+            {
+                RequestIdle();
+            }
+        }
     }
 
     private void OnPoll()

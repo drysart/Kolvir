@@ -326,6 +326,9 @@ internal static class NativeMethods
     internal const int SizeMinimized = 1;
     internal const int SizeMaximized = 2;
 
+    /// <summary><c>PM_NOREMOVE</c>: asks whether a message is waiting without taking it.</summary>
+    internal const uint PmNoRemove = 0x0000;
+
     /// <summary>First message id an application may define. Backend loop messages live from here.</summary>
     internal const uint WmApp = 0x8000;
 

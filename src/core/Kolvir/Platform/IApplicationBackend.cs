@@ -83,6 +83,28 @@ public interface IApplicationBackend
     /// </summary>
     void Invoke(Action action, bool synchronous);
 
+    /// <summary>
+    /// True when this backend holds UI-thread work that has not run yet, such as a queued
+    /// <see cref="Invoke"/> callback.
+    /// </summary>
+    /// <remarks>
+    /// Read by <see cref="Application.IsWorkPending"/> from the UI thread. A backend with no queue
+    /// of its own can leave the default, which reports false.
+    /// </remarks>
+    bool HasPendingWork => false;
+
+    /// <summary>
+    /// Asks the backend to give the application an idle callback when the UI thread next has
+    /// nothing to do.
+    /// </summary>
+    /// <remarks>
+    /// Called from the UI thread. A backend whose loop already notices an empty native queue before
+    /// blocking (Win32) can leave the default no-op; a backend driven by a hand-off queue (GTK4,
+    /// AppKit) arms a one-shot callback that runs the idle handlers once and then returns to the
+    /// loop. The callback is not permission to spin: each request is consumed by one callback.
+    /// </remarks>
+    void RequestIdle() { }
+
     /// <summary>Creates the native window behind <paramref name="window"/>.</summary>
     IWindowBackend CreateWindow(Window window);
 

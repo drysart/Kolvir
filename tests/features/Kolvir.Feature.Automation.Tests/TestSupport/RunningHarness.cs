@@ -54,6 +54,8 @@ internal sealed class RecordingFrameRequestManager : IFrameRequestManager
     /// <summary>How many ticks arrived on a thread other than the UI thread. Must stay zero.</summary>
     public int TicksOffTheUiThread { get; private set; }
 
+    public bool HasRegisteredHandlers => false;
+
     public FrameRequest AddFrameRequestedHandler(Action handler) =>
         throw new NotSupportedException("Layer 1 forces ticks; it registers no frame handlers.");
 

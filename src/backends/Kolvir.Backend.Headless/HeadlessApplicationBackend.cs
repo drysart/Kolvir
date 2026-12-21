@@ -46,11 +46,33 @@ public sealed class HeadlessApplicationBackend : IApplicationBackend
     }
 
     /// <inheritdoc />
-    /// <remarks>Drains queued work once and returns; there is no loop to enter.</remarks>
+    /// <remarks>
+    /// Drains queued work, offers one idle pass, and returns; there is no loop to enter. Tests and
+    /// harnesses that need more idle steps call <see cref="PumpIdle"/> between paints.
+    /// </remarks>
     public int Run()
     {
         DrainPending();
+        PumpIdle();
         return _exitCode;
+    }
+
+    /// <summary>
+    /// Offers one idle pass to the application, for a test or harness stepping a headless render
+    /// by hand. Returns true when the application ran an idle pass, false when it had work pending.
+    /// </summary>
+    public bool PumpIdle() => _application?.RunIdle() ?? false;
+
+    /// <inheritdoc />
+    public bool HasPendingWork
+    {
+        get
+        {
+            lock (_pendingGate)
+            {
+                return _pending.Count > 0;
+            }
+        }
     }
 
     /// <inheritdoc />

@@ -171,6 +171,18 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
     }
 
     /// <inheritdoc />
+    public bool HasPendingWork
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _pending.Count > 0;
+            }
+        }
+    }
+
+    /// <inheritdoc />
     public void Quit(int exitCode)
     {
         if (_hwndMessage != IntPtr.Zero)
@@ -506,6 +518,14 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
 
         while (keepRunning())
         {
+            // Peek without removing so WM_QUIT still takes the ordinary GetMessage path below;
+            // an empty queue is the point at which the loop would block, so it is the one safe
+            // place to offer idle work to the application.
+            if (!NativeMethods.PeekMessageW(out _, IntPtr.Zero, 0, 0, NativeMethods.PmNoRemove))
+            {
+                Application?.RunIdle();
+            }
+
             var result = NativeMethods.GetMessageW(out var message, IntPtr.Zero, 0, 0);
 
             if (result == 0)
@@ -555,6 +575,11 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
     {
         while (true)
         {
+            if (!NativeMethods.PeekMessageW(out _, IntPtr.Zero, 0, 0, NativeMethods.PmNoRemove))
+            {
+                Application?.RunIdle();
+            }
+
             var result = NativeMethods.GetMessageW(out var message, IntPtr.Zero, 0, 0);
 
             if (result == 0)
