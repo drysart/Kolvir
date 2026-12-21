@@ -65,14 +65,10 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
-      # SDK 10.0.405 / runtime 10.0.16 ships a macOS libclrgc.dylib whose embedded signature
-      # timestamp is 182 seconds out of step with its signing time, so the macOS workload's ad-hoc
-      # re-signing rejects it ("timestamps differ by 182 seconds"). Pin to 10.0.404 (runtime 10.0.15)
-      # until a fixed SDK/runtime patch ships; see dotnet/dotnet#11831.
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.404'
+          dotnet-version: '10.0.x'
 
       # The audio feature compiles the Rust render thread with its own build assets, so every leg
       # needs a toolchain: the audio feature's own suite runs here and loads the crate it builds, and
@@ -170,6 +166,21 @@ jobs:
           dotnet restore tests/generators/Kolvir.Feature.VirtualDom.Generators.Tests/Kolvir.Feature.VirtualDom.Generators.Tests.csproj --nologo
           dotnet restore tests/generators/Kolvir.Analyzers.Tests/Kolvir.Analyzers.Tests.csproj --nologo
           dotnet restore tests/demo/Kolvir.Demo.App.Tests/Kolvir.Demo.App.Tests.csproj --nologo
+
+      # .NET 10.0.16 ships a macOS libclrgc.dylib whose embedded signing time is 182 seconds out of
+      # step with its Apple timestamp, so the macOS workload's ad-hoc re-signing of the demo app
+      # bundle rejects it with "timestamps differ by 182 seconds". The mismatch is in Microsoft's
+      # signed copy, not the runner's clock; removing the old signature lets codesign replace it.
+      # Remove this step once a fixed .NET runtime patch is available (dotnet/dotnet#11831).
+      - name: Strip the inconsistent .NET runtime signature on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore src/demo/Kolvir.Demo.App/Kolvir.Demo.App.csproj --nologo
+          while IFS= read -r library; do
+            codesign --remove-signature "$library" >/dev/null 2>&1 || true
+          done < <(find "${DOTNET_ROOT:-$HOME/.dotnet}" "$HOME/.nuget/packages" -name libclrgc.dylib -type f 2>/dev/null)
 
       # The filter is the category contract: a test that can only run on one platform carries
       # Platform.Win32, Platform.AppKit or Platform.Gtk4 and the portable job skips it. Everything
