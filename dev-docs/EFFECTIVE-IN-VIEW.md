@@ -304,10 +304,10 @@ setter is what adds the control to its own `Controls`.
 
 ### 9.1 Proactive layout while idle
 
-Bringing a batch of off-screen wrappers live during one layout pass can still be expensive, so
-`LazyLayout.ProactiveLayout` opts a wrapper into background bring-live work instead. The default is
-false: the in-view path above is unchanged and remains synchronous during the normal layout pass,
-and a wrapper that becomes effective-in-view never waits for an idle pass.
+Bringing off-screen wrappers live during the normal layout pass would charge every frame for controls
+the reader cannot see, so `LazyLayout.ProactiveLayout` opts a wrapper into background bring-live work
+instead. The default is false: the in-view path above is unchanged and remains synchronous during the
+normal layout pass, and a wrapper that becomes effective-in-view never waits for an idle pass.
 
 The application loop now exposes the idle seam the feature uses:
 
@@ -320,20 +320,24 @@ The application loop now exposes the idle seam the feature uses:
   before blocking in `GetMessage` (including the nested modal loop); GTK4 arms a one-shot GLib idle
   source at `G_PRIORITY_DEFAULT_IDLE` (below redraw/input); AppKit arms a one-shot main-run-loop
   timer; the headless backend exposes `PumpIdle` for tests and offers one pass from `Run`. The next
-  idle pass is requested after a frame paints and no work remains, so a layout frame settles before
-  the following wrapper is brought live.
+  idle pass is requested after a frame paints and no work remains, so wrappers added after a pass
+  wait for the UI to settle before it picks them up.
 - `IFrameRequestManager.HasRegisteredHandlers` lets core count active frame-driven work without
   depending on the animations feature.
 
 `LazyLayoutProactiveManager` (internal to the feature) keeps the opted-in, non-live wrappers in a
 set. On each idle pass it walks the open windows' control trees in tree order (and any pending
 wrapper's own host, for a tree laid out before its window is shown), skipping hidden subtrees and
-the deferred contents of a non-live wrapper. It makes at most one wrapper live, invalidates and
-requests the layout frame that measures and arranges the child, and removes the wrapper from the
-queue. A wrapper that becomes live in view, clears `ProactiveLayout`, or is disposed leaves the
-queue immediately; when the queue is empty the manager drops its application idle subscription.
-An idle pass never loops bringing the whole queue live: each wrapper costs one frame, with normal
-message processing and paint between them.
+the deferred contents of a non-live wrapper. It makes wrappers live, removing each from the queue,
+for as long as `Application.IsWorkPending` stays false. Host invalidations raised by the pass - the
+live transitions themselves and the rendering their handlers queue - are held until the pass ends,
+so the pass only yields to work it did not create, such as queued backend callbacks or an active
+frame consumer. When the pass ends without other work pending, the touched hosts are laid out once
+so all of their real sizes are applied together. A wrapper that becomes live in view, clears
+`ProactiveLayout`, or is disposed leaves the queue immediately; when the queue is empty the manager
+drops its application idle subscription. The paint and any follow-up rendering are left to the next
+frame; wrappers not reached because the pass yielded, or added after it, are picked up by the next
+idle pass after that work settles and the frame paints.
 
 Both paths raise the same pair of events. `LazyLayout.AddBecomingLiveHandler` runs before `IsLive`
 turns true, while the child is still deferred; `LazyLayout.AddBecameLiveHandler` runs once the
@@ -360,9 +364,10 @@ It covers, among others:
 - the cache computing once for repeated reads, and one computation per pass per watched control;
 - a child added after the pass and a cover shown again, both without a forced pass;
 - the weak table not keeping a detached control alive;
-- proactive layout: off by default, one wrapper per idle pass in tree order, the idle pass only
-  requesting its layout frame, clearing the property removing the wrapper from the queue, and the
-  headless idle pump settling work between passes.
+- proactive layout: off by default, reachable wrappers brought live and laid out in one idle pass
+  in tree order, nested wrappers waiting for their parent, handler-driven host invalidation not
+  stopping the batch, other pending work stopping it until settled, clearing the property removing
+  the wrapper from the queue, and the headless idle pump settling work between passes.
 
 `tests/core/Kolvir.Tests/Core/ApplicationTests.cs` covers the idle seam: a handler runs only when
 `IsWorkPending` is false, a handler that starts work stops the rest of the pass, a queued backend
