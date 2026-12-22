@@ -52,8 +52,10 @@ public sealed class EveryPagePaintsTheSameColourInBothSurfaces
     /// <summary>
     /// Pages whose content moves between two captures, so a frame-to-frame comparison measures the clock
     /// rather than the colour. Named rather than skipped quietly, so the exclusion is visible.
+    /// <c>gif-out-of-view</c> belongs here too: its GIF is playing while the page is shown, so the two
+    /// captures can land on different spinner frames even before its scroll cycle moves.
     /// </summary>
-    private static readonly string[] Animated = ["animated-gif", "animated-webp"];
+    private static readonly string[] Animated = ["animated-gif", "animated-webp", "gif-out-of-view"];
 
     /// <summary>
     /// Pages whose content carries the wall clock, so two captures at different moments are different
