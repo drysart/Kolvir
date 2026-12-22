@@ -208,17 +208,17 @@ public class LazyLayout : Control
     }
 
     /// <summary>
-    /// When true, this wrapper asks to become live in the background, one wrapper at a time, while
-    /// the application is idle. Defaults to false, so an application that does not opt in keeps the
-    /// exact behavior of bringing a wrapper live only when it is effective-in-view.
+    /// When true, this wrapper asks to become live in the background while the application is idle.
+    /// Defaults to false, so an application that does not opt in keeps the exact behavior of bringing
+    /// a wrapper live only when it is effective-in-view.
     /// </summary>
     /// <remarks>
     /// <para>
     /// The proactive path never replaces the in-view one: a wrapper that comes into view is still
     /// made live synchronously during the normal layout pass, and only wrappers that have not yet
-    /// become live are picked up by idle passes. Each idle pass makes at most one wrapper live and
-    /// asks for the layout frame that applies its real size, so the cost is spread across frames
-    /// instead of paid in one pass.
+    /// become live are picked up by idle passes. An idle pass makes pending wrappers live in tree
+    /// order for as long as no other UI work is pending, holding its own host invalidations until
+    /// the pass ends, then lays the host out once to apply the real sizes together.
     /// </para>
     /// <para>
     /// Wrappers are considered in control-tree order, skipping hidden subtrees and the deferred
@@ -440,8 +440,8 @@ public class LazyLayout : Control
 
     /// <summary>
     /// Makes this wrapper live from an idle pass. The normal in-view path keeps its synchronous
-    /// layout; this one only changes state, invalidates, and requests the frame that will lay the
-    /// child out, so the idle callback returns quickly.
+    /// layout; this one changes state and invalidates, and the idle pass requests and performs the
+    /// layout for the wrappers it brought live.
     /// </summary>
     internal bool BecomeLiveProactively()
     {
@@ -451,7 +451,6 @@ public class LazyLayout : Control
         }
 
         BecomeLive();
-        RequestLayout();
         return true;
     }
 

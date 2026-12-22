@@ -1,8 +1,8 @@
 namespace Kolvir.Feature.InView;
 
 /// <summary>
-/// Brings opted-in lazy wrappers live while the application is idle, one wrapper per idle pass,
-/// walking each window's control tree in order.
+/// Brings opted-in lazy wrappers live while the application is idle, walking each window's control
+/// tree in order for as long as no other UI work becomes pending.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -12,9 +12,11 @@ namespace Kolvir.Feature.InView;
 /// application for the idle pass that will pick it up.
 /// </para>
 /// <para>
-/// Every idle pass makes at most one wrapper live and requests the layout frame that applies its
-/// real size. The application asks for the next idle pass after that frame is painted and no work
-/// is pending, so the UI settles between wrappers rather than paying for all of them in one frame.
+/// An idle pass walks the trees in order and makes wrappers live until <see cref="Application.IsWorkPending"/>
+/// reports work, then lays out each host that had a wrapper made live once, applying all of their
+/// real sizes in one pass. Host invalidations raised by the pass are held until it ends so the pass
+/// only yields to work it did not itself create. The paint and follow-up rendering are left to the
+/// next frame; any wrappers not reached are picked up by the next idle pass after that frame paints.
 /// </para>
 /// </remarks>
 internal static class LazyLayoutProactiveManager
@@ -100,6 +102,10 @@ internal static class LazyLayoutProactiveManager
         }
 
         _processing = true;
+        var suspended = new List<(UiHost Host, Control Root)>();
+        var touched = new List<UiHost>();
+        var completed = false;
+        UiHost? currentHost = null;
 
         try
         {
@@ -124,56 +130,175 @@ internal static class LazyLayoutProactiveManager
                 }
             }
 
+            // Hold every host's repaint and layout requests for the duration of the pass. A wrapper's
+            // live transition, its handlers and the renders they queue are part of the batch, not
+            // other work that should stop it; the backend, frame consumers and other windows still
+            // report through IsWorkPending.
             foreach (var host in hosts)
             {
-                if (FindFirst(host.Root) is { } candidate && candidate.BecomeLiveProactively())
+                if (host.Root is { } root)
                 {
-                    if (Pending.Count > 0)
-                    {
-                        application.RequestIdle();
-                    }
-
-                    return;
+                    root.SuspendLayout();
+                    suspended.Add((host, root));
                 }
             }
+
+            var stopped = false;
+
+            try
+            {
+                foreach (var host in hosts)
+                {
+                    if (stopped || application.IsWorkPending)
+                    {
+                        stopped = true;
+                        break;
+                    }
+
+                    if (!HasPending(host))
+                    {
+                        continue;
+                    }
+
+                    currentHost = host;
+
+                    if (BringLive(host.Root, application, ref stopped))
+                    {
+                        touched.Add(host);
+                    }
+
+                    currentHost = null;
+                }
+
+                if (!stopped && application.IsWorkPending)
+                {
+                    stopped = true;
+                }
+            }
+            finally
+            {
+                foreach (var (_, root) in suspended)
+                {
+                    root.ResumeLayout(false);
+                }
+
+                suspended.Clear();
+            }
+
+            foreach (var host in touched)
+            {
+                host.RequestLayout();
+
+                if (!stopped)
+                {
+                    host.PerformLayout();
+                }
+            }
+
+            completed = true;
+        }
+        catch
+        {
+            currentHost?.RequestLayout();
+            throw;
         }
         finally
         {
+            foreach (var (_, root) in suspended)
+            {
+                root.ResumeLayout(false);
+            }
+
+            if (!completed)
+            {
+                foreach (var host in touched)
+                {
+                    host.RequestLayout();
+                }
+            }
+
             _processing = false;
         }
     }
 
-    private static LazyLayout? FindFirst(Control? control)
+    private static bool HasPending(UiHost host)
     {
-        if (control is null || !control.EffectiveVisible)
+        foreach (var layout in Pending)
         {
-            return null;
+            if (ReferenceEquals(layout.Host, host))
+            {
+                return true;
+            }
         }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Brings reachable pending wrappers in the subtree live, in tree order, stopping as soon as
+    /// other UI work is pending.
+    /// </summary>
+    /// <param name="control">The subtree root to walk.</param>
+    /// <param name="application">The application the pass is running for.</param>
+    /// <param name="stopped">Set when other work made the pass stop early.</param>
+    /// <returns>True when at least one wrapper was brought live.</returns>
+    private static bool BringLive(Control? control, Application application, ref bool stopped)
+    {
+        if (stopped || control is null || !control.EffectiveVisible)
+        {
+            return false;
+        }
+
+        if (application.IsWorkPending)
+        {
+            stopped = true;
+            return false;
+        }
+
+        var brought = false;
 
         if (control is LazyLayout { IsLive: false } lazy)
         {
-            if (lazy.ProactiveLayout && lazy.Host is not null && Pending.Contains(lazy))
+            if (!lazy.ProactiveLayout || lazy.Host is null || !Pending.Contains(lazy))
             {
-                return lazy;
+                // A non-live wrapper defers its child out of the tree's passes, so a wrapper inside
+                // it waits for the outer one to become live first.
+                return false;
             }
 
-            // A non-live wrapper defers its child out of the tree's passes, so a wrapper inside it
-            // waits for the outer one to become live first.
-            return null;
+            if (!lazy.BecomeLiveProactively())
+            {
+                return false;
+            }
+
+            brought = true;
+
+            if (application.IsWorkPending)
+            {
+                stopped = true;
+            }
+        }
+
+        if (stopped)
+        {
+            return brought;
         }
 
         var children = control.Controls;
 
         for (var i = 0; i < children.Count; i++)
         {
-            var found = FindFirst(children[i]);
-
-            if (found is not null)
+            if (BringLive(children[i], application, ref stopped))
             {
-                return found;
+                brought = true;
+            }
+
+            if (stopped)
+            {
+                break;
             }
         }
 
-        return null;
+        return brought;
     }
 }

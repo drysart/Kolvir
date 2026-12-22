@@ -351,7 +351,7 @@ public sealed class LazyLayoutTests : InViewTestBase
     }
 
     [TestMethod]
-    public void AProactiveWrapperStaysLazyUntilAnIdlePassAndThenRequestsItsLayout()
+    public void AProactiveWrapperStaysLazyUntilAnIdlePassLaysItOut()
     {
         var panel = new Panel
         {
@@ -380,21 +380,13 @@ public sealed class LazyLayoutTests : InViewTestBase
 
         Assert.IsTrue(scene.PumpIdle(), "the idle pass runs for the proactive wrapper");
         Assert.IsTrue(wrapper.IsLive, "the idle pass makes the wrapper live");
-        Assert.AreEqual(0, child.MeasureCount, "the idle pass only requests the frame that lays it out");
-        Assert.IsTrue(scene.Host.IsUpdatePending, "the requested layout is pending work");
-
-        scene.Layout();
-        Assert.AreEqual(1, child.MeasureCount, "the next layout measures the now-live child");
+        Assert.AreEqual(1, child.MeasureCount, "the idle pass lays the live child out");
         Assert.AreEqual(1, child.LayoutCount);
+        Assert.IsTrue(scene.Host.IsUpdatePending, "the changed surface still needs a paint");
 
         scene.Paint();
 
-        if (scene.Host.IsUpdatePending)
-        {
-            scene.Paint();
-        }
-
-        Assert.IsFalse(scene.Host.IsUpdatePending, "painting settled the requested frame");
+        Assert.IsFalse(scene.Host.IsUpdatePending, "painting settled the changed surface");
     }
 
     [TestMethod]
@@ -456,7 +448,141 @@ public sealed class LazyLayoutTests : InViewTestBase
     }
 
     [TestMethod]
-    public void ProactiveWrappersBecomeLiveOnePerIdlePassInTreeOrder()
+    public void ProactiveWrappersBecomeLiveAndLayOutInOneIdlePassInTreeOrder()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var wrappers = new List<LazyLayout>();
+        var children = new List<SpyControl>();
+        var order = new List<int>();
+
+        for (var i = 0; i < 3; i++)
+        {
+            var index = i;
+            var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+            var wrapper = new LazyLayout
+            {
+                AutoSize = true,
+                Bounds = new SKRect(0f, 250f + i * 60f, 100f, 290f + i * 60f),
+                Child = child,
+                SpeculativeSize = new SKSize(100f, 40f),
+                ProactiveLayout = true,
+            };
+            wrapper.AddBecameLiveHandler(_ => order.Add(index));
+
+            children.Add(child);
+            wrappers.Add(wrapper);
+            panel.Controls.Add(wrapper);
+        }
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.IsTrue(scene.PumpIdle());
+        CollectionAssert.AreEqual(new[] { 0, 1, 2 }, order, "wrappers become live in tree order");
+        Assert.IsTrue(wrappers.All(wrapper => wrapper.IsLive), "one idle pass brings every pending wrapper live");
+        Assert.IsTrue(children.All(child => child.MeasureCount > 0), "and lays every child out");
+        Assert.IsTrue(children.All(child => child.LayoutCount > 0), "once each");
+
+        scene.Paint();
+
+        Assert.IsFalse(scene.PumpIdle(), "with every wrapper live there is nothing left for idle");
+        Assert.IsFalse(scene.Host.IsUpdatePending, "and the painted surface is settled");
+    }
+
+    [TestMethod]
+    public void NestedProactiveWrappersBecomeLiveInTreeOrderInOneIdlePass()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var innerChild = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+        var inner = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 0f, 100f, 40f),
+            Child = innerChild,
+            SpeculativeSize = new SKSize(100f, 40f),
+            ProactiveLayout = true,
+        };
+        var middle = new Panel
+        {
+            Padding = new Thickness(0f),
+        };
+        middle.Controls.Add(inner);
+
+        var outer = new LazyLayout
+        {
+            AutoSize = true,
+            Bounds = new SKRect(0f, 250f, 100f, 290f),
+            Child = middle,
+            SpeculativeSize = new SKSize(100f, 40f),
+            ProactiveLayout = true,
+        };
+
+        var order = new List<string>();
+        outer.AddBecameLiveHandler(_ => order.Add("outer"));
+        inner.AddBecameLiveHandler(_ => order.Add("inner"));
+
+        panel.Controls.Add(outer);
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.IsTrue(scene.PumpIdle());
+        CollectionAssert.AreEqual(new[] { "outer", "inner" }, order, "an outer wrapper becomes live before the wrapper inside it");
+        Assert.IsTrue(outer.IsLive);
+        Assert.IsTrue(inner.IsLive);
+        Assert.IsTrue(innerChild.MeasureCount > 0, "the nested child is laid out by the same idle pass");
+    }
+
+    [TestMethod]
+    public void ABecameLiveHandlerThatInvalidatesDoesNotStopTheIdleBatch()
+    {
+        var panel = new Panel
+        {
+            VerticalScroll = ScrollStyle.Always,
+            Padding = new Thickness(0f),
+            BackColor = SKColors.White,
+        };
+
+        var wrappers = new List<LazyLayout>();
+        var children = new List<SpyControl>();
+
+        for (var i = 0; i < 3; i++)
+        {
+            var child = new SpyControl { PreferredSize = new SKSize(80f, 30f) };
+            var wrapper = new LazyLayout
+            {
+                AutoSize = true,
+                Bounds = new SKRect(0f, 250f + i * 60f, 100f, 290f + i * 60f),
+                Child = child,
+                SpeculativeSize = new SKSize(100f, 40f),
+                ProactiveLayout = true,
+            };
+            wrapper.AddBecameLiveHandler(o => ((LazyLayout)o).Invalidate());
+
+            children.Add(child);
+            wrappers.Add(wrapper);
+            panel.Controls.Add(wrapper);
+        }
+
+        using var scene = new InViewScene(panel, 200f, 100f);
+
+        Assert.IsTrue(scene.PumpIdle());
+        Assert.IsTrue(wrappers.All(wrapper => wrapper.IsLive), "host invalidation from the batch does not stop it");
+        Assert.IsTrue(children.All(child => child.MeasureCount > 0), "and the batch still lays out every child");
+    }
+
+    [TestMethod]
+    public void OtherWorkPendingStopsTheIdleBatchUntilItIsSettled()
     {
         var panel = new Panel
         {
@@ -485,36 +611,31 @@ public sealed class LazyLayoutTests : InViewTestBase
             panel.Controls.Add(wrapper);
         }
 
+        wrappers[0].AddBecameLiveHandler(o =>
+            ((LazyLayout)o).Host!.Window!.Application.BeginInvoke(() => { }));
+
         using var scene = new InViewScene(panel, 200f, 100f);
 
         Assert.IsTrue(scene.PumpIdle());
-        Assert.IsTrue(wrappers[0].IsLive, "the first wrapper in tree order goes live first");
-        Assert.IsFalse(wrappers[1].IsLive);
+        Assert.IsTrue(wrappers[0].IsLive);
+        Assert.IsFalse(wrappers[1].IsLive, "the queued callback stops the batch before the second wrapper");
         Assert.IsFalse(wrappers[2].IsLive);
+        Assert.AreEqual(0, children[0].MeasureCount, "and the next frame is left to settle the work");
 
-        scene.Layout();
-        scene.Paint();
-        Assert.IsTrue(children[0].MeasureCount > 0, "the first child is laid out after its idle pass");
-        Assert.AreEqual(0, children[1].MeasureCount);
-        Assert.AreEqual(0, children[2].MeasureCount);
-
-        Assert.IsTrue(scene.PumpIdle());
-        Assert.IsTrue(wrappers[1].IsLive, "the next pass takes the next wrapper");
-        Assert.IsFalse(wrappers[2].IsLive);
-
-        scene.Layout();
-        scene.Paint();
-        Assert.IsTrue(children[1].MeasureCount > 0, "the second child follows its own frame");
-        Assert.AreEqual(0, children[2].MeasureCount);
-
-        Assert.IsTrue(scene.PumpIdle());
-        Assert.IsTrue(wrappers[2].IsLive, "the last wrapper follows on the third pass");
-
+        scene.Backend.DrainPending();
         scene.Layout();
         scene.Paint();
 
-        Assert.IsFalse(scene.PumpIdle(), "with every wrapper live there is nothing left for idle");
-        Assert.IsTrue(children[2].MeasureCount > 0, "and its child is laid out too");
+        if (scene.Host.IsUpdatePending)
+        {
+            scene.Paint();
+        }
+
+        Assert.IsTrue(scene.PumpIdle(), "the remaining wrappers run once the queued work is settled");
+        Assert.IsTrue(wrappers[1].IsLive);
+        Assert.IsTrue(wrappers[2].IsLive);
+        Assert.IsTrue(children[1].MeasureCount > 0);
+        Assert.IsTrue(children[2].MeasureCount > 0);
     }
 
     [TestMethod]
