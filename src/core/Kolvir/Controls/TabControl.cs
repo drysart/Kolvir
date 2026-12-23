@@ -73,6 +73,11 @@ public class TabControl : Control
     protected override void OnAppearanceChanged() => _tabsDirty = true;
 
     /// <summary>Index of the selected page, or -1 when there are no pages.</summary>
+    /// <remarks>
+    /// A virtual-DOM node assigns this after its children so that a render can add a page and select
+    /// it in the same pass: the setter clamps against the pages present when it runs.
+    /// </remarks>
+    [PropertyAssignmentOrder(1)]
     public int SelectedIndex
     {
         get => _selectedIndex;

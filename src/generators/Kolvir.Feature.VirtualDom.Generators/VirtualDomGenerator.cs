@@ -37,6 +37,7 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
     private const string OverrideAttributeName = "Kolvir.Feature.VirtualDom.VNodeExtensionPropertyNameAttribute";
     private const string UnsetValueAttributeName = "Kolvir.Feature.VirtualDom.VNodePropertyUnsetValueAttribute";
     private const string ElementAttributeName = "Kolvir.VirtualizableElementAttribute";
+    private const string AssignmentOrderAttributeName = "Kolvir.PropertyAssignmentOrderAttribute";
     private const string ControlTypeName = "Kolvir.Control";
 
     /// <summary>
@@ -44,7 +45,8 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
     /// property cannot share.
     /// </summary>
     private static readonly string[] ReservedNames =
-        ["Key", "Children", "NodeType", "ApplyTo", "PatchFrom", "Kind", "Pristine", "Extensions", "ApplyExtensionActuators",
+        ["Key", "Children", "NodeType", "ApplyTo", "PatchFrom", "ApplyToAfterChildren", "PatchFromAfterChildren",
+         "Kind", "Pristine", "Extensions", "ApplyExtensionActuators",
          "GetSlots", "GetCollections", "UnassignedNode", "Unassigned"];
 
     /// <inheritdoc />
@@ -294,7 +296,8 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
                 // any here; its ID and assembly are what the emit step looks up instead.
                 Documentation: DocumentationCleaner.Clean(property.GetDocumentationCommentXml()),
                 DocumentationId: property.GetDocumentationCommentId(),
-                DocumentationAssembly: property.ContainingAssembly?.Name));
+                DocumentationAssembly: property.ContainingAssembly?.Name,
+                AssignmentOrder: AssignmentOrderOf(property)));
         }
 
         if (collections)
@@ -332,7 +335,8 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
                     ScalarCollection: scalar,
                     CollectionElementType: element.ToDisplayString(Formats.Type),
                     CollectionElementMetadataName: element.ToDisplayString(Formats.Metadata),
-                    CollectionMoves: HasMove(property.Type)));
+                    CollectionMoves: HasMove(property.Type),
+                    AssignmentOrder: AssignmentOrderOf(property)));
             }
         }
 
@@ -661,6 +665,24 @@ public sealed class VirtualDomGenerator : IIncrementalGenerator
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// The property's <c>[PropertyAssignmentOrder]</c> value, or 0 when it has none.
+    /// </summary>
+    private static int AssignmentOrderOf(IPropertySymbol property)
+    {
+        foreach (var attribute in property.GetAttributes())
+        {
+            if (attribute.AttributeClass?.ToDisplayString(Formats.Metadata) == AssignmentOrderAttributeName
+                && attribute.ConstructorArguments.Length == 1
+                && attribute.ConstructorArguments[0].Value is int order)
+            {
+                return order;
+            }
+        }
+
+        return 0;
     }
 
     /// <summary>

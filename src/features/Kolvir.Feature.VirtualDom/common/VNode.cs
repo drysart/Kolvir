@@ -83,6 +83,38 @@ public abstract class VNode
     public abstract void PatchFrom(VNode previous, Control control);
 
     /// <summary>
+    /// Assigns the properties this node defers until after its children, slots and collections have
+    /// been reconciled.
+    /// </summary>
+    /// <param name="control">The control this node describes.</param>
+    /// <remarks>
+    /// A control property marked with <see cref="PropertyAssignmentOrderAttribute"/> and an order
+    /// greater than 0 is assigned here rather than in <see cref="ApplyTo(Control)"/>, so a render can
+    /// add a child and a property that depends on that child in the same pass. The base method does
+    /// nothing; only a generated node with such a property overrides it.
+    /// </remarks>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public virtual void ApplyToAfterChildren(Control control)
+    {
+    }
+
+    /// <summary>
+    /// Patches the properties this node defers until after its children, slots and collections have
+    /// been reconciled.
+    /// </summary>
+    /// <param name="previous">The node that produced <paramref name="control"/> on the previous render.</param>
+    /// <param name="control">The control to patch.</param>
+    /// <remarks>
+    /// The deferred half of <see cref="PatchFrom(VNode, Control)"/>: the same change test, run after
+    /// the control's children exist. The base method does nothing; only a generated node with a
+    /// property ordered after the children overrides it.
+    /// </remarks>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public virtual void PatchFromAfterChildren(VNode previous, Control control)
+    {
+    }
+
+    /// <summary>
     /// The property slots this node fills, in declaration order, or null when it has none.
     /// </summary>
     /// <param name="control">The control this node describes, which a borrowed slot's control is read from.</param>

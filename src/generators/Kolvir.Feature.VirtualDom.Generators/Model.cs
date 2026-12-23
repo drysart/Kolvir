@@ -75,6 +75,11 @@ namespace Kolvir.Feature.VirtualDom.Generators;
 /// Whether the collection type offers a public <c>Move(int, int)</c>, so a reorder can keep the
 /// element's inline control parented instead of removing and re-inserting it.
 /// </param>
+/// <param name="AssignmentOrder">
+/// The <c>[PropertyAssignmentOrder]</c> value on the property, or 0 when it has none. Assignments run
+/// in ascending order; 0 and negative orders run before the control's children, positive orders after
+/// them.
+/// </param>
 internal sealed record PropertyModel(
     string Name,
     string Type,
@@ -98,9 +103,13 @@ internal sealed record PropertyModel(
     string? CollectionElementType = null,
     string? CollectionElementMetadataName = null,
     string? CollectionNodeType = null,
-    bool CollectionMoves = false)
+    bool CollectionMoves = false,
+    int AssignmentOrder = 0)
 {
     internal bool IsEvent => AddHandler is not null;
+
+    /// <summary>Whether this property is assigned after the control's children are reconciled.</summary>
+    internal bool AssignsAfterChildren => AssignmentOrder > 0;
 
     /// <summary>Whether this is a get-only element collection the node describes.</summary>
     internal bool IsCollection => Collection && !ScalarCollection;

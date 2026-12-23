@@ -168,6 +168,7 @@ internal static class NodeEmitter
 
         WriteApply(control, source, body);
         WritePatch(control, source, body);
+        WriteAfterChildren(control, source, body);
         WriteSlots(control, source, body);
         WriteCollections(control, source, body);
 
@@ -348,7 +349,7 @@ internal static class NodeEmitter
         source.AppendLine(body + "{");
         source.AppendLine(body + "    var target = (" + element.ElementType + ")element;");
 
-        foreach (var property in element.Properties)
+        foreach (var property in InAssignmentOrder(element.Properties))
         {
             if (property.Slot)
             {
@@ -379,7 +380,7 @@ internal static class NodeEmitter
         source.AppendLine(body + "    var old = (" + element.NodeName + ")previous;");
         source.AppendLine(body + "    var target = (" + element.ElementType + ")element;");
 
-        foreach (var property in element.Properties)
+        foreach (var property in InAssignmentOrder(element.Properties))
         {
             if (property.Slot)
             {
@@ -476,6 +477,22 @@ internal static class NodeEmitter
         source.AppendLine(indent + "}");
     }
 
+    /// <summary>
+    /// The properties a node assigns ordinarily, in assignment order: ascending
+    /// <c>[PropertyAssignmentOrder]</c>, declaration order within one order.
+    /// </summary>
+    private static IEnumerable<PropertyModel> InAssignmentOrder(IEnumerable<PropertyModel> properties) =>
+        properties
+            .Select((property, index) => (property, index))
+            .OrderBy(entry => entry.property.AssignmentOrder)
+            .ThenBy(entry => entry.index)
+            .Select(entry => entry.property);
+
+    /// <summary>The ordinary property assignments, excluding slots and collections the reconciler owns.</summary>
+    private static IEnumerable<PropertyModel> AssignedProperties(ControlModel control) =>
+        InAssignmentOrder(control.Properties.Where(property =>
+            !property.IsExtensionEvent && !property.Slot && !property.IsCollection && !property.IsScalarCollection));
+
     private static void WriteApply(ControlModel control, StringBuilder source, string body)
     {
         source.AppendLine();
@@ -495,9 +512,9 @@ internal static class NodeEmitter
             }
         }
 
-        foreach (var property in control.Properties)
+        foreach (var property in AssignedProperties(control))
         {
-            if (property.IsExtensionEvent || property.Slot || property.IsCollection || property.IsScalarCollection)
+            if (property.AssignsAfterChildren)
             {
                 continue;
             }
@@ -554,9 +571,9 @@ internal static class NodeEmitter
             }
         }
 
-        foreach (var property in control.Properties)
+        foreach (var property in AssignedProperties(control))
         {
-            if (property.IsExtensionEvent || property.Slot || property.IsCollection || property.IsScalarCollection)
+            if (property.AssignsAfterChildren)
             {
                 continue;
             }
@@ -576,34 +593,111 @@ internal static class NodeEmitter
                         .Where(candidate => candidate.IsScalarCollection)
                         .Select(candidate => candidate.Field + "Replaced"));
 
-            source.AppendLine();
-            source.AppendLine(replacedTest.Length == 0
-                ? body + "    if (!" + property.Field + ".Equals(old." + property.Field + "))"
-                : body + "    if (!" + property.Field + ".Equals(old." + property.Field + ") || (" + property.Field + ".IsSpecified && (" + replacedTest + ")))");
-            source.AppendLine(body + "    {");
-
-            if (property.IsEvent)
-            {
-                source.AppendLine(body + "        if (old." + property.Field + ".IsSpecified && old." + property.Field + ".Value is { } detached" + property.Name + ")");
-                source.AppendLine(body + "        {");
-                source.AppendLine(body + "            " + property.Detach("target", "detached" + property.Name) + ";");
-                source.AppendLine(body + "        }");
-                source.AppendLine();
-                source.AppendLine(body + "        if (" + property.Field + ".IsSpecified && " + property.Field + ".Value is { } attached" + property.Name + ")");
-                source.AppendLine(body + "        {");
-                source.AppendLine(body + "            " + property.Attach("target", "attached" + property.Name) + ";");
-                source.AppendLine(body + "        }");
-            }
-            else
-            {
-                source.AppendLine(
-                    body + "        " + property.Assign("target", property.Field + ".IsSpecified ? " + property.Field + ".Value : " + property.Pristine) + ";");
-            }
-
-            source.AppendLine(body + "    }");
+            WritePatchAssignment(property, source, body, replacedTest);
         }
 
         WriteActuatorApply(control, source, body, previous: "old");
+
+        source.AppendLine(body + "}");
+    }
+
+    /// <summary>
+    /// Writes the patch of one deferred property, retaining the same conditions the ordinary loop
+    /// uses.
+    /// </summary>
+    private static void WritePatchAssignment(
+        PropertyModel property,
+        StringBuilder source,
+        string body,
+        string replacedTest)
+    {
+        source.AppendLine();
+        source.AppendLine(replacedTest.Length == 0
+            ? body + "    if (!" + property.Field + ".Equals(old." + property.Field + "))"
+            : body + "    if (!" + property.Field + ".Equals(old." + property.Field + ") || (" + property.Field + ".IsSpecified && (" + replacedTest + ")))");
+        source.AppendLine(body + "    {");
+
+        if (property.IsEvent)
+        {
+            source.AppendLine(body + "        if (old." + property.Field + ".IsSpecified && old." + property.Field + ".Value is { } detached" + property.Name + ")");
+            source.AppendLine(body + "        {");
+            source.AppendLine(body + "            " + property.Detach("target", "detached" + property.Name) + ";");
+            source.AppendLine(body + "        }");
+            source.AppendLine();
+            source.AppendLine(body + "        if (" + property.Field + ".IsSpecified && " + property.Field + ".Value is { } attached" + property.Name + ")");
+            source.AppendLine(body + "        {");
+            source.AppendLine(body + "            " + property.Attach("target", "attached" + property.Name) + ";");
+            source.AppendLine(body + "        }");
+        }
+        else
+        {
+            source.AppendLine(
+                body + "        " + property.Assign("target", property.Field + ".IsSpecified ? " + property.Field + ".Value : " + property.Pristine) + ";");
+        }
+
+        source.AppendLine(body + "    }");
+    }
+
+    /// <summary>
+    /// Writes the assignments a property with a positive <c>[PropertyAssignmentOrder]</c> defers until
+    /// after the reconciler has updated the node's children, slots and collections.
+    /// </summary>
+    /// <remarks>
+    /// A node with no deferred property emits neither override, so the common case costs the base
+    /// class's no-op method and no generated code. A deferred patch has no access to the scratch
+    /// "replaced" flags of <c>PatchFrom</c>, so it treats a changed scalar collection as having forced
+    /// every specified property to be reassigned; an unchanged one forces nothing, exactly as before.
+    /// </remarks>
+    private static void WriteAfterChildren(ControlModel control, StringBuilder source, string body)
+    {
+        var deferred = AssignedProperties(control).Where(property => property.AssignsAfterChildren).ToList();
+
+        if (deferred.Count == 0)
+        {
+            return;
+        }
+
+        source.AppendLine();
+        source.AppendLine(body + "public override void ApplyToAfterChildren(global::Kolvir.Control control)");
+        source.AppendLine(body + "{");
+        source.AppendLine(body + "    var target = (" + control.ControlType + ")control;");
+
+        foreach (var property in deferred)
+        {
+            if (property.IsEvent)
+            {
+                source.AppendLine(body + "    if (" + property.Field + ".IsSpecified && " + property.Field + ".Value is { } " + property.Field + "Value)");
+                source.AppendLine(body + "    {");
+                source.AppendLine(body + "        " + property.Attach("target", property.Field + "Value") + ";");
+                source.AppendLine(body + "    }");
+            }
+            else
+            {
+                source.AppendLine(body + "    if (" + property.Field + ".IsSpecified)");
+                source.AppendLine(body + "    {");
+                source.AppendLine(body + "        " + property.Assign("target", property.Field + ".Value") + ";");
+                source.AppendLine(body + "    }");
+            }
+        }
+
+        source.AppendLine(body + "}");
+
+        source.AppendLine();
+        source.AppendLine(body + "public override void PatchFromAfterChildren(global::Kolvir.Feature.VirtualDom.VNode previous, global::Kolvir.Control control)");
+        source.AppendLine(body + "{");
+        source.AppendLine(body + "    var old = (" + control.NodeName + ")previous;");
+        source.AppendLine(body + "    var target = (" + control.ControlType + ")control;");
+
+        var scalarChanged = string.Join(
+            " || ",
+            control.Properties
+                .Where(candidate => candidate.IsScalarCollection)
+                .Select(candidate => "(" + candidate.Field + ".IsSpecified && !" + candidate.Field + ".Equals(old." + candidate.Field + "))"));
+
+        foreach (var property in deferred)
+        {
+            WritePatchAssignment(property, source, body, property.IsEvent ? string.Empty : scalarChanged);
+        }
 
         source.AppendLine(body + "}");
     }

@@ -379,6 +379,18 @@ Nothing needs to be assigned for a node to be valid, so assigning a property is 
 the view wants that value there. If the previous render set one and this render does not, the previous
 value is wrong, and it is restored to the pristine value described below.
 
+#### Property assignment order
+
+Properties are assigned in declaration order unless the property carries
+`[PropertyAssignmentOrder(n)]` from `Kolvir`. Assignments run in ascending `n`, keeping declaration
+order for ties; the default is `0`. The control's children are reconciled between order `0` and order
+`1`, so a property with a negative order runs before an ordinary property, an ordinary property runs
+before the children, and a property with a positive order runs in `ApplyToAfterChildren` /
+`PatchFromAfterChildren` after the children, slots and collections exist. `TabControl.SelectedIndex`
+is ordered after its children for that reason: its setter clamps against the pages present, so a
+render that adds a tab and selects it in the same pass needs the tab added first. A node with no
+positive-order property emits neither deferred override.
+
 **This is why properties beat parameters.** A parameter cannot tell "argument omitted" from "argument
 passed as `null`" when both are representable, so the earlier design wrapped every parameter in a
 `Specified<T>` struct. It worked, but the wrapper leaked into every call site, needed a

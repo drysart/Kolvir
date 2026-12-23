@@ -181,6 +181,11 @@ internal static class Reconciler
 
             var updated = new List<Mounted>(next.Count);
 
+            // The node each entry patched, when it reused a control: its deferred properties are a
+            // patch, while an entry created from scratch is an apply. Kept until the second loop,
+            // because a deferred property runs after the control's children exist.
+            var patched = new VNode?[next.Count];
+
             // The place the next child belongs at, carried from child to child: a component whose render
             // put several nodes at the top level owns that many controls, so the one after it is further
             // along than its sibling index would suggest.
@@ -206,6 +211,7 @@ internal static class Reconciler
                     if (node is not VComponent && match.Control is { } control)
                     {
                         node.PatchFrom(match.Node, control);
+                        patched[i] = match.Node;
                     }
 
                     match.Node = node;
@@ -243,6 +249,15 @@ internal static class Reconciler
                 ReconcileChildren(control, updated[i].Children, next[i].Children);
                 ReconcileSlots(control, updated[i], next[i]);
                 ReconcileCollections(control, updated[i], next[i]);
+
+                if (patched[i] is { } previousNode)
+                {
+                    next[i].PatchFromAfterChildren(previousNode, control);
+                }
+                else
+                {
+                    next[i].ApplyToAfterChildren(control);
+                }
             }
         }
         finally
@@ -300,11 +315,13 @@ internal static class Reconciler
 
             if (previous is not null && CanReuse(previous.Node, next))
             {
-                next.PatchFrom(previous.Node, previous.Control!);
+                var previousNode = previous.Node;
+                next.PatchFrom(previousNode, previous.Control!);
                 previous.Node = next;
                 ReconcileChildren(previous.Control!, previous.Children, next.Children);
                 ReconcileSlots(previous.Control!, previous, next);
                 ReconcileCollections(previous.Control!, previous, next);
+                next.PatchFromAfterChildren(previousNode, previous.Control!);
                 continue;
             }
 
@@ -371,6 +388,7 @@ internal static class Reconciler
         ReconcileChildren(mounted.Control!, mounted.Children, node.Children);
         ReconcileSlots(mounted.Control!, mounted, node);
         ReconcileCollections(mounted.Control!, mounted, node);
+        node.ApplyToAfterChildren(mounted.Control!);
 
         return mounted;
     }
@@ -433,6 +451,7 @@ internal static class Reconciler
         if (slot.Control is { } control && slot.Node.UnassignedNode is { } restored)
         {
             restored.PatchFrom(slot.Node, control);
+            restored.PatchFromAfterChildren(slot.Node, control);
         }
     }
 
@@ -784,11 +803,13 @@ internal static class Reconciler
 
             if (previous is not null && previous.Control is not null && CanReuse(previous.Node, next))
             {
-                next.PatchFrom(previous.Node, previous.Control);
+                var previousNode = previous.Node;
+                next.PatchFrom(previousNode, previous.Control);
                 previous.Node = next;
                 ReconcileChildren(previous.Control, previous.Children, next.Children);
                 ReconcileSlots(previous.Control, previous, next);
                 ReconcileCollections(previous.Control, previous, next);
+                next.PatchFromAfterChildren(previousNode, previous.Control);
                 continue;
             }
 
@@ -844,6 +865,7 @@ internal static class Reconciler
             ReconcileChildren(mountedSlot.Control!, mountedSlot.Children, next.Children);
             ReconcileSlots(mountedSlot.Control!, mountedSlot, next);
             ReconcileCollections(mountedSlot.Control!, mountedSlot, next);
+            next.ApplyToAfterChildren(mountedSlot.Control!);
             state[i] = mountedSlot;
 
             if (!slot.IsBorrowed && relink)
@@ -942,6 +964,7 @@ internal static class Reconciler
         if (slot.Control is { } control && slot.Node.UnassignedNode is { } restored)
         {
             restored.PatchFrom(slot.Node, control);
+            restored.PatchFromAfterChildren(slot.Node, control);
         }
     }
 
