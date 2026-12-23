@@ -31,7 +31,7 @@ namespace Kolvir.Feature.AnimatedWebp;
 /// That keeps "enable the feature" from turning a one-frame file into something that claims to play.
 /// </para>
 /// </remarks>
-internal sealed class WebpFrameSource : IImageDataSource
+internal sealed class WebpFrameSource : IImageDataSource, IImageDataSourceMemory
 {
     // Nearest-neighbour: WebP's lossless mode is how pixel-art animations are authored, and sampling
     // it would turn a crisp animation into a blurry one. Animated frames are drawn at their decoded
@@ -63,6 +63,13 @@ internal sealed class WebpFrameSource : IImageDataSource
 
     /// <inheritdoc />
     public bool Loops => _loops;
+
+    /// <inheritdoc />
+    public long DecodedByteSize =>
+        _frames.Length
+        * (long)Math.Ceiling(Math.Max(0f, _naturalSize.Width))
+        * (long)Math.Ceiling(Math.Max(0f, _naturalSize.Height))
+        * 4L;
 
     /// <inheritdoc />
     public SKPicture FrameAt(TimeSpan position)

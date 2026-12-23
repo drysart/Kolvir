@@ -62,6 +62,13 @@ public class Image : Control
     private SizeMode _sizeMode = SizeMode.Zoom;
     private Timer? _frameTimer;
     private Action<object>? _sourceChanged;
+    private ImageRenderResolution _renderResolution = ImageRenderResolution.Full;
+    private SKSize? _maximumRenderSize;
+    private ImageResolutionLease? _displayLease;
+    private bool _acquiringDisplay;
+    private bool _acquiringFull;
+    private int _displayGeneration;
+    private TimeSpan _idleReleaseTimeout = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Creates an image control with no source and no size. Give it bounds - <see cref="Control.Bounds"/>,
@@ -147,12 +154,186 @@ public class Image : Control
                 _image.Changed += OnImageChanged;
             }
 
-            UpdateFrames();
+            UpdateTimer();
             RequestLayout();
             PerformLayout();
             Invalidate();
 
             _sourceChanged?.Invoke(this);
+        }
+    }
+
+    /// <summary>
+    /// Asks the current source to release its decoded pixels, for an application or a residency
+    /// policy driving the release by hand.
+    /// </summary>
+    /// <returns>True when decoded pixels were released.</returns>
+    /// <remarks>
+    /// <para>
+    /// This does nothing to a one-shot source or one that is not decoded. In
+    /// <see cref="ImageRenderResolution.DisplaySize"/> mode a full-resolution display lease pins the
+    /// pixels; this drops that lease first, so the source can let them go. A small display copy is
+    /// left alone and keeps drawing.
+    /// </para>
+    /// <para>
+    /// The next paint in <see cref="ImageRenderResolution.Full"/> mode - or when the source is next
+    /// displayed - obtains the pixels again if the source is reloadable.
+    /// </para>
+    /// </remarks>
+    public bool ReleaseResidency()
+    {
+        if (_image is not { CanReload: true, Residency: ImageResidency.Decoded } image)
+        {
+            return false;
+        }
+
+        if (_displayLease is { IsFullResolution: true })
+        {
+            ResetDisplayLease();
+        }
+
+        return image.ReleaseDecodedPixels();
+    }
+
+    /// <summary>
+    /// Obtains a full-resolution materialisation of the current source, pinning it for as long as
+    /// the caller holds the lease.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the wait for the pixels if they have to be decoded
+    /// or fetched again.</param>
+    /// <returns>A lease over the full-resolution frames of <see cref="Source"/>.</returns>
+    /// <remarks>
+    /// This is the "Copy Image" path: it works whether the control is drawing small, drawing from a
+    /// downscaled proxy, or currently has no resident pixels at all. While the lease is held the
+    /// full-resolution data cannot be trimmed; disposing it drops the pin. The control itself does
+    /// not own the resulting pixels beyond the lease.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The control has no <see cref="Source"/>.</exception>
+    public Task<ImageResolutionLease> AcquireFullResolutionAsync(CancellationToken cancellationToken = default)
+    {
+        if (_image is null)
+        {
+            throw new InvalidOperationException("The control has no Source to acquire.");
+        }
+
+        return _image.AcquireFullResolutionAsync(IsDisplayed, cancellationToken);
+    }
+
+    /// <summary>
+    /// Whether the control draws the source at its own resolution or through a display-resolution
+    /// copy sized to the space it draws into. Defaults to <see cref="ImageRenderResolution.Full"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <see cref="ImageRenderResolution.DisplaySize"/> is for controls that show an image at a
+    /// fraction of its natural size - thumbnails, avatars, list icons. The control asks the source
+    /// for frames no larger than the destination in device pixels (including any zoom above the
+    /// control and the window's display scale), rebuilds the copy only when the destination grows
+    /// past it or shrinks to less than half of it, and draws that copy. If the source is reloadable
+    /// the control then asks it to release its full-resolution pixels, so a thumbnail grid never
+    /// keeps full bitmaps resident.
+    /// </para>
+    /// <para>
+    /// Turning this on is a promise that a small, possibly resampled copy is acceptable now and
+    /// that any future larger display may have to wait for a new copy to be built. The full
+    /// resolution is still reachable through <see cref="AcquireFullResolutionAsync"/>.
+    /// </para>
+    /// </remarks>
+    public ImageRenderResolution RenderResolution
+    {
+        get => _renderResolution;
+        set
+        {
+            if (_renderResolution == value)
+            {
+                return;
+            }
+
+            _renderResolution = value;
+            ResetDisplayLease();
+
+            if (value == ImageRenderResolution.Full && _image is not null)
+            {
+                RequestFullResolution();
+            }
+
+            Invalidate();
+        }
+    }
+
+    /// <summary>
+    /// An optional cap on the size <see cref="RenderResolution"/> of
+    /// <see cref="ImageRenderResolution.DisplaySize"/> renders for, in device-independent pixels.
+    /// </summary>
+    /// <remarks>
+    /// Null - the default - means the copy tracks the control's destination size. A cap is for an
+    /// image that is drawn in a large surface but never needs more sharpness than this, such as a
+    /// backdrop behind other controls.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">A width or height is not positive.</exception>
+    public SKSize? MaximumRenderSize
+    {
+        get => _maximumRenderSize;
+        set
+        {
+            if (value is { } size && (size.Width <= 0f || size.Height <= 0f))
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "The maximum render size must be positive.");
+            }
+
+            if (Nullable.Equals(_maximumRenderSize, value))
+            {
+                return;
+            }
+
+            _maximumRenderSize = value;
+            ResetDisplayLease();
+            Invalidate();
+        }
+    }
+
+    /// <summary>
+    /// How long the control may stay not displayed before it asks a reloadable source to release
+    /// its decoded pixels. Defaults to 30 seconds; <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>
+    /// disables the automatic release.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This applies only to a source that reports <see cref="ImageData.CanReload"/>: a one-shot
+    /// image is never trimmed, because releasing its pixels would lose the image. The control does
+    /// not dispose or own the source; it asks a source that advertised itself as safe to release.
+    /// </para>
+    /// <para>
+    /// In <see cref="ImageRenderResolution.DisplaySize"/> mode a small display copy may stay
+    /// resident while the full-resolution pixels go; on returning to view the image is already
+    /// drawn and re-materialising the full resolution is not needed. In
+    /// <see cref="ImageRenderResolution.Full"/> mode the pixels are obtained again when the control
+    /// is next displayed.
+    /// </para>
+    /// <para>
+    /// The idle wait shares the control's one timer with the animation frame timer; a control that
+    /// is displayed is never on the idle wait, and a hidden control holds no animation clock.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative or zero and is not
+    /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>.</exception>
+    public TimeSpan IdleReleaseTimeout
+    {
+        get => _idleReleaseTimeout;
+        set
+        {
+            if (value != Timeout.InfiniteTimeSpan && value <= TimeSpan.Zero)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "The idle release timeout must be positive or infinite.");
+            }
+
+            if (_idleReleaseTimeout == value)
+            {
+                return;
+            }
+
+            _idleReleaseTimeout = value;
+            UpdateTimer();
         }
     }
 
@@ -306,9 +487,9 @@ public class Image : Control
     {
         // A host may paint a tree it never showed, which is a frame rather than the user seeing it:
         // the check here is what keeps the timer honest in that case too.
-        UpdateFrames();
+        UpdateTimer();
 
-        if (_image?.CurrentFrame is not { } frame)
+        if (_image is not { } image)
         {
             return;
         }
@@ -319,15 +500,52 @@ public class Image : Control
             return;
         }
 
-        var natural = _image.NaturalSize;
+        var natural = image.NaturalSize;
+        if (natural.Width <= 0f || natural.Height <= 0f)
+        {
+            return;
+        }
+
         var destination = ComputeDestination(content, natural.Width, natural.Height, _sizeMode, ImageAlign);
         if (destination.Width <= 0f || destination.Height <= 0f)
         {
             return;
         }
 
-        // Replay the frame at the destination's scale. The bounds are the picture's own, so a frame
-        // recorded with an origin still lands where it drew.
+        if (_renderResolution == ImageRenderResolution.DisplaySize)
+        {
+            EnsureDisplayLease(destination, natural);
+        }
+        else
+        {
+            if (_displayLease is not null)
+            {
+                ResetDisplayLease();
+            }
+
+            if (image.Residency != ImageResidency.Decoded)
+            {
+                RequestFullResolution();
+            }
+        }
+
+        // Prefer the display copy when there is one, so a control drawing a thumbnail does not
+        // touch (or need) the full-resolution frames. The proxy keeps each source frame's bounds,
+        // so the same destination transform lays both out identically.
+        SKPicture? frame = _displayLease?.FrameAt(image.Position) ?? image.CurrentFrame;
+        if (frame is null)
+        {
+            // No resident pixels yet - for example while a reloadable source is being obtained
+            // again. The placeholder colour is what a control with nothing to draw shows.
+            var placeholder = EffectivePlaceholderColor;
+            if (placeholder.Alpha != 0)
+            {
+                Painter.Fill(canvas, content, placeholder, Border.Corners);
+            }
+
+            return;
+        }
+
         var bounds = frame.CullRect;
         canvas.Save();
         canvas.Translate(destination.Left, destination.Top);
@@ -347,11 +565,32 @@ public class Image : Control
     {
         base.OnDisplayedChanged();
 
-        // Showing the control again does not resume from where it left: the position is computed
-        // from the clock, so the paint after this one shows the frame time has reached.
-        UpdateFrames();
+        if (IsDisplayed)
+        {
+            // Showing the control again does not resume from where it left: the position is
+            // computed from the clock, so the paint after this one shows the frame time has
+            // reached. If the pixels were released while it was away, ask for them back in Full
+            // mode; in DisplaySize mode a kept display copy paints straight away and the next
+            // paint rebuilds one that was dropped.
+            if (_renderResolution == ImageRenderResolution.Full
+                && _image is not null
+                && _image.Residency != ImageResidency.Decoded)
+            {
+                RequestFullResolution();
+            }
+            else if (_renderResolution == ImageRenderResolution.DisplaySize)
+            {
+                Invalidate();
+            }
+        }
+
+        UpdateTimer();
         Invalidate();
     }
+
+    /// <summary>The display materialisation the control currently holds, if any. Internal for tests
+    /// and diagnostics; applications read pixels through <see cref="AcquireFullResolutionAsync"/>.</summary>
+    internal ImageResolutionLease? DisplayLease => _displayLease;
 
     private static SKRect ComputeDestination(SKRect content, float pictureWidth, float pictureHeight, SizeMode sizeMode, ContentAlignment alignment)
     {
@@ -383,44 +622,75 @@ public class Image : Control
     }
 
     /// <summary>
-    /// Runs a repaint timer, or stops it, according to whether there is a frame to wait for.
+    /// Runs the control's one timer, or stops it: while displayed it waits for the next animation
+    /// frame; while hidden it counts down <see cref="IdleReleaseTimeout"/> instead.
     /// </summary>
     /// <remarks>
     /// <see cref="Control.IsDisplayed"/> and an <see cref="Application"/> are what make the
     /// decision, the same rule the marquee progress bar follows: a control that is hidden, sits under
     /// a hidden container, has been taken off its host or lives in a window that was never shown or
     /// has closed has nothing to repaint for, and a tick with no application to deliver it would run
-    /// on a pool thread. Paused and still animations have no next frame at all.
+    /// on a pool thread. Paused and still animations have no next frame at all; a hidden one-shot
+    /// image has no pixels to release because it cannot be obtained again.
     /// </remarks>
-    private void UpdateFrames()
+    private void UpdateTimer()
     {
-        if (_image is not { IsPlaying: true } data
-            || data.Duration <= TimeSpan.Zero
-            || !IsDisplayed
-            || Application.Current is null)
+        // No application means no message loop to deliver a tick; a timer firing on a pool thread
+        // must not touch the control tree.
+        if (Application.Current is null)
         {
             StopFrames();
             return;
         }
 
-        var position = data.Position;
-        if (data.TimeUntilNextFrame(position) is not { } wait)
+        if (IsDisplayed)
         {
+            if (_image is { IsPlaying: true } data && data.Duration > TimeSpan.Zero)
+            {
+                var position = data.Position;
+
+                // The display copy is a complete timeline of its own: when the full pixels have
+                // been released, its timing is still the animation's timing.
+                TimeSpan? untilNext = _displayLease is { } lease
+                    ? lease.TimeUntilNextFrame(position)
+                    : data.TimeUntilNextFrame(position);
+
+                if (untilNext is { } wait)
+                {
+                    // The countdown is aimed at the boundary from the position just read, every
+                    // time this runs - on a tick and on every repaint. Leaving a running countdown
+                    // alone because it was already pointing at the same boundary was the mistake:
+                    // the timer's own period is what it was last armed with, which is a fraction of
+                    // a millisecond short of a frame whenever the arm happened inside the window,
+                    // so the error accumulates until a tick lands just before a boundary. That tick
+                    // repaints the frame about to be replaced, the boundary repaint follows a
+                    // millisecond later, and the frame it belonged to is on screen for a millisecond
+                    // - which is what a dropped frame looks like. Re-aiming costs a timer restart
+                    // and cannot drift, because the fire time is always the boundary rather than
+                    // the boundary plus an error.
+                    StartTimer(wait > MinimumFrameDelay ? wait : MinimumFrameDelay);
+                    return;
+                }
+            }
+
             StopFrames();
             return;
         }
 
-        // The countdown is aimed at the boundary from the position just read, every time this runs -
-        // on a tick and on every repaint. Leaving a running countdown alone because it was already
-        // pointing at the same boundary was the mistake: the timer's own period is what it was last
-        // armed with, which is a fraction of a millisecond short of a frame whenever the arm happened
-        // inside the window, so the error accumulates until a tick lands just before a boundary. That
-        // tick repaints the frame about to be replaced, the boundary repaint follows a millisecond
-        // later, and the frame it belonged to is on screen for a millisecond - which is what a dropped
-        // frame looks like. Re-aiming costs a timer restart and cannot drift, because the fire time is
-        // always the boundary rather than the boundary plus an error.
-        var interval = wait > MinimumFrameDelay ? wait : MinimumFrameDelay;
+        // Hidden: a control nobody can look at holds no animation clock. Its one clock may instead
+        // count down the idle release, and only for a source that can be obtained again.
+        if (_image is { CanReload: true, Residency: ImageResidency.Decoded }
+            && _idleReleaseTimeout != Timeout.InfiniteTimeSpan)
+        {
+            StartTimer(_idleReleaseTimeout);
+            return;
+        }
 
+        StopFrames();
+    }
+
+    private void StartTimer(TimeSpan interval)
+    {
         if (_frameTimer is null)
         {
             _frameTimer = CreateTimer(interval, OnFrameTick);
@@ -444,22 +714,195 @@ public class Image : Control
     {
         // The control tree belongs to the caller, so this timer can outlive the application. Once
         // that happens Timer ticks inline on a pool thread, which must not touch the UI.
-        if (Application.Current is null || !IsDisplayed)
+        if (Application.Current is null)
         {
+            StopFrames();
+            return;
+        }
+
+        if (!IsDisplayed)
+        {
+            ReleaseForIdle();
             StopFrames();
             return;
         }
 
         // The tick is only a repaint: the frame it shows comes from the clock, and the next wait
         // comes from the source.
-        UpdateFrames();
+        UpdateTimer();
         Invalidate();
     }
 
+    /// <summary>Asks a reloadable source to release its decoded pixels after the idle wait.</summary>
+    private void ReleaseForIdle() => _ = ReleaseResidency();
+
     private void OnImageChanged(ImageData data)
     {
-        UpdateFrames();
+        UpdateTimer();
         Invalidate();
+    }
+
+    /// <summary>
+    /// Starts a display-size acquire when the control has no copy or the current one no longer
+    /// suits the destination, using a little headroom so small layout changes do not rebuild.
+    /// </summary>
+    private void EnsureDisplayLease(SKRect destination, SKSize natural)
+    {
+        if (_image is not { } image)
+        {
+            return;
+        }
+
+        SKSize logical = destination.Size;
+
+        if (_maximumRenderSize is { } maximum)
+        {
+            logical = new SKSize(
+                MathF.Min(logical.Width, maximum.Width),
+                MathF.Min(logical.Height, maximum.Height));
+        }
+
+        float scale = EffectiveScaleMultiplier * (Window?.ScaleFactor ?? 1f);
+        if (scale <= 0f)
+        {
+            scale = 1f;
+        }
+
+        var desired = new SKSize(logical.Width * scale, logical.Height * scale);
+        if (desired.Width <= 0f || desired.Height <= 0f)
+        {
+            return;
+        }
+
+        if (_displayLease is { } current)
+        {
+            SKSize have = current.PixelSize;
+            bool tooSmall = desired.Width > have.Width + 0.5f || desired.Height > have.Height + 0.5f;
+            bool tooLarge = have.Width > desired.Width * 2f && have.Height > desired.Height * 2f;
+
+            if (!tooSmall && !tooLarge)
+            {
+                return;
+            }
+        }
+
+        if (_acquiringDisplay)
+        {
+            return;
+        }
+
+        // A quarter of headroom, and whole pixels. A request as large as the image comes back as
+        // the full-resolution materialisation, which AcquireDisplayAsync already handles.
+        const float Headroom = 1.25f;
+        var requested = new SKSize(
+            MathF.Min(natural.Width, MathF.Max(1f, MathF.Ceiling(desired.Width * Headroom))),
+            MathF.Min(natural.Height, MathF.Max(1f, MathF.Ceiling(desired.Height * Headroom))));
+
+        _acquiringDisplay = true;
+        int generation = _displayGeneration;
+        _ = AcquireDisplayLeaseAsync(image, requested, generation);
+    }
+
+    private async Task AcquireDisplayLeaseAsync(ImageData image, SKSize requested, int generation)
+    {
+        ImageResolutionLease? lease = null;
+
+        try
+        {
+            lease = await image.AcquireDisplayAsync(requested, IsDisplayed).ConfigureAwait(true);
+        }
+        catch (Exception)
+        {
+            lease = null;
+        }
+
+        if (generation != _displayGeneration
+            || !ReferenceEquals(_image, image)
+            || _renderResolution != ImageRenderResolution.DisplaySize)
+        {
+            lease?.Dispose();
+            return;
+        }
+
+        _acquiringDisplay = false;
+
+        if (lease is null)
+        {
+            return;
+        }
+
+        ImageResolutionLease? previous = _displayLease;
+        _displayLease = lease;
+        previous?.Dispose();
+
+        // The display copy is now what is drawn; a reloadable source can let its full-resolution
+        // pixels go. A one-shot source refuses this and keeps them, as it must.
+        if (!lease.IsFullResolution
+            && image.Residency == ImageResidency.Decoded
+            && image.CanReload)
+        {
+            image.ReleaseDecodedPixels();
+        }
+
+        Invalidate();
+    }
+
+    /// <summary>
+    /// Asks the source to materialise its full-resolution pixels again, for when the control is in
+    /// <see cref="ImageRenderResolution.Full"/> mode and the image is encoded or detached.
+    /// </summary>
+    private void RequestFullResolution()
+    {
+        if (_image is not { } image || _acquiringFull)
+        {
+            return;
+        }
+
+        _acquiringFull = true;
+        _ = AcquireFullResolutionAsyncCore(image, _displayGeneration);
+    }
+
+    private async Task AcquireFullResolutionAsyncCore(ImageData image, int generation)
+    {
+        ImageResolutionLease? lease = null;
+
+        try
+        {
+            lease = await image.AcquireFullResolutionAsync(IsDisplayed).ConfigureAwait(true);
+        }
+        catch (Exception)
+        {
+            lease = null;
+        }
+
+        if (generation != _displayGeneration || !ReferenceEquals(_image, image))
+        {
+            lease?.Dispose();
+            return;
+        }
+
+        _acquiringFull = false;
+
+        if (lease is null)
+        {
+            return;
+        }
+
+        // The pixels are resident in the image now; the lease was only the trigger to materialise
+        // them, so it is released immediately rather than pinning them for the control's lifetime.
+        lease.Dispose();
+        Invalidate();
+    }
+
+    private void ResetDisplayLease()
+    {
+        _displayGeneration++;
+        _acquiringDisplay = false;
+        _acquiringFull = false;
+
+        ImageResolutionLease? lease = _displayLease;
+        _displayLease = null;
+        lease?.Dispose();
     }
 
     private void ReleaseImage()
@@ -467,6 +910,7 @@ public class Image : Control
         // The data belongs to whoever assigned it, so this only stops listening to it.
         _image?.Changed -= OnImageChanged;
         _image = null;
+        ResetDisplayLease();
         StopFrames();
     }
 

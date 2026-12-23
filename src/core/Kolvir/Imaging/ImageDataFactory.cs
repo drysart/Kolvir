@@ -156,15 +156,42 @@ public sealed class ImageDataFactory : IImageDataFactory
     private readonly long _bufferLimit = DefaultBufferLimit;
 
     /// <inheritdoc />
-    public ImageData LoadFromPath(string path, IImageFormatOptions? options = null)
+    public ImageData LoadFromPath(string path, IImageFormatOptions? options = null) =>
+        LoadFromPath(path, options, DefaultLoadOptions);
+
+    /// <inheritdoc />
+    public ImageData LoadFromPath(string path, IImageFormatOptions? options, ImageLoadOptions loadOptions)
     {
         ArgumentNullException.ThrowIfNull(path);
+        ArgumentNullException.ThrowIfNull(loadOptions);
+
+        // A path is its own recipe: re-reading and decoding it is what the default retriever does.
+        // Retaining the bytes as the Encoded level is opt-in, and reads the file once up front.
+        if (loadOptions.RetainEncodedData)
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            return LoadRetainedBytes(
+                bytes,
+                Path.GetExtension(path),
+                options,
+                loadOptions,
+                defaultRetriever: new PathImageDataRetriever(this, path, options));
+        }
 
         // The file's own failures are its own: a missing file is not a format problem, so IOException,
         // UnauthorizedAccessException and ArgumentException are left as they are rather than turned
         // into an ImageFormatException the caller would have to unwrap.
         using var stream = File.OpenRead(path);
-        return LoadFromStream(stream, Path.GetExtension(path), options);
+        ImageData data = LoadCore(stream, Path.GetExtension(path), options);
+        Configure(
+            data,
+            loadOptions,
+            defaultRetriever: new PathImageDataRetriever(this, path, options),
+            encoded: null,
+            extensionHint: Path.GetExtension(path),
+            options);
+
+        return data;
     }
 
     /// <inheritdoc />
@@ -172,7 +199,32 @@ public sealed class ImageDataFactory : IImageDataFactory
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        return LoadFromStream(stream, extensionHint: null, options);
+        return LoadCore(stream, extensionHint: null, options);
+    }
+
+    /// <inheritdoc />
+    public ImageData LoadFromStream(Stream stream, IImageFormatOptions? options, ImageLoadOptions loadOptions)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(loadOptions);
+
+        if (loadOptions.RetainEncodedData)
+        {
+            // Retaining the stream's bytes means reading all of them. A seekable stream is rewound
+            // the same way LoadCore rewinds it; an unseekable one is read from wherever it is.
+            if (stream.CanSeek)
+            {
+                stream.Position = 0;
+            }
+
+            using var buffer = new MemoryStream();
+            CopyBounded(stream, buffer);
+            return LoadRetainedBytes(buffer.ToArray(), extensionHint: null, options, loadOptions, defaultRetriever: null);
+        }
+
+        ImageData data = LoadCore(stream, extensionHint: null, options);
+        Configure(data, loadOptions, defaultRetriever: null, encoded: null, extensionHint: null, options);
+        return data;
     }
 
     /// <inheritdoc />
@@ -181,10 +233,83 @@ public sealed class ImageDataFactory : IImageDataFactory
         // Not a copy in the sense that matters - the decode happens inside this call - but
         // MemoryStream needs one, and a decoded image is larger than its file anyway.
         using var stream = new MemoryStream(bytes.ToArray(), writable: false);
-        return LoadFromStream(stream, extensionHint: null, options);
+        return LoadCore(stream, extensionHint: null, options);
     }
 
-    private ImageData LoadFromStream(Stream stream, string? extensionHint, IImageFormatOptions? options)
+    /// <inheritdoc />
+    public ImageData LoadFromBytes(ReadOnlySpan<byte> bytes, IImageFormatOptions? options, ImageLoadOptions loadOptions)
+    {
+        ArgumentNullException.ThrowIfNull(loadOptions);
+
+        byte[] buffer = bytes.ToArray();
+
+        if (loadOptions.RetainEncodedData)
+        {
+            return LoadRetainedBytes(buffer, extensionHint: null, options, loadOptions, defaultRetriever: null);
+        }
+
+        using var stream = new MemoryStream(buffer, writable: false);
+        ImageData data = LoadCore(stream, extensionHint: null, options);
+        Configure(data, loadOptions, defaultRetriever: null, encoded: null, extensionHint: null, options);
+        return data;
+    }
+
+    /// <summary>Loads self-contained data from a path without attaching a recipe, for a retriever.</summary>
+    /// <param name="path">The file to read.</param>
+    /// <param name="options">The format options to use, or null.</param>
+    /// <returns>The decoded image.</returns>
+    internal ImageData LoadPathOneShot(string path, IImageFormatOptions? options)
+    {
+        using var stream = File.OpenRead(path);
+        return LoadCore(stream, Path.GetExtension(path), options);
+    }
+
+    /// <summary>Loads self-contained data from bytes without attaching a recipe, for a retriever.</summary>
+    /// <param name="bytes">The encoded image.</param>
+    /// <param name="extensionHint">The file extension hint, or null.</param>
+    /// <param name="options">The format options to use, or null.</param>
+    /// <returns>The decoded image.</returns>
+    internal ImageData LoadBytesOneShot(byte[] bytes, string? extensionHint, IImageFormatOptions? options)
+    {
+        using var stream = new MemoryStream(bytes, writable: false);
+        return LoadCore(stream, extensionHint, options);
+    }
+
+    private static readonly ImageLoadOptions DefaultLoadOptions = new();
+
+    private ImageData LoadRetainedBytes(
+        byte[] bytes,
+        string? extensionHint,
+        IImageFormatOptions? options,
+        ImageLoadOptions loadOptions,
+        IImageDataRetriever? defaultRetriever)
+    {
+        using var stream = new MemoryStream(bytes, writable: false);
+        ImageData data = LoadCore(stream, extensionHint, options);
+        Configure(data, loadOptions, defaultRetriever, encoded: bytes, extensionHint, options);
+        return data;
+    }
+
+    private void Configure(
+        ImageData data,
+        ImageLoadOptions loadOptions,
+        IImageDataRetriever? defaultRetriever,
+        byte[]? encoded,
+        string? extensionHint,
+        IImageFormatOptions? options)
+    {
+        IImageDataRetriever? retriever = loadOptions.Retriever ?? defaultRetriever;
+        EncodedBytesImageDataRetriever? encodedRetriever = encoded is null
+            ? null
+            : new EncodedBytesImageDataRetriever(this, encoded, extensionHint, options);
+
+        if (retriever is not null || encodedRetriever is not null)
+        {
+            data.ConfigureReloading(retriever, encoded, encodedRetriever);
+        }
+    }
+
+    private ImageData LoadCore(Stream stream, string? extensionHint, IImageFormatOptions? options)
     {
         Stream source = stream;
         MemoryStream? buffered = null;
