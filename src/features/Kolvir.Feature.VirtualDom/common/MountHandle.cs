@@ -134,11 +134,13 @@ public sealed class MountHandle : IDisposable
                 && mounted.Control is { } control
                 && ReferenceEquals(mounted.Node.NodeType, root.NodeType))
             {
-                root.PatchFrom(mounted.Node, control);
+                var previousNode = mounted.Node;
+                root.PatchFrom(previousNode, control);
                 Reconciler.ReconcileChildren(control, mounted.Children, root.Children);
                 mounted.Node = root;
                 Reconciler.ReconcileSlots(control, mounted, root);
                 Reconciler.ReconcileCollections(control, mounted, root);
+                root.PatchFromAfterChildren(previousNode, control);
                 return;
             }
         }
