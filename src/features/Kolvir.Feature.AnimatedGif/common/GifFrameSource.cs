@@ -40,7 +40,7 @@ namespace Kolvir.Feature.AnimatedGif;
 /// </item>
 /// </list>
 /// </remarks>
-internal sealed class GifFrameSource : IImageDataSource
+internal sealed class GifFrameSource : IImageDataSource, IImageDataSourceMemory
 {
     // Nearest-neighbour: a GIF is drawn at its decoded size, and sampling it would turn a crisp
     // pixel-art animation into a blurry one.
@@ -70,6 +70,13 @@ internal sealed class GifFrameSource : IImageDataSource
 
     /// <inheritdoc />
     public bool Loops => _loops;
+
+    /// <inheritdoc />
+    public long DecodedByteSize =>
+        _frames.Length
+        * (long)Math.Ceiling(Math.Max(0f, _naturalSize.Width))
+        * (long)Math.Ceiling(Math.Max(0f, _naturalSize.Height))
+        * 4L;
 
     /// <inheritdoc />
     public SKPicture FrameAt(TimeSpan position)

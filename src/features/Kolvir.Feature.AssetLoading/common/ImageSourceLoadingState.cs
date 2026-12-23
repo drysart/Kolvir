@@ -75,6 +75,8 @@ internal sealed class ImageSourceLoadingState
 
     private CancellationTokenSource? _cancellation;
     private IAssetLoader<ImageData>? _loader;
+    private IAssetLoaderProvider? _provider;
+    private IAssetLoadManager? _manager;
     private IDisposable? _inViewSubscription;
 
     /// <summary>
@@ -330,6 +332,11 @@ internal sealed class ImageSourceLoadingState
 
         Waiting.Remove(image);
 
+        // Remembered so the loaded image can carry a URI retriever: rehydrating after releasing
+        // its pixels goes back through the same provider and manager.
+        _provider = provider;
+        _manager = manager;
+
         var cancellation = new CancellationTokenSource();
         object request = new();
 
@@ -463,6 +470,8 @@ internal sealed class ImageSourceLoadingState
 
         _loaded = data;
         _error = null;
+
+        TryAttachRetriever(image, data);
 
         int generation = _generation;
 
@@ -607,6 +616,8 @@ internal sealed class ImageSourceLoadingState
         ReleaseInView();
         Waiting.Remove(image);
         Confirming.Remove(image);
+        _provider = null;
+        _manager = null;
 
         // Image.Dispose stops listening to its source and clears its own reference before this
         // notification is raised - ReleaseImage runs before base.Dispose - and it never disposes the
@@ -652,6 +663,78 @@ internal sealed class ImageSourceLoadingState
         _generation++;
 
         SetState(image, ImageSourceLoadState.None);
+    }
+
+    /// <summary>
+    /// Gives the loaded image a recipe for obtaining itself again from the same URI, when the
+    /// loader did not already supply one.
+    /// </summary>
+    /// <param name="image">The control the image is being loaded into.</param>
+    /// <param name="data">The loaded image.</param>
+    /// <remarks>
+    /// The decoder returns self-contained pixels, so the image is one-shot until this attaches the
+    /// URI. A decoder or loader that already attached a recipe of its own is left alone: it is at
+    /// least as knowledgeable about how to reproduce the image as this integration is.
+    /// </remarks>
+    private void TryAttachRetriever(Image image, ImageData data)
+    {
+        if (data.CanReload || _provider is null || _manager is null || _sourceUri is null)
+        {
+            return;
+        }
+
+        string uri = _sourceUri;
+
+        try
+        {
+            data.AttachRetriever(new ImageUriRetriever(
+                _provider,
+                _manager,
+                uri,
+                image,
+                error => OnRehydrateFailed(image, data, error)));
+        }
+        catch (InvalidOperationException)
+        {
+            // The image already carries a recipe; the existing one stays.
+        }
+    }
+
+    /// <summary>
+    /// Reports a failed rehydrate through the same state and error surface as a failed load.
+    /// </summary>
+    /// <param name="image">The control showing the image.</param>
+    /// <param name="data">The loaded image whose retrieve failed.</param>
+    /// <param name="error">What the retrieve threw.</param>
+    /// <remarks>
+    /// Nothing happens when the control has already moved on - a different URI, a different image,
+    /// or a disposed control - because the load that failed is no longer the one this state
+    /// describes. Otherwise the loaded image is released, the placeholder goes back on screen, and
+    /// <see cref="ImageSourceLoadState.Failed"/> is reported with the URI left intact, exactly as
+    /// <see cref="FailTo"/> does for a failed initial load.
+    /// </remarks>
+    private void OnRehydrateFailed(Image image, ImageData data, Exception error)
+    {
+        if (!ReferenceEquals(_loaded, data) || _sourceUri is null)
+        {
+            return;
+        }
+
+        ClearCurrent();
+        ReleaseLoaded(image);
+
+        _error = error;
+
+        int generation = _generation;
+
+        WriteSource(image, _placeholderSource);
+
+        if (generation != _generation)
+        {
+            return;
+        }
+
+        SetState(image, ImageSourceLoadState.Failed);
     }
 
     /// <summary>The control's effective-in-view answer changed: move its load's priority.</summary>

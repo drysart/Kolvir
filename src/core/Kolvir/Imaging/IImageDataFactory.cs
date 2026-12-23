@@ -11,7 +11,7 @@ namespace Kolvir;
 /// <b>The developer story is one call, always.</b> An application does not decide which loader to
 /// use by format: it enables the formats it wants - <c>Svg.AddSvgImages()</c>, for instance -
 /// and then hands the bytes to the same three methods whatever they are. A PNG, an SVG and an
-/// animated GIF all come back from <see cref="LoadFromStream"/> with no branching at the call site,
+/// animated GIF all come back from <see cref="LoadFromStream(Stream, IImageFormatOptions?)"/> with no branching at the call site,
 /// which is why no feature package offers a creation API of its own.
 /// </para>
 /// <para>
@@ -42,6 +42,25 @@ public interface IImageDataFactory
     /// <exception cref="IOException">The file could not be read.</exception>
     ImageData LoadFromPath(string path, IImageFormatOptions? options = null);
 
+    /// <summary>
+    /// Reads an image from a file, with explicit load options deciding whether the bytes are
+    /// retained or a custom recipe is attached.
+    /// </summary>
+    /// <param name="path">The file to read.</param>
+    /// <param name="options">
+    /// What to configure in the provider that claims the bytes, or null for the defaults.
+    /// </param>
+    /// <param name="loadOptions">Whether the image can be obtained again after its pixels are
+    /// released.</param>
+    /// <returns>The data, which owns what it decoded.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="path"/> or
+    /// <paramref name="loadOptions"/> is null.</exception>
+    /// <exception cref="ImageFormatException">
+    /// No provider recognised the bytes, or the one that claimed them could not decode them.
+    /// </exception>
+    /// <exception cref="IOException">The file could not be read.</exception>
+    ImageData LoadFromPath(string path, IImageFormatOptions? options, ImageLoadOptions loadOptions);
+
     /// <summary>Reads an image from a stream, which may be unseekable.</summary>
     /// <param name="stream">
     /// The stream to read. It is read to the end and not retained, so the data outlives it. A stream
@@ -57,6 +76,24 @@ public interface IImageDataFactory
     /// </exception>
     ImageData LoadFromStream(Stream stream, IImageFormatOptions? options = null);
 
+    /// <summary>
+    /// Reads an image from a stream, with explicit load options deciding whether the encoded bytes
+    /// are retained or a custom recipe is attached.
+    /// </summary>
+    /// <param name="stream">The stream to read.</param>
+    /// <param name="options">
+    /// What to configure in the provider that claims the bytes, or null for the defaults.
+    /// </param>
+    /// <param name="loadOptions">Whether the image can be obtained again after its pixels are
+    /// released.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> or
+    /// <paramref name="loadOptions"/> is null.</exception>
+    /// <exception cref="ImageFormatException">
+    /// No provider recognised the bytes, the one that claimed them could not decode them, or an
+    /// unseekable stream was larger than the buffer limit.
+    /// </exception>
+    ImageData LoadFromStream(Stream stream, IImageFormatOptions? options, ImageLoadOptions loadOptions);
+
     /// <summary>Reads an image from bytes already in memory.</summary>
     /// <param name="bytes">The encoded image.</param>
     /// <param name="options">
@@ -66,4 +103,20 @@ public interface IImageDataFactory
     /// No provider recognised the bytes, or the one that claimed them could not decode them.
     /// </exception>
     ImageData LoadFromBytes(ReadOnlySpan<byte> bytes, IImageFormatOptions? options = null);
+
+    /// <summary>
+    /// Reads an image from bytes already in memory, with explicit load options deciding whether the
+    /// bytes are retained or a custom recipe is attached.
+    /// </summary>
+    /// <param name="bytes">The encoded image.</param>
+    /// <param name="options">
+    /// What to configure in the provider that claims the bytes, or null for the defaults.
+    /// </param>
+    /// <param name="loadOptions">Whether the image can be obtained again after its pixels are
+    /// released.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="loadOptions"/> is null.</exception>
+    /// <exception cref="ImageFormatException">
+    /// No provider recognised the bytes, or the one that claimed them could not decode them.
+    /// </exception>
+    ImageData LoadFromBytes(ReadOnlySpan<byte> bytes, IImageFormatOptions? options, ImageLoadOptions loadOptions);
 }
