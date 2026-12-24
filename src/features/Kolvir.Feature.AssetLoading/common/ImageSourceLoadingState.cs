@@ -29,9 +29,11 @@ namespace Kolvir.Feature.AssetLoading;
 /// <para>
 /// <b>Threads.</b> Everything here runs on the UI thread. The setter and the tree notifications are
 /// UI-thread work because the control tree is, and the completion this class observes is moved onto
-/// that thread by the manager before the caller's task is completed, so the continuation needs no
-/// dispatch of its own (sections 3.12 and 6). A loader may load anywhere and notify anywhere; that is
-/// the manager's half of the same contract.
+/// that thread by the manager before the caller's task is completed. The post-await mutation still
+/// checks the thread and queues through <see cref="Application.BeginInvoke"/> when needed: a load
+/// that started before <see cref="Application.Run()"/> installed the UI context has no context to
+/// resume on, so its continuation can land on a pool thread (sections 3.12 and 6). A loader may load
+/// anywhere and notify anywhere; that is the manager's half of the same contract.
 /// </para>
 /// <para>
 /// <b>Ownership.</b> The loaded <see cref="ImageData"/> is the feature's, because the feature's load
@@ -401,11 +403,14 @@ internal sealed class ImageSourceLoadingState
     /// <param name="request">The request the completion belongs to.</param>
     /// <param name="task">The task the manager answered.</param>
     /// <remarks>
-    /// The task is already on the UI thread when it completes - the manager moves completions there
-    /// and the ambient context resumes the await there - so this needs no dispatch of its own
-    /// (section 3.12). The returned task is not awaited by anyone, so an exception a state handler
-    /// throws from inside it becomes an unobserved task exception rather than reaching the caller that
-    /// assigned the URI; the alternative would be swallowing it here, which would hide a real bug.
+    /// The manager moves its completion onto the UI thread, and when <see cref="Application.Run()"/>
+    /// has installed <see cref="UiSynchronizationContext"/> the await resumes there too. A load that
+    /// started before the loop installed the context - for example while an application mounted its
+    /// first window - has nothing to resume on, so its continuation can land on a pool thread; every
+    /// outcome is dispatched through <see cref="RunOnUiThread"/> rather than trusting the awaiter.
+    /// The returned task is not awaited by anyone, so an exception a state handler throws from inside
+    /// it becomes an unobserved task exception rather than reaching the caller that assigned the URI;
+    /// the alternative would be swallowing it here, which would hide a real bug.
     /// </remarks>
     private static async Task CompleteAsync(
         Image image,
@@ -423,7 +428,7 @@ internal sealed class ImageSourceLoadingState
         }
         catch (Exception error)
         {
-            state.Fail(image, request, error);
+            RunOnUiThread(() => state.Fail(image, request, error));
 
             return;
         }
@@ -437,12 +442,33 @@ internal sealed class ImageSourceLoadingState
 
         if (task.IsFaulted)
         {
-            state.Fail(image, request, task.Exception!.InnerException ?? task.Exception!);
+            Exception error = task.Exception!.InnerException ?? task.Exception!;
+            RunOnUiThread(() => state.Fail(image, request, error));
 
             return;
         }
 
-        state.Load(image, request, task.Result);
+        ImageData data = task.Result;
+        RunOnUiThread(() => state.Load(image, request, data));
+    }
+
+    /// <summary>Runs a control mutation on the application's UI thread.</summary>
+    /// <param name="action">The work to run, which touches the control and its state.</param>
+    /// <remarks>
+    /// Inline when this is already the UI thread, and queued through <see cref="Application.BeginInvoke"/>
+    /// otherwise. No application means a single-threaded host or test with no UI thread to move to, so
+    /// the action runs where it is, matching <c>AssetLoadManager.OnUiThread</c>. Queueing before
+    /// <see cref="Application.Run()"/> is legal; the work runs once the loop starts.
+    /// </remarks>
+    private static void RunOnUiThread(Action action)
+    {
+        if (Application.Current is { } application && !application.CheckAccess())
+        {
+            application.BeginInvoke(action);
+            return;
+        }
+
+        action();
     }
 
     /// <summary>Settles a loaded image into the control.</summary>
@@ -713,7 +739,14 @@ internal sealed class ImageSourceLoadingState
     /// <see cref="ImageSourceLoadState.Failed"/> is reported with the URI left intact, exactly as
     /// <see cref="FailTo"/> does for a failed initial load.
     /// </remarks>
-    private void OnRehydrateFailed(Image image, ImageData data, Exception error)
+    private void OnRehydrateFailed(Image image, ImageData data, Exception error) =>
+        RunOnUiThread(() => ApplyRehydrateFailure(image, data, error));
+
+    /// <summary>Applies a failed rehydrate on the UI thread.</summary>
+    /// <param name="image">The control showing the image.</param>
+    /// <param name="data">The loaded image whose retrieve failed.</param>
+    /// <param name="error">What the retrieve threw.</param>
+    private void ApplyRehydrateFailure(Image image, ImageData data, Exception error)
     {
         if (!ReferenceEquals(_loaded, data) || _sourceUri is null)
         {

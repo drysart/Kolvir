@@ -1,4 +1,5 @@
 using Kolvir.Feature.InView;
+using Microsoft.Extensions.DependencyInjection;
 using SkiaSharp;
 
 namespace Kolvir.Feature.AssetLoading.Tests;
@@ -838,6 +839,106 @@ public sealed class ImageSourceLoadingTests
     }
 
     [TestMethod]
+    public void ACompletionLandingOnAPoolThreadIsAppliedOnTheUiThread()
+    {
+        // A load that starts before Application.Run() has no SynchronizationContext to resume on;
+        // its completion continuation lands on a pool thread. Applying it there writes Image.Source
+        // and invalidates the control off the UI thread, which is a cross-thread violation.
+        RunOnADedicatedThread(() =>
+        {
+            var factory = new ImageLoaderFactory();
+            var manager = new PoolCompletingAssetLoadManager();
+            using var scene = new ImageSourceScene(services =>
+            {
+                services.AddAssetLoaderFactory(factory);
+                services.AddSingleton<IAssetLoadManager>(manager);
+            });
+            var panel = new Panel();
+            scene.Open(panel);
+
+            var image = new Image { SourceUri = Uri };
+            int uiThread = Environment.CurrentManagedThreadId;
+            int? sourceThread = null;
+            int? stateThread = null;
+
+            using var sourceSubscription = image.AddSourceChangedHandler(
+                _ => sourceThread = Environment.CurrentManagedThreadId);
+            using var stateSubscription = image.AddSourceLoadStateChangedHandler(sender =>
+            {
+                if (((Image)sender).SourceLoadState == ImageSourceLoadState.Loaded)
+                {
+                    stateThread = Environment.CurrentManagedThreadId;
+                }
+            });
+
+            panel.Controls.Add(image);
+
+            var loaded = new TestImage();
+            Task.Run(() => manager.Complete(loaded.Data)).GetAwaiter().GetResult();
+
+            Assert.IsTrue(
+                SpinWait.SpinUntil(
+                    () =>
+                    {
+                        scene.Drain();
+                        return image.SourceLoadState == ImageSourceLoadState.Loaded;
+                    },
+                    TimeSpan.FromSeconds(5)),
+                $"the pool-thread completion should settle [state={image.SourceLoadState}]");
+            Assert.AreEqual(ImageSourceLoadState.Loaded, image.SourceLoadState);
+            Assert.AreEqual(uiThread, sourceThread, "the source is assigned on the UI thread, not the pool thread");
+            Assert.AreEqual(uiThread, stateThread, "the state change is raised on the UI thread");
+            Assert.AreSame(loaded.Data, image.Source);
+        });
+    }
+
+    [TestMethod]
+    public void AFailureLandingOnAPoolThreadIsAppliedOnTheUiThread()
+    {
+        RunOnADedicatedThread(() =>
+        {
+            var factory = new ImageLoaderFactory();
+            var manager = new PoolCompletingAssetLoadManager();
+            using var scene = new ImageSourceScene(services =>
+            {
+                services.AddAssetLoaderFactory(factory);
+                services.AddSingleton<IAssetLoadManager>(manager);
+            });
+            var panel = new Panel();
+            scene.Open(panel);
+
+            var image = new Image { SourceUri = Uri };
+            int uiThread = Environment.CurrentManagedThreadId;
+            int? stateThread = null;
+            using var stateSubscription = image.AddSourceLoadStateChangedHandler(sender =>
+            {
+                if (((Image)sender).SourceLoadState == ImageSourceLoadState.Failed)
+                {
+                    stateThread = Environment.CurrentManagedThreadId;
+                }
+            });
+
+            panel.Controls.Add(image);
+
+            var failure = new InvalidOperationException("the bytes were not an image");
+            Task.Run(() => manager.Fail(failure)).GetAwaiter().GetResult();
+
+            Assert.IsTrue(
+                SpinWait.SpinUntil(
+                    () =>
+                    {
+                        scene.Drain();
+                        return image.SourceLoadState == ImageSourceLoadState.Failed;
+                    },
+                    TimeSpan.FromSeconds(5)),
+                $"the pool-thread failure should settle [state={image.SourceLoadState}]");
+            Assert.AreEqual(ImageSourceLoadState.Failed, image.SourceLoadState);
+            Assert.AreSame(failure, image.SourceLoadError);
+            Assert.AreEqual(uiThread, stateThread, "the failure is reported on the UI thread, not the pool thread");
+        });
+    }
+
+    [TestMethod]
     public void TheStateHandlerPairCanBeRemoved()
     {
         var factory = new ImageLoaderFactory();
@@ -857,5 +958,58 @@ public sealed class ImageSourceLoadingTests
 
         Assert.AreEqual(ImageSourceLoadState.Loading, image.SourceLoadState);
         Assert.AreEqual(0, changed, "a disposed subscription has been removed");
+    }
+
+    /// <summary>
+    /// An <see cref="IAssetLoadManager"/> whose caller task is completed directly on whichever thread
+    /// the test finishes it on, without moving the completion to the UI thread.
+    /// </summary>
+    private sealed class PoolCompletingAssetLoadManager : IAssetLoadManager
+    {
+        private TaskCompletionSource<ImageData>? _pending;
+
+        public Task<TResult> LoadAsync<TResult>(
+            IAssetLoader<TResult> loader,
+            Action? onStarted,
+            CancellationToken cancellationToken)
+        {
+            onStarted?.Invoke();
+            var completion = new TaskCompletionSource<ImageData>();
+            _pending = completion;
+            return (Task<TResult>)(object)completion.Task;
+        }
+
+        public IReadOnlyList<AssetLoadSnapshot> Snapshot() => [];
+
+        public void Complete(ImageData data) => _pending!.SetResult(data);
+
+        public void Fail(Exception error) => _pending!.SetException(error);
+    }
+
+    /// <summary>Runs a test body on a dedicated (non-pool) thread, the way an application's UI thread is.</summary>
+    /// <param name="action">The test body.</param>
+    private static void RunOnADedicatedThread(Action action)
+    {
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(null);
+                action();
+            }
+            catch (Exception error)
+            {
+                failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);
+            }
+        });
+
+        using (ExecutionContext.SuppressFlow())
+        {
+            thread.Start();
+        }
+
+        thread.Join();
+        failure?.Throw();
     }
 }
