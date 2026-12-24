@@ -213,13 +213,14 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
     }
 
     [TestMethod]
-    public async Task ADisplaySizeControlReleasesReloadableFullPixelsAndStillPaints()
+    public void ADisplaySizeControlReleasesReloadableFullPixelsAndStillPaints()
     {
         string path = TempPng(400, 400);
 
         try
         {
             using var data = new ImageDataFactory().LoadFromPath(path);
+            var backend = new TestApplicationBackend();
             var image = new Image
             {
                 Dock = DockStyle.Fill,
@@ -227,32 +228,40 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
                 RenderResolution = ImageRenderResolution.DisplaySize,
             };
 
-            using var scene = HeadlessScene.Create(image, 64f, 64f);
-            scene.Paint();
+            using var scene = HeadlessScene.Create(backend, image, 64f, 64f);
 
-            WaitUntil(
-                () => image.DisplayLease is not null && data.Residency != ImageResidency.Decoded,
-                "the control should build a display copy and release the full pixels");
-
-            Assert.IsNotNull(image.DisplayLease);
-            Assert.IsFalse(image.DisplayLease!.IsFullResolution);
-            Assert.AreEqual(ImageResidency.Detached, data.Residency);
-            Assert.AreEqual(0, data.DecodedByteSize);
-
-            scene.Paint();
-
-            SKColor centre = scene.PixelAt(32, 32);
-            Assert.IsTrue(centre.Red > 200 && centre.Green < 50 && centre.Blue < 50, $"expected the red image from the proxy, got {centre}");
-
-            using (ImageResolutionLease full = await image.AcquireFullResolutionAsync())
+            scene.RunWhileShown(() =>
             {
-                Assert.IsTrue(full.IsFullResolution);
-                Assert.AreEqual(new SKSize(400f, 400f), full.PixelSize);
-                Assert.AreEqual(ImageResidency.Decoded, data.Residency);
-                Assert.IsNotNull(full.FrameAt(TimeSpan.Zero), "the full-resolution image is still available");
-            }
+                scene.Paint();
 
-            Assert.IsTrue(data.ReleaseDecodedPixels(), "the full pixels can be released again after the lease is gone");
+                PumpUntil(
+                    backend,
+                    () => image.DisplayLease is not null && data.Residency != ImageResidency.Decoded,
+                    "the control should build a display copy and release the full pixels");
+
+                Assert.IsNotNull(image.DisplayLease);
+                Assert.IsFalse(image.DisplayLease!.IsFullResolution);
+                Assert.AreEqual(ImageResidency.Detached, data.Residency);
+                Assert.AreEqual(0, data.DecodedByteSize);
+
+                scene.Paint();
+
+                SKColor centre = scene.PixelAt(32, 32);
+                Assert.IsTrue(centre.Red > 200 && centre.Green < 50 && centre.Blue < 50, $"expected the red image from the proxy, got {centre}");
+
+                Task<ImageResolutionLease> fullTask = image.AcquireFullResolutionAsync();
+                PumpUntil(backend, () => fullTask.IsCompleted, "the full-resolution image should materialise");
+
+                using (ImageResolutionLease full = fullTask.GetAwaiter().GetResult())
+                {
+                    Assert.IsTrue(full.IsFullResolution);
+                    Assert.AreEqual(new SKSize(400f, 400f), full.PixelSize);
+                    Assert.AreEqual(ImageResidency.Decoded, data.Residency);
+                    Assert.IsNotNull(full.FrameAt(TimeSpan.Zero), "the full-resolution image is still available");
+                }
+
+                Assert.IsTrue(data.ReleaseDecodedPixels(), "the full pixels can be released again after the lease is gone");
+            });
         }
         finally
         {
@@ -264,6 +273,7 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
     public void ADisplaySizeControlNeverTrimsAOneShotSource()
     {
         using var data = new ImageDataFactory().LoadFromBytes(Png(400, 400));
+        var backend = new TestApplicationBackend();
         var image = new Image
         {
             Dock = DockStyle.Fill,
@@ -271,18 +281,22 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
             RenderResolution = ImageRenderResolution.DisplaySize,
         };
 
-        using var scene = HeadlessScene.Create(image, 64f, 64f);
-        scene.Paint();
-        WaitUntil(() => image.DisplayLease is not null, "the control should build a display copy");
+        using var scene = HeadlessScene.Create(backend, image, 64f, 64f);
 
-        Assert.IsFalse(image.DisplayLease!.IsFullResolution);
-        Assert.IsFalse(data.CanReload);
-        Assert.AreEqual(ImageResidency.Decoded, data.Residency, "a one-shot image is never trimmed");
-        Assert.IsFalse(data.ReleaseDecodedPixels());
+        scene.RunWhileShown(() =>
+        {
+            scene.Paint();
+            PumpUntil(backend, () => image.DisplayLease is not null, "the control should build a display copy");
 
-        scene.Paint();
-        SKColor centre = scene.PixelAt(32, 32);
-        Assert.IsTrue(centre.Red > 200 && centre.Green < 50 && centre.Blue < 50, $"expected the red image, got {centre}");
+            Assert.IsFalse(image.DisplayLease!.IsFullResolution);
+            Assert.IsFalse(data.CanReload);
+            Assert.AreEqual(ImageResidency.Decoded, data.Residency, "a one-shot image is never trimmed");
+            Assert.IsFalse(data.ReleaseDecodedPixels());
+
+            scene.Paint();
+            SKColor centre = scene.PixelAt(32, 32);
+            Assert.IsTrue(centre.Red > 200 && centre.Green < 50 && centre.Blue < 50, $"expected the red image, got {centre}");
+        });
     }
 
     [TestMethod]
@@ -293,6 +307,7 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
         try
         {
             using var data = new ImageDataFactory().LoadFromPath(path);
+            var backend = new TestApplicationBackend();
             var image = new Image
             {
                 Dock = DockStyle.Fill,
@@ -300,24 +315,30 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
                 RenderResolution = ImageRenderResolution.DisplaySize,
             };
 
-            using var scene = HeadlessScene.Create(image, 64f, 64f);
-            scene.Paint();
-            WaitUntil(
-                () => image.DisplayLease is not null && data.Residency != ImageResidency.Decoded,
-                "the first display copy should be ready");
+            using var scene = HeadlessScene.Create(backend, image, 64f, 64f);
 
-            SKSize firstSize = image.DisplayLease!.PixelSize;
-            Assert.AreEqual(new SKSize(80f, 80f), firstSize, "64 px plus a quarter of headroom");
+            scene.RunWhileShown(() =>
+            {
+                scene.Paint();
+                PumpUntil(
+                    backend,
+                    () => image.DisplayLease is not null && data.Residency != ImageResidency.Decoded,
+                    "the first display copy should be ready");
 
-            scene.Resize(128f, 128f);
+                SKSize firstSize = image.DisplayLease!.PixelSize;
+                Assert.AreEqual(new SKSize(80f, 80f), firstSize, "64 px plus a quarter of headroom");
 
-            WaitUntil(
-                () => image.DisplayLease is not null && image.DisplayLease.PixelSize.Width >= 160f,
-                "growing the control should rebuild the display copy");
+                scene.Resize(128f, 128f);
 
-            Assert.AreEqual(new SKSize(160f, 160f), image.DisplayLease!.PixelSize, "128 px plus a quarter of headroom");
-            Assert.AreEqual(ImageResidency.Detached, data.Residency, "rebuilding the proxy did not keep full pixels");
-            Assert.AreEqual(0, data.DecodedByteSize);
+                PumpUntil(
+                    backend,
+                    () => image.DisplayLease is not null && image.DisplayLease.PixelSize.Width >= 160f,
+                    "growing the control should rebuild the display copy");
+
+                Assert.AreEqual(new SKSize(160f, 160f), image.DisplayLease!.PixelSize, "128 px plus a quarter of headroom");
+                Assert.AreEqual(ImageResidency.Detached, data.Residency, "rebuilding the proxy did not keep full pixels");
+                Assert.AreEqual(0, data.DecodedByteSize);
+            });
         }
         finally
         {
@@ -333,6 +354,7 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
         try
         {
             using var data = new ImageDataFactory().LoadFromPath(path);
+            var backend = new TestApplicationBackend();
             var image = new Image
             {
                 Dock = DockStyle.Fill,
@@ -340,19 +362,24 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
                 RenderResolution = ImageRenderResolution.DisplaySize,
             };
 
-            using var scene = HeadlessScene.Create(image, 64f, 64f);
-            scene.Paint();
-            WaitUntil(
-                () => image.DisplayLease is not null && data.Residency != ImageResidency.Decoded,
-                "the display copy should have replaced the full pixels");
+            using var scene = HeadlessScene.Create(backend, image, 64f, 64f);
 
-            image.RenderResolution = ImageRenderResolution.Full;
+            scene.RunWhileShown(() =>
+            {
+                scene.Paint();
+                PumpUntil(
+                    backend,
+                    () => image.DisplayLease is not null && data.Residency != ImageResidency.Decoded,
+                    "the display copy should have replaced the full pixels");
 
-            WaitUntil(() => data.Residency == ImageResidency.Decoded, "switching to Full should materialise the full pixels");
-            Assert.IsNull(image.DisplayLease, "and drop the display copy");
-            scene.Paint();
-            SKColor centre = scene.PixelAt(32, 32);
-            Assert.IsTrue(centre.Red > 200 && centre.Green < 50 && centre.Blue < 50, $"expected the red image, got {centre}");
+                image.RenderResolution = ImageRenderResolution.Full;
+
+                PumpUntil(backend, () => data.Residency == ImageResidency.Decoded, "switching to Full should materialise the full pixels");
+                Assert.IsNull(image.DisplayLease, "and drop the display copy");
+                scene.Paint();
+                SKColor centre = scene.PixelAt(32, 32);
+                Assert.IsTrue(centre.Red > 200 && centre.Green < 50 && centre.Blue < 50, $"expected the red image, got {centre}");
+            });
         }
         finally
         {
@@ -368,6 +395,7 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
         try
         {
             using var data = new ImageDataFactory().LoadFromPath(path);
+            var backend = new TestApplicationBackend();
             var image = new Image
             {
                 Dock = DockStyle.Fill,
@@ -376,11 +404,15 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
                 MaximumRenderSize = new SKSize(64f, 64f),
             };
 
-            using var scene = HeadlessScene.Create(image, 256f, 256f);
-            scene.Paint();
-            WaitUntil(() => image.DisplayLease is not null, "the display copy should be ready");
+            using var scene = HeadlessScene.Create(backend, image, 256f, 256f);
 
-            Assert.AreEqual(new SKSize(80f, 80f), image.DisplayLease!.PixelSize, "capped at 64 px plus headroom, not the control's 256 px");
+            scene.RunWhileShown(() =>
+            {
+                scene.Paint();
+                PumpUntil(backend, () => image.DisplayLease is not null, "the display copy should be ready");
+
+                Assert.AreEqual(new SKSize(80f, 80f), image.DisplayLease!.PixelSize, "capped at 64 px plus headroom, not the control's 256 px");
+            });
         }
         finally
         {
@@ -388,7 +420,7 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
         }
     }
 
-    private static void WaitUntil(Func<bool> condition, string because, int timeoutMs = 5000)
+    private static void PumpUntil(TestApplicationBackend backend, Func<bool> condition, string because, int timeoutMs = 5000)
     {
         var watch = Stopwatch.StartNew(); // wall-clock-exempt: polling an asynchronous display-copy build
 
@@ -399,8 +431,11 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
                 Assert.Fail($"Timed out waiting: {because}");
             }
 
+            backend.Drain();
             Thread.Sleep(1); // wall-clock-exempt: polling an asynchronous display-copy build
         }
+
+        backend.Drain();
     }
 
     private static string TempPng(int width, int height)
