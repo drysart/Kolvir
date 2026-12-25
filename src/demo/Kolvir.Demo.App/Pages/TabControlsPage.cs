@@ -13,7 +13,7 @@ internal sealed class TabControlsPage : DemoPage
 
     /// <summary>
     /// A tab control whose pages hold real controls, plus a second one with more tabs than fit so
-    /// the strip has to scroll.
+    /// the strip either wraps or scrolls with arrows.
     /// </summary>
     private Panel Build()
     {
@@ -26,8 +26,8 @@ internal sealed class TabControlsPage : DemoPage
         var tabs = new TabControl
         {
             Dock = XDock.Top,
-            Height = 220f,
-            Margin = new Thickness(0f, 0f, 0f, 16f),
+            Height = 200f,
+            Margin = new Thickness(0f, 0f, 0f, 12f),
         };
 
         var general = new TabPage("General");
@@ -87,20 +87,15 @@ internal sealed class TabControlsPage : DemoPage
         tabs.AddSelectedIndexChangedHandler(_ => readout.Text = $"Selected: {tabs.SelectedTab?.Text ?? "none"}");
         card.Controls.Add(tabs);
 
-        card.Controls.Add(ScrollCaption("More tabs than fit, so the strip scrolls with the wheel"));
-
         var crowded = new TabControl
         {
             Dock = XDock.Fill,
             Margin = new Thickness(0f, 0f, 0f, 0f),
         };
 
-        foreach (string name in new[]
-                 {
-                         "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight",
-                         "Nine", "Ten", "Eleven", "Twelve",
-                     })
+        for (int i = 1; i <= 24; i++)
         {
+            string name = $"Milestone {i}";
             var page = new TabPage(name);
             page.Controls.Add(new Label($"Page {name}")
             {
@@ -111,6 +106,21 @@ internal sealed class TabControlsPage : DemoPage
             crowded.TabPages.Add(page);
         }
 
+        var arrows = new CheckBox("Show scroll arrows instead of wrapping")
+        {
+            Dock = XDock.Top,
+            Margin = new Thickness(0f, 0f, 0f, 8f),
+        };
+        arrows.AddCheckedChangedHandler(_ =>
+        {
+            crowded.OverflowMode = arrows.Checked ? TabOverflowMode.ScrollArrows : TabOverflowMode.Multiline;
+            SetStatus(arrows.Checked
+                ? "The strip keeps one line and scrolls with its arrows."
+                : "The strip wraps the tabs onto further lines.");
+        });
+
+        card.Controls.Add(ScrollCaption("More tabs than fit: the strip wraps onto further lines by default"));
+        card.Controls.Add(arrows);
         card.Controls.Add(crowded);
         return card;
     }

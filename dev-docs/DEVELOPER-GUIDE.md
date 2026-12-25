@@ -161,7 +161,7 @@ has to read `--classic-menus` before it can build a backend.
 | `TreeView` | `TreeView` | Indented nodes with expanders and optional check boxes; the flattened visible nodes are the rows |
 | `ComboBox` | `ComboBox` | Edit field plus a drop-down list shown in a popup, so it can leave the window |
 | `DateTimePicker` | `DateTimePicker` | Editable date and time field with a calendar in a popup: `Value`/`MinDate`/`MaxDate`, four formats, segment stepping and culture-aware typed parsing |
-| `TabControl` / `TabPage` | `TabControl` / `TabPage` | Tab strip with a scrolling overflow, one page visible at a time |
+| `TabControl` / `TabPage` | `TabControl` / `TabPage` | Tab strip whose overflow wraps onto further lines by default or shows scroll arrows, one page visible at a time |
 | `ToolTip` | `ToolTip` | One instance serves many controls; shows after a hover delay in a popup that does not take input |
 | `ToolStrip` / `StatusStrip` | `ToolStrip` / `StatusStrip` | A docked bar of *items* - button, label, separator, spring, progress bar - painted in one pass and taken as a single tab stop |
 | `MenuView` | `ContextMenuStrip` (the surface) | The portable menu: rows, hover pill, check/icon columns, shortcut hints, submenus in popups of their own and real controls hosted in a row. No platform code |
@@ -2310,12 +2310,14 @@ it; the other pages stay in `Controls` but are hidden, so their state survives a
 | --- | --- |
 | `TabPages` | The pages, in strip order (the same collection as `Controls`) |
 | `SelectedIndex`, `SelectedTab` | The visible page; `-1` selects nothing |
+| `OverflowMode` | What happens when the tabs do not fit: `TabOverflowMode.Multiline` wraps them onto further lines (the default) and grows the strip over the page; `TabOverflowMode.ScrollArrows` keeps one line with left/right arrows at the end of the strip |
 | `Font` | The tab captions; the strip measures itself from `EffectiveFont` |
 | `AddSelectedIndexChangedHandler` | Called with the tab control when the selection changes |
 
-The strip scrolls with the wheel when the tabs do not fit, and the keyboard works the way it does
-in WinForms: the left and right arrows move the selection, `Home`/`End` jump to the ends, and
-`Ctrl`+`Tab`/`Ctrl`+`Shift`+`Tab` cycle it.
+When `OverflowMode` is `ScrollArrows` the strip also scrolls with the wheel while it overflows; in
+the default `Multiline` mode the tabs wrap so every tab stays visible on a row of its own. The
+keyboard works the way it does in WinForms: the left and right arrows move the selection,
+`Home`/`End` jump to the ends, and `Ctrl`+`Tab`/`Ctrl`+`Shift`+`Tab` cycle it.
 
 ```csharp
 var tabs = new TabControl { Dock = DockStyle.Fill };
@@ -2323,6 +2325,9 @@ var general = new TabPage("General");
 general.Controls.Add(new CheckBox { Dock = DockStyle.Top, Text = "Show grid" });
 tabs.TabPages.Add(general);
 tabs.TabPages.Add(new TabPage("Advanced"));
+
+// Keep the strip on one line and scroll it with arrows instead.
+tabs.OverflowMode = TabOverflowMode.ScrollArrows;
 ```
 
 ### Tool tips

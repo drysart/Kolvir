@@ -3,6 +3,23 @@ using SkiaSharp;
 namespace Kolvir;
 
 /// <summary>
+/// What a <see cref="TabControl"/> does with its tabs when they are wider than the space for the
+/// strip.
+/// </summary>
+public enum TabOverflowMode
+{
+    /// <summary>
+    /// Wrap the tabs onto further lines, growing the strip down over the page. The default.
+    /// </summary>
+    Multiline = 0,
+
+    /// <summary>
+    /// Keep the tabs on one line and show scroll arrows at the end of the strip while they overflow.
+    /// </summary>
+    ScrollArrows = 1,
+}
+
+/// <summary>
 /// A container that shows one <see cref="TabPage"/> at a time, with a strip of tabs along its
 /// top edge to choose between them.
 /// </summary>
@@ -10,10 +27,11 @@ namespace Kolvir;
 /// Pages are ordinary children, so they are added through <see cref="TabPages"/>, which is the same
 /// collection as <see cref="Control.Controls"/>. Only the selected page is visible, which is
 /// what keeps a tab control with many pages cheap: the pages that are not showing are neither
-/// painted nor hit tested. The strip scrolls when the captions do not fit. A page may give its
-/// tab a <see cref="TabPage.TitleControl"/> instead of a caption; the tab then sizes to that
-/// control and the control is painted and hit tested in the strip, while the page itself stays
-/// hidden until selected.
+/// painted nor hit tested. When the captions do not fit on one line the strip either wraps them
+/// onto further lines (the default) or keeps one line and shows scroll arrows, according to
+/// <see cref="OverflowMode"/>. A page may give its tab a <see cref="TabPage.TitleControl"/>
+/// instead of a caption; the tab then sizes to that control and the control is painted and hit
+/// tested in the strip, while the page itself stays hidden until selected.
 /// </remarks>
 public class TabControl : Control
 {
@@ -23,6 +41,7 @@ public class TabControl : Control
     private const float MaxTabWidth = 220f;
     private const float StripHeight = 34f;
     private const float IndicatorHeight = 2f;
+    private const float ScrollArrowWidth = 18f;
 
     /// <summary>The frame is one pixel thick, and the control draws it rather than the border.</summary>
     private const float FrameWidth = 1f;
@@ -35,8 +54,17 @@ public class TabControl : Control
     private Action<object>? _selectedIndexChanged;
     private int _selectedIndex = -1;
     private int _hotIndex = -1;
+    private int _hotScrollArrow = -1;
     private float _stripOffset;
+    private float _stripHeight = StripHeight;
+    private float _maxStripOffset;
+    private TabOverflowMode _overflowMode = TabOverflowMode.Multiline;
+    private bool _showScrollArrows;
+    private bool _ensureSelectionVisible = true;
     private bool _tabsDirty = true;
+    private SKRect _tabViewport;
+    private SKRect _scrollLeftRect;
+    private SKRect _scrollRightRect;
 
     /// <summary>
     /// The frame is drawn by the control, because the strip and the pages share its edges, so the
@@ -69,6 +97,31 @@ public class TabControl : Control
     /// <summary>The pages of the control, in tab order.</summary>
     public ControlCollection TabPages => Controls;
 
+    /// <summary>
+    /// What the strip does when the tabs are wider than the control: wrap them onto further lines,
+    /// or keep one line and show scroll arrows. Defaults to <see cref="TabOverflowMode.Multiline"/>.
+    /// </summary>
+    public TabOverflowMode OverflowMode
+    {
+        get => _overflowMode;
+        set
+        {
+            if (_overflowMode == value)
+            {
+                return;
+            }
+
+            _overflowMode = value;
+            _stripOffset = 0f;
+            _hotIndex = -1;
+            _hotScrollArrow = -1;
+            _tabsDirty = true;
+            _ensureSelectionVisible = true;
+            RequestLayout();
+            Invalidate();
+        }
+    }
+
     /// <summary>The captions are measured with the effective font, so a font change re-measures them.</summary>
     protected override void OnAppearanceChanged() => _tabsDirty = true;
 
@@ -93,6 +146,7 @@ public class TabControl : Control
             _selectedIndex = index;
             ApplySelection();
             _tabsDirty = true;
+            _ensureSelectionVisible = true;
             Invalidate();
             _selectedIndexChanged?.Invoke(this);
         }
@@ -139,7 +193,12 @@ public class TabControl : Control
         }
 
         _tabsDirty = true;
+        _ensureSelectionVisible = true;
         ApplySelection();
+
+        // Lay the strip out before placing the pages: in multiline mode its row count decides how
+        // tall it is, and so where the pages begin.
+        EnsureTabs();
 
         var content = ContentArea;
 
@@ -150,7 +209,7 @@ public class TabControl : Control
 
         // Rebuild the strip against the fresh page positions, which also places each title
         // control over its tab.
-        EnsureTabs();
+        ArrangeTitleControls();
     }
 
     /// <summary>
@@ -201,7 +260,8 @@ public class TabControl : Control
 
     /// <summary>
     /// Lays the tabs out if they are dirty, draws the rule under the strip, then paints the tabs
-    /// clipped to the strip and the focus ring around the selected one.
+    /// clipped to the strip - and to the tab viewport, which leaves the arrow buttons clear - and
+    /// the focus ring around the selected one.
     /// </summary>
     protected override void OnPaint(SKCanvas canvas, SKRect rect)
     {
@@ -218,6 +278,8 @@ public class TabControl : Control
 
         canvas.Save();
         canvas.ClipRect(new SKRect(rect.Left, rect.Top, rect.Right, content.Top));
+        canvas.Save();
+        canvas.ClipRect(_tabViewport);
 
         for (int i = 0; i < _tabRects.Count; i++)
         {
@@ -225,6 +287,13 @@ public class TabControl : Control
         }
 
         PaintTitleControls(canvas, content);
+        canvas.Restore();
+
+        if (_showScrollArrows)
+        {
+            PaintScrollArrows(canvas);
+        }
+
         canvas.Restore();
 
         if (IsFocused && _selectedIndex >= 0 && _selectedIndex < _tabRects.Count)
@@ -251,6 +320,29 @@ public class TabControl : Control
 
         if (mouse.Kind == InputEventKind.PointerPress && mouse.Button == MouseButtons.Left)
         {
+            EnsureTabs();
+
+            int arrow = ScrollArrowAt(mouse.Location);
+            if (arrow >= 0)
+            {
+                Focus();
+
+                if (arrow == 0)
+                {
+                    if (CanScrollLeft)
+                    {
+                        ScrollStripByTab(-1);
+                    }
+                }
+                else if (CanScrollRight)
+                {
+                    ScrollStripByTab(1);
+                }
+
+                mouse.Handled = true;
+                return;
+            }
+
             int index = TabIndexFromPoint(mouse.Location);
             if (index >= 0)
             {
@@ -259,12 +351,7 @@ public class TabControl : Control
         }
         else if (mouse.Kind == InputEventKind.PointerMove)
         {
-            int index = TabIndexFromPoint(mouse.Location);
-            if (index != _hotIndex)
-            {
-                _hotIndex = index;
-                Invalidate();
-            }
+            UpdateHover(mouse.Location);
         }
     }
 
@@ -292,38 +379,32 @@ public class TabControl : Control
         }
     }
 
-    /// <summary>Tracks the tab under the pointer so an unselected one can be painted hot.</summary>
+    /// <summary>Tracks the tab or scroll arrow under the pointer so it can be painted hot.</summary>
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-
-        int index = TabIndexFromPoint(e.Location);
-        if (index == _hotIndex)
-        {
-            return;
-        }
-
-        _hotIndex = index;
-        Invalidate();
+        UpdateHover(e.Location);
     }
 
-    /// <summary>Clears the hot tab when the pointer leaves the control.</summary>
+    /// <summary>Clears the hot tab and scroll arrow when the pointer leaves the control.</summary>
     protected override void OnMouseLeave()
     {
         base.OnMouseLeave();
 
-        if (_hotIndex == -1)
+        if (_hotIndex == -1 && _hotScrollArrow == -1)
         {
             return;
         }
 
         _hotIndex = -1;
+        _hotScrollArrow = -1;
         Invalidate();
     }
 
     /// <summary>
-    /// Scrolls the strip when the pointer is over it and the tabs overflow, and leaves the wheel alone
-    /// for the page below when they do not.
+    /// Scrolls the strip when the pointer is over it, the overflow mode is
+    /// <see cref="TabOverflowMode.ScrollArrows"/> and the tabs overflow; leaves the wheel alone
+    /// for the page below otherwise.
     /// </summary>
     protected override void OnMouseWheel(MouseEventArgs e)
     {
@@ -336,29 +417,22 @@ public class TabControl : Control
 
         EnsureTabs();
 
-        if (e.Location.Y > ContentArea.Top || _tabRects.Count == 0)
+        if (OverflowMode != TabOverflowMode.ScrollArrows
+            || _maxStripOffset <= 0f
+            || _tabRects.Count == 0
+            || e.Location.Y > ContentArea.Top)
         {
             return;
         }
 
-        float total = _tabRects[^1].Right + _stripOffset;
-        float overflow = total - StripViewport.Width;
-
-        if (overflow <= 0f)
-        {
-            return;
-        }
-
-        float next = Math.Clamp(_stripOffset - MathF.Sign(e.Delta) * StripHeight, 0f, overflow);
+        float next = Math.Clamp(_stripOffset - MathF.Sign(e.Delta) * StripHeight, 0f, _maxStripOffset);
 
         if (MathF.Abs(next - _stripOffset) < 0.01f)
         {
             return;
         }
 
-        _stripOffset = next;
-        _tabsDirty = true;
-        Invalidate();
+        ScrollStripTo(next);
         e.Handled = true;
     }
 
@@ -443,6 +517,7 @@ public class TabControl : Control
         }
 
         _tabsDirty = true;
+        _ensureSelectionVisible = true;
 
         if (_selectedIndex < 0)
         {
@@ -469,6 +544,7 @@ public class TabControl : Control
         }
 
         _tabsDirty = true;
+        _ensureSelectionVisible = true;
         ApplySelection();
         Invalidate();
     }
@@ -505,20 +581,15 @@ public class TabControl : Control
 
             return new SKRect(
                 inner.Left,
-                MathF.Min(inner.Bottom, inner.Top + StripHeight),
+                MathF.Min(inner.Bottom, inner.Top + _stripHeight),
                 inner.Right,
                 inner.Bottom);
         }
     }
 
-    private SKRect StripViewport
-    {
-        get
-        {
-            float inset = FrameWidth;
-            return new SKRect(inset, inset, ClientRect.Right - inset, inset + StripHeight);
-        }
-    }
+    private bool CanScrollLeft => _showScrollArrows && _stripOffset > 0.5f;
+
+    private bool CanScrollRight => _showScrollArrows && _stripOffset < _maxStripOffset - 0.5f;
 
     private void ApplySelection()
     {
@@ -531,13 +602,108 @@ public class TabControl : Control
     private void OnPageCaptionChanged(object? sender)
     {
         _tabsDirty = true;
+        _ensureSelectionVisible = true;
+        RequestLayout();
         Invalidate();
     }
 
     private void OnPageTitleControlChanged()
     {
         _tabsDirty = true;
+        _ensureSelectionVisible = true;
         RequestLayout();
+        Invalidate();
+    }
+
+    private void UpdateHover(SKPoint location)
+    {
+        EnsureTabs();
+
+        int index = TabIndexFromPoint(location);
+        int arrow = ScrollArrowAt(location);
+
+        if (index == _hotIndex && arrow == _hotScrollArrow)
+        {
+            return;
+        }
+
+        _hotIndex = index;
+        _hotScrollArrow = arrow;
+        Invalidate();
+    }
+
+    private int ScrollArrowAt(SKPoint point)
+    {
+        if (!_showScrollArrows)
+        {
+            return -1;
+        }
+
+        if (Geometry.Contains(_scrollLeftRect, point))
+        {
+            return 0;
+        }
+
+        return Geometry.Contains(_scrollRightRect, point) ? 1 : -1;
+    }
+
+    private void ScrollStripByTab(int direction)
+    {
+        if (_tabRects.Count == 0)
+        {
+            return;
+        }
+
+        float inset = FrameWidth;
+        float viewportWidth = _tabViewport.Width;
+        float target;
+
+        if (direction < 0)
+        {
+            target = 0f;
+
+            for (int i = 0; i < _tabRects.Count; i++)
+            {
+                float left = (_tabRects[i].Left - inset) + _stripOffset;
+
+                if (left < _stripOffset - 0.5f && left > target)
+                {
+                    target = left;
+                }
+            }
+        }
+        else
+        {
+            float rightEdge = _stripOffset + viewportWidth;
+            target = _maxStripOffset;
+
+            for (int i = 0; i < _tabRects.Count; i++)
+            {
+                float right = (_tabRects[i].Right - inset) + _stripOffset;
+
+                if (right > rightEdge + 0.5f)
+                {
+                    target = right - viewportWidth;
+                    break;
+                }
+            }
+        }
+
+        ScrollStripTo(target);
+    }
+
+    private void ScrollStripTo(float offset)
+    {
+        offset = Math.Clamp(offset, 0f, _maxStripOffset);
+
+        if (MathF.Abs(offset - _stripOffset) < 0.01f)
+        {
+            return;
+        }
+
+        _stripOffset = offset;
+        _tabsDirty = true;
+        EnsureTabs();
         Invalidate();
     }
 
@@ -554,7 +720,8 @@ public class TabControl : Control
         _titleControls.Clear();
 
         float inset = FrameWidth;
-        float stripWidth = ClientRect.Width - (inset * 2f);
+        float stripWidth = MathF.Max(0f, ClientRect.Width - (inset * 2f));
+        var widths = new List<float>(Controls.Count);
         float total = 0f;
 
         for (int i = 0; i < Controls.Count; i++)
@@ -572,26 +739,25 @@ public class TabControl : Control
                 : TextRenderer.Measure(caption, EffectiveFont, float.PositiveInfinity, false).Width;
 
             float width = Math.Clamp(contentWidth + (TabPadding * 2f), MinTabWidth, MaxTabWidth);
-
-            _tabRects.Add(new SKRect(0f, 0f, width, StripHeight));
+            widths.Add(width);
             total += width + TabGap;
         }
 
-        if (_tabRects.Count > 0)
+        if (widths.Count > 0)
         {
             total -= TabGap;
         }
 
-        _stripOffset = Math.Clamp(_stripOffset, 0f, MathF.Max(0f, total - stripWidth));
-        EnsureSelectedTabVisible(total, stripWidth);
-
-        float x = inset - _stripOffset;
-        for (int i = 0; i < _tabRects.Count; i++)
+        if (OverflowMode == TabOverflowMode.ScrollArrows)
         {
-            var tab = _tabRects[i];
-            _tabRects[i] = new SKRect(x, inset, x + tab.Width, inset + StripHeight);
-            x += tab.Width + TabGap;
+            LayoutScrollingTabs(widths, total, stripWidth, inset);
         }
+        else
+        {
+            LayoutMultilineTabs(widths, stripWidth, inset);
+        }
+
+        _ensureSelectionVisible = false;
 
         // The rects just moved - a caption changed, a title control was assigned, the strip
         // scrolled - so the title controls follow them now rather than waiting for a layout pass
@@ -599,49 +765,108 @@ public class TabControl : Control
         ArrangeTitleControls();
     }
 
-    private void EnsureSelectedTabVisible(float total, float stripWidth)
+    private void LayoutMultilineTabs(List<float> widths, float stripWidth, float inset)
     {
-        if (_selectedIndex < 0 || _selectedIndex >= _tabRects.Count)
+        _stripOffset = 0f;
+        _maxStripOffset = 0f;
+        _showScrollArrows = false;
+        _scrollLeftRect = default;
+        _scrollRightRect = default;
+
+        float x = inset;
+        float y = inset;
+        int rows = 1;
+
+        for (int i = 0; i < widths.Count; i++)
         {
-            return;
+            float width = widths[i];
+
+            if (x > inset && x + width > inset + stripWidth + 0.01f)
+            {
+                x = inset;
+                y += StripHeight;
+                rows++;
+            }
+
+            _tabRects.Add(new SKRect(x, y, x + width, y + StripHeight));
+            x += width + TabGap;
         }
 
-        if (total < 0f)
-        {
-            float inset = FrameWidth;
-            stripWidth = ClientRect.Width - (inset * 2f);
-            total = 0f;
+        _stripHeight = rows * StripHeight;
+        _tabViewport = new SKRect(inset, inset, inset + stripWidth, inset + _stripHeight);
+    }
 
-            foreach (var tab in _tabRects)
-            {
-                total += tab.Width + TabGap;
-            }
+    private void LayoutScrollingTabs(List<float> widths, float total, float stripWidth, float inset)
+    {
+        _stripHeight = StripHeight;
+        _showScrollArrows = total > stripWidth + 0.01f;
+        _scrollLeftRect = default;
+        _scrollRightRect = default;
+
+        float arrowSpace = _showScrollArrows ? MathF.Min(ScrollArrowWidth * 2f, stripWidth) : 0f;
+        float viewportWidth = MathF.Max(0f, stripWidth - arrowSpace);
+
+        _maxStripOffset = MathF.Max(0f, total - viewportWidth);
+        _stripOffset = Math.Clamp(_stripOffset, 0f, _maxStripOffset);
+
+        if (_ensureSelectionVisible)
+        {
+            EnsureSelectedTabVisible(widths, viewportWidth);
+            _stripOffset = Math.Clamp(_stripOffset, 0f, _maxStripOffset);
+        }
+
+        float x = inset - _stripOffset;
+        for (int i = 0; i < widths.Count; i++)
+        {
+            _tabRects.Add(new SKRect(x, inset, x + widths[i], inset + StripHeight));
+            x += widths[i] + TabGap;
+        }
+
+        float viewportRight = inset + viewportWidth;
+        _tabViewport = new SKRect(inset, inset, viewportRight, inset + StripHeight);
+
+        if (_showScrollArrows)
+        {
+            float buttonWidth = arrowSpace / 2f;
+            _scrollLeftRect = new SKRect(viewportRight, inset, viewportRight + buttonWidth, inset + StripHeight);
+            _scrollRightRect = new SKRect(viewportRight + buttonWidth, inset, inset + stripWidth, inset + StripHeight);
+        }
+    }
+
+    private void EnsureSelectedTabVisible(List<float> widths, float viewportWidth)
+    {
+        if (_selectedIndex < 0 || _selectedIndex >= widths.Count)
+        {
+            return;
         }
 
         float left = 0f;
 
         for (int i = 0; i < _selectedIndex; i++)
         {
-            left += _tabRects[i].Width + TabGap;
+            left += widths[i] + TabGap;
         }
 
-        float right = left + _tabRects[_selectedIndex].Width;
+        float right = left + widths[_selectedIndex];
 
         if (left < _stripOffset)
         {
             _stripOffset = left;
         }
-        else if (right > _stripOffset + stripWidth)
+        else if (right > _stripOffset + viewportWidth)
         {
-            _stripOffset = right - stripWidth;
+            _stripOffset = right - viewportWidth;
         }
-
-        _stripOffset = Math.Clamp(_stripOffset, 0f, MathF.Max(0f, total - stripWidth));
     }
 
     private int TabIndexFromPoint(SKPoint point)
     {
         EnsureTabs();
+
+        if (!Geometry.Contains(_tabViewport, point))
+        {
+            return -1;
+        }
 
         for (int i = 0; i < _tabRects.Count; i++)
         {
@@ -685,6 +910,55 @@ public class TabControl : Control
         }
     }
 
+    private void PaintScrollArrows(SKCanvas canvas)
+    {
+        if (_scrollLeftRect.Width <= 0f || _scrollRightRect.Width <= 0f)
+        {
+            return;
+        }
+
+        Painter.Fill(
+            canvas,
+            new SKRect(_scrollLeftRect.Left - 1f, _scrollLeftRect.Top, _scrollLeftRect.Left, _scrollLeftRect.Bottom),
+            Theme.Border);
+
+        PaintScrollArrow(canvas, _scrollLeftRect, left: true, CanScrollLeft, _hotScrollArrow == 0);
+        PaintScrollArrow(canvas, _scrollRightRect, left: false, CanScrollRight, _hotScrollArrow == 1);
+    }
+
+    private void PaintScrollArrow(SKCanvas canvas, SKRect rect, bool left, bool active, bool hot)
+    {
+        if (hot && active)
+        {
+            Painter.Fill(canvas, Geometry.Deflate(rect, 2f), Theme.Splitter, 4f);
+        }
+
+        var color = !EffectiveEnabled || !active ? Theme.DisabledForeground : Theme.MutedForeground;
+        float centerX = rect.MidX;
+        float centerY = rect.MidY;
+        const float halfWidth = 3f;
+        const float halfHeight = 4f;
+        float direction = left ? -1f : 1f;
+
+        using var builder = new SKPathBuilder();
+        builder.MoveTo(centerX + (direction * halfWidth), centerY - halfHeight);
+        builder.LineTo(centerX - (direction * halfWidth), centerY);
+        builder.LineTo(centerX + (direction * halfWidth), centerY + halfHeight);
+
+        using var path = builder.Snapshot();
+        using var paint = new SKPaint
+        {
+            Color = color,
+            IsAntialias = true,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 1.6f,
+            StrokeCap = SKStrokeCap.Round,
+            StrokeJoin = SKStrokeJoin.Round,
+        };
+
+        canvas.DrawPath(path, paint);
+    }
+
     /// <summary>
     /// Paints each page's title control over its tab. The canvas is in this control's space and
     /// a title control's bounds are in its page's space, so the canvas is translated by the
@@ -703,7 +977,10 @@ public class TabControl : Control
 
             // Tabs scrolled fully out of the strip need no paint; partially visible ones are
             // handled by the caller's clip.
-            if (_tabRects[i].Right <= ClientRect.Left || _tabRects[i].Left >= ClientRect.Right)
+            if (_tabRects[i].Right <= _tabViewport.Left
+                || _tabRects[i].Left >= _tabViewport.Right
+                || _tabRects[i].Bottom <= _tabViewport.Top
+                || _tabRects[i].Top >= _tabViewport.Bottom)
             {
                 continue;
             }
@@ -723,6 +1000,11 @@ public class TabControl : Control
     protected override Control? HitTestChildren(SKPoint local)
     {
         EnsureTabs();
+
+        if (!Geometry.Contains(_tabViewport, local))
+        {
+            return base.HitTestChildren(local);
+        }
 
         for (int i = _titleControls.Count - 1; i >= 0 && i < Controls.Count; i--)
         {

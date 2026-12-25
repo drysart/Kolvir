@@ -69,7 +69,7 @@ internal static class ControlMap
         new("SplitContainer", "split-container", Related: ["FixedPanel"]),
         new("StackPanel", "stack-panel"),
         new("StatusStrip", "status-and-tool-strips"),
-        new("TabControl", "tab-controls"),
+        new("TabControl", "tab-controls", Related: ["TabOverflowMode"]),
         new("TabPage", "tab-controls"),
         new("TableLayoutPanel", "table-layout", Related: ["TableLayoutPanelExtensions"]),
         new("TextBox", "text-input", Related: ["AutoCompleteMode", "AutoCompleteSource", "TextBoxAutoCompleteExtensions", "TextBoxSpan", "TextBoxSpanExtensions", "TextBoxMultilineExtensions", "TextBoxUndoExtensions"]),
