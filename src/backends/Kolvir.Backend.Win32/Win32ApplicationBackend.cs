@@ -555,10 +555,12 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
 
             if (handled)
             {
+                PaintPendingWindows();
                 continue;
             }
 
             Win32DragDispatch.Dispatch(ref message);
+            PaintPendingWindows();
         }
     }
 
@@ -605,10 +607,44 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
 
             if (handled)
             {
+                PaintPendingWindows();
                 continue;
             }
 
             Win32DragDispatch.Dispatch(ref message);
+            PaintPendingWindows();
+        }
+    }
+
+    /// <summary>
+    /// Lets a window that still has a frame waiting paint it now when its display interval has
+    /// passed.
+    /// </summary>
+    /// <remarks>
+    /// <c>WM_PAINT</c> is the lowest-priority message Windows hands out, so when input messages
+    /// arrive faster than the loop can drain them - a fast scrollbar drag, for one - it is never
+    /// returned and nothing repaints until the input stops. The loop asks each window after every
+    /// message whether it is due, and the window paints synchronously only when one is.
+    /// </remarks>
+    private void PaintPendingWindows()
+    {
+        int count = _windows.Count;
+
+        if (count == 0)
+        {
+            return;
+        }
+
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        // Descending so a window disposed while it paints cannot shift an index this loop has yet
+        // to visit; the next message finishes any remainder.
+        for (int i = count - 1; i >= 0; i--)
+        {
+            if (i < _windows.Count)
+            {
+                _windows[i].PaintPendingIfDue(now);
+            }
         }
     }
 

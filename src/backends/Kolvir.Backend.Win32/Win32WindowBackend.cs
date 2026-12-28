@@ -196,6 +196,12 @@ public sealed class Win32WindowBackend : IWindowBackend
     /// </summary>
     private bool _painting;
 
+    /// <summary>
+    /// When a pending frame is due to be painted synchronously, because a stream of input messages
+    /// would otherwise keep the message loop from ever handing back <c>WM_PAINT</c>.
+    /// </summary>
+    private readonly Win32PaintPacing _paintPacing;
+
     /// <summary>The working surface the tier that exists was built with, for the toggle instrument.</summary>
     private string? _preferenceSurface;
 
@@ -294,6 +300,8 @@ public sealed class Win32WindowBackend : IWindowBackend
             _gpuUnavailable = true;
             _gfxReason = _selectedAcceleration is { CpuOnly: true } ? "cpu (chosen)" : "cpu (disabled)";
         }
+
+        _paintPacing = new Win32PaintPacing(System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency);
     }
 
     /// <inheritdoc />
@@ -1653,6 +1661,10 @@ public sealed class Win32WindowBackend : IWindowBackend
         UpdateMenuBarView();
 
         NativeMethods.ShowWindow(_hwnd, NativeMethods.SwShow);
+
+        // The display is known now that there is a handle to ask about, and the first frame starts
+        // the forced-paint interval from when the window is actually on screen.
+        ConfigurePaintPacing();
         NativeMethods.UpdateWindow(_hwnd);
 
         // Windows ignores a z-order change on a hidden window, so topmost can only be applied once
@@ -2042,12 +2054,15 @@ public sealed class Win32WindowBackend : IWindowBackend
             case NativeMethods.WmDpiChanged:
                 OnDpiChanged(hwnd, wParam, lParam);
                 RenegotiateForDisplay(always: true, what: "dpi change", reason: "the window crossed a DPI boundary, so its pixels changed");
+                ConfigurePaintPacing();
                 return IntPtr.Zero;
 
             case NativeMethods.WmDisplayChange:
                 // A mode or resolution change on any display: the output's colour description, its
-                // peak and the colour spaces its chain accepts can all have moved with it.
+                // peak and the colour spaces its chain accepts can all have moved with it, and the
+                // display's refresh rate may have changed with them.
                 RenegotiateForDisplay(always: true, what: "display change", reason: "a display mode or resolution changed somewhere on the desktop");
+                ConfigurePaintPacing();
                 return IntPtr.Zero;
 
             case NativeMethods.WmNcCalcSize:
@@ -2365,8 +2380,50 @@ public sealed class Win32WindowBackend : IWindowBackend
         finally
         {
             _painting = false;
+            _paintPacing.MarkPainted(System.Diagnostics.Stopwatch.GetTimestamp());
             NativeMethods.EndPaint(hwnd, ref paint);
         }
+    }
+
+    /// <summary>
+    /// Adopts the refresh rate of the display the window is on as the interval for forced paints.
+    /// </summary>
+    private void ConfigurePaintPacing() =>
+        _paintPacing.SetRefreshRate(
+            _hwnd == IntPtr.Zero ? null : Screen?.RefreshRate,
+            System.Diagnostics.Stopwatch.GetTimestamp(),
+            System.Diagnostics.Stopwatch.Frequency);
+
+    /// <summary>
+    /// Paints the window now when it has a frame waiting and the display interval has passed.
+    /// </summary>
+    /// <param name="now">The current timestamp, in <see cref="System.Diagnostics.Stopwatch"/> ticks.</param>
+    /// <returns>True when a synchronous paint was requested.</returns>
+    /// <remarks>
+    /// Called by the message loop after every dispatched message. <c>WM_PAINT</c> is the lowest
+    /// priority message Windows hands out, so a held scrollbar drag or image pan's stream of pointer
+    /// moves keeps the loop from ever returning it and the window shows no new frame until the
+    /// pointer stops. Painting here for a pending frame bounded by the display interval is what
+    /// keeps the content moving under the pointer. Re-entry is refused while a paint is on the
+    /// stack; a hidden window has nothing visible to show.
+    /// </remarks>
+    internal bool PaintPendingIfDue(long now)
+    {
+        if (_painting || _hwnd == IntPtr.Zero || !_host.IsUpdatePending || !_paintPacing.IsDue(now))
+        {
+            return false;
+        }
+
+        if (!NativeMethods.IsWindowVisible(_hwnd))
+        {
+            return false;
+        }
+
+        // Advance before painting: UpdateWindow runs the message procedure re-entrantly, and the
+        // time spent painting belongs to this frame rather than making the next one due at once.
+        _paintPacing.MarkPainted(now);
+        NativeMethods.UpdateWindow(_hwnd);
+        return true;
     }
 
     private void OnPrintClient(IntPtr hdc)
