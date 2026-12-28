@@ -107,7 +107,6 @@ public sealed class AudioWorkletNode<TProcessor> : IAudioNode, IAudioNodeInterna
             $"{nameof(AudioWorkletNode<TProcessor>)}<{typeof(TProcessor).Name}>",
             numberOfInputs,
             numberOfOutputs,
-            _processor,
             _parameters,
             ChannelCountMode.Max,
             channelCount: 2,
@@ -117,7 +116,8 @@ public sealed class AudioWorkletNode<TProcessor> : IAudioNode, IAudioNodeInterna
             native: new WorkletNodeSpec(numberOfInputs, numberOfOutputs)
             {
                 Kind = KolvirAudioAbi.NodeWorklet,
-            });
+            },
+            processor: _processor);
     }
 
     /// <summary>The parameters the processor declared, in the order it declared them.</summary>

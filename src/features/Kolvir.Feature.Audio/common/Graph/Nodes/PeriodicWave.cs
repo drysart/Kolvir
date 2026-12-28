@@ -23,6 +23,9 @@ namespace Kolvir.Feature.Audio;
 /// </remarks>
 public sealed class PeriodicWave
 {
+    /// <summary>How many coefficients a wave can express, one per two samples of its table.</summary>
+    internal const int MaxPartials = 1024;
+
     /// <summary>Builds the tables once, for the life of the wave.</summary>
     /// <param name="context">The context whose rate the tables are tabulated for.</param>
     /// <param name="real">The cosine coefficients; index 0 is the ignored DC term.</param>
@@ -47,18 +50,17 @@ public sealed class PeriodicWave
                 nameof(imag));
         }
 
-        if (real.Length is < 2 or > WaveTableBank.MaxPartials + 1)
+        if (real.Length is < 2 or > MaxPartials + 1)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(real),
                 real.Length,
-                $"A periodic wave carries between 2 and {WaveTableBank.MaxPartials + 1} coefficients.");
+                $"A periodic wave carries between 2 and {MaxPartials + 1} coefficients.");
         }
 
         var copyReal = real.ToArray();
         var copyImag = imag.ToArray();
 
-        Bank = WaveTableBank.Create(context.SampleRate, copyReal, copyImag, normalize: !disableNormalization);
         Real = copyReal;
         Imag = copyImag;
         Normalized = !disableNormalization;
@@ -66,7 +68,7 @@ public sealed class PeriodicWave
 
     /// <summary>Whether the tables are scaled to unit energy.</summary>
     /// <remarks>
-    /// A native graph builds its own tables and has to be told: a wave the caller asked to keep its own
+    /// The native graph builds the tables and has to be told: a wave the caller asked to keep its own
     /// amplitudes sounds at the level its coefficients named, and one scaled to unit energy sounds at the
     /// level its peak allows. They are not the same wave.
     /// </remarks>
@@ -77,12 +79,4 @@ public sealed class PeriodicWave
 
     /// <summary>The sine coefficients it was built from.</summary>
     internal float[] Imag { get; }
-
-    /// <summary>The tabulated waveform the oscillator reads.</summary>
-    internal WaveTableBank Bank { get; }
-
-    /// <summary>Builds the sine wave an oscillator starts on, as a wave rather than as a special case.</summary>
-    /// <param name="context">The context whose rate the tables are tabulated for.</param>
-    internal static PeriodicWave Sine(AudioContext context) =>
-        new(context, [0f, 0f], [0f, 1f], disableNormalization: false);
 }

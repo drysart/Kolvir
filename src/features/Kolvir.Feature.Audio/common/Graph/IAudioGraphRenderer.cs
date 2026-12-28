@@ -1,27 +1,23 @@
 namespace Kolvir.Feature.Audio;
 
-/// <summary>What a context renders through: the managed walk, or a native one.</summary>
+/// <summary>What a context renders through: the native graph.</summary>
 /// <remarks>
 /// <para>
-/// The seam the port turns on. Everything an application touches stays where it is - the public node
-/// classes, <see cref="AudioParam"/>'s scheduling verbs, the topology check that throws when two
-/// nodes make an illegal cycle - and what changes is which object walks the graph and whose
-/// arithmetic produces a quantum. A context holds one for its whole life and never shows it, so
-/// nothing an application calls says which side is rendering.
+/// Everything an application touches stays where it is - the public node classes,
+/// <see cref="AudioParam"/>'s scheduling verbs, the topology check that throws when two nodes make an
+/// illegal cycle - while this interface is the way a context reaches the renderer that produces a
+/// quantum. A context holds one for its whole life and never shows it.
 /// </para>
 /// <para>
-/// Two things belong to this interface rather than to the walk. The command ring is one: a node posts
-/// its registration, its edges and its parameter steps into it, and a renderer that does not drain it
-/// renders a graph that does not exist. The block is the other: the destination writes interleaved
-/// frames into it through <see cref="BlockStart"/>, and every driver hands <see cref="OutputBlock"/>
-/// to a sink. Those two are the whole of the contract between a graph and the device, which is why
-/// this seam is this small.
+/// Two things belong to this interface. The command ring is one: a node posts its registration, its
+/// edges and its parameter steps into it, and a renderer that does not drain it renders a graph that
+/// does not exist. The block is the other: the destination writes interleaved frames into it through
+/// <see cref="BlockStart"/>, and every driver hands <see cref="OutputBlock"/> to a sink. Those two are
+/// the whole of the contract between a graph and the device, which is why this seam is this small.
 /// </para>
 /// <para>
-/// <b>It is internal on purpose.</b> A renderer is not something an application chooses until a
-/// second implementation can render every node and every test pins it sample for sample; until then
-/// the only way to be handed one is for a test to inject it, which is how a port proves itself before
-/// it is switched on.
+/// <b>It is internal on purpose.</b> An application is not given a renderer; the only way to be handed
+/// one is for a test to inject it.
 /// </para>
 /// </remarks>
 internal interface IAudioGraphRenderer
@@ -29,7 +25,7 @@ internal interface IAudioGraphRenderer
     /// <summary>The ring nodes post topology and parameter changes into.</summary>
     CommandRing Commands { get; }
 
-    /// <summary>How many nodes the renderer still walks.</summary>
+    /// <summary>How many nodes the renderer still holds.</summary>
     int NodeCount { get; }
 
     /// <summary>How many commands were dropped because the ring was full.</summary>
@@ -79,9 +75,7 @@ internal interface IAudioGraphRenderer
     /// A node's <em>parameters</em> reach a renderer through <see cref="IAudioParamSink"/>, because
     /// automation is scheduled and clamped and has eight verbs. Everything else a node can be told
     /// after it was built - its waveform, its response, its curve - has no timeline at all, so there is
-    /// nothing to schedule and it arrives here instead. The managed walk answers these by doing
-    /// nothing: its processor was handed the change directly, and this is the same change said to the
-    /// renderer so that a native graph can hear it too.
+    /// nothing to schedule and it arrives here instead.
     /// </remarks>
     void SetOscillatorWaveform(AudioNodeCore node, uint waveform);
 

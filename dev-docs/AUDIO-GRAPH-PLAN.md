@@ -1183,12 +1183,11 @@ suspension is the rare path, not a forbidden one.
 
 Enforcement, in order of how much it actually catches:
 
-1. **A debug allocation guard around the node walk.** In `DEBUG` the renderer reads
-   `GC.GetAllocatedBytesForCurrentThread()` before and after the **node walk** - not the whole
-   quantum, so the driver's one permitted continuation is outside it. The managed walk holds one
-   quantum's allocation before reporting on the next consecutive allocating quantum. The native
-   renderer requires three consecutive guarded quanta, resetting the streak after any clean quantum,
-   and names the application's processor when it can attribute the allocation. This tolerance is
+1. **A debug allocation guard around the render call.** In `DEBUG` the renderer reads
+   `GC.GetAllocatedBytesForCurrentThread()` before and after the render call - not the whole
+   quantum, so the driver's one permitted continuation is outside it. The native renderer requires
+   three consecutive guarded quanta, resetting the streak after any clean quantum, and names the
+   application's processor when it can attribute the allocation. This tolerance is
    for one-off runtime costs, not repeated node allocations: in CI, the native looping-stream test
    once observed a 6600-byte allocation after warm-up on Windows, consistent with re-JIT or type
    resolution on the render thread. A persistent allocation is still reported within about 9 ms.
@@ -1272,7 +1271,7 @@ take the feature down.
 One renderer, two drivers:
 
 ```csharp
-internal sealed class GraphRenderer          { void RenderQuantum(...); }   // nodes, order, params, pool
+internal sealed class NativeGraphRenderer    { void RenderQuantum(...); }   // native nodes, order, params, pool
 internal sealed class RealtimeDriver : ...   { /* one thread and one sink */ }
 internal sealed class OfflineDriver  : ...   { /* a loop, no sink, no thread */ }
 ```
@@ -1287,7 +1286,7 @@ controls. Where determinism matters the synchronous loop is still available, bec
 internal `RenderQuantum` that a test steps (D21) - the public surface is the one that must not
 block, and the test-facing surface is the one that must be steppable.
 
-The important property is that it is the same `GraphRenderer`, so a node that renders offline
+The important property is that it is the same `NativeGraphRenderer`, so a node that renders offline
 renders in realtime and a bug found offline is the real bug. That is what makes the whole
 testing story work (D21), and it is worth the small cost of splitting the driver out.
 
@@ -1308,7 +1307,7 @@ other use. `Open`.
 `TestTimeRuleTests` fails the build on them under all of `tests/`. A realtime engine is the most
 likely place anyone writes one, so the plan is explicit about how each test avoids needing to:
 
-- **Rendering is stepped, never waited for.** `GraphRenderer.RenderQuantum` is what a test calls
+- **Rendering is stepped, never waited for.** `NativeGraphRenderer.RenderQuantum` is what a test calls
   when it wants one quantum at a time in the middle of a scenario, which is why D20 keeps that
   seam internal and synchronous even though the public `StartRenderingAsync` is a `Task`. A test
   that wants a whole offline render calls the same loop synchronously; nothing in any test awaits

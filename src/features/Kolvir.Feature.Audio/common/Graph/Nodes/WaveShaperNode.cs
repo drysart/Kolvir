@@ -35,7 +35,6 @@ public sealed class WaveShaperNode : IAudioNode, IAudioNodeInternal
             nameof(WaveShaperNode),
             inputCount: 1,
             outputCount: 1,
-            new ShaperProcessor(this),
             [],
             ChannelCountMode.Max,
             channelCount: 2,
@@ -144,47 +143,4 @@ public sealed class WaveShaperNode : IAudioNode, IAudioNodeInternal
 
     /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
-
-    /// <summary>Reads the curve once per quantum, then interpolates it per sample.</summary>
-    private sealed class ShaperProcessor(WaveShaperNode owner) : AudioProcessor
-    {
-        public override TimeSpan TailTime => TimeSpan.Zero;
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            int channels = quantum.GetInputChannelCount(0);
-            var curve = owner.Curve;
-
-            for (int channel = 0; channel < channels; channel++)
-            {
-                var input = quantum.GetInput(0, channel);
-                var output = quantum.GetOutput(0, channel);
-
-                if (curve is null)
-                {
-                    input.CopyTo(output);
-                    continue;
-                }
-
-                int last = curve.Length - 1;
-
-                for (int frame = 0; frame < input.Length; frame++)
-                {
-                    double position = (Math.Clamp(input[frame], -1f, 1f) + 1) * 0.5 * last;
-                    int index = (int)position;
-
-                    if (index >= last)
-                    {
-                        output[frame] = curve[last];
-                        continue;
-                    }
-
-                    double fraction = position - index;
-                    float first = curve[index];
-
-                    output[frame] = (float)(first + ((curve[index + 1] - first) * fraction));
-                }
-            }
-        }
-    }
 }

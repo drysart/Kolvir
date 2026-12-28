@@ -8,17 +8,17 @@ namespace Kolvir.Feature.Audio;
 /// </summary>
 /// <remarks>
 /// <para>
-/// This is the port's one callback, and everything about it exists to keep it narrow: the walk calls a
-/// static <c>[UnmanagedCallersOnly]</c> method with a pointer to one quantum, this turns that pointer
-/// into the same <see cref="AudioQuantum"/> a managed node would have been given, and the processor runs
-/// on the memory the walk is about to read - no copy in either direction.
+/// This is the port's one callback, and everything about it exists to keep it narrow: the native graph
+/// calls a static <c>[UnmanagedCallersOnly]</c> method with a pointer to one quantum, this turns that
+/// pointer into the same <see cref="AudioQuantum"/> a managed node would have been given, and the
+/// processor runs on the memory the native node is about to read - no copy in either direction.
 /// </para>
 /// <para>
 /// <b>The parameters are the graph's, not this class's.</b> Their values are resolved by the render
-/// thread, so each <see cref="AudioParam"/> here is a view over a plane the walk fills: the planes are
-/// attached on the first call, once, and a processor reads <c>QuantumValues</c> exactly as it would on a
-/// managed node. Nothing on this side schedules them - the graph does, by index because a native node has
-/// no names.
+/// thread, so each <see cref="AudioParam"/> here is a view over a plane the native graph fills: the
+/// planes are attached on the first call, once, and a processor reads <c>QuantumValues</c> exactly as
+/// it would on a managed node. Nothing on this side schedules them - the graph does, by index because a
+/// native node has no names.
 /// </para>
 /// <para>
 /// <b>The containment is the same as <see cref="ManagedWorklet"/>'s.</b> An exception escaping an

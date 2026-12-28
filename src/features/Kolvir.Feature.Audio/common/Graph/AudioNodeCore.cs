@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-
 namespace Kolvir.Feature.Audio;
 
 /// <summary>One edge leaving a node, as the UI thread knows it.</summary>
@@ -12,18 +10,6 @@ internal readonly struct OutgoingEdge(AudioNodeCore destination, int output, int
     public int Input { get; } = input;
 }
 
-/// <summary>
-/// A processor whose node supplies the latency that makes a cycle renderable.
-/// </summary>
-/// <remarks>
-/// Implemented by <see cref="DelayNode"/>'s processor and nothing else. It is a marker rather than a
-/// method because the connection check only has to know that the delay exists in the loop, not how
-/// long it is: the render order guarantees one quantum whatever the node is set to.
-/// </remarks>
-internal interface ICycleBreaker
-{
-}
-
 /// <summary>A node that is built on <see cref="AudioNodeCore"/>, which is every node in the feature.</summary>
 internal interface IAudioNodeInternal
 {
@@ -32,40 +18,31 @@ internal interface IAudioNodeInternal
 }
 
 /// <summary>
-/// What every node has in common: its ports, the planes it renders into, its parameters, and the
-/// edges leaving it.
+/// What every node has in common: its ports, its parameters, and the edges leaving it.
 /// </summary>
 /// <remarks>
 /// <para>
 /// The public nodes are sealed classes implementing <see cref="IAudioNode"/> and delegating here,
-/// because a node that an application derives from could bypass the buffer discipline the whole
-/// design rests on: everything a node reads must come from memory the graph owns, allocated once,
-/// never on the render thread.
+/// because a node that an application derives from could bypass the discipline the whole design rests
+/// on: a node is added to the render graph once, at construction, and its port counts and parameter
+/// list never change afterwards.
 /// </para>
 /// <para>
-/// <b>The planes are native memory, one arena per node, allocated when the node is created.</b>
-/// Every port reserves room for the widest channel count it may take, so a node whose input grows
-/// from mono to stereo reuses memory rather than reallocating at a quantum boundary - and nothing
-/// in the render path ever allocates.
+/// <b>The arithmetic lives in the native graph.</b> A core is the identity a node keeps on the
+/// application's thread: its ports, its parameters and its slot in the crate. Every mutation is
+/// forwarded to the native renderer, which applies it at the next quantum boundary.
 /// </para>
 /// </remarks>
-internal sealed unsafe class AudioNodeCore : IDisposable
+internal sealed class AudioNodeCore : IDisposable
 {
     private readonly List<OutgoingEdge> _outgoing = [];
     private readonly string _name;
-    private float* _inputArena;
-    private float* _outputArena;
-    private float* _parameterArena;
-    private float** _inputPlanes;
-    private float** _outputPlanes;
-    private int* _inputChannelCounts;
-    private int* _outputChannelCounts;
     private int _channelCount;
 
-    /// <summary>How the node decides its input width, which a renderer needs to be told.</summary>
+    /// <summary>How the node decides its input width, which the renderer needs to be told.</summary>
     private ChannelCountMode _channelCountMode;
 
-    /// <summary>Whether it mixes by the speaker table or discretely, which a renderer needs to be told.</summary>
+    /// <summary>Whether it mixes by the speaker table or discretely, which the renderer needs to be told.</summary>
     private ChannelInterpretation _channelInterpretation = ChannelInterpretation.Speakers;
     private bool _disposed;
     private bool _retired;
@@ -75,29 +52,27 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     /// <param name="name">The node's type name, for diagnostics.</param>
     /// <param name="inputCount">How many input ports it has.</param>
     /// <param name="outputCount">How many output ports it has.</param>
-    /// <param name="processor">The work the node does.</param>
     /// <param name="parameters">The node's parameters, in the order it exposes them.</param>
     /// <param name="channelCountMode">How it decides its input channel count.</param>
     /// <param name="channelCount">The channel count it asks for, within the port cap.</param>
-    /// <param name="fixedInputChannels">Per-port input counts the node insists on, or null.</param>
-    /// <param name="fixedOutputChannels">Per-port output counts the node insists on, or null.</param>
     /// <param name="native">
-    /// What this node is in the terms a native graph builds it with, or null for a node that cannot
-    /// be built outside the managed walk yet. The walk never reads it; a native renderer reads
-    /// nothing else.
+    /// What this node is in the terms a native graph builds it with, or null for a node that a native
+    /// graph will refuse.
+    /// </param>
+    /// <param name="processor">
+    /// The application's own processing, for a worklet node, or null for every node whose arithmetic
+    /// lives in the native graph.
     /// </param>
     public AudioNodeCore(
         AudioContext context,
         string name,
         int inputCount,
         int outputCount,
-        AudioProcessor processor,
         AudioParam[] parameters,
         ChannelCountMode channelCountMode,
         int channelCount,
-        int[]? fixedInputChannels = null,
-        int[]? fixedOutputChannels = null,
-        NativeNodeSpec? native = null)
+        NativeNodeSpec? native = null,
+        AudioProcessor? processor = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(inputCount, 0);
         ArgumentOutOfRangeException.ThrowIfLessThan(outputCount, 0);
@@ -115,45 +90,8 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         // command for a node nobody asked about. The mode is forwarded once, below, when the slot is
         // known.
         _channelCountMode = channelCountMode;
-        _channelCount = channelCount;        FixedInputChannels = fixedInputChannels;
-        FixedOutputChannels = fixedOutputChannels;
+        _channelCount = channelCount;
         Native = native;
-
-        const int Frames = AudioGraphConstants.FramesPerQuantum;
-        const int Max = AudioGraphConstants.MaxChannelsPerPort;
-
-        _inputArena = NativeAudioMemory.AllocateZeroed<float>(Math.Max(1, inputCount * Max) * Frames);
-        _outputArena = NativeAudioMemory.AllocateZeroed<float>(Math.Max(1, outputCount * Max) * Frames);
-        _inputPlanes = NativeAudioMemory.AllocatePointers(Math.Max(1, inputCount * Max));
-        _outputPlanes = NativeAudioMemory.AllocatePointers(Math.Max(1, outputCount * Max));
-        _inputChannelCounts = NativeAudioMemory.AllocateZeroed<int>(Math.Max(1, inputCount));
-        _outputChannelCounts = NativeAudioMemory.AllocateZeroed<int>(Math.Max(1, outputCount));
-
-        for (int port = 0; port < inputCount; port++)
-        {
-            for (int channel = 0; channel < Max; channel++)
-            {
-                _inputPlanes[(port * Max) + channel] = _inputArena + (((port * Max) + channel) * Frames);
-            }
-        }
-
-        for (int port = 0; port < outputCount; port++)
-        {
-            for (int channel = 0; channel < Max; channel++)
-            {
-                _outputPlanes[(port * Max) + channel] = _outputArena + (((port * Max) + channel) * Frames);
-            }
-        }
-
-        if (parameters.Length > 0)
-        {
-            _parameterArena = NativeAudioMemory.AllocateZeroed<float>(parameters.Length * Frames);
-
-            for (int i = 0; i < parameters.Length; i++)
-            {
-                parameters[i].AttachValues(_parameterArena + (i * Frames));
-            }
-        }
 
         // A native renderer builds the node now, on this thread, from the description: the native
         // command ring is single-producer and belongs to this half, so a node is not something the
@@ -186,70 +124,53 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     private readonly int _nativeIndex = NoNativeNode;
 
     /// <summary>
-    /// Who to tell when a native graph notices this node ended, or null for a node that cannot.
+    /// Who to tell when the native graph notices this node ended, or null for a node that has no end.
     /// </summary>
     /// <remarks>
-    /// The managed walk raises the event from the processor, which has the node in hand. A native graph
-    /// has only slots, so the note is left on the slot for the renderer to collect after the quantum -
-    /// and this is what turns a slot back into the object an application is listening to. A source
-    /// assigns it once, when it is built; nothing else has an end to report.
+    /// A native graph has only slots, so the note is left on the slot for the renderer to collect
+    /// after the quantum - and this is what turns a slot back into the object an application is
+    /// listening to. A source assigns it once, when it is built.
     /// </remarks>
     internal IEndedNotifier? EndedNotifier { get; set; }
 
     /// <summary>
-    /// Who to tell that a native graph made room in this node's ring, or null for a node that has none.
+    /// Who to tell that the native graph made room in this node's ring, or null for a node that has none.
     /// </summary>
     /// <remarks>
-    /// The managed walk raises this from the processor, which runs on the render thread and can signal
-    /// directly. A native graph renders a slot and nothing else, so the renderer signals after the
-    /// quantum - and this is what turns a slot back into the feeder thread that is waiting for room.
-    /// Without it a feeder that has filled its ring waits for a wake that never comes; without a wake the
-    /// next refill is a stall in the sound rather than a decode behind it.
+    /// The renderer signals this after the quantum - and this is what turns a slot back into the
+    /// feeder thread that is waiting for room. Without it a feeder that has filled its ring waits for
+    /// a wake that never comes; without a wake the next refill is a stall in the sound rather than a
+    /// decode behind it.
     /// </remarks>
     internal IStreamWaker? StreamWaker { get; set; }
 
-    /// <summary>
-    /// What a native graph offers a streamed source, or null under a renderer that walks the managed ones.
-    /// </summary>
+    /// <summary>What a native graph offers a streamed source, or null for a node that has none.</summary>
     /// <remarks>
     /// A stream is the only node whose state lives on both sides of the thread boundary, so it is the only
     /// node that needs more than a description: its feeder fills a ring the renderer owns, and this is the
-    /// way to that ring. Every other node finds everything it needs in <see cref="Native"/> and its sink.
+    /// way to that ring.
     /// </remarks>
     internal INativeStreamSink? StreamSink { get; }
 
-    /// <summary>
-    /// What a native graph offers an analyser, or null under a renderer that walks the managed ones.
-    /// </summary>
+    /// <summary>What a native graph offers an analyser, or null for a node that has none.</summary>
     /// <remarks>
     /// An analyser's state is read by an application rather than heard, so it is the one node whose
-    /// correctness a listener cannot check: a native graph that kept its own ring would leave every meter
-    /// flat while the sound was perfect. This is the way to the ring the walk actually writes.
+    /// correctness a listener cannot check: this is the way to the ring the graph writes.
     /// </remarks>
     internal INativeAnalyserSink? AnalyserSink { get; }
 
-    /// <summary>
-    /// What a native graph offers a node that reports a reading, or null under a renderer that walks the
-    /// managed ones.
-    /// </summary>
+    /// <summary>What a native graph offers a node that reports a reading, or null for a node that has none.</summary>
     /// <remarks>
     /// A compressor's gain reduction is a number an application draws rather than hears, so it is the
-    /// same kind of correctness an analyser's readings are: the native graph computes it, and this is
-    /// the way to the number it computed.
+    /// same kind of correctness an analyser's readings are: this is the way to the number the graph
+    /// computed.
     /// </remarks>
     internal INativeMeterSink? MeterSink { get; }
 
-    /// <summary>
-    /// Starts this source in a native graph as well, when it has one.
-    /// </summary>
+    /// <summary>Starts this source in the native graph.</summary>
     /// <param name="when">When it starts, in context seconds.</param>
     /// <param name="offset">Where into what it plays it starts reading, in seconds.</param>
     /// <param name="duration">How long it plays, or zero for as long as it has.</param>
-    /// <remarks>
-    /// Both sides are told, like a parameter's automation: the managed processor keeps its own state so
-    /// the walked side still starts, and the native source learns what a library source has to be told
-    /// or it never plays at all. It disappears with the managed processors.
-    /// </remarks>
     internal void StartNatively(double when, double offset = 0, double duration = 0)
     {
         if (Context.Renderer is INativeNodeBuilder builder)
@@ -258,7 +179,7 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         }
     }
 
-    /// <summary>Stops this source in a native graph as well, when it has one.</summary>
+    /// <summary>Stops this source in the native graph.</summary>
     /// <param name="when">When it stops, in context seconds.</param>
     internal void StopNatively(double when)
     {
@@ -277,42 +198,16 @@ internal sealed unsafe class AudioNodeCore : IDisposable
     /// <summary>How many outputs the node has.</summary>
     public int OutputCount { get; }
 
-    /// <summary>The work the node does.</summary>
-    public AudioProcessor Processor { get; }
+    /// <summary>The application's processor, for a worklet node, or null for a built-in node.</summary>
+    public AudioProcessor? Processor { get; }
 
     /// <summary>The node's parameters, in the order it exposes them.</summary>
     public AudioParam[] Parameters { get; }
 
     /// <summary>
-    /// Per-port channel counts the node insists on, whatever the mode says, or null for the usual rule.
-    /// </summary>
-    /// <remarks>
-    /// A splitter's input is as wide as its output count and each of its outputs is mono; a merger
-    /// takes mono inputs and produces one N-channel output; a stereo panner is stereo whatever arrives.
-    /// The specification fixes all three by name, and honouring <see cref="ChannelCountMode"/> there
-    /// would make the port count ambiguous rather than flexible.
-    /// </remarks>
-    public int[]? FixedInputChannels { get; }
-
-    /// <summary>Per-port output channel counts the node insists on, or null for the usual rule.</summary>
-    public int[]? FixedOutputChannels { get; }
-
-    /// <summary>The edges this node is feeding, as the application's thread knows them.</summary>
-    /// <remarks>
-    /// A native renderer needs them for one thing the crate cannot do yet: retiring a node, which is
-    /// only meaningful once the edges it fed are gone.
-    /// </remarks>
-    public IReadOnlyList<OutgoingEdge> Outgoing => _outgoing;
-
-    /// <summary>
     /// What this node is in the terms a native graph builds it with, or null for a node that has not
-    /// been described yet.
+    /// been described.
     /// </summary>
-    /// <remarks>
-    /// The managed walk ignores it: it was handed the processor that does the work, and a description
-    /// would be a second opinion about a node the renderer already has. It exists for the other side
-    /// of the seam, which has to construct the node from numbers and cannot be handed a processor.
-    /// </remarks>
     public NativeNodeSpec? Native { get; }
 
     /// <summary>How the node decides how many channels its input has.</summary>
@@ -350,24 +245,6 @@ internal sealed unsafe class AudioNodeCore : IDisposable
             Context.Renderer.SetChannelCount(this, _channelCountMode, _channelCount);
         }
     }
-
-    /// <summary>The first plane of one input port, for the renderer's mixing.</summary>
-    public float* InputPlaneBase(int port) => _inputArena + (port * AudioGraphConstants.MaxChannelsPerPort * AudioGraphConstants.FramesPerQuantum);
-
-    /// <summary>The first plane of one output port, for a consumer's mixing.</summary>
-    public float* OutputPlaneBase(int port) => _outputArena + (port * AudioGraphConstants.MaxChannelsPerPort * AudioGraphConstants.FramesPerQuantum);
-
-    /// <summary>The plane pointers a quantum is built from, port-major and channel-minor.</summary>
-    public float** InputPlanes => _inputPlanes;
-
-    /// <summary>The plane pointers a quantum is built from, port-major and channel-minor.</summary>
-    public float** OutputPlanes => _outputPlanes;
-
-    /// <summary>The channel count of each input port, which the renderer decides.</summary>
-    public int* InputChannelCounts => _inputChannelCounts;
-
-    /// <summary>The channel count of each output port, which the renderer decides.</summary>
-    public int* OutputChannelCounts => _outputChannelCounts;
 
     /// <summary>The node's type name, for a diagnostic that has to point at one node.</summary>
     public string Name => _name;
@@ -450,7 +327,7 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         }
     }
 
-    /// <summary>Releases the node's planes and tells the renderer it is gone.</summary>
+    /// <summary>Tells the renderer this node is gone.</summary>
     public void Dispose()
     {
         if (_disposed)
@@ -470,7 +347,7 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         Context.Renderer.Commands.TryEnqueue(GraphCommand.Retire(this));
     }
 
-    /// <summary>Releases the planes, once the renderer is sure it will not read them again.</summary>
+    /// <summary>Releases the node, once the renderer is sure it will not read it again.</summary>
     public void Release()
     {
         if (_retired)
@@ -480,21 +357,14 @@ internal sealed unsafe class AudioNodeCore : IDisposable
 
         _retired = true;
         _disposed = true;
-        Processor.Dispose();
-
-        NativeAudioMemory.Free(ref _inputArena);
-        NativeAudioMemory.Free(ref _outputArena);
-        NativeAudioMemory.Free(ref _parameterArena);
-        NativeAudioMemory.FreePointers(ref _inputPlanes);
-        NativeAudioMemory.FreePointers(ref _outputPlanes);
-        NativeAudioMemory.Free(ref _inputChannelCounts);
-        NativeAudioMemory.Free(ref _outputChannelCounts);
+        Processor?.Dispose();
     }
+
     /// <summary>
     /// True when some path of edges leads from one node back to another <em>without</em> passing a
     /// node that supplies latency, which is what makes a cycle unrenderable.
     /// </summary>
-    /// <param name="from">Where the walk starts.</param>
+    /// <param name="from">Where the search starts.</param>
     /// <param name="target">What it is looking for.</param>
     /// <param name="breakerSeen">Whether the path walked so far has passed a delay.</param>
     /// <param name="visited">The nodes already walked, so that a cycle in the existing graph terminates.</param>
@@ -504,7 +374,7 @@ internal sealed unsafe class AudioNodeCore : IDisposable
         bool breakerSeen,
         HashSet<AudioNodeCore> visited)
     {
-        bool breaks = breakerSeen || from.Processor is ICycleBreaker;
+        bool breaks = breakerSeen || from.Native?.Kind == KolvirAudioAbi.NodeDelay;
 
         if (ReferenceEquals(from, target))
         {

@@ -69,14 +69,10 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     internal const double LoopReserveSeconds = 0.5;
 
     private readonly AudioNodeCore _core;
-    private readonly StreamSourceProcessor _processor;
     private readonly IAudioStreamDecoder _decoder;
-    private readonly AudioStreamRing _ring;
     private readonly float[] _scratch;
     private readonly int _channels;
     private readonly int _sourceRate;
-    private readonly int _contextRate;
-    private readonly double _ratePerFrame;
     private readonly bool _threaded;
     private readonly long _loopFrames;
     private readonly long _loopReserve;
@@ -85,8 +81,6 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     // volatile rather than locked: a flag that changes the next decision needs no more than that.
     private volatile bool _loop;
 
-    private long _decodedThisPass;
-    private long _wraps;
     private int _wrappedEmpty;
     private int _retired;
 
@@ -96,22 +90,11 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     private Thread? _feeder;
     private int _feeding = 1;
 
-    private double _position;
-    private double _startTime = double.PositiveInfinity;
-    private double _stopTime = double.PositiveInfinity;
-    private bool _started;
-    private bool _finished;
-
-    private int _parked;
-    private int _buffering;
     private int _inputEnded;
     private int _faulted;
     private string? _failure;
-    private long _playedFrames;
-    private long _underruns;
     private long _seekTargetFrames;
     private int _seekRequested;
-    private int _seekApplied;
 
     /// <summary>Creates a source over a decoder, starting its feeder on the first play.</summary>
     /// <param name="context">The context to render in.</param>
@@ -143,15 +126,9 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         context.ThrowIfDisposed();
 
         _decoder = decoder;
-        _contextRate = context.SampleRate;
         _sourceRate = decoder.Format.SampleRate;
         _channels = decoder.Format.Channels;
-        _ratePerFrame = (double)_sourceRate / _contextRate;
         _threaded = thread;
-
-        // Half a second of source frames: deep enough that a slow decode is absorbed, shallow enough
-        // that a seek's refill stays short.
-        _ring = new AudioStreamRing(_channels, Math.Max(BlockFrames * 2, _sourceRate / 2));
         _scratch = new float[BlockFrames * _channels];
 
         // A wrap is only possible when the decoder can go back. The reserve is what the ring can hold
@@ -168,24 +145,16 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         _loopReserve = Math.Clamp(
             (long)Math.Round(LoopReserveSeconds * _sourceRate),
             BlockFrames,
-            Math.Max(BlockFrames, _ring.CapacityFrames - BlockFrames));
+            Math.Max(BlockFrames, RingCapacityFrames(_sourceRate) - BlockFrames));
 
-        _processor = new StreamSourceProcessor(this, context);
         _core = new AudioNodeCore(
             context,
             nameof(StreamSourceNode),
             inputCount: 0,
             outputCount: 1,
-            _processor,
             [],
             ChannelCountMode.Max,
             channelCount: Math.Max(1, _channels),
-            // The decoder's format decides the width, exactly as the buffer decides it for a decoded
-            // clip: a stereo stream is a stereo output port, so its two planes reach the destination
-            // as two channels instead of one plane spread across both speakers.
-            fixedOutputChannels: [Math.Max(1, _channels)],
-            // The ring is the crate's when the crate renders, and its depth is the crate's own sizing
-            // for this rate - which is the same half second, rounded up to a power of two.
             native: new StreamNodeSpec(
                 Math.Max(1, _channels),
                 _sourceRate,
@@ -196,13 +165,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             });
 
         _core.EndedNotifier = this;
-
-        // Only a native graph needs telling: the managed processor runs inside the node and signals the
-        // feeder itself, at the point where it has consumed a quantum.
-        if (_core.NativeIndex >= 0)
-        {
-            _core.StreamWaker = this;
-        }
+        _core.StreamWaker = this;
     }
 
     /// <summary>Whether this source's feeder is waiting rather than looking for work.</summary>
@@ -268,38 +231,44 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     {
         Volatile.Write(ref _inputEnded, 1);
         Volatile.Write(ref _retired, 1);
-        Native?.MarkInputEnded(_core);
+        Native.MarkInputEnded(_core);
         Wake();
     }
 
-    /// <summary>
-    /// What a native graph offers this source, or null when the managed walk renders it.
-    /// </summary>
+    /// <summary>What the native graph offers this source's feeder.</summary>
     /// <remarks>
     /// A stream is the only node whose state lives on both sides of the thread boundary, so it is the
-    /// only node whose feeder has a native form: the ring and the flags belong to the crate there, and
-    /// the feeder drives them instead of its own. Everything else about the feeder - the decoder, the
-    /// read-ahead, the wrap-ahead - is the same code on both paths, which is what keeps the two from
-    /// drifting.
+    /// only node whose feeder has a native form: the ring and the flags belong to the crate, and the
+    /// feeder drives them.
     /// </remarks>
-    private INativeStreamSink? Native => _core.NativeIndex >= 0 ? _core.StreamSink : null;
+    private INativeStreamSink Native =>
+        _core.StreamSink
+        ?? throw new InvalidOperationException("This context's renderer does not offer native stream sources.");
 
     /// <summary>How many frames the ring would take right now.</summary>
-    private long FreeFrames => Native is { } native ? native.FreeFrames(_core) : _ring.FreeFrames;
+    private long FreeFrames => Native.FreeFrames(_core);
 
     /// <summary>Appends interleaved frames, as many as fit, and answers with how many that was.</summary>
-    private int Write(float[] samples, int count) =>
-        Native is { } native ? native.Write(_core, samples, count / _channels) : _ring.Write(samples.AsSpan(0, count));
+    private int Write(float[] samples, int count) => Native.Write(_core, samples, count / _channels);
 
     /// <summary>Whether a looping pass is whole and due to wrap.</summary>
-    private bool WantsWrap =>
-        Native is { } native
-            ? native.WantsWrap(_core)
-            : _loop && _loopFrames > 0 && _decodedThisPass >= _loopFrames;
+    private bool WantsWrap => Native.WantsWrap(_core);
 
-    /// <summary>How many frames the walk has played, in the source's own timeline.</summary>
-    private long PlayedFrames =>
-        Native is { } native ? native.FramesPlayed(_core) : Interlocked.Read(ref _playedFrames);
+    /// <summary>How many frames the graph has played, in the source's own timeline.</summary>
+    private long PlayedFrames => Native.FramesPlayed(_core);
+
+    private static int RingCapacityFrames(int sourceRate)
+    {
+        int capacity = 1;
+        int wanted = Math.Max(BlockFrames * 2, sourceRate / 2);
+
+        while (capacity < wanted)
+        {
+            capacity <<= 1;
+        }
+
+        return capacity;
+    }
 
     /// <inheritdoc />
     AudioNodeCore IAudioNodeInternal.Core => _core;
@@ -363,7 +332,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     }
 
     /// <summary>How many times a loop has wrapped, which a test reads to prove the junction happened.</summary>
-    internal long Wraps => Native is { } native ? native.Wraps(_core) : Interlocked.Read(ref _wraps);
+    internal long Wraps => Native.Wraps(_core);
 
     /// <summary>
     /// The frames a wrap can rely on already being decoded: the ring's depth less one block.
@@ -379,11 +348,10 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     internal long LoopFrames => _loopFrames;
 
     /// <summary>How many quanta had to be filled with silence because the ring ran dry.</summary>
-    public long Underruns => Native is { } native ? native.Underruns(_core) : Interlocked.Read(ref _underruns);
+    public long Underruns => Native.Underruns(_core);
 
     /// <summary>Whether the last quantum played silence because the ring ran dry.</summary>
-    public bool IsBuffering =>
-        Native is { } native ? native.Buffering(_core) : Volatile.Read(ref _buffering) != 0;
+    public bool IsBuffering => Native.Buffering(_core);
 
     /// <summary>Whether the decoder failed, which is an end with a reason rather than a finish.</summary>
     public bool Faulted => Volatile.Read(ref _faulted) != 0;
@@ -455,7 +423,6 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
 
         double at = when <= 0 ? Context.CurrentTime : when;
 
-        _processor.Begin(at);
         _core.StartNatively(at);
         StartFeeder();
     }
@@ -466,7 +433,6 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     {
         double at = when <= 0 ? Context.CurrentTime : when;
 
-        _processor.Halt(at);
         _core.StopNatively(at);
     }
 
@@ -482,9 +448,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     {
         Context.ThrowIfDisposed();
 
-        Volatile.Write(ref _parked, 0);
-        _processor.Continue();
-        Native?.SetPaused(_core, false);
+        Native.SetPaused(_core, false);
 
         if (_threaded)
         {
@@ -505,8 +469,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     /// </remarks>
     public void Pause()
     {
-        Volatile.Write(ref _parked, 1);
-        Native?.SetPaused(_core, true);
+        Native.SetPaused(_core, true);
     }
 
     /// <summary>Moves the stream to a position, refilling the ring from there.</summary>
@@ -526,14 +489,13 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         long frames = Math.Max(0, (long)Math.Round(position.TotalSeconds * _sourceRate));
 
         Interlocked.Exchange(ref _seekTargetFrames, frames);
-        Volatile.Write(ref _buffering, 1);
         Volatile.Write(ref _seekRequested, 1);
-        Native?.Seek(_core, frames);
+        Native.Seek(_core, frames);
         Wake();
     }
 
     /// <summary>How many frames the ring holds, which is the bound on how far the feeder can read ahead.</summary>
-    internal int CapacityFrames => Native is { } native ? (int)native.CapacityFrames(_core) : _ring.CapacityFrames;
+    internal int CapacityFrames => (int)Native.CapacityFrames(_core);
 
     /// <summary>Feeds one block by hand: one step of what the feeder thread does in a loop.</summary>
     /// <remarks>
@@ -630,17 +592,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
 
             // The ring is renumbered so the next frame written is the one the seek asked for, which
             // is what lets the render position be named by a plain frame number.
-            if (Native is { } native)
-            {
-                native.FinishSeek(_core, target);
-            }
-            else
-            {
-                _ring.Clear(target);
-
-                // A seek moves the pass as well: the next wrap is due a pass further on, from here.
-                _decodedThisPass = target;
-            }
+            Native.FinishSeek(_core, target);
 
             Volatile.Write(ref _wrappedEmpty, 0);
         }
@@ -651,7 +603,6 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
         }
 
         Volatile.Write(ref _seekRequested, 0);
-        Volatile.Write(ref _seekApplied, 1);
 
         return true;
     }
@@ -685,16 +636,11 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             }
 
             Volatile.Write(ref _inputEnded, 1);
-            Native?.MarkInputEnded(_core);
+            Native.MarkInputEnded(_core);
             return true;
         }
 
         Volatile.Write(ref _wrappedEmpty, 0);
-
-        if (Native is null)
-        {
-            _decodedThisPass += read / _channels;
-        }
 
         Write(_scratch, read);
 
@@ -720,16 +666,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
             return false;
         }
 
-        _decodedThisPass = 0;
-
-        if (Native is { } native)
-        {
-            native.Wrapped(_core);
-        }
-        else
-        {
-            Interlocked.Increment(ref _wraps);
-        }
+        Native.Wrapped(_core);
 
         return true;
     }
@@ -738,7 +675,7 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
     {
         Volatile.Write(ref _failure, ex.Message);
         Volatile.Write(ref _faulted, 1);
-        Native?.Fault(_core);
+        Native.Fault(_core);
     }
 
     private void StartFeeder()
@@ -810,11 +747,8 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
                 || Volatile.Read(ref _faulted) != 0
                 || FreeFrames < BlockFrames)
             {
-                // Nothing to do until something is consumed, so wait for that rather than spin.
-                //
-                // The ring asked about is the one this feeder fills, which under a native renderer is the
-                // crate's and not `_ring`: asking the managed one there answers "always room", the wait is
-                // never taken, and the thread spins for the life of the sound.
+                // Nothing to do until something is consumed, so wait for that rather than spin. The
+                // ring asked about is the crate's, which is the one this feeder fills.
                 //
                 // A reset alone is not enough to make the wait safe: a wake that arrives after `Wait`
                 // returned and before the reset is cleared by it, and if the producer then stops - which
@@ -837,169 +771,4 @@ public sealed class StreamSourceNode : IAudioNode, IAudioNodeInternal, IEndedNot
 
     /// <inheritdoc />
     void IEndedNotifier.RaiseEnded() => Ended?.Invoke();
-
-    /// <summary>
-    /// The reading: one output frame at a time, at the context's rate, with the buffer source's own
-    /// interpolation so the two sources produce the same samples from the same content.
-    /// </summary>
-    private sealed class StreamSourceProcessor(StreamSourceNode owner, AudioContext context) : AudioProcessor
-    {
-        private readonly int _contextRate = context.SampleRate;
-        private readonly int _sourceRate = owner._sourceRate;
-        private readonly int _sourceChannels = owner._channels;
-        private readonly double _ratePerFrame = owner._ratePerFrame;
-
-        public override TimeSpan TailTime => TimeSpan.Zero;
-
-        /// <summary>Schedules the start, which takes effect on the render thread at its own time.</summary>
-        public void Begin(double when)
-        {
-            if (owner._started)
-            {
-                return;
-            }
-
-            owner._started = true;
-            owner._startTime = when;
-        }
-
-        /// <summary>Schedules the stop, which is not an end and raises nothing.</summary>
-        public void Halt(double when) => owner._stopTime = when;
-
-        /// <summary>Undoes a stop, unless the stream has ended, in which case nothing can continue.</summary>
-        public void Continue()
-        {
-            if (owner._finished && Volatile.Read(ref owner._inputEnded) != 0)
-            {
-                return;
-            }
-
-            owner._finished = false;
-            owner._stopTime = double.PositiveInfinity;
-        }
-
-        public override void Process(in AudioQuantum quantum)
-        {
-            int frames = quantum.Frames;
-            int channels = quantum.GetOutputChannelCount(0);
-
-            if (owner._finished || !owner._started)
-            {
-                return;
-            }
-
-            double startTime = Volatile.Read(ref owner._startTime);
-            double stopTime = Volatile.Read(ref owner._stopTime);
-            double quantumStart = (double)context.Renderer.FramesRendered / _contextRate;
-
-            if (quantumStart + ((double)frames / _contextRate) <= startTime)
-            {
-                return;
-            }
-
-            // A parked voice is silence that advances nothing: the feeder fills the ring and blocks.
-            if (Volatile.Read(ref owner._parked) != 0)
-            {
-                return;
-            }
-
-            if (Volatile.Read(ref owner._faulted) != 0)
-            {
-                owner._finished = true;
-                context.Renderer.MarkEnded(owner);
-                return;
-            }
-
-            // Adopt a seek the feeder has finished, once, before reading anything.
-            if (Volatile.Read(ref owner._seekApplied) != 0 && Volatile.Read(ref owner._seekRequested) == 0)
-            {
-                owner._position = Interlocked.Read(ref owner._seekTargetFrames);
-                Volatile.Write(ref owner._seekApplied, 0);
-                Interlocked.Exchange(ref owner._playedFrames, (long)owner._position);
-            }
-
-            // Still refilling after a seek: the gap the plan documents, played as silence.
-            if (Volatile.Read(ref owner._seekRequested) != 0)
-            {
-                return;
-            }
-
-            int first = 0;
-
-            if (quantumStart < startTime)
-            {
-                first = (int)Math.Ceiling((startTime - quantumStart) * _contextRate);
-                first = Math.Clamp(first, 0, frames);
-            }
-
-            var ring = owner._ring;
-            long write = ring.WrittenFrames;
-            long read = ring.ReadFrames;
-            bool inputEnded = Volatile.Read(ref owner._inputEnded) != 0;
-            bool starved = false;
-
-            for (int frame = first; frame < frames; frame++)
-            {
-                double time = quantumStart + ((double)frame / _contextRate);
-
-                if (time >= stopTime)
-                {
-                    owner._finished = true;
-                    break;
-                }
-
-                long index = (long)owner._position;
-
-                if (index < read)
-                {
-                    // The ring was renumbered under this quantum, which only a seek can do.
-                    starved = true;
-                    break;
-                }
-
-                if (index >= write)
-                {
-                    if (inputEnded)
-                    {
-                        owner._finished = true;
-                        context.Renderer.MarkEnded(owner);
-                    }
-                    else
-                    {
-                        starved = true;
-                    }
-
-                    break;
-                }
-
-                double fraction = owner._position - index;
-
-                for (int channel = 0; channel < channels; channel++)
-                {
-                    int sourceChannel = Math.Min(channel, _sourceChannels - 1);
-                    float sample = ring.Sample(index, sourceChannel);
-                    float next = index + 1 < write ? ring.Sample(index + 1, sourceChannel) : sample;
-
-                    quantum.GetOutput(0, channel)[frame] = (float)(sample + ((next - sample) * fraction));
-                }
-
-                owner._position += _ratePerFrame;
-            }
-
-            ring.AdvanceTo((long)owner._position);
-            Interlocked.Exchange(ref owner._playedFrames, (long)owner._position);
-            Volatile.Write(ref owner._buffering, starved ? 1 : 0);
-
-            if (starved)
-            {
-                Interlocked.Increment(ref owner._underruns);
-            }
-
-            // Room was made, so a feeder waiting for some can go on.
-            if (ring.FreeFrames >= BlockFrames)
-            {
-                owner.Wake();
-            }
-        }
-    }
 }

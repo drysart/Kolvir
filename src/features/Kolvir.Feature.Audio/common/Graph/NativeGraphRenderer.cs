@@ -35,9 +35,8 @@ internal interface INativeNodeBuilder
 /// </summary>
 /// <remarks>
 /// <para>
-/// It is the same shape as <see cref="GraphRenderer"/> deliberately, because the drivers, the
-/// destination and the block contract do not change: render a quantum into the block, hand the block
-/// to a sink. What changes is that the arithmetic is the crate's. The command ring stays the managed
+/// The drivers, the destination and the block contract are unchanged: render a quantum into the
+/// block, hand the block to a sink. The arithmetic is the crate's. The command ring is the managed
 /// one - it is the queue the nodes already post into, and it is single-producer on the application's
 /// thread - so this drains it at the boundary and mirrors what it finds onto the native graph.
 /// </para>
@@ -45,14 +44,8 @@ internal interface INativeNodeBuilder
 /// <b>Nodes are not added here.</b> A node is built when it is constructed, by
 /// <see cref="INativeNodeBuilder.Add"/>, because the native ring's producer is the application's
 /// thread and a render thread that added nodes would be a second producer. This half only learns
-/// which edges to make and which nodes to let go, and it learns it from the same commands the
-/// managed walk reads.
-/// </para>
-/// <para>
-/// Two things this cannot do yet, and both are gaps rather than decisions: a node is never freed
-/// natively, because the crate has no retire, so its slot lives as long as the graph; and a source
-/// reaching its end is counted by the crate but not attributed to a node, so the managed
-/// <c>Ended</c> events cannot be raised from here until the crate can name the node that finished.
+/// which edges to make and which nodes to let go, and it learns it from the same commands the nodes
+/// post.
 /// </para>
 /// </remarks>
 internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeNodeBuilder, INativeStreamSink, INativeAnalyserSink, INativeMeterSink
@@ -200,9 +193,9 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
         // which is where an application's processor lives. Without it the guard would measure every
         // built-in node and none of the one kind of code that is most likely to allocate.
         //
-        // The warm-up is the walk's, for the walk's reason: the first quanta of a context pay one-time
-        // costs that are nobody's per-quantum allocation, and measuring them would make the guard fire
-        // on every healthy graph.
+        // The same warm-up the managed guard had: the first quanta of a context pay one-time costs
+        // that are nobody's per-quantum allocation, and measuring them would make the guard fire on
+        // every healthy graph.
         bool guarded = _quantaRendered >= GuardWarmupQuanta;
 
         if (guarded)
@@ -246,9 +239,8 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     /// Tells every streamed source that the quantum made room in its ring.
     /// </summary>
     /// <remarks>
-    /// The managed walk signals this from the stream's processor, which runs inside the node that owns the
-    /// feeder. A native graph renders a slot, so the signal belongs here, after the quantum - without it a
-    /// feeder fills its ring once and then waits for a wake that never comes.
+    /// The native graph renders a slot, not a processor, so the signal belongs here, after the
+    /// quantum - without it a feeder fills its ring once and then waits for a wake that never comes.
     /// </remarks>
     private void WakeStreams()
     {
@@ -269,8 +261,8 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     /// thread has nobody to throw at. A runaway filter is stopped inside the crate: it clears its history,
     /// the rest of the block is silence, and the note it leaves is sticky. An application's processor is
     /// caught in the trampoline that calls it, which latches the exception and stops calling it - the
-    /// node then writes nothing, which is silence. Either way this reports it once per node, which is
-    /// what the walk produces for one throw.
+    /// node then writes nothing, which is silence. Either way this reports it once per node, so one
+    /// throw becomes one fault.
     /// </remarks>
     private void CollectFaults()
     {
@@ -302,7 +294,7 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     /// Asks the crate which of this graph's nodes ended during the quantum, and remembers each one.
     /// </summary>
     /// <remarks>
-    /// The walk leaves the note on the slot rather than calling into application code, so this is the
+    /// The crate leaves the note on the slot rather than calling into application code, so this is the
     /// other half of that bargain: a bounded scan of the nodes this renderer built, at a point where the
     /// quantum is over and a handler is allowed. The note is taken, so a handler that frees a voice
     /// cannot be run twice for one end.
@@ -429,7 +421,7 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
             return;
         }
 
-        // A stream's loop is the walk's own decision - it wraps ahead of the tail it has already fed -
+        // A stream's loop is the graph's own decision - it wraps ahead of the tail it has already fed -
         // so it is set on the stream rather than on the source's transport.
         bool queued = node.Native?.Kind == KolvirAudioAbi.NodeStreamSource
             ? _graph.SetStreamLoop(node.NativeIndex, enabled)
@@ -471,8 +463,7 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     /// <summary>Whether the native graph has a slot for a node, which a setting needs to have one to reach.</summary>
     /// <remarks>
     /// A node with no slot was never built natively, and there is nothing to send a setting to. That is
-    /// not a fault: the node's own processor still holds the change, so a graph the other renderer walks
-    /// is unaffected either way.
+    /// not a fault: the node simply has no native slot to update.
     /// </remarks>
     private static bool HasSlot(AudioNodeCore node) => node.NativeIndex >= 0;
 
@@ -630,7 +621,7 @@ internal sealed unsafe class NativeGraphRenderer : IAudioGraphRenderer, INativeN
     public float Reduction(AudioNodeCore node) =>
         HasSlot(node) ? _graph.Reduction(node.NativeIndex) : 0f;
 
-    /// <summary>Applies what the ring carried in, up to the same bound the managed walk applies.</summary>
+    /// <summary>Applies what the ring carried in, up to the command ring's drain bound.</summary>
     private void ApplyCommands()
     {
         for (int applied = 0; applied < CommandRing.DrainLimit; applied++)

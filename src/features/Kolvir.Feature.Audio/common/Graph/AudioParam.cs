@@ -7,15 +7,15 @@ namespace Kolvir.Feature.Audio;
 /// <remarks>
 /// <para>
 /// A parameter is a timeline rather than a field. What an application writes with
-/// <see cref="Value"/> or with one of the scheduling methods is evaluated by the renderer when the
-/// render position reaches it, in the middle of a quantum if it lands there, so a ramp is a ramp in
-/// the audio rather than a series of steps at quantum boundaries.
+/// <see cref="Value"/> or with one of the scheduling methods is scheduled into the native graph, which
+/// resolves it when the render position reaches it, in the middle of a quantum if it lands there, so
+/// a ramp is a ramp in the audio rather than a series of steps at quantum boundaries.
 /// </para>
 /// <para>
-/// <b>Reading <see cref="Value"/> and hearing the parameter cannot disagree</b>, because both are
-/// the same function of the same list. Assigning it schedules an event at the context's current
-/// time rather than writing a field, which is what stops an assignment from silently cancelling a
-/// ramp that was scheduled for the future.
+/// <b>Reading <see cref="Value"/> and hearing the parameter cannot disagree</b>, because this side keeps
+/// the same events and evaluates them against the context's clock. Assigning it schedules an event at
+/// the context's current time rather than writing a field, which is what stops an assignment from
+/// silently cancelling a ramp that was scheduled for the future.
 /// </para>
 /// </remarks>
 public sealed class AudioParam
@@ -30,8 +30,6 @@ public sealed class AudioParam
     private readonly float _maxValue;
     private volatile float _intrinsicValue;
     private unsafe float* _values;
-    private bool _constant;
-    private float _constantValue;
     private IAudioParamSink? _sink;
 
     /// <summary>Creates one parameter of one node.</summary>
@@ -62,10 +60,10 @@ public sealed class AudioParam
     /// The parameter's value now: the timeline evaluated at <see cref="AudioContext.CurrentTime"/>.
     /// </summary>
     /// <remarks>
-    /// Setting it schedules an event at the current time, which takes effect at the next quantum. On the
-    /// native graph neither is available: there is no clock on this side to schedule against, and the
-    /// value in force is the one the render thread resolved, which a processor reads from
-    /// <see cref="QuantumValues"/> inside its own <c>Process</c>.
+    /// Setting it schedules an event at the current time, which takes effect at the next quantum. On a
+    /// parameter that has no clock of its own - the view a native worklet reads - neither is available:
+    /// a processor reads the render thread's resolved values from <see cref="QuantumValues"/> inside its
+    /// own <c>Process</c>.
     /// </remarks>
     public float Value
     {
@@ -94,15 +92,6 @@ public sealed class AudioParam
     /// rendering to that time, and the two have to be the same answer.
     /// </remarks>
     internal float EvaluateAt(double time) => _timeline.EvaluateAt(_intrinsicValue, time);
-
-    /// <summary>True when the whole quantum has one value, which a node may read once.</summary>
-    internal bool IsConstant => _constant;
-
-    /// <summary>The value of a quantum whose <see cref="IsConstant"/> is true.</summary>
-    internal float ConstantValue => _constantValue;
-
-    /// <summary>The per-frame values of a quantum that is not constant.</summary>
-    internal unsafe float* Values => _values;
 
     /// <summary>The values this parameter had for each frame of the quantum being rendered.</summary>
     /// <remarks>
@@ -278,52 +267,7 @@ public sealed class AudioParam
         return this;
     }
 
-    /// <summary>
-    /// Fills this parameter's values for one quantum, which the renderer does before it calls the
-    /// node.
-    /// </summary>
-    /// <param name="startTime">The quantum's first frame, in context seconds.</param>
-    /// <param name="frames">Frames in the quantum.</param>
-    /// <param name="sampleRate">The context's rate, in Hz.</param>
-    internal unsafe void FillQuantum(double startTime, int frames, int sampleRate)
-    {
-        var events = _timeline.Snapshot;
-        float first = AudioParamTimeline.Evaluate(events, events.Length, _intrinsicValue, startTime);
-
-        if (AutomationRate == AudioParamAutomationRate.KRate)
-        {
-            _constant = true;
-            _constantValue = first;
-            _values[0] = first;
-            return;
-        }
-
-        double endTime = startTime + ((double)frames / sampleRate);
-        float last = AudioParamTimeline.Evaluate(events, events.Length, _intrinsicValue, endTime);
-
-        if (first == last && !AudioParamTimeline.HasEventBetween(events, startTime, endTime))
-        {
-            // A constant parameter is computed once and read once: an unautomated gain costs one
-            // multiply rather than a timeline evaluation per sample.
-            _constant = true;
-            _constantValue = first;
-            _values[0] = first;
-            return;
-        }
-
-        _constant = false;
-
-        for (int i = 0; i < frames; i++)
-        {
-            _values[i] = AudioParamTimeline.Evaluate(
-                events,
-                events.Length,
-                _intrinsicValue,
-                startTime + ((double)i / sampleRate));
-        }
-    }
-
-    /// <summary>Points this parameter at the plane its node owns.</summary>
+    /// <summary>Points this parameter at the plane a native worklet is given for its frames.</summary>
     /// <param name="values">A plane of at least <see cref="AudioGraphConstants.FramesPerQuantum"/> floats.</param>
     internal unsafe void AttachValues(float* values) => _values = values;
 
@@ -331,8 +275,7 @@ public sealed class AudioParam
     /// <param name="sink">Where every scheduling verb is also posted, from now on.</param>
     /// <remarks>
     /// The timeline keeps every event as well, which is what lets <see cref="Value"/> answer with the
-    /// value the audio is using while both implementations exist. See
-    /// <see cref="IAudioParamSink"/> for why that duplication is temporary rather than convenient.
+    /// value the audio is using.
     /// </remarks>
     internal void AttachSink(IAudioParamSink sink) => _sink = sink;
 

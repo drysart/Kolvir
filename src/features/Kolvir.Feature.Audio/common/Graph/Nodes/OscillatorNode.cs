@@ -30,7 +30,6 @@ namespace Kolvir.Feature.Audio;
 public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotifier
 {
     private readonly AudioNodeCore _core;
-    private readonly OscillatorProcessor _processor;
 
     /// <summary>Creates an oscillator, silent until it is started.</summary>
     /// <param name="context">The context to render in.</param>
@@ -48,17 +47,11 @@ public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotif
 
         Detune = new AudioParam(context, 0f, -153_600f, 153_600f, AudioParamAutomationRate.ARate);
 
-        _processor = new OscillatorProcessor(this, context, Frequency, Detune)
-        {
-            Bank = WaveTableBank.ForBuiltIn(context.SampleRate, OscillatorType.Sine),
-        };
-
         _core = new AudioNodeCore(
             context,
             nameof(OscillatorNode),
             inputCount: 0,
             outputCount: 1,
-            _processor,
             [Frequency, Detune],
             ChannelCountMode.Max,
             channelCount: 1,
@@ -94,7 +87,6 @@ public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotif
 
             if (value != OscillatorType.Custom)
             {
-                _processor.Bank = WaveTableBank.ForBuiltIn(Context.SampleRate, value);
                 Context.Renderer.SetOscillatorWaveform(_core, (uint)value);
             }
         }
@@ -146,10 +138,8 @@ public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotif
     {
         ArgumentNullException.ThrowIfNull(wave);
 
-        _wave = wave;
         _hasWave = true;
         _type = OscillatorType.Custom;
-        _processor.Bank = wave.Bank;
         Context.Renderer.SetPeriodicWave(_core, wave.Real, wave.Imag, wave.Normalized);
     }
 
@@ -160,7 +150,6 @@ public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotif
     {
         double at = when <= 0 ? Context.CurrentTime : when;
 
-        _processor.Begin(at);
         _core.StartNatively(at);
     }
 
@@ -170,7 +159,6 @@ public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotif
     {
         double at = when <= 0 ? Context.CurrentTime : when;
 
-        _processor.Halt(at);
         _core.StopNatively(at);
     }
 
@@ -202,127 +190,5 @@ public sealed class OscillatorNode : IAudioNode, IAudioNodeInternal, IEndedNotif
     void IEndedNotifier.RaiseEnded() => Ended?.Invoke();
 
     private OscillatorType _type = OscillatorType.Sine;
-    private PeriodicWave? _wave;
     private bool _hasWave;
-
-    /// <summary>
-    /// The phase and the table. Everything here runs on the render thread; the waveform arrives as a
-    /// reference the UI thread swaps, which is atomic and needs no command.
-    /// </summary>
-    private sealed class OscillatorProcessor(
-        OscillatorNode owner,
-        AudioContext context,
-        AudioParam frequency,
-        AudioParam detune) : AudioProcessor
-    {
-        private readonly int _rate = context.SampleRate;
-        private double _phase;
-        private double _startTime = double.PositiveInfinity;
-        private double _stopTime = double.PositiveInfinity;
-        private bool _started;
-        private bool _finished;
-
-        private WaveTableBank _bank = WaveTableBank.ForBuiltIn(context.SampleRate, OscillatorType.Sine);
-
-        /// <summary>The tables to read: one of the shared banks, or a periodic wave's own.</summary>
-        public WaveTableBank Bank
-        {
-            get => _bank;
-            set => Volatile.Write(ref _bank, value);
-        }
-
-        /// <summary>Schedules the start, which takes effect on the render thread at its own time.</summary>
-        public void Begin(double when)
-        {
-            if (_started)
-            {
-                return;
-            }
-
-            _started = true;
-            _startTime = when;
-            _phase = 0;
-        }
-
-        /// <summary>Schedules the stop, which is what raises the end.</summary>
-        public void Halt(double when) => _stopTime = Math.Min(_stopTime, when);
-
-        public override TimeSpan TailTime => TimeSpan.Zero;
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            int frames = quantum.Frames;
-
-            if (_finished || !_started)
-            {
-                return;
-            }
-
-            var output = quantum.GetOutput(0, 0);
-            double startTime = Volatile.Read(ref _startTime);
-            double stopTime = Volatile.Read(ref _stopTime);
-            double quantumStart = (double)context.Renderer.FramesRendered / _rate;
-            double quantumEnd = quantumStart + ((double)frames / _rate);
-
-            if (quantumEnd <= startTime)
-            {
-                return;
-            }
-
-            var bank = Volatile.Read(ref _bank);
-            bool constantRate = frequency.IsConstant && detune.IsConstant;
-            double fixedFrequency = ConstantFrequency(frequency, detune);
-
-            for (int frame = 0; frame < frames; frame++)
-            {
-                double time = quantumStart + ((double)frame / _rate);
-
-                if (time >= stopTime)
-                {
-                    _finished = true;
-                    context.Renderer.MarkEnded(owner);
-                    return;
-                }
-
-                if (time < startTime)
-                {
-                    continue;
-                }
-
-                double value = constantRate ? fixedFrequency : FrequencyAt(frequency, detune, frame);
-
-                if (!(value > 0))
-                {
-                    // A negative or zero frequency has no table: it is silence, and the phase holds.
-                    continue;
-                }
-
-                output[frame] = bank.Read(bank.BandFor(value), _phase);
-
-                _phase += value / _rate;
-
-                if (_phase >= 1)
-                {
-                    _phase -= Math.Floor(_phase);
-                }
-            }
-        }
-
-        /// <summary>The frequency in Hz for one frame: the parameter, bent by the detune in cents.</summary>
-        private static unsafe double FrequencyAt(AudioParam frequency, AudioParam detune, int frame)
-        {
-            float value = frequency.IsConstant ? frequency.ConstantValue : frequency.Values[frame];
-            float cents = detune.IsConstant ? detune.ConstantValue : detune.Values[frame];
-
-            return cents == 0 ? value : value * Math.Pow(2, cents / 1200.0);
-        }
-
-        private static double ConstantFrequency(AudioParam frequency, AudioParam detune)
-        {
-            float value = frequency.ConstantValue;
-            float cents = detune.ConstantValue;
-
-            return cents == 0 ? value : value * Math.Pow(2, cents / 1200.0);
-        }
-    }
 }

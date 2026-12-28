@@ -30,7 +30,6 @@ public sealed class AudioDestinationNode : IAudioNode, IAudioNodeInternal
             nameof(AudioDestinationNode),
             inputCount: 1,
             outputCount: 0,
-            new DestinationProcessor(context),
             [],
             ChannelCountMode.Explicit,
             channels,
@@ -96,41 +95,4 @@ public sealed class AudioDestinationNode : IAudioNode, IAudioNodeInternal
 
     /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
-
-    /// <summary>
-    /// Interleaves the summed input into the device block, clamping as it writes.
-    /// </summary>
-    private sealed class DestinationProcessor(AudioContext context) : AudioProcessor
-    {
-        public override TimeSpan TailTime => TimeSpan.Zero;
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            var renderer = context.Renderer;
-            int outputChannels = renderer.Channels;
-            int inputChannels = quantum.GetInputChannelCount(0);
-            int frames = quantum.Frames;
-            float* block = renderer.BlockStart + (renderer.BlockOffsetFrames * outputChannels);
-
-            for (int channel = 0; channel < outputChannels; channel++)
-            {
-                if (channel < inputChannels)
-                {
-                    var input = quantum.GetInput(0, channel);
-
-                    for (int frame = 0; frame < frames; frame++)
-                    {
-                        block[(frame * outputChannels) + channel] = Math.Clamp(input[frame], -1f, 1f);
-                    }
-                }
-                else
-                {
-                    for (int frame = 0; frame < frames; frame++)
-                    {
-                        block[(frame * outputChannels) + channel] = 0f;
-                    }
-                }
-            }
-        }
-    }
 }

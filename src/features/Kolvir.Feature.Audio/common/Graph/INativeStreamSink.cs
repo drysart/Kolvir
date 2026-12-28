@@ -1,22 +1,20 @@
 namespace Kolvir.Feature.Audio;
 
 /// <summary>
-/// What a streamed source asks of a native graph: its ring, and what the walk has done with it.
+/// What a streamed source asks of a native graph: its ring, and what the graph has done with it.
 /// </summary>
 /// <remarks>
 /// <para>
 /// A stream is the one node whose state lives on both sides of a thread boundary, so it is the one node
 /// that needs more than a description and a parameter sink. Its feeder - a decoder thread in C# - fills a
-/// ring; the walk drains it. On this crate the ring and the flags are the crate's, so a source that renders
-/// natively has to drive them rather than its own, and this is that surface: the calls a feeder makes and
-/// the readings it reports to an application.
+/// ring; the graph drains it. On this crate the ring and the flags are the crate's, so a source has to
+/// drive them through this surface: the calls a feeder makes and the readings it reports to an
+/// application.
 /// </para>
 /// <para>
 /// It is a separate interface rather than more members on <see cref="IAudioGraphRenderer"/> because only one
 /// node needs it, and a renderer that cannot stream should not have to answer seventeen questions about a
-/// ring it does not have. <see cref="AudioNodeCore.StreamSink"/> is how a source finds it, and it is null
-/// under a renderer that walks the managed nodes - in which case the feeder fills its own ring, which is
-/// what it always did.
+/// ring it does not have. <see cref="AudioNodeCore.StreamSink"/> is how a source finds it.
 /// </para>
 /// </remarks>
 internal interface INativeStreamSink
@@ -68,7 +66,7 @@ internal interface INativeStreamSink
     /// <param name="node">The source's core.</param>
     void Fault(AudioNodeCore node);
 
-    /// <summary>How many frames the walk has played, which is the position in the source's timeline.</summary>
+    /// <summary>How many frames the graph has played, which is the position in the source's timeline.</summary>
     /// <param name="node">The source's core.</param>
     long FramesPlayed(AudioNodeCore node);
 

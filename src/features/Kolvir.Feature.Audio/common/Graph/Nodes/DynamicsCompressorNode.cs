@@ -27,7 +27,6 @@ namespace Kolvir.Feature.Audio;
 public sealed class DynamicsCompressorNode : IAudioNode, IAudioNodeInternal
 {
     private readonly AudioNodeCore _core;
-    private readonly CompressorProcessor _processor;
 
     /// <summary>Creates a compressor with the specification's defaults.</summary>
     /// <param name="context">The context to render in.</param>
@@ -42,14 +41,11 @@ public sealed class DynamicsCompressorNode : IAudioNode, IAudioNodeInternal
         Attack = new AudioParam(context, 0.003f, 0f, 1f, AudioParamAutomationRate.KRate);
         Release = new AudioParam(context, 0.25f, 0f, 1f, AudioParamAutomationRate.KRate);
 
-        _processor = new CompressorProcessor(context.SampleRate, Threshold, Knee, Ratio, Attack, Release);
-
         _core = new AudioNodeCore(
             context,
             nameof(DynamicsCompressorNode),
             inputCount: 1,
             outputCount: 1,
-            _processor,
             [Threshold, Knee, Ratio, Attack, Release],
             ChannelCountMode.Max,
             channelCount: 2,
@@ -72,15 +68,14 @@ public sealed class DynamicsCompressorNode : IAudioNode, IAudioNodeInternal
     public AudioParam Release { get; }
 
     /// <summary>The gain reduction being applied, in decibels - zero or negative, and updated per quantum.</summary>
-    public float Reduction => Native is { } native ? native.Reduction(_core) : _processor.Reduction;
+    public float Reduction => Native is { } native ? native.Reduction(_core) : 0f;
 
     /// <summary>
-    /// What a native graph offers this compressor's reading, or null when the managed walk renders it.
+    /// What the native graph offers this compressor's reading, or null for a node that has none.
     /// </summary>
     /// <remarks>
-    /// The reduction is the one thing about a compressor an application shows rather than hears, so a
-    /// native graph that compressed the signal and left the managed processor's number alone would draw a
-    /// meter that never moved while the compression worked perfectly.
+    /// The reduction is the one thing about a compressor an application shows rather than hears, so this
+    /// is the way to the number the graph computed.
     /// </remarks>
     private INativeMeterSink? Native => _core.NativeIndex >= 0 ? _core.MeterSink : null;
 
@@ -140,98 +135,4 @@ public sealed class DynamicsCompressorNode : IAudioNode, IAudioNodeInternal
 
     /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
-
-    /// <summary>The detector, the knee and the two time constants.</summary>
-    private sealed class CompressorProcessor(
-        int sampleRate,
-        AudioParam threshold,
-        AudioParam knee,
-        AudioParam ratio,
-        AudioParam attack,
-        AudioParam release) : AudioProcessor
-    {
-        private double _gain = 1;
-        private float _reduction;
-
-        /// <summary>The gain reduction in decibels, which is what a meter shows.</summary>
-        public float Reduction => Volatile.Read(ref _reduction);
-
-        public override TimeSpan TailTime => TimeSpan.FromSeconds(0.01);
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            int channels = quantum.GetInputChannelCount(0);
-
-            double limit = threshold.IsConstant ? threshold.ConstantValue : threshold.Values[0];
-            double kneeWidth = knee.IsConstant ? knee.ConstantValue : knee.Values[0];
-            double slope = 1 - (1 / Math.Max(1, ratio.IsConstant ? ratio.ConstantValue : ratio.Values[0]));
-            double attackSeconds = attack.IsConstant ? attack.ConstantValue : attack.Values[0];
-            double releaseSeconds = release.IsConstant ? release.ConstantValue : release.Values[0];
-
-            double attackCoefficient = Coefficient(attackSeconds);
-            double releaseCoefficient = Coefficient(releaseSeconds);
-            double halfKnee = kneeWidth / 2;
-
-            for (int frame = 0; frame < quantum.Frames; frame++)
-            {
-                double peak = 0;
-
-                for (int channel = 0; channel < channels; channel++)
-                {
-                    double magnitude = Math.Abs(quantum.GetInput(0, channel)[frame]);
-
-                    if (magnitude > peak)
-                    {
-                        peak = magnitude;
-                    }
-                }
-
-                double level = peak > 0 ? 20 * Math.Log10(peak) : -1000;
-                double over = level - limit;
-                double target;
-
-                if (over <= -halfKnee || kneeWidth <= 0 && over <= 0)
-                {
-                    target = 0;
-                }
-                else if (kneeWidth > 0 && over < halfKnee)
-                {
-                    // The soft knee: the reduction is blended from nothing at the bottom of the knee to
-                    // full compression at the top, quadratically, so the curve has no corner in it.
-                    double inset = over + halfKnee;
-
-                    target = -slope * inset * inset / (2 * kneeWidth);
-                }
-                else
-                {
-                    target = -slope * over;
-                }
-
-                // Attack applies while the gain is falling and release while it is rising, which is
-                // what the two time constants mean: the gain, not the level, is smoothed.
-                double coefficient = target < _gain ? attackCoefficient : releaseCoefficient;
-                _gain += (target - _gain) * coefficient;
-
-                double gain = Math.Pow(10, _gain / 20);
-
-                for (int channel = 0; channel < channels; channel++)
-                {
-                    quantum.GetOutput(0, channel)[frame] = (float)(quantum.GetInput(0, channel)[frame] * gain);
-                }
-            }
-
-            Volatile.Write(ref _reduction, (float)Math.Min(0, _gain));
-        }
-
-        /// <summary>One time constant as a per-frame one-pole coefficient, and never a jump.</summary>
-        private double Coefficient(double seconds)
-        {
-            if (!(seconds > 0))
-            {
-                return 1;
-            }
-
-            return 1 - Math.Exp(-1 / (seconds * sampleRate));
-        }
-    }
 }

@@ -1,26 +1,10 @@
 namespace Kolvir.Feature.Audio.Tests;
 
 /// <summary>
-/// The native wavetable bank against the managed one, sample for sample.
+/// The native wavetable bank: bands, tables, and reads at arbitrary phases.
 /// </summary>
-/// <remarks>
-/// <para>
-/// An oscillator reads its table at a phase and interpolates, so a table that differs in its last place
-/// is a different sample and not a rounding difference anyone would hear - but the harness does not have
-/// a tolerance to hide it in, and the oscillator port depends on these numbers agreeing exactly rather
-/// than approximately. This file exists before the oscillator does for that reason: it is cheaper to
-/// find out here than after wiring a node onto a table that turned out to be built one ULP differently.
-/// </para>
-/// <para>
-/// The tables are built by walking a rotating phasor round a cycle, so the interesting question is not
-/// whether the arithmetic is transcribed but whether the two runtimes' <c>sin</c>, <c>cos</c>, <c>sqrt</c>
-/// and <c>log2</c> agree - the same question the compressor asked about <c>exp</c> and <c>pow</c>. The
-/// answer is "everywhere but at a cancellation": see <see cref="SampleParity.AssertSameSample"/>, which
-/// is where the one platform difference this harness has ever found is described.
-/// </para>
-/// </remarks>
 [TestClass]
-public sealed class WaveTableParityTests
+public sealed class WaveTableTests
 {
     private static readonly (OscillatorType Type, uint Native)[] Waveforms =
     [
@@ -31,41 +15,45 @@ public sealed class WaveTableParityTests
     ];
 
     [TestMethod]
-    public void EveryTableOfEveryWaveformIsTheSameOnBothSides()
+    public void EveryWaveformAndRateBuildsItsTables()
     {
         foreach (var (type, native) in Waveforms)
         {
             foreach (var rate in new[] { 44_100, 48_000, 96_000 })
             {
-                var managed = WaveTableBank.ForBuiltIn(rate, type);
                 var bank = Create(rate, native);
 
                 try
                 {
                     var size = (int)KolvirAudioAbi.WaveTableSize();
+                    int highest = HighestOf(bank);
 
+                    Assert.AreEqual(size, 2048, "a table is 2048 samples");
                     Assert.AreEqual(
                         ExpectedHighestBand(rate),
-                        HighestOf(bank),
+                        highest,
                         $"{type}'s highest band at {rate}");
 
-                    for (var band = 0; band <= HighestOf(bank); band++)
+                    for (var band = 0; band <= highest; band++)
                     {
-                        // Read through the managed bank's own interpolator at exact phases, which lands
-                        // on the samples themselves: the phase times the table size is an integer.
-                        // A table's wrap sample is never read that way - the managed read wraps the
-                        // phase first - so the comparison is of the samples a reader can reach.
+                        var peak = 0f;
+
                         for (var index = 0; index < size; index++)
                         {
-                            var expected = managed.Read(band, index / (double)size);
-                            var actual = NativeRead(bank, band, index / (double)size);
+                            var sample = NativeRead(bank, band, index / (double)size);
 
-                            SampleParity.AssertSameSample(
-                                expected,
-                                actual,
-                                $"{type} at {rate}, band {band}, sample {index}");
+                            Assert.IsFalse(float.IsNaN(sample), $"{type} at {rate}, band {band}, sample {index}");
+                            peak = Math.Max(peak, Math.Abs(sample));
                         }
+
+                        Assert.AreEqual(1f, peak, 1e-3f, $"{type} at {rate}, band {band} is normalised to a unit peak");
                     }
+
+                    // The wrap sample is never read through the phase, so it is pinned directly.
+                    Assert.AreEqual(
+                        NativeRead(bank, highest, 0.0),
+                        NativeRead(bank, highest, 1.0),
+                        $"{type} at {rate} wraps where it started");
                 }
                 finally
                 {
@@ -76,9 +64,8 @@ public sealed class WaveTableParityTests
     }
 
     [TestMethod]
-    public void EveryFrequencyFindsTheSameBandOnBothSides()
+    public void EveryFrequencyFindsItsBand()
     {
-        var managed = WaveTableBank.ForBuiltIn(48_000, OscillatorType.Sine);
         var bank = Create(48_000, 0);
 
         try
@@ -88,7 +75,7 @@ public sealed class WaveTableParityTests
             for (var frequency = -10.0; frequency <= 30_000; frequency += 7.3)
             {
                 Assert.AreEqual(
-                    managed.BandFor(frequency),
+                    ExpectedBandFor(48_000, frequency),
                     NativeBandFor(bank, frequency),
                     $"the band for {frequency} Hz");
             }
@@ -100,11 +87,8 @@ public sealed class WaveTableParityTests
     }
 
     [TestMethod]
-    public void ReadingAtAnArbitraryPhaseIsTheSameOnBothSides()
+    public void ReadingAtAnArbitraryPhaseWrapsRatherThanClamping()
     {
-        // Phases that are not exact sample positions, so the interpolation itself is compared rather
-        // than only the tables.
-        var managed = WaveTableBank.ForBuiltIn(48_000, OscillatorType.Sawtooth);
         var bank = Create(48_000, 2);
 
         try
@@ -115,9 +99,10 @@ public sealed class WaveTableParityTests
                 {
                     // An irrational-ish spread of phases, wrapping outside [0, 1) as well.
                     var phase = (step * 0.6180339887498949) - 0.25;
+                    var wrapped = phase - Math.Floor(phase);
 
-                    SampleParity.AssertSameSample(
-                        managed.Read(band, phase),
+                    Assert.AreEqual(
+                        NativeRead(bank, band, wrapped),
                         NativeRead(bank, band, phase),
                         $"band {band} at phase {phase}");
                 }
@@ -149,7 +134,7 @@ public sealed class WaveTableParityTests
         return bank;
     }
 
-    /// <summary>The last band whose bottom is below Nyquist, stated independently of either side.</summary>
+    /// <summary>The last band whose bottom is below Nyquist, stated independently of the library.</summary>
     private static int ExpectedHighestBand(int rate)
     {
         var nyquist = rate / 2.0;
@@ -164,6 +149,18 @@ public sealed class WaveTableParityTests
         }
 
         return highest;
+    }
+
+    private static int ExpectedBandFor(int rate, double frequency)
+    {
+        if (!(frequency > 0.0) || frequency >= rate / 2.0)
+        {
+            return -1;
+        }
+
+        var band = Math.Max(0.0, Math.Floor(Math.Log(frequency / 20.0, 2)));
+
+        return (int)Math.Min(band, ExpectedHighestBand(rate));
     }
 
     private static int HighestOf(IntPtr bank) => KolvirAudioAbi.WaveTableHighest(bank);

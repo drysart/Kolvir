@@ -6,10 +6,10 @@ namespace Kolvir.Feature.Audio;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A rendering loop over the same <see cref="GraphRenderer"/> a device uses, which is what makes a
-/// bug found offline the real bug. There is nothing to pace: offline rendering is meant to be
-/// faster than realtime, and a file is as long as it was asked to be rather than as long as its
-/// tail keeps sounding.
+/// A rendering loop over the same native renderer a device uses, which is what makes a bug found
+/// offline the real bug. There is nothing to pace: offline rendering is meant to be faster than
+/// realtime, and a file is as long as it was asked to be rather than as long as its tail keeps
+/// sounding.
 /// </para>
 /// <para>
 /// The public surface is a task because an hour of audio takes minutes; the synchronous loop stays

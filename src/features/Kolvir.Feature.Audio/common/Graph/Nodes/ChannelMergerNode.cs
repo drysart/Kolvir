@@ -28,24 +28,14 @@ public sealed class ChannelMergerNode : IAudioNode, IAudioNodeInternal
         ArgumentOutOfRangeException.ThrowIfLessThan(numberOfInputs, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(numberOfInputs, AudioGraphConstants.MaxChannelsPerPort);
 
-        var ones = new int[numberOfInputs];
-
-        for (int i = 0; i < ones.Length; i++)
-        {
-            ones[i] = 1;
-        }
-
         _core = new AudioNodeCore(
             context,
             nameof(ChannelMergerNode),
             inputCount: numberOfInputs,
             outputCount: 1,
-            new MergerProcessor(),
             [],
             ChannelCountMode.Explicit,
             channelCount: 1,
-            fixedInputChannels: ones,
-            fixedOutputChannels: [numberOfInputs],
             native: new SimpleNodeSpec(numberOfInputs) { Kind = KolvirAudioAbi.NodeMerger });
     }
 
@@ -107,20 +97,4 @@ public sealed class ChannelMergerNode : IAudioNode, IAudioNodeInternal
 
     /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
-
-    /// <summary>Copies input port N to output channel N.</summary>
-    private sealed class MergerProcessor : AudioProcessor
-    {
-        public override TimeSpan TailTime => TimeSpan.Zero;
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            int channels = quantum.GetOutputChannelCount(0);
-
-            for (int port = 0; port < quantum.InputCount && port < channels; port++)
-            {
-                quantum.GetInput(port, 0).CopyTo(quantum.GetOutput(0, port));
-            }
-        }
-    }
 }

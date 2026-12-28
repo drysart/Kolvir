@@ -10,50 +10,6 @@ public sealed class DspTests
     private const int Rate = 8000;
 
     [TestMethod]
-    public void TheTransformAgreesWithADirectSumAndInvertsItself()
-    {
-        // One transform, checked against the definition of the transform and then run backwards:
-        // a radix-2 pass that is wrong is usually wrong in the bit reversal, and a round trip that
-        // returns the input is the shortest way to see it.
-        const int Size = 64;
-        var transform = new Fft(Size);
-        var real = new float[Size];
-        var imaginary = new float[Size];
-        var original = new float[Size];
-
-        for (int i = 0; i < Size; i++)
-        {
-            original[i] = (float)(Math.Sin(2 * Math.PI * 4 * i / Size) + (0.5 * Math.Cos(2 * Math.PI * 11 * i / Size)));
-            real[i] = original[i];
-        }
-
-        transform.Forward(real, imaginary);
-
-        for (int bin = 0; bin < Size; bin++)
-        {
-            double expectedReal = 0;
-            double expectedImaginary = 0;
-
-            for (int i = 0; i < Size; i++)
-            {
-                double angle = 2 * Math.PI * bin * i / Size;
-                expectedReal += original[i] * Math.Cos(angle);
-                expectedImaginary -= original[i] * Math.Sin(angle);
-            }
-
-            Assert.AreEqual(expectedReal, real[bin], 1e-3, $"real bin {bin}");
-            Assert.AreEqual(expectedImaginary, imaginary[bin], 1e-3, $"imaginary bin {bin}");
-        }
-
-        transform.Inverse(real, imaginary);
-
-        for (int i = 0; i < Size; i++)
-        {
-            Assert.AreEqual(original[i], real[i], 1e-4, $"the round trip restores sample {i}");
-        }
-    }
-
-    [TestMethod]
     public async Task AnIdentityResponsePassesTheSignalThroughUnchanged()
     {
         var context = new OfflineAudioContext(1, 512, Rate);
