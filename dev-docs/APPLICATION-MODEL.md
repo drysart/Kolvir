@@ -564,7 +564,7 @@ surface:
 
 | Service | Interface | Registered by | Read by |
 |---|---|---|---|
-| Clipboard | `IClipboard` | the backend | `TextBox` cut/copy/paste, `UiHost.CopySelection` |
+| Clipboard | `IClipboard` | the backend | `TextBox` cut/copy/paste, `UiHost.CopySelection`, app clipboard access |
 | System appearance | `ISystemTheme` | the backend | `SystemTheme.Refresh` |
 | Context menus | `IContextMenuPresenter` | the backend | `ContextMenu.Show` |
 
@@ -1157,7 +1157,7 @@ Tier 1 **is** the v1 scope (D12, D13).
 |---|---|
 | Accelerator/shortcut dispatch | Done: `Shortcut` on `MenuItem`, dispatched by the window's menu bar before the focused control sees the key (section 4.3). |
 | Drag & drop + file open | OS-level, per platform, frequently requested. Done for drop: `AllowDrop` plus `DragEnter`/`DragOver`/`DragDrop`/`DragLeave` and `DataObject`; drag *out* is not started by the library yet. |
-| Clipboard image/file formats | `Clipboard` handles text today. |
+| Clipboard image/file formats | Done: `ClipboardContent` carries text, HTML, RTF, PNG images, file lists and custom formats across all three backends, with change notifications ([`CLIPBOARD.md`](CLIPBOARD.md)). |
 | Native file-drop on window | Done: `IDropTarget` on Windows, `NSDraggingDestination` on macOS, `Gtk.DropTarget` on GTK4, all routed by the feature's own `DragDropRouter`; the core library names none of it (`DEVELOPER-GUIDE.md`, "Drag and drop"). |
 | IME / dead keys / composed input | Done on GTK4 and Windows: a text box holds a preedit outside its value, draws it at the caret, and commits it through the ordinary text path, so dead keys, Compose and a daemon-driven IME all work (`dev-docs/IME.md`). GTK4 drives it from `Gtk.IMMulticontext`, Windows from `WM_IME_*` plus Imm32. macOS (`NSTextInputClient`) is designed there and not implemented, so it still takes text from the keyboard alone. |
 | Notification / tray / dock badge | Badging is done, as a rung-3 package: `Kolvir.Feature.Badges` puts a count, a label or a dot on the taskbar button or dock icon, with an urgent nudge, and names nothing in the backends but their public seams (`DEVELOPER-GUIDE.md`, "App badging"). On Linux it is a dock convention rather than a platform API, so a bare GNOME desktop shows nothing. Notifications and the tray are still deferred. |

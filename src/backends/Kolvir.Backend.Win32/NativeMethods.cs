@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Kolvir.Backend.Win32;
 
@@ -280,8 +281,14 @@ internal static class NativeMethods
     internal const int SmCySmIcon = 50;
 
     // Clipboard.
+    internal const uint CfText = 1;
+    internal const uint CfBitmap = 2;
+    internal const uint CfDib = 8;
     internal const uint CfUnicodeText = 13;
+    internal const uint CfHDrop = 15;
+    internal const uint CfDibV5 = 17;
     internal const uint GmemMoveable = 0x0002;
+    internal const uint WmClipboardUpdate = 0x031D;
 
     // Waitable timers.
     internal const uint CreateWaitableTimerHighResolution = 0x00000002;
@@ -1197,8 +1204,20 @@ internal static class NativeMethods
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern bool IsClipboardFormatAvailable(uint format);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern uint EnumClipboardFormats(uint format);
+
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     internal static extern uint RegisterClipboardFormatW(string lpszFormat);
+
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    internal static extern int GetClipboardFormatNameW(uint format, StringBuilder lpszFormatName, int cchMaxCount);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern bool AddClipboardFormatListener(IntPtr hwnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
 
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern IntPtr GetClipboardData(uint uFormat);
