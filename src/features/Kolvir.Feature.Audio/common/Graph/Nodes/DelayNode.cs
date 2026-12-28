@@ -51,7 +51,6 @@ public sealed class DelayNode : IAudioNode, IAudioNodeInternal
             nameof(DelayNode),
             inputCount: 1,
             outputCount: 1,
-            new DelayProcessor(context, DelayTime, maxDelayTime),
             [DelayTime],
             ChannelCountMode.Max,
             channelCount: 2,
@@ -120,78 +119,4 @@ public sealed class DelayNode : IAudioNode, IAudioNodeInternal
 
     /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
-
-    /// <summary>
-    /// The line itself: one ring per port, written once and read at a fractional position behind the
-    /// write head.
-    /// </summary>
-    private sealed class DelayProcessor(AudioContext context, AudioParam delayTime, double maxDelayTime) : AudioProcessor, ICycleBreaker
-    {
-        private const int Frames = AudioGraphConstants.FramesPerQuantum;
-
-        private readonly int _rate = context.SampleRate;
-        private readonly int _capacity = (int)Math.Ceiling(maxDelayTime * context.SampleRate) + Frames + 2;
-        private unsafe float* _ring = NativeAudioMemory.AllocateZeroed<float>(
-            AudioGraphConstants.MaxChannelsPerPort * ((int)Math.Ceiling(maxDelayTime * context.SampleRate) + Frames + 2));
-        private int _write;
-
-        public override TimeSpan TailTime => TimeSpan.FromSeconds(maxDelayTime);
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            int channels = quantum.GetInputChannelCount(0);
-            float* values = delayTime.Values;
-            int maxFrames = _capacity - Frames - 2;
-
-            for (int channel = 0; channel < channels; channel++)
-            {
-                var input = quantum.GetInput(0, channel);
-                var output = quantum.GetOutput(0, channel);
-                float* ring = _ring + (channel * _capacity);
-                int write = _write;
-
-                for (int frame = 0; frame < input.Length; frame++)
-                {
-                    float delayFrames = delayTime.IsConstant
-                        ? delayTime.ConstantValue * _rate
-                        : values[frame] * _rate;
-
-                    if (delayFrames < 0)
-                    {
-                        delayFrames = 0;
-                    }
-                    else if (delayFrames > maxFrames)
-                    {
-                        delayFrames = maxFrames;
-                    }
-
-                    ring[write] = input[frame];
-
-                    double read = write - delayFrames;
-
-                    while (read < 0)
-                    {
-                        read += _capacity;
-                    }
-
-                    int index = (int)read;
-                    double fraction = read - index;
-                    int first = index % _capacity;
-                    int second = first + 1 == _capacity ? 0 : first + 1;
-
-                    output[frame] = (float)(ring[first] + ((ring[second] - ring[first]) * fraction));
-
-                    write = write + 1 == _capacity ? 0 : write + 1;
-                }
-            }
-
-            _write = (_write + Frames) % _capacity;
-        }
-
-        public override unsafe void Dispose()
-        {
-            NativeAudioMemory.Free(ref _ring);
-            base.Dispose();
-        }
-    }
 }

@@ -6,11 +6,10 @@ namespace Kolvir.Feature.Audio;
 /// </summary>
 /// <remarks>
 /// <para>
-/// An analyser is the one node whose output an application reads rather than hears. The managed node keeps
-/// a ring of recent frames and a transform over them, and computes a spectrum on every read - so a native
-/// graph that kept its own would leave every meter reading silence. This is the surface that says which
-/// one to read, and it is a separate interface for the same reason the stream's is: only one node needs it,
-/// and a renderer that cannot analyse should not have to answer for a transform it does not have.
+/// An analyser is the one node whose output an application reads rather than hears, and the native graph
+/// keeps the ring of recent frames and the transform over them. This is the surface that reads it, and it
+/// is a separate interface for the same reason the stream's is: only one node needs it, and a renderer
+/// that cannot analyse should not have to answer for a transform it does not have.
 /// </para>
 /// <para>
 /// The reads take a span and copy into it, like the node's own, because a caller's buffer is what it has.

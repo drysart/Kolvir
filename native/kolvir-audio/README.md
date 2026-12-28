@@ -320,64 +320,45 @@ What that harness has taught so far, each of which would have been a wrong numbe
 ## The renderer seam
 
 An application does not talk to a graph; it talks to a context, and a context talks to a renderer. That
-is the whole of the seam: `IAudioGraphRenderer` is twenty-one members, and everything a graph asks of the
-thing that turns it into sound is one of them - a block to fill, a queue to drain, the configuration of
-a node, the two transports a source has, the settings that have no timeline, and the note that
-something ended.
+is the whole of the seam: `IAudioGraphRenderer` is everything a graph asks of the thing that turns it
+into sound - a block to fill, a queue to drain, the configuration of a node, the two transports a
+source has, the settings that have no timeline, and the note that something ended.
 
-Two implementations satisfy it. `GraphRenderer` walks the managed processors, which is what the
-library has always done, and `NativeGraphRenderer` builds the same nodes in this crate and renders one
-quantum at a time into the block the driver handed it. A context takes the native one and falls back to
-the walk only where the library cannot be loaded - a RID the package carries no artifact for - so the
-application-facing API is identical either way, which is the whole point of doing it in this order: a
-parity case can hold both sides to the same samples while the managed side is still there to be the
-reference, and `KOLVIR_AUDIO_NATIVE=0` is how the suite forces that side now that it is no longer the
-default.
+`NativeGraphRenderer` is the only implementation: it builds the nodes in this crate and renders one
+quantum at a time into the block the driver handed it. The managed walk and the renderer selection
+switch have been deleted, so the application-facing API always runs against this crate.
 
 - **Construction is on the application's thread, and it is synchronous.** The ring is single-producer,
   so a node is added by `INativeNodeBuilder.Add` as the node's core is built rather than by a command
   the render thread would have to apply. That is why there is no `Register` command in the ring at all:
   the node exists before the first command that names it can be queued.
-- **Automation does not cross the ring.** A parameter holds its timeline and forwards the same clamped
-  values to a sink bound to its slot and index when the node is built - so an application that
-  scheduled automation before the node existed would be scheduling on the managed side only, which is
-  why the sink is attached at construction and not later.
+- **Automation does not cross the ring.** A parameter holds its control-side timeline and forwards the
+  same clamped values to a sink bound to its slot and index when the node is built, so an application
+  that scheduled automation before the node existed still reaches the native graph.
 - **What has no timeline crosses the seam instead of the sink.** An oscillator's waveform, a filter's
   response, a shaper's curve and a waveform given as Fourier coefficients are things a node can be told
   after it was built, and none of them is scheduled: there is nothing to ramp and no time to put on
-  them. They are four more renderer members, and the managed walk answers all four by doing nothing
-  because its processor was handed the change already. This is a real class of bug rather than a
-  formality - the demo's own chain sets its oscillator to `Sawtooth` in an object initializer, and
-  before these existed the walked graph played a sawtooth while the native one played the sine it was
-  constructed with.
+  them. They are four more renderer members, and this is a real class of bug rather than a formality -
+  the demo's own chain sets its oscillator to `Sawtooth` in an object initializer, and before these
+  existed the native graph played the sine it was constructed with.
 - **The demo's chain renders natively.** A sawtooth through a lowpass and a gain into an analyser, with
-  a feedback loop through a quarter-second delay, comes out sample for sample the same on both sides
-  over a block long enough for the echo to come back - which is the first thing in this port that was
-  measured on a graph somebody would actually build rather than a pair of nodes.
+  a feedback loop through a quarter-second delay, is measured on a graph somebody would actually build
+  rather than a pair of nodes.
 - **A slot goes back when its node does.** A node is a claim on a slot for as long as it renders, so
-  the crate has a retirement: the node leaves the walk, every edge to or from it goes with it, and the
-  slot is the next one a registration gets. That is what makes a voice possible in a native graph at
-  all - one stream source per playback - and without it a graph would work correctly until it had made
-  as many nodes as it had slots and then stop, which is the kind of leak that no amount of correct
-  arithmetic hides. The edges are removed by the scan that has to happen anyway, because the ones that
-  leave a node live on the nodes they arrive at rather than on the node itself.
-- **Fourteen of the seventeen nodes can be built natively.** The sources, the filters, the routing
-  nodes, the shaper, the compressor, the analyser, the buffer source and the convolver - every kind
-  whose construction is not a ring its caller fills. The stream source is the one left, and it is left
-  because it is not a description problem: its feeder in C# writes into its own ring, and moving that
-  feeder onto this crate's ring is a port of its own. The worklet has no native node at all. A context
-  with a native renderer therefore *refuses* an undescribed node at construction rather than rendering
-  it as silence, which is the behaviour the switchover has to keep - a muted voice is the one failure
-  nobody reports.
-- **An end is a note the slot holds.** The managed source raises its `Ended` event from its processor,
-  which is application code running inside the walk; a native graph has nowhere to run it, so the walk
-  leaves a flag on the node and the renderer collects it after the quantum, once, and raises the event
-  outside the render region. That closes the last member of the seam: `MarkEnded` is what the renderer
-  says, and `kolvir_node_take_ended` is what it asks.
-- **The switch is still a switch, and that is now the only thing left.** What keeps the default where it
-  is is the stream source: every clip an application plays goes through it, so a context that rendered
-  natively by default would refuse to build a voice. Flipping it is one line in `CreateRenderer` and the
-  line is deliberately still there.
+  the crate has a retirement: the node leaves the graph, every edge to or from it goes with it, and the
+  slot is the next one a registration gets. That is what makes a voice possible at all - one stream
+  source per playback - and without it a graph would work correctly until it had made as many nodes as
+  it had slots and then stop, which is the kind of leak that no amount of correct arithmetic hides. The
+  edges are removed by the scan that has to happen anyway, because the ones that leave a node live on
+  the nodes they arrive at rather than on the node itself.
+- **Every node can be built natively.** The sources, the filters, the routing nodes, the shaper, the
+  compressor, the analyser, the buffer source, the convolver, the stream source and the worklet all
+  have native descriptions. A node with no description is *refused* at construction rather than
+  rendered as silence - a muted voice is the one failure nobody reports.
+- **An end is a note the slot holds.** A native source has no application callback in the render
+  region, so the crate leaves a flag on the node and the renderer collects it after the quantum, once,
+  and raises the event outside the render region. `MarkEnded` is what the renderer says, and
+  `kolvir_node_take_ended` is what it asks.
 
 ## The wavetable bank
 
@@ -756,6 +737,5 @@ This is an exploration branch. What is genuinely outstanding:
   worklet path were the first C# over this ABI; the shipped seam is `NativeGraphRenderer` and the
   managed `AudioProcessor` / `AudioWorkletNode` surface over it, which is what the tests and the demo
   drive.
-- **The managed walk has not been deleted.** It is the fallback for a platform the package carries no
-  artifact for, and the reference the parity cases compare against, so it stays until both of those
-  are answered some other way.
+- **There is no managed fallback.** The `GraphRenderer` walk and its DSP helpers have been deleted. A
+  platform the package carries no artifact for fails at context creation with the loader's message.

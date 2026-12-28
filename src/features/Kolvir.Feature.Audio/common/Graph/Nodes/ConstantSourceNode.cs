@@ -12,7 +12,6 @@ namespace Kolvir.Feature.Audio;
 public sealed class ConstantSourceNode : IAudioNode, IAudioNodeInternal, IEndedNotifier
 {
     private readonly AudioNodeCore _core;
-    private readonly ConstantProcessor _processor;
 
     /// <summary>Creates a source that starts at 1.</summary>
     /// <param name="context">The context to render in.</param>
@@ -22,15 +21,12 @@ public sealed class ConstantSourceNode : IAudioNode, IAudioNodeInternal, IEndedN
         context.ThrowIfDisposed();
 
         Offset = new AudioParam(context, 1f, float.MinValue, float.MaxValue, AudioParamAutomationRate.ARate);
-        Offset = new AudioParam(context, 1f, float.MinValue, float.MaxValue, AudioParamAutomationRate.ARate);
-        _processor = new ConstantProcessor(this, context, Offset);
 
         _core = new AudioNodeCore(
             context,
             nameof(ConstantSourceNode),
             inputCount: 0,
             outputCount: 1,
-            _processor,
             [Offset],
             ChannelCountMode.Max,
             channelCount: 1,
@@ -120,7 +116,6 @@ public sealed class ConstantSourceNode : IAudioNode, IAudioNodeInternal, IEndedN
     {
         double at = when <= 0 ? Context.CurrentTime : when;
 
-        _processor.Begin(at);
         _core.StartNatively(at);
     }
 
@@ -130,76 +125,6 @@ public sealed class ConstantSourceNode : IAudioNode, IAudioNodeInternal, IEndedN
     {
         double at = when <= 0 ? Context.CurrentTime : when;
 
-        _processor.Halt(at);
         _core.StopNatively(at);
-    }
-    /// <summary>Writes the offset into a mono output, between the start and the stop.</summary>
-    private sealed class ConstantProcessor(
-        ConstantSourceNode owner,
-        AudioContext context,
-        AudioParam offset) : AudioProcessor
-    {
-        private readonly int _rate = context.SampleRate;
-        private double _startTime = double.PositiveInfinity;
-        private double _stopTime = double.PositiveInfinity;
-        private bool _started;
-        private bool _finished;
-
-        public void Begin(double when)
-        {
-            if (_started)
-            {
-                return;
-            }
-
-            _started = true;
-            _startTime = when;
-        }
-
-        public void Halt(double when) => _stopTime = Math.Min(_stopTime, when);
-
-        public override TimeSpan TailTime => TimeSpan.Zero;
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            var output = quantum.GetOutput(0, 0);
-
-            if (_finished || !_started)
-            {
-                return;
-            }
-
-            double quantumStart = (double)context.Renderer.FramesRendered / _rate;
-            double startTime = Volatile.Read(ref _startTime);
-            double stopTime = Volatile.Read(ref _stopTime);
-
-            if (quantumStart + ((double)quantum.Frames / _rate) <= startTime)
-            {
-                return;
-            }
-
-            int first = 0;
-
-            if (quantumStart < startTime)
-            {
-                first = Math.Clamp((int)Math.Ceiling((startTime - quantumStart) * _rate), 0, output.Length);
-            }
-
-            float* values = offset.IsConstant ? null : offset.Values;
-            float constant = offset.ConstantValue;
-
-            for (int frame = first; frame < output.Length; frame++)
-            {
-                if (quantumStart + ((double)frame / _rate) >= stopTime)
-                {
-                    // A stop is an end: the node says so once, after the walk, on the render thread.
-                    _finished = true;
-                    context.Renderer.MarkEnded(owner);
-                    return;
-                }
-
-                output[frame] = values is null ? constant : values[frame];
-            }
-        }
     }
 }

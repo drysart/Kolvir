@@ -5,9 +5,8 @@ namespace Kolvir.Feature.Audio;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The managed walk signals the feeder from the processor, which runs on the render thread inside the
-/// node it belongs to. A native graph renders slots, so the renderer is the one that knows a quantum is
-/// over - and it signals after it, through this.
+/// A native graph renders slots, so the renderer is the one that knows a quantum is over - and it
+/// signals after it, through this.
 /// </para>
 /// <para>
 /// It matters twice over. A feeder that is never woken fills the ring once and then waits for the rest of

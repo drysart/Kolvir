@@ -1,14 +1,14 @@
 namespace Kolvir.Feature.Audio.Tests;
 
 /// <summary>
-/// The native graph against the managed one, sample for sample.
+/// The production offline renderer against the raw native graph, sample for sample.
 /// </summary>
 /// <remarks>
 /// <para>
-/// This is the harness the port scope says has to exist before the first node is ported, and these are
-/// its first cases: the same graph built twice - once on <see cref="OfflineAudioContext"/>, once on the
-/// native walk - rendered and compared. It is the only way to know a ported node is the same node
-/// rather than one that sounds right.
+/// This is the harness the port scope says has to exist: the same graph built twice - once through
+/// <see cref="OfflineAudioContext"/>'s native renderer, once through the raw ABI graph - rendered and
+/// compared. It is the only way to know a node's production path is the same arithmetic as the crate's
+/// rather than merely something that sounds right.
 /// </para>
 /// <para>
 /// The numeric target is exact equality and the tests assert it. Nothing here should need a tolerance:
@@ -17,10 +17,10 @@ namespace Kolvir.Feature.Audio.Tests;
 /// disagrees, that is the finding and not the noise.
 /// </para>
 /// <para>
-/// One thing the golden side does that a node does not: <c>AudioDestinationNode</c> clamps to full
-/// scale as it writes the block, so a case that runs hot compares two different things - which is how
-/// the first shelf case here looked like the filter was being bypassed when it was being limited. The
-/// native destination now limits the same way, and a case may deliberately clip to pin that down.
+/// One thing the destination does: <c>AudioDestinationNode</c> clamps to full scale as it writes the
+/// block, so a case that runs hot compares two different things - which is how the first shelf case
+/// here looked like the filter was being bypassed when it was being limited. The native destination
+/// limits the same way, and a case may deliberately clip to pin that down.
 /// </para>
 /// </remarks>
 [TestClass]
@@ -2812,11 +2812,11 @@ public sealed class GraphParityTests
         return interleaved;
     }
 
-    /// <summary>Adds a constant source and starts it, which is what the managed side's <c>Start()</c> does.</summary>
+    /// <summary>Adds a constant source and starts it, which is what the context's <c>Start()</c> does.</summary>
     /// <remarks>
-    /// A constant that was never started emits silence on both sides: the walked node returns before it
-    /// writes, and the crate's constant arm is gated on the same flag. Every parity case with a constant
-    /// therefore starts one, and the case that proves the gating is
+    /// A constant that was never started emits silence on both sides: the context's source returns
+    /// before it writes, and the crate's constant arm is gated on the same flag. Every parity case with
+    /// a constant therefore starts one, and the case that proves the gating is
     /// <c>NativeAudioGraphTests.ANativeSourceHasToBeToldToStart</c>.
     /// </remarks>
     private static int AddStartedConstant(KolvirAudioGraph graph)

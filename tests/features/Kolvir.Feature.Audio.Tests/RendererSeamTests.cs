@@ -1,15 +1,13 @@
 namespace Kolvir.Feature.Audio.Tests;
 
 /// <summary>
-/// The seam between a context and whatever renders its graph, which is what the port turns on.
+/// The seam between a context and whatever renders its graph.
 /// </summary>
 /// <remarks>
-/// These are the rows that have to pass before a native renderer can be given to a context at all:
-/// that a context renders through the renderer it was handed rather than through one it made for
-/// itself, and that the choice between native and the walk is the rule it claims to be - native where
-/// the library loads, the walk where it does not, and whatever was asked for above both. Nothing here
-/// asserts anything about sound - the suite's other cases do that - because the point of a seam is
-/// that nothing about the sound changes when you move what is on the other side of it.
+/// A context renders through the renderer it was handed rather than one it made for itself, and a
+/// context with no renderer of its own always gets the native one. Nothing here asserts anything
+/// about sound - the suite's other cases do that - because the point of a seam is that nothing about
+/// the sound changes when you move what is on the other side of it.
 /// </remarks>
 [TestClass]
 public sealed class RendererSeamTests
@@ -22,9 +20,11 @@ public sealed class RendererSeamTests
     /// method, and this proves that the graph the driver drives - the destination's block, the command
     /// ring, the ended notifications - is reached through the interface too.
     /// </remarks>
-    private sealed unsafe class CountingRenderer(IAudioGraphRenderer inner) : IAudioGraphRenderer
+    private sealed unsafe class CountingRenderer(IAudioGraphRenderer inner) : IAudioGraphRenderer, INativeNodeBuilder
     {
         public IAudioGraphRenderer Inner { get; } = inner;
+
+        private INativeNodeBuilder Builder => (INativeNodeBuilder)Inner;
 
         public int Quanta { get; private set; }
 
@@ -91,6 +91,13 @@ public sealed class RendererSeamTests
 
         public void SetInterpretation(AudioNodeCore node, ChannelInterpretation interpretation) =>
             Inner.SetInterpretation(node, interpretation);
+
+        public int Add(AudioNodeCore core) => Builder.Add(core);
+
+        public void Start(AudioNodeCore core, double when, double offset, double duration) =>
+            Builder.Start(core, when, offset, duration);
+
+        public void Stop(AudioNodeCore core, double when) => Builder.Stop(core, when);
     }
 
     [TestMethod]
@@ -105,7 +112,7 @@ public sealed class RendererSeamTests
             new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 },
             created => new RealtimeDriver(created, manual: true, () => sink),
             created => handed = new CountingRenderer(
-                new GraphRenderer(created, created.SampleRate, created.ChannelCount)));
+                new NativeGraphRenderer(created, created.SampleRate, created.ChannelCount)));
 
         Assert.IsNotNull(handed, "the factory ran");
         Assert.AreSame(handed, context.Renderer, "and the context kept the one it was handed");
@@ -138,41 +145,24 @@ public sealed class RendererSeamTests
     }
 
     [TestMethod]
-    public void TheDefaultRendererIsTheNativeOneWhereItCanLoad()
+    public void AContextWithNoRendererOfItsOwnUsesTheNativeRenderer()
     {
-        // The destination of the port, asserted where it can be: nobody asked for anything, and the
-        // library this suite's own build put beside the test host loads.
-        Assert.AreEqual(
-            AudioRendererKind.Native,
-            AudioContext.ChooseRenderer(requested: null, nativeLoads: true),
-            "a context that asked for nothing renders natively when the library is there");
-    }
+        using var context = new AudioContext(new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 });
 
-    [TestMethod]
-    public void TheDefaultRendererIsTheWalkWhereTheLibraryCannotLoad()
-    {
-        // The floor under it: a machine this package has no artifact for - a RID nobody built - still
-        // plays, in managed code, rather than failing to start.
-        Assert.AreEqual(
-            AudioRendererKind.Managed,
-            AudioContext.ChooseRenderer(requested: null, nativeLoads: false),
-            "a context that asked for nothing walks the graph when there is no library to render with");
-    }
+        Assert.IsInstanceOfType(context.Renderer, typeof(NativeGraphRenderer), "a context renders natively");
 
-    [TestMethod]
-    public void AnApplicationThatAsksForOneRendererGetsIt()
-    {
-        // The two ways of saying so: the AppContext switch, and KOLVIR_AUDIO_NATIVE set to 0 or 1,
-        // which is how the suite runs the same assertions through both renderers.
-        Assert.AreEqual(
-            AudioRendererKind.Native,
-            AudioContext.ChooseRenderer(AudioRendererKind.Native, nativeLoads: false),
-            "asking for the native renderer is not answered with a fallback");
+        Assert.AreEqual(Rate, context.SampleRate);
+
+        // The block is what a sink is handed, so its length is the contract the drivers rest on: two
+        // quanta, interleaved, one float a sample.
+        int floats = AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum;
 
         Assert.AreEqual(
-            AudioRendererKind.Managed,
-            AudioContext.ChooseRenderer(AudioRendererKind.Managed, nativeLoads: true),
-            "and asking for the walk is not overridden by a library that happens to be there");
+            floats * context.Renderer.Channels * sizeof(float),
+            context.Renderer.OutputBlock.Length,
+            "the block is two quanta of the context's channels");
+
+        Assert.AreEqual(0L, context.Renderer.FramesRendered, "and nothing has rendered yet");
     }
 
     [TestMethod]
@@ -199,42 +189,8 @@ public sealed class RendererSeamTests
         // Every case above and in the rest of this suite that reaches the native renderer depends on
         // this, and the build assets are what put the library beside the test host, so a broken
         // delivery fails here with the loader's own sentence rather than as a mystery about samples.
-        Assert.IsTrue(
-            KolvirAudioNative.TryLoad(out string? reason),
-            $"the render thread's library loads beside the test host: {reason}");
-
-        Assert.IsNull(reason, "and a library that loaded has nothing to say for itself");
-
         string path = KolvirAudioNative.EnsureLoaded();
 
         Assert.IsTrue(File.Exists(path), $"{path} is the file that was loaded");
-    }
-
-    [TestMethod]
-    public void AContextWithNoRendererOfItsOwnTakesTheOneTheSwitchNames()
-    {
-        // The rule that survived the port: a context made the ordinary way gets the renderer the
-        // switch names, and nothing inside the graph can tell which one it got. Asserting the walk
-        // specifically would pin the default, which is the one thing here that is allowed to change.
-        using var context = new AudioContext(new AudioContextOptions { SampleRate = Rate, ChannelCount = 1 });
-
-        Assert.AreEqual(
-            AudioContext.CurrentRendererKind,
-            context.RendererKind,
-            "a context with no renderer of its own agrees with the switch");
-
-        Assert.AreEqual(Rate, context.SampleRate);
-
-        // The block is what a sink is handed, so its length is the contract the drivers rest on: two
-        // quanta, interleaved, one float a sample. Both renderers answer it the same way, which is why
-        // the drivers never had to know which one they had.
-        int floats = AudioGraphConstants.QuantaPerBlock * AudioGraphConstants.FramesPerQuantum;
-
-        Assert.AreEqual(
-            floats * context.Renderer.Channels * sizeof(float),
-            context.Renderer.OutputBlock.Length,
-            "the block is two quanta of the context's channels");
-
-        Assert.AreEqual(0L, context.Renderer.FramesRendered, "and nothing has rendered yet");
     }
 }

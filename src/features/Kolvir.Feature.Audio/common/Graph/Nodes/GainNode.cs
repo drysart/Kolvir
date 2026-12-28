@@ -26,7 +26,6 @@ public sealed class GainNode : IAudioNode, IAudioNodeInternal
             nameof(GainNode),
             inputCount: 1,
             outputCount: 1,
-            new GainProcessor(Gain),
             [Gain],
             ChannelCountMode.Max,
             channelCount: 2,
@@ -92,46 +91,4 @@ public sealed class GainNode : IAudioNode, IAudioNodeInternal
 
     /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
-
-    /// <summary>Scales the quantum by the gain, which is one multiply until the gain is automated.</summary>
-    private sealed class GainProcessor(AudioParam gain) : AudioProcessor
-    {
-        public override TimeSpan TailTime => TimeSpan.Zero;
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            int channels = quantum.GetInputChannelCount(0);
-
-            if (gain.IsConstant)
-            {
-                float constant = gain.ConstantValue;
-
-                for (int channel = 0; channel < channels; channel++)
-                {
-                    var input = quantum.GetInput(0, channel);
-                    var output = quantum.GetOutput(0, channel);
-
-                    for (int frame = 0; frame < input.Length; frame++)
-                    {
-                        output[frame] = input[frame] * constant;
-                    }
-                }
-
-                return;
-            }
-
-            float* values = gain.Values;
-
-            for (int channel = 0; channel < channels; channel++)
-            {
-                var input = quantum.GetInput(0, channel);
-                var output = quantum.GetOutput(0, channel);
-
-                for (int frame = 0; frame < input.Length; frame++)
-                {
-                    output[frame] = input[frame] * values[frame];
-                }
-            }
-        }
-    }
 }

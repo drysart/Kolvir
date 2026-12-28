@@ -281,15 +281,15 @@ internal sealed class NoopWorklet : ManagedWorklet
 /// </summary>
 /// <remarks>
 /// This is the arrangement the whole prototype is asking about. The engine's pacing, its thread and
-/// its deadline are native; the rendering is the managed graph, so the block still crosses into the
-/// CLR once per callback. Whatever the numbers say, they are about that arrangement and no other.
+/// its deadline are native; the rendering is the context's graph renderer, so the block still crosses
+/// into the CLR once per callback. Whatever the numbers say, they are about that arrangement and no other.
 /// </remarks>
 internal sealed class GraphWorklet : ManagedWorklet
 {
-    private readonly GraphRenderer _renderer;
+    private readonly IAudioGraphRenderer _renderer;
     private readonly int _quanta;
 
-    public GraphWorklet(GraphRenderer renderer, int quanta)
+    public GraphWorklet(IAudioGraphRenderer renderer, int quanta)
     {
         _renderer = renderer;
         _quanta = quanta;

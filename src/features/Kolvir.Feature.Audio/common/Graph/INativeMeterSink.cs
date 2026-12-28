@@ -6,9 +6,8 @@ namespace Kolvir.Feature.Audio;
 /// <remarks>
 /// <para>
 /// A compressor's gain reduction is the one part of it that is neither heard nor a parameter: the sound
-/// is the compressed signal, and the reduction is what an application draws under it. The managed node
-/// keeps that number on its processor, so a native graph that rendered the signal and left the reading
-/// alone would show a meter that never moved while the compression was working perfectly.
+/// is the compressed signal, and the reduction is what an application draws under it. The native graph
+/// computes that number alongside the compression, and this is how the node reads it.
 /// </para>
 /// <para>
 /// A separate interface for the same reason the stream's and the analyser's are: one node needs it, and

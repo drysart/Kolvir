@@ -1,23 +1,18 @@
 namespace Kolvir.Feature.Audio;
 
 /// <summary>
-/// Where a parameter's automation goes when something other than the managed walk renders it.
+/// Where a parameter's automation goes when the native graph renders it.
 /// </summary>
 /// <remarks>
 /// <para>
 /// A parameter's shape is public API: assigning <see cref="AudioParam.Value"/>, ramping it, setting a
-/// target. What has always been private is <em>where that lands</em> - until now, a timeline the
-/// renderer evaluated per frame. This is the seam that lets the same verbs land somewhere else: a
-/// parameter with a sink tells the sink what was asked for, and the sink posts it to whichever render
-/// thread owns the graph.
+/// target. This is the seam that lets those verbs land in the renderer: a parameter with a sink tells
+/// the sink what was asked for, and the sink posts it to the render thread that owns the graph.
 /// </para>
 /// <para>
-/// <b>A parameter keeps its own timeline as well, for now.</b> That is not redundancy for its own
-/// sake: <see cref="AudioParam.Value"/> is public and has to answer with the value the audio is
-/// using, so while both implementations exist the managed side stays a complete copy of every event
-/// and a test can render the same graph through both and compare the sound. When the managed walk is
-/// gone the timeline goes with it, and <see cref="AudioParam.Value"/> is answered from the native
-/// graph instead.
+/// <b>A parameter keeps its own timeline as well.</b> <see cref="AudioParam.Value"/> is public and has
+/// to answer with the value the audio is using without waiting for the render thread, so the
+/// control-side timeline stays a complete copy of every event alongside the native graph's own.
 /// </para>
 /// <para>
 /// <b>A verb a sink cannot perform must throw.</b> A renderer that quietly ignored an exponential

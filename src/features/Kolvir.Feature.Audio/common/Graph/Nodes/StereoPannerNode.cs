@@ -36,11 +36,9 @@ public sealed class StereoPannerNode : IAudioNode, IAudioNodeInternal
             nameof(StereoPannerNode),
             inputCount: 1,
             outputCount: 1,
-            new PannerProcessor(Pan),
             [Pan],
             ChannelCountMode.Max,
             channelCount: 2,
-            fixedOutputChannels: [2],
             native: new SimpleNodeSpec { Kind = KolvirAudioAbi.NodePanner });
     }
 
@@ -103,53 +101,4 @@ public sealed class StereoPannerNode : IAudioNode, IAudioNodeInternal
 
     /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
-
-    /// <summary>The two laws, per frame, because the pan is an a-rate parameter.</summary>
-    private sealed class PannerProcessor(AudioParam pan) : AudioProcessor
-    {
-        private const double QuarterTurn = Math.PI / 2;
-
-        public override TimeSpan TailTime => TimeSpan.Zero;
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            int inputs = quantum.GetInputChannelCount(0);
-            var left = quantum.GetOutput(0, 0);
-            var right = quantum.GetOutput(0, 1);
-            float* values = pan.IsConstant ? null : pan.Values;
-            float constant = pan.ConstantValue;
-
-            for (int frame = 0; frame < quantum.Frames; frame++)
-            {
-                double position = values is null ? constant : values[frame];
-
-                if (inputs == 1)
-                {
-                    // A mono signal is split across the pair: equal power, so the centre is not a
-                    // three-decibel dip.
-                    double x = (position + 1) / 2;
-                    float sample = quantum.GetInput(0, 0)[frame];
-
-                    left[frame] = (float)(sample * Math.Cos(x * QuarterTurn));
-                    right[frame] = (float)(sample * Math.Sin(x * QuarterTurn));
-                    continue;
-                }
-
-                var inLeft = quantum.GetInput(0, 0);
-                var inRight = quantum.GetInput(0, 1);
-
-                if (position <= 0)
-                {
-                    // Two channels fold towards the left: at -1 the right is gone into the left.
-                    double x = position + 1;
-                    left[frame] = (float)(inLeft[frame] + (inRight[frame] * Math.Cos(x * QuarterTurn)));
-                    right[frame] = (float)(inRight[frame] * Math.Sin(x * QuarterTurn));
-                    continue;
-                }
-
-                left[frame] = (float)(inLeft[frame] * Math.Cos(position * QuarterTurn));
-                right[frame] = (float)(inRight[frame] + (inLeft[frame] * Math.Sin(position * QuarterTurn)));
-            }
-        }
-    }
 }

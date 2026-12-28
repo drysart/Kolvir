@@ -30,24 +30,14 @@ public sealed class ChannelSplitterNode : IAudioNode, IAudioNodeInternal
         ArgumentOutOfRangeException.ThrowIfLessThan(numberOfOutputs, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(numberOfOutputs, AudioGraphConstants.MaxChannelsPerPort);
 
-        var ones = new int[numberOfOutputs];
-
-        for (int i = 0; i < ones.Length; i++)
-        {
-            ones[i] = 1;
-        }
-
         _core = new AudioNodeCore(
             context,
             nameof(ChannelSplitterNode),
             inputCount: 1,
             outputCount: numberOfOutputs,
-            new SplitterProcessor(),
             [],
             ChannelCountMode.Explicit,
             channelCount: numberOfOutputs,
-            fixedInputChannels: [numberOfOutputs],
-            fixedOutputChannels: ones,
             native: new SimpleNodeSpec(numberOfOutputs) { Kind = KolvirAudioAbi.NodeSplitter });
     }
 
@@ -109,25 +99,4 @@ public sealed class ChannelSplitterNode : IAudioNode, IAudioNodeInternal
 
     /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
-
-    /// <summary>Copies one channel of the input to each output, and nothing else.</summary>
-    private sealed class SplitterProcessor : AudioProcessor
-    {
-        public override TimeSpan TailTime => TimeSpan.Zero;
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            int inputs = quantum.GetInputChannelCount(0);
-
-            for (int port = 0; port < quantum.OutputCount; port++)
-            {
-                var output = quantum.GetOutput(port, 0);
-
-                if (port < inputs)
-                {
-                    quantum.GetInput(0, port).CopyTo(output);
-                }
-            }
-        }
-    }
 }

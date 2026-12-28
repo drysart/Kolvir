@@ -65,7 +65,11 @@ internal sealed class NativeAudioGraph : IDisposable
         // description: its processor is the callback the crate calls, and its parameters are the
         // descriptors that processor declared.
         int node = spec is WorkletNodeSpec worklet
-            ? _graph.AddWorklet(core.Processor, worklet.Inputs, worklet.Outputs)
+            ? _graph.AddWorklet(
+                core.Processor ?? throw new NotSupportedException(
+                    $"A {core.Name} is described as a worklet but has no processor to call."),
+                worklet.Inputs,
+                worklet.Outputs)
             : Add(spec);
 
         for (int i = 0; i < core.Parameters.Length; i++)

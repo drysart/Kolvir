@@ -70,7 +70,6 @@ public sealed class IIRFilterNode : IAudioNode, IAudioNodeInternal
             nameof(IIRFilterNode),
             inputCount: 1,
             outputCount: 1,
-            new IirProcessor(context, numerator, denominator),
             [],
             ChannelCountMode.Max,
             channelCount: 2,
@@ -133,86 +132,4 @@ public sealed class IIRFilterNode : IAudioNode, IAudioNodeInternal
 
     /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
-
-    /// <summary>The difference equation, one history per channel, and the guard against a runaway.</summary>
-    private sealed class IirProcessor(
-        AudioContext context,
-        double[] numerator,
-        double[] denominator) : AudioProcessor
-    {
-        private readonly int _samples = Math.Max(numerator.Length, denominator.Length);
-        private readonly double[] _x = new double[AudioGraphConstants.MaxChannelsPerPort * 20];
-        private readonly double[] _y = new double[AudioGraphConstants.MaxChannelsPerPort * 20];
-        private int _reported;
-
-        public override TimeSpan TailTime => TimeSpan.FromSeconds(0.05);
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            int channels = quantum.GetInputChannelCount(0);
-            int span = _samples;
-
-            for (int channel = 0; channel < channels; channel++)
-            {
-                var input = quantum.GetInput(0, channel);
-                var output = quantum.GetOutput(0, channel);
-                int history = channel * 20;
-
-                for (int frame = 0; frame < input.Length; frame++)
-                {
-                    double y = 0;
-
-                    for (int i = 0; i < numerator.Length; i++)
-                    {
-                        y += numerator[i] * (i == 0 ? input[frame] : _x[history + i - 1]);
-                    }
-
-                    for (int i = 1; i < denominator.Length; i++)
-                    {
-                        y -= denominator[i] * _y[history + i - 1];
-                    }
-
-                    if (!double.IsFinite(y))
-                    {
-                        // A runaway filter multiplies itself into a NaN and takes everything
-                        // downstream with it, so the node stops being a filter and says so once.
-                        for (int rest = frame; rest < output.Length; rest++)
-                        {
-                            output[rest] = 0;
-                        }
-
-                        Array.Clear(_x, 0, _x.Length);
-                        Array.Clear(_y, 0, _y.Length);
-
-                        if (Interlocked.Exchange(ref _reported, 1) == 0)
-                        {
-                            context.Renderer.ReportFault(
-                                "An IIRFilterNode produced a non-finite sample and has been silenced. " +
-                                "Its coefficients describe an unstable filter.");
-                        }
-
-                        return;
-                    }
-
-                    output[frame] = (float)y;
-                    Push(_x, history, input[frame], span, 20);
-                    Push(_y, history, y, span, 20);
-                }
-            }
-        }
-
-
-        /// <summary>Shifts a channel's history down by one and puts the newest sample at the front.</summary>
-        private static void Push(double[] history, int offset, double value, int samples, int stride)
-        {
-            int last = Math.Min(samples, stride) - 1;
-
-            for (int i = last; i > 0; i--)
-            {
-                history[offset + i] = history[offset + i - 1];
-            }
-
-            history[offset] = value;
-        }
-    }
 }

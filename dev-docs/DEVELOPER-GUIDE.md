@@ -8694,7 +8694,7 @@ to call it: `NativeAudioGraph.Create` loads the library before it makes a graph,
 about 30.6 MB and the publish folder contains no `kolvir_audio.dll`** - the archive is 180,355 bytes,
 the extracted library 377,856, and the archive's contents are the win-x64 artifact rather than one of
 the package's other seven - and a NativeAOT publish of an application that only creates a native
-context starts, extracts, and reports `RendererKind.Native`. Set `EmbedAudioNative` to `false` for the
+context starts, extracts, and renders natively. Set `EmbedAudioNative` to `false` for the
 old shape, and the publish is the executable plus a loose `kolvir_audio.*` again.
 
 Four things about that are worth knowing rather than discovering. **The reference may be
@@ -8721,15 +8721,13 @@ producing a package with no library in it. They are built by
 `KolvirAudioRequireNatives` and nothing else does, which is the whole of the difference between a
 package that ships and one a developer is inspecting.
 
-**A context renders natively, and falls back only where it has to.** `AudioContext.RendererKind` says
-which arithmetic made the sound and `AudioContext.CurrentRendererKind` answers the same question for a
-context that does not exist yet; both are public, and the demo's Audio page shows one of them. The
-default is the native graph. Where the library cannot be loaded - a RID the package carries no artifact
-for, or a publish that folded in none - the context walks the graph in managed code instead of failing
-to start, and `AudioContext.NativeRendererUnavailableReason` carries the loader's own sentence saying
-what it looked for; the demo prints that on the same label. Two callers say which one they want out
-loud: the audio suite, which runs its whole set through both with `KOLVIR_AUDIO_NATIVE=0` and `=1`, and
-a developer comparing them by hand with the same variable. Nothing about the API differs between them.
+**A context renders natively.** The native Rust graph is the only renderer: every context builds its
+nodes in the crate through `NativeGraphRenderer`, and there is no managed walk to choose or fall back
+to. A context created where the library cannot be loaded - a RID the package carries no artifact for,
+or a publish that folded in none - fails at creation with `KolvirAudioNative`'s own sentence naming the
+file, the folders and the RID it looked for, rather than silently rendering a different path. The
+audio suite runs in that one native mode on every platform; the demo's Audio page states that the
+audio is rendered natively.
 
 ### The processing graph
 
@@ -8757,8 +8755,8 @@ is the reference for all sixteen nodes, `AudioParam` and the render rules; the s
 
 - **A graph renders 128-frame quanta on the context's own thread**, never on the UI thread, and the
   sink is fed one block at a time. `CurrentTime` is the frames rendered over the sample rate.
-- **Nothing allocates while rendering.** Planes are native memory owned by each node, filled before
-  the node runs; the debug build fails a test that allocates in `Process`.
+- **Nothing allocates while rendering.** The native graph owns its planes and the output block is
+  native memory; the debug build fails a test that allocates in a worklet's `Process`.
 - **A cycle is legal only through a `DelayNode`**, which reads what it wrote a quantum earlier.
 - **Your own DSP is a node**: derive from `AudioProcessor`, hand it to
   `new AudioWorkletNode<TProcessor>(context, () => new TProcessor())`, and see its parameters through

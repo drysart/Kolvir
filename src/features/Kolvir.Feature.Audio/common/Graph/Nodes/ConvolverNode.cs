@@ -30,7 +30,7 @@ public sealed class ConvolverNode : IAudioNode, IAudioNodeInternal
     public const double MaxImpulseSeconds = 10;
 
     private readonly AudioNodeCore _core;
-    private readonly ConvolverProcessor _processor;
+    private AudioBuffer? _buffer;
 
     /// <summary>Creates a convolver that passes its input through until a response is given.</summary>
     /// <param name="context">The context to render in.</param>
@@ -39,14 +39,11 @@ public sealed class ConvolverNode : IAudioNode, IAudioNodeInternal
         ArgumentNullException.ThrowIfNull(context);
         context.ThrowIfDisposed();
 
-        _processor = new ConvolverProcessor();
-
         _core = new AudioNodeCore(
             context,
             nameof(ConvolverNode),
             inputCount: 1,
             outputCount: 1,
-            _processor,
             [],
             ChannelCountMode.Max,
             channelCount: 2,
@@ -62,7 +59,7 @@ public sealed class ConvolverNode : IAudioNode, IAudioNodeInternal
     /// <exception cref="ArgumentException">The buffer has no frames, or is longer than ten seconds.</exception>
     public AudioBuffer? Buffer
     {
-        get => _processor.Impulse;
+        get => _buffer;
         set
         {
             if (value is { } buffer)
@@ -82,7 +79,7 @@ public sealed class ConvolverNode : IAudioNode, IAudioNodeInternal
                 }
             }
 
-            _processor.SetImpulse(value, Normalize);
+            _buffer = value;
 
             if (value is { } response)
             {
@@ -171,180 +168,4 @@ public sealed class ConvolverNode : IAudioNode, IAudioNodeInternal
 
     /// <inheritdoc/>
     public void Dispose() => _core.Dispose();
-
-    /// <summary>
-    /// The partitioned store: one input spectrum history per channel, the response's spectra, and the
-    /// two working buffers the transform reads and writes.
-    /// </summary>
-    private sealed class ConvolverProcessor : AudioProcessor
-    {
-        private const int Block = AudioGraphConstants.FramesPerQuantum;
-        private const int Size = Block * 2;
-        private const int MaxChannels = 2;
-
-        private readonly object _gate = new();
-        private readonly Fft _transform = new(Size);
-        private readonly float[] _frameReal = new float[Size];
-        private readonly float[] _frameImaginary = new float[Size];
-        private readonly float[] _sumReal = new float[Size];
-        private readonly float[] _sumImaginary = new float[Size];
-        private float[][] _tail = [];
-
-        private float[][] _responseReal = [];
-        private float[][] _responseImaginary = [];
-        private int _partitions;
-        private int _frames;
-
-        /// <summary>The response in force, for the property that gave it.</summary>
-        public AudioBuffer? Impulse { get; private set; }
-
-        public override TimeSpan TailTime => TimeSpan.FromSeconds(MaxImpulseSeconds);
-
-        /// <summary>Transforms a response into partitions, outside the render region.</summary>
-        /// <param name="buffer">The response, or null.</param>
-        /// <param name="normalize">Whether to scale it to unit energy.</param>
-        public void SetImpulse(AudioBuffer? buffer, bool normalize)
-        {
-            lock (_gate)
-            {
-                Impulse = buffer;
-
-                if (buffer is null)
-                {
-                    _responseReal = [];
-                    _responseImaginary = [];
-                    _tail = [];
-                    _partitions = 0;
-                    _frames = 0;
-                    return;
-                }
-
-                int frames = buffer.Length;
-                int channels = Math.Min(buffer.NumberOfChannels, MaxChannels);
-                int partitions = (frames + Block - 1) / Block;
-
-                _responseReal = new float[channels][];
-                _responseImaginary = new float[channels][];
-
-                var real = new float[Size];
-                var imaginary = new float[Size];
-
-                for (int channel = 0; channel < channels; channel++)
-                {
-                    var plane = buffer.GetChannelData(channel);
-                    double energy = 0;
-
-                    for (int i = 0; i < frames; i++)
-                    {
-                        energy += plane[i] * (double)plane[i];
-                    }
-
-                    double gain = normalize && energy > 0 ? 1 / Math.Sqrt(energy) : 1;
-
-                    _responseReal[channel] = new float[partitions * Size];
-                    _responseImaginary[channel] = new float[partitions * Size];
-
-                    for (int partition = 0; partition < partitions; partition++)
-                    {
-                        Array.Clear(real);
-                        Array.Clear(imaginary);
-
-                        int offset = partition * Block;
-
-                        for (int i = 0; i < Block && offset + i < frames; i++)
-                        {
-                            real[i] = (float)(plane[offset + i] * gain);
-                        }
-
-                        _transform.Forward(real, imaginary);
-
-                        int start = partition * Size;
-                        Array.Copy(real, 0, _responseReal[channel], start, Size);
-                        Array.Copy(imaginary, 0, _responseImaginary[channel], start, Size);
-                    }
-                }
-
-                // One tail line per channel: the whole response plus a block of room, because a
-                // partition's contribution starts one partition-length further along.
-                _tail = new float[MaxChannels][];
-
-                for (int channel = 0; channel < MaxChannels; channel++)
-                {
-                    _tail[channel] = new float[(partitions * Block) + Block];
-                }
-
-                _partitions = partitions;
-                _frames = frames;
-            }
-        }
-
-        public override unsafe void Process(in AudioQuantum quantum)
-        {
-            int channels = Math.Min(quantum.GetInputChannelCount(0), MaxChannels);
-            int partitions = _partitions;
-
-            for (int channel = 0; channel < channels; channel++)
-            {
-                var input = quantum.GetInput(0, channel);
-                var output = quantum.GetOutput(0, channel);
-
-                if (partitions == 0)
-                {
-                    input.CopyTo(output);
-                    continue;
-                }
-
-                // One forward transform of this block, then one inverse per partition. Partition p
-                // multiplies the same block and lands p partition-lengths later in the tail line,
-                // which is what makes the alignment exact: a partition's result starts at p * 128,
-                // not at the block boundary the transform was framed on.
-                Array.Clear(_frameReal);
-                Array.Clear(_frameImaginary);
-                input.CopyTo(_frameReal);
-
-                _transform.Forward(_frameReal, _frameImaginary);
-
-                var responseReal = _responseReal[Math.Min(channel, _responseReal.Length - 1)];
-                var responseImaginary = _responseImaginary[Math.Min(channel, _responseImaginary.Length - 1)];
-                float[] tail = _tail[channel];
-
-                for (int partition = 0; partition < partitions; partition++)
-                {
-                    Array.Clear(_sumReal);
-                    Array.Clear(_sumImaginary);
-                    int responseStart = partition * Size;
-
-                    for (int i = 0; i < Size; i++)
-                    {
-                        float xr = _frameReal[i];
-                        float xi = _frameImaginary[i];
-                        float hr = responseReal[responseStart + i];
-                        float hi = responseImaginary[responseStart + i];
-
-                        _sumReal[i] = (xr * hr) - (xi * hi);
-                        _sumImaginary[i] = (xr * hi) + (xi * hr);
-                    }
-
-                    _transform.Inverse(_sumReal, _sumImaginary);
-
-                    int offset = partition * Block;
-
-                    for (int frame = 0; frame < Block; frame++)
-                    {
-                        tail[offset + frame] += _sumReal[frame];
-                        tail[offset + Block + frame] += _sumReal[Block + frame];
-                    }
-                }
-
-                for (int frame = 0; frame < Block; frame++)
-                {
-                    output[frame] = tail[frame];
-                }
-
-                // The line moves on by one block: what was two blocks away is one block nearer.
-                Array.Copy(tail, Block, tail, 0, tail.Length - Block);
-                Array.Clear(tail, tail.Length - Block, Block);
-            }
-        }
-    }
 }

@@ -8,14 +8,12 @@ using System.Diagnostics.CodeAnalysis;
 /// <remarks>
 /// <para>
 /// The one thing <see cref="AudioNodeCore"/> could not say about itself. It knows its width, its
-/// ports, its parameters and its name - enough for the managed walk, which was handed the processor
-/// that does the work - but not <em>which kind of node it is</em> or <em>what it was built with</em>,
-/// and those are exactly what a native graph needs to construct one.
+/// ports, its parameters and its name, but not <em>which kind of node it is</em> or <em>what it was
+/// built with</em>, and those are exactly what a native graph needs to construct one.
 /// </para>
 /// <para>
-/// A description is carried by the node and read by whoever builds; it is not a registration. The
-/// managed walk never looks at it, and a context with no native renderer has one per node that
-/// nothing reads, which is cheap and keeps the node classes from knowing which renderer they are in.
+/// A description is carried by the node and read by whoever builds; it is not a registration. A node
+/// with no description is refused at construction rather than guessed at.
 /// </para>
 /// <para>
 /// The variants follow the ABI's own add calls rather than inventing a tidier shape: the simple

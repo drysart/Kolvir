@@ -194,31 +194,24 @@ workflow and the cargo command, rather than a package that plays a sound on thei
 nowhere else. The check in D3 is the second gate: it looks at the package that was actually built,
 which is the only thing that can catch a RID that was staged and then dropped.
 
-## D10: the default renderer is native, with the walk as the floor
+## D10: the renderer is native
 
-The point of packaging an artifact per RID was to make this possible: a context renders natively unless
-something says otherwise, and `KolvirAudioNative.TryLoad` is the question that decides it.
+The point of packaging an artifact per RID is to make the native renderer available on the platforms
+the package carries. A context renders natively, and there is no managed renderer to choose or fall
+back to.
 
-- **Nobody asked:** native when the library loads, the managed walk when it does not. The second case
-  is a machine the package carries nothing for - musl, or an architecture nobody built - and it is a
-  context that plays in managed code rather than an application that will not start.
-- **Asked for one:** `KOLVIR_AUDIO_NATIVE=1` or `=0`, or the `Kolvir.Feature.Audio.NativeRenderer`
-  AppContext switch, forces either. An explicit request for the native renderer is not answered with a
-  fallback: it throws the loader's reason instead, because a caller that said which one it wanted is
-  the one caller a silent substitution would mislead.
-- **The fallback is visible.** `AudioContext.NativeRendererUnavailableReason` is null when the native
-  renderer is in use, null when the walk was asked for, and the loader's own sentence - the file, the
-  folders, the RID - when this build has no library. The demo's Audio page shows it on the renderer
-  label, so a fallback is something a person sees rather than something the samples quietly absorb.
+- **No switch.** `KOLVIR_AUDIO_NATIVE` and the `Kolvir.Feature.Audio.NativeRenderer` AppContext switch
+  are gone, as are `AudioContext.RendererKind`, `CurrentRendererKind` and
+  `NativeRendererUnavailableReason`. There is one rendering path.
+- **A missing library fails visibly.** `KolvirAudioNative.EnsureLoaded` is what a context calls, and a
+  build with no library for the host throws the loader's own sentence - the file, the folders, the RID
+  - instead of silently substituting another renderer. The demo's Audio page states that rendering is
+  native.
+- **One CI leg.** The `Tests` workflow runs the audio suite once, in the only mode there is, on all
+  three operating systems.
 
-The order of preference is not a matter of taste: native is the destination of the port, and the walk
-is what keeps a platform the artifacts do not cover from being a platform where the audio feature
-cannot be loaded at all. Deciding it per context rather than per assembly is the same rule the switch
-already followed - a context is rendered one way for its whole life.
-
-`KOLVIR_AUDIO_NATIVE=0` is now the only way to reach the walk on a platform that has a library, which
-makes it the thing that would rot unnoticed: the `Tests` workflow runs the whole audio suite a second
-time with it set, on all three operating systems.
+A platform the package carries no artifact for is therefore unsupported: it fails at context creation
+with the loader's message. Adding support means building the artifact for that RID.
 
 ## What is verified, and how
 
@@ -227,16 +220,16 @@ time with it set, on all three operating systems.
   `native/runtimes.txt`.
 - With the staged tree removed, the pack fails with the D9 message.
 - A console application consuming the **packed** feature, on a cold NuGet cache: builds, resolves the
-  library, reports `RendererKind.Native`; its portable single-file publish (D5) and its NativeAOT
-  single-file publish (D7) both run and both report `Native`.
+  library and renders natively; its portable single-file publish (D5) and its NativeAOT single-file
+  publish (D7) both run and both render natively.
 - The same again against a package the **CI** built rather than a local one (`pr.501`): the `.nupkg`
-  holds every artifact in the list, and, and an application that restores only from
-  that file builds, runs and reports `Native`, and its NativeAOT publish extracts
+  holds every artifact in the list, and an application that restores only from that file builds, runs
+  and renders natively, and its NativeAOT publish extracts
   `...\Kolvir\native\audio\1.0.0.0-2c0de\kolvir_audio.dll` and runs. That is the check that the
   workflow's legs and the project's item group agree, which is the thing that was wrong the first
   time.
-- In this repository: 287 audio tests in both renderer modes, the whole solution builds with no
-  warnings, and the demo's NativeAOT publish folds the crate in (D7).
+- In this repository: the whole audio suite passes in the one native mode, the whole solution builds
+  with no warnings, and the demo's NativeAOT publish folds the crate in (D7).
 - Every RID in the list is built by `audio-natives.yml` on the platform it is for, and the pack job
   refuses to pack until every artifact in the list is present.
 
@@ -249,6 +242,6 @@ time with it set, on all three operating systems.
 - **The artifacts are not cached in CI.** Every leg builds the crate from nothing on every pull
   request; a `Swatinem/rust-cache` step keyed on the crate directory and the target would take most of
   that away, and was left out until the matrix is known to be green on all three operating systems.
-- **The managed walk has not been deleted.** It is D10's floor and the reference the parity cases
-  compare against. Removing it means deciding what a platform with no artifact does instead, which is
-  the next question rather than part of this one.
+- **Platforms with no artifact are unsupported.** The managed walk has been deleted, so a RID outside
+  the package list fails at context creation with the loader's sentence. Covering one means adding its
+  artifact to the package and the matrix.
