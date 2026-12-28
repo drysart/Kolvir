@@ -132,5 +132,34 @@ public static class DragDropControlExtensions
 
             DragDropState.Find(control)?.RemoveDragDrop(handler);
         }
+
+        /// <summary>
+        /// Starts an outbound native drag explicitly and returns a task that completes with the
+        /// effect the receiver performed.
+        /// </summary>
+        /// <param name="data">The payload to drag. It stays owned by the caller for the drag.</param>
+        /// <param name="allowedEffects">The effects the receiver may perform.</param>
+        /// <param name="options">Optional drag image and callbacks.</param>
+        /// <returns>
+        /// A pending task while the drag is active; it completes with the final effect, or faults
+        /// when the request could not be scheduled.
+        /// </returns>
+        /// <remarks>
+        /// Call this on the UI thread while a pointer gesture is active, typically from a mouse-move
+        /// or mouse-drag handler. The native drag starts only after the initiating application code
+        /// returns to the platform's dispatch boundary; this method itself never blocks in a nested
+        /// loop. Awaiting the result from an event handler is fine, provided the call itself is made
+        /// before the handler yields.
+        /// </remarks>
+        public Task<DragDropEffects> DoDragDropAsync(
+            DataObject data,
+            DragDropEffects allowedEffects,
+            DragDropSourceOptions? options = null)
+        {
+            ArgumentNullException.ThrowIfNull(control);
+            ArgumentNullException.ThrowIfNull(data);
+
+            return DragDropSourceManager.DoDragDrop(control, data, allowedEffects, options);
+        }
     }
 }

@@ -746,6 +746,43 @@ public sealed class Win32WindowBackend : IWindowBackend
     /// <summary>The native window handle, or <see cref="IntPtr.Zero"/> before the window is shown.</summary>
     public IntPtr Handle => _hwnd;
 
+    /// <summary>True while an application press is in flight on this window.</summary>
+    internal bool HasActivePress => !_disposed && _hwnd != IntPtr.Zero && _pressActive;
+
+    /// <summary>True once this backend has been disposed or its native window is gone.</summary>
+    internal bool IsNativeWindowGone => _disposed || _hwnd == IntPtr.Zero;
+
+    /// <summary>
+    /// Validates and hands an active press over to an outbound platform drag. The capture is
+    /// released and the host is told its gesture ended, mirroring the system move/resize handoff.
+    /// </summary>
+    internal bool TryPrepareNativeDragStart()
+    {
+        if (!HasActivePress || !NativeMethods.IsWindowVisible(_hwnd))
+        {
+            return false;
+        }
+
+        var virtualKey = _pressButton switch
+        {
+            MouseButtons.Left => 0x01,
+            MouseButtons.Right => 0x02,
+            MouseButtons.Middle => 0x04,
+            _ => 0,
+        };
+
+        if (virtualKey == 0 || (NativeMethods.GetKeyState(virtualKey) & 0x8000) == 0)
+        {
+            return false;
+        }
+
+        _pressActive = false;
+        _pressButton = MouseButtons.None;
+        _host.ProcessCaptureLost();
+        NativeMethods.ReleaseCapture();
+        return true;
+    }
+
     /// <summary>
     /// How much of the window the platform draws. Switching it live re-runs the frame calculation,
     /// which is what grows the client over the caption or hands it back.

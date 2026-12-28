@@ -26,4 +26,10 @@
     <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.154.0" />
   </ItemGroup>
 
+  <!-- The drag and drop feature reuses the clipboard's bounded GDK read machinery for reading
+       drop payloads, which is internal for the same reason the clipboard's stream plumbing is. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kolvir.Feature.DragDrop" />
+  </ItemGroup>
+
 </Project>

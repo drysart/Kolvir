@@ -500,7 +500,7 @@ internal sealed class AppKitClipboard : IClipboard
         item.SetDataForType(data, type);
     }
 
-    private static byte[]? ConvertToPng(byte[] imageBytes)
+    internal static byte[]? ConvertToPng(byte[] imageBytes)
     {
         try
         {

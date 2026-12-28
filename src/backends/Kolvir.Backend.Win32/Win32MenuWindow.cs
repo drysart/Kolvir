@@ -302,8 +302,7 @@ internal sealed class Win32MenuWindow : IDisposable
                 return;
             }
 
-            NativeMethods.TranslateMessage(ref message);
-            NativeMethods.DispatchMessageW(ref message);
+            Win32DragDispatch.Dispatch(ref message);
         }
     }
 

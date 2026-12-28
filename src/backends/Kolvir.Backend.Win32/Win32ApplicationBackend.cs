@@ -558,8 +558,7 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
                 continue;
             }
 
-            NativeMethods.TranslateMessage(ref message);
-            NativeMethods.DispatchMessageW(ref message);
+            Win32DragDispatch.Dispatch(ref message);
         }
     }
 
@@ -609,8 +608,7 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
                 continue;
             }
 
-            NativeMethods.TranslateMessage(ref message);
-            NativeMethods.DispatchMessageW(ref message);
+            Win32DragDispatch.Dispatch(ref message);
         }
     }
 

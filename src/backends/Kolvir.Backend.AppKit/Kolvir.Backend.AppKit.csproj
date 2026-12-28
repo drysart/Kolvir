@@ -32,6 +32,7 @@
          objects on the process's main thread. -->
     <InternalsVisibleTo Include="Kolvir.Backend.AppKit.Tests" />
     <InternalsVisibleTo Include="Kolvir.Backend.AppKit.Harness" />
+    <InternalsVisibleTo Include="Kolvir.Feature.DragDrop" />
   </ItemGroup>
 
 </Project>

@@ -730,6 +730,7 @@ public sealed class DemoUi
         ("gauge", "Gauge", demo => new GaugePage(demo)),
         ("hdr-present-path", "HDR present path", demo => new HdrPresentPage(demo)),
         ("lazy-layout", "Lazy layout", demo => new LazyLayoutPage(demo)),
+        ("drag-source", "Drag source", demo => new DragSourcePage(demo)),
     };
 
     /// <summary>

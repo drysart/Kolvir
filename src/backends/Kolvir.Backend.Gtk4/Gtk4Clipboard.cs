@@ -55,6 +55,14 @@ internal sealed class Gtk4Clipboard : IClipboard
 
     static Gtk4Clipboard() => NativeLibrary.SetDllImportResolver(typeof(Gtk4Clipboard).Assembly, ResolveLibrary);
 
+    internal static IntPtr CreateContentProviderForBytes(string mimeType, IntPtr bytes) =>
+        GdkContentProviderNewForBytes(mimeType, bytes);
+
+    internal static IntPtr CreateContentProviderUnion(IntPtr[] providers, nuint count) =>
+        GdkContentProviderNewUnion(providers, count);
+
+    internal static void UnrefObject(IntPtr instance) => GObjectUnref(instance);
+
     public IDisposable AddChangedHandler(Action<object> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
@@ -515,23 +523,51 @@ internal sealed class Gtk4Clipboard : IClipboard
         }
     }
 
-    private static ReadResult? ReadMime(Gdk.Clipboard clipboard, string[] mimeTypes)
+    internal static ReadResult? ReadMime(Gdk.Clipboard clipboard, string[] mimeTypes) =>
+        ReadMimeCore(clipboard.Handle.DangerousGetHandle(), isDrop: false, mimeTypes);
+
+    /// <summary>
+    /// Reads one drag payload through GDK using the same bounded async pattern as a clipboard read.
+    /// </summary>
+    /// <param name="drop">The <c>GdkDrop</c> handle the drag is over.</param>
+    /// <param name="mimeTypes">The MIME types to try, in preference order.</param>
+    /// <returns>The bytes read, or null when the source refused, timed out or exceeded the cap.</returns>
+    internal static byte[]? ReadDropMime(IntPtr drop, string[] mimeTypes)
+    {
+        var result = ReadMimeCore(drop, isDrop: true, mimeTypes);
+        return result is { Data.Length: > 0 } ? result.Data : null;
+    }
+
+    private static ReadResult? ReadMimeCore(IntPtr source, bool isDrop, string[] mimeTypes)
     {
         var id = (nint)Interlocked.Increment(ref _nextReadId);
-        var operation = new ReadOperation(clipboard.Handle.DangerousGetHandle());
+        var operation = new ReadOperation(source, isDrop);
         Operations[id] = operation;
 
         IntPtr arguments = IntPtr.Zero;
         try
         {
             arguments = AllocateMimeArray(mimeTypes);
-            GdkClipboardReadAsync(
-                operation.Clipboard,
-                arguments,
-                0,
-                IntPtr.Zero,
-                ReadReadyCallback,
-                (IntPtr)id);
+            if (isDrop)
+            {
+                GdkDropReadAsync(
+                    operation.Source,
+                    arguments,
+                    0,
+                    IntPtr.Zero,
+                    ReadReadyCallback,
+                    (IntPtr)id);
+            }
+            else
+            {
+                GdkClipboardReadAsync(
+                    operation.Source,
+                    arguments,
+                    0,
+                    IntPtr.Zero,
+                    ReadReadyCallback,
+                    (IntPtr)id);
+            }
         }
         catch (Exception)
         {
@@ -595,7 +631,18 @@ internal sealed class Gtk4Clipboard : IClipboard
 
         try
         {
-            var stream = GdkClipboardReadFinish(operation.Clipboard, result, out var mimePointer, out var error);
+            IntPtr stream;
+            IntPtr mimePointer;
+            IntPtr error;
+            if (operation.IsDrop)
+            {
+                stream = GdkDropReadFinish(operation.Source, result, out mimePointer, out error);
+            }
+            else
+            {
+                stream = GdkClipboardReadFinish(operation.Source, result, out mimePointer, out error);
+            }
+
             if (error != IntPtr.Zero)
             {
                 GErrorFree(error);
@@ -895,9 +942,15 @@ internal sealed class Gtk4Clipboard : IClipboard
 
     private sealed class ReadOperation
     {
-        public ReadOperation(IntPtr clipboard) => Clipboard = clipboard;
+        public ReadOperation(IntPtr source, bool isDrop)
+        {
+            Source = source;
+            IsDrop = isDrop;
+        }
 
-        public IntPtr Clipboard { get; }
+        public IntPtr Source { get; }
+
+        public bool IsDrop { get; }
 
         public MemoryStream Data { get; } = new();
 
@@ -913,7 +966,7 @@ internal sealed class Gtk4Clipboard : IClipboard
         public bool Finished { get; set; }
     }
 
-    private sealed record ReadResult(byte[] Data, string? MimeType);
+    internal sealed record ReadResult(byte[] Data, string? MimeType);
 
     [DllImport("kolvir-gtk", EntryPoint = "gdk_clipboard_read_async", CallingConvention = CallingConvention.Cdecl)]
     private static extern void GdkClipboardReadAsync(
@@ -927,6 +980,22 @@ internal sealed class Gtk4Clipboard : IClipboard
     [DllImport("kolvir-gtk", EntryPoint = "gdk_clipboard_read_finish", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr GdkClipboardReadFinish(
         IntPtr clipboard,
+        IntPtr result,
+        out IntPtr outMimeType,
+        out IntPtr error);
+
+    [DllImport("kolvir-gtk", EntryPoint = "gdk_drop_read_async", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void GdkDropReadAsync(
+        IntPtr drop,
+        IntPtr mimeTypes,
+        int ioPriority,
+        IntPtr cancellable,
+        ReadCallback callback,
+        IntPtr userData);
+
+    [DllImport("kolvir-gtk", EntryPoint = "gdk_drop_read_finish", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr GdkDropReadFinish(
+        IntPtr drop,
         IntPtr result,
         out IntPtr outMimeType,
         out IntPtr error);

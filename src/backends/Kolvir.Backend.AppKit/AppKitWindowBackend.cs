@@ -868,6 +868,9 @@ public sealed class AppKitWindowBackend : IWindowBackend
         }
     }
 
+    /// <summary>The native view that hosts and dispatches into the window's control tree.</summary>
+    internal AppKitSkiaView? View => _view;
+
     private bool EnsureCreated()
     {
         if (_window is not null)
