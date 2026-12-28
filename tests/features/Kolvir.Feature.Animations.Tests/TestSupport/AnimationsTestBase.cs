@@ -27,8 +27,8 @@ public abstract class AnimationsTestBase
         Theme.FontFamily = null;
         Theme.Palette = Palette.Light;
         UndoClock.Current = TimeProvider.System;
-        Clipboard.SetText(null);
-        Clipboard.SetHtml(null, null);
+        Clipboard.Current = null!;
+        Clipboard.Clear();
         Launcher.Current = null!;
     }
 }

@@ -3034,10 +3034,19 @@ var readOnly = new TextBox { Dock = DockStyle.Top, ReadOnly = true, Text = "fixe
 
 The library itself stays platform free, so one thing remains the adapter's job:
 
-* **Clipboard** - implement `IClipboard` (`GetText`/`SetText`, plus the optional
-  `GetHtml`/`SetHtml` pair) and assign an instance to `Clipboard.Current` once at startup;
-  without one an in-process fallback is used. The Win32 backend installs `Win32Clipboard`
-  (`Win32Clipboard.cs`), which publishes a real `HTML Format` payload.
+* **Clipboard** - implement `IClipboard` and assign an instance to `Clipboard.Current` once at
+  startup; without one an in-process fallback is used. The legacy `GetText`/`SetText` and
+  `GetHtml`/`SetHtml` members are still all a text-only adapter needs: the newer
+  `Read`/`Write`/`Clear`/`GetFormats`/`Contains`/`AddChangedHandler`/`RemoveChangedHandler`
+  members default in terms of them. Rich
+  content travels as an immutable `ClipboardContent` carrying text, HTML, RTF, PNG image, file
+  list (`text/uri-list`) and application-specific byte formats together; see
+  [`dev-docs/CLIPBOARD.md`](CLIPBOARD.md) for the format model and the per-platform mapping.
+  The three native backends implement it: `Win32Clipboard` (`Win32Clipboard.cs`, including the
+  `CF_HTML` envelope, `CF_DIB`/PNG conversion, `CF_HDROP` and clipboard-change listener),
+  `AppKitClipboard` (`AppKitClipboard.cs`, over `NSPasteboard` with PNG/TIFF conversion and file
+  URLs) and `Gtk4Clipboard` (`Gtk4Clipboard.cs`, over `Gdk.Clipboard` with MIME content providers
+  and file URI lists).
 
 The caret is a control of its own: `Caret` owns the timer that blinks it and follows its
 control's focus, enabled state and display state, so it only runs while the caret is actually on

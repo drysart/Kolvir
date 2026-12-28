@@ -26,8 +26,8 @@ public abstract class HeadlessTestBase
         Theme.FontFamily = null;
         Theme.Palette = Palette.Light;
         UndoClock.Current = TimeProvider.System;
-        Clipboard.SetText(null);
-        Clipboard.SetHtml(null, null);
+        Clipboard.Current = null!;
+        Clipboard.Clear();
         // The setter accepts null and installs its no-op fallback, which is what a test that put a
         // recording launcher in place has to put back.
         Launcher.Current = null!;

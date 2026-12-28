@@ -31,7 +31,9 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
     private readonly Queue<Action> _pending = new();
     private readonly List<Win32WindowBackend> _windows = new();
     private readonly List<ITimerBackend> _timers = new();
+    private readonly List<Action> _clipboardChanged = new();
     private readonly object _gate = new();
+    private bool _clipboardListening;
 
     private NativeMethods.WndProc? _messageProc;
     private IntPtr _moduleHandle;
@@ -451,6 +453,13 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
 
         lock (_gate)
         {
+            if (_clipboardListening && _hwndMessage != IntPtr.Zero)
+            {
+                NativeMethods.RemoveClipboardFormatListener(_hwndMessage);
+                _clipboardListening = false;
+            }
+
+            _clipboardChanged.Clear();
             _pending.Clear();
             _windows.Clear();
         }
@@ -713,6 +722,66 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
         }
     }
 
+    /// <summary>
+    /// Adds a handler that runs when Windows reports a clipboard change through
+    /// <c>WM_CLIPBOARDUPDATE</c>. The listener is registered on the message-only window, and
+    /// removed again when the last handler is dropped, so a process that never watches the
+    /// clipboard carries no listener.
+    /// </summary>
+    internal IDisposable AddClipboardChangedHandler(Action handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+
+        lock (_gate)
+        {
+            _clipboardChanged.Add(handler);
+
+            if (!_clipboardListening && _hwndMessage != IntPtr.Zero
+                && NativeMethods.AddClipboardFormatListener(_hwndMessage))
+            {
+                _clipboardListening = true;
+            }
+        }
+
+        return new HandlerToken<Action>(RemoveClipboardChangedHandler, handler);
+    }
+
+    internal void RemoveClipboardChangedHandler(Action handler)
+    {
+        lock (_gate)
+        {
+            if (!_clipboardChanged.Remove(handler))
+            {
+                return;
+            }
+
+            if (_clipboardChanged.Count == 0 && _clipboardListening)
+            {
+                if (_hwndMessage != IntPtr.Zero)
+                {
+                    NativeMethods.RemoveClipboardFormatListener(_hwndMessage);
+                }
+
+                _clipboardListening = false;
+            }
+        }
+    }
+
+    private void RaiseClipboardChanged()
+    {
+        Action[] handlers;
+
+        lock (_gate)
+        {
+            handlers = [.. _clipboardChanged];
+        }
+
+        foreach (var handler in handlers)
+        {
+            handler();
+        }
+    }
+
     private void DrainPending()
     {
         while (true)
@@ -786,6 +855,10 @@ public sealed class Win32ApplicationBackend : IApplicationBackend, IWin32Acceler
             case NativeMethods.WmAppQuit:
                 DrainPending();
                 NativeMethods.PostQuitMessage((int)wParam);
+                return IntPtr.Zero;
+
+            case NativeMethods.WmClipboardUpdate:
+                RaiseClipboardChanged();
                 return IntPtr.Zero;
         }
 
