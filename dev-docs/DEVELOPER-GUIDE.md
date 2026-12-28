@@ -5031,15 +5031,42 @@ time a drag has left, there is nothing left to say.
 `Location` is in the control's own logical pixels, the same units `Paint` uses, and `Modifiers`
 reports the shift, control and alt keys held at that moment.
 
-The data on offer is an `DataObject`: a bag of values keyed by `DataFormat`. `Text`,
-`Html` and `FileDrop` are the formats the backends fill in themselves; `DataFormats.Custom` is
-there for a drag this library is not the only participant in. `GetFiles` returns absolute paths.
+The data on offer is a `DataObject`: a bag of representations keyed by `DataFormat`. The
+well-known formats are `Text`, `Html` (always a fragment, with any Windows CF_HTML envelope
+removed), `Rtf`, `ImagePng` (images normalize to PNG on read), `FileDrop` (absolute local paths),
+`UriList` (`text/uri-list` of absolute URIs, including web and `file:` URLs), and `FilePromise`
+(virtual files described by `DroppedFile`; `GetFilesOrPromises` covers both file kinds).
+`DataFormats.Custom` carries raw bytes for any other platform format the drag advertises.
+
+A platform drag backs `DataObject` with a lazy source. `Formats` and `Contains` report what the
+source advertised without reading it; a representation is read only when a handler asks for it,
+cached for the drag, and released with the drag session. The typed accessors are views over the
+same store (`GetText`, `GetHtml`, `GetRtf`, `GetImagePng`/`GetImage`, `GetFiles`, `GetUris`,
+`GetBytes`). `GetImage` decodes PNG bytes through Skia and the caller disposes the bitmap. An
+application that needs a format the library has no typed model for can read it with
+`DataFormat.Custom(nativeName)` and `GetBytes` - no drop target replacement or reflection is
+needed.
 
 | Platform | Mechanism | What a drag carries |
 | --- | --- | --- |
-| Windows | A hand-built `IDropTarget` COM object registered with `RegisterDragDrop`, since a source-generated `ComWrappers` one is not a valid call target under the loader lock OLE calls it from. It lives in the feature package, which duplicates the few OLE imports it needs | `CF_HDROP`, `CF_UNICODETEXT`, `HTML Format` |
-| macOS | The view registers `public.file-url` and `public.utf8-plain-text` and implements `NSDraggingDestination` | `NSPasteboard` file URLs (a web URL is not a file, so an image dragged out of a browser is refused), plain text |
-| Linux (GTK4) | One `GtkDropTarget` per kind of drag, both typed as text, with preload so the payload is in hand before the drop; the feature package adds them to the view's drawing area | File paths, read from the text form of the drag since a `GdkFileList` cannot be read without a portal round trip; strings |
+| Windows | A hand-built `IDropTarget` COM object registered with `RegisterDragDrop`, since a source-generated `ComWrappers` one is not a valid call target under the loader lock OLE calls it from. It lives in the feature package, which duplicates the few OLE imports it needs | `CF_HDROP`, `CF_UNICODETEXT`/`CF_TEXT`, `HTML Format` and `text/html`, `text/uri-list` and `UniformResourceLocatorW`, `PNG`/`CF_DIB`/`CF_DIBV5`/`JFIF`, RTF, `FileGroupDescriptorW`/`FileContents` promises, and enumerated registered formats as custom bytes; global-memory and stream media |
+| macOS | The view registers the pasteboard types the feature supplies and implements `NSDraggingDestination`; the feature reads the pasteboard lazily per type and honors the source's operation mask | `public.file-url` and legacy file lists, plain text, HTML, RTF, `public.url`, PNG/TIFF/JPEG/HEIC/GIF/WebP/BMP images normalized to PNG, and other pasteboard types as custom bytes |
+| Linux (GTK4) | One `Gtk.DropTarget` per kind (files, text, images); the accept signal inspects `Gdk.ContentFormats`, and reads go through `gdk_drop_read_async` with the same 2-second / 64 MiB bounds as the clipboard read | File lists (`text/uri-list`/GNOME form, with plain-text path fallback), plain text, HTML, RTF, `image/*` normalized to PNG, and other MIME types as custom bytes |
+
+HTML, URI-list, image, and custom-format parsing are shared `common/` code, so the browser-image
+case (a linked image whose plain text is the page URL while its HTML carries the image source) is
+decoded the same way on every platform. The feature also publishes `DragDropRoute.For(window)` as a
+supported low-level seam for third-party platform adapters; the built-in adapters still own the
+one native target per window.
+
+Starting an outbound drag from a Kolvir control is explicit: call `DoDragDropAsync(data, effects,
+options)` from inside an active pointer gesture. The method returns a task immediately and the
+platform adapter starts the native drag at the end of the current input dispatch (Win32 after
+`DispatchMessageW`, macOS at the tail of the view's mouse-event method, GTK4 at the tail of the
+input callback). The task completes with the final effect; `DragDropSourceOptions` supplies a drag
+image, `QueryContinueDrag`, `GiveFeedback`, and `DragEnded` callbacks. The source offers rich native
+formats and an in-process token so live `DataObject` custom values survive a local drag on every
+platform. Outbound file promises/virtual files remain a later parity item.
 
 The mechanisms themselves live in the package wherever the platform allows it, so a backend assembly
 that no application opted into carries no drag and drop code at all. Windows and Linux are in that
@@ -5058,9 +5085,12 @@ A drop is routed by hit testing, then by walking up the parents, so an `AllowDro
 drop anywhere inside it and a child that does not want the drop passes it to its parent. A control
 counts as wanting the drop when its `DragEnter` or `DragOver` answers with something other than
 `None`, so a text box that takes text but not files lets a file drop land on the panel behind it.
-The feature clamps whatever `Effect` a handler sets to the effects the drag source allowed, so a
-control cannot claim a move the source never offered. All of that routing lives in the package's own
-`DragDropRouter`, one per window: the library names none of it and keeps no state for it.
+Each adapter keeps the effects the drag source allowed from the start of the drag and passes that
+same mask on every phase, so a modifier that changes the target's choice between Copy, Move and
+Link is not clamped to the previous answer; the feature still clamps whatever `Effect` a handler
+sets to that source mask. All of that routing lives in the package's own `DragDropRouter`, one per
+window: the library names none of it and keeps no state for it. `DragDropRoute.For(window)` exposes
+the same phases publicly for third-party platform adapters.
 
 The demo turns the whole window into a drop target: dropping files prints their names on the status
 line, and dropping text prints the first sixty characters.

@@ -32,6 +32,7 @@ public sealed class DragDropWindowHook : IWindowHook
 
             case WindowPhase.Closing:
             case WindowPhase.Disposed:
+                DragDropSourceManager.CancelPendingForWindow(window);
                 DragDropRouter.Release(window);
                 break;
         }

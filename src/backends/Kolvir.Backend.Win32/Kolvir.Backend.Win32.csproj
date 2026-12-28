@@ -17,9 +17,12 @@
   </ItemGroup>
 
   <!-- The GL seam is internal on purpose. The Windows-only test assembly drives its fallback
-       decision with a fake probe; no public surface is widened for the test. -->
+       decision with a fake probe; no public surface is widened for the test. The drag and drop
+       feature reuses the clipboard's CF_HTML and DIB conversions, which are internal for the same
+       reason. -->
   <ItemGroup>
     <InternalsVisibleTo Include="Kolvir.Backend.Win32.Tests" />
+    <InternalsVisibleTo Include="Kolvir.Feature.DragDrop" />
   </ItemGroup>
 
   <!-- The diagnostic seam is internal for the same reason, and `Kolvir.Backend.Win32.HdrDiagnostics` is the

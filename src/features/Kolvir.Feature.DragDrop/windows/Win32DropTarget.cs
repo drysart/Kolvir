@@ -42,6 +42,8 @@ internal sealed unsafe class Win32DropTarget : IDropTarget
 
     private nint* _object;
     private DataObject? _data;
+    private bool _ownsData;
+    private DragDropEffects _allowedEffects;
 
     // The borrowed pointer DragEnter was handed, kept only so DragOver - which receives no data
     // object at all - can sample the same object's reference count. Nothing is ever released
@@ -110,7 +112,9 @@ internal sealed unsafe class Win32DropTarget : IDropTarget
         }
 
         ReleaseObject();
-        _data = null;
+        ReleaseData();
+        _dataObject = IntPtr.Zero;
+        _allowedEffects = DragDropEffects.None;
     }
 
     /// <summary>Drops the reference this object holds on its own COM object.</summary>
@@ -131,22 +135,27 @@ internal sealed unsafe class Win32DropTarget : IDropTarget
     {
         try
         {
+            ReleaseData();
             _dataObject = dataObject;
-            _data = Read(dataObject);
+            _allowedEffects = (DragDropEffects)effect;
+            _data = CreateDataObject(dataObject, out _ownsData);
 
-            // Sampled after the read, so the count is what the feature leaves behind for this event
-            // rather than what it is holding while it works: in a correct implementation reading the
-            // object is arithmetic-neutral and the drag's samples never move.
+            // Sampled after the source is wrapped, so the count reflects the one owned reference
+            // this target keeps for the drag; reading a representation later leaves the count alone.
             Win32DropReferenceTrace.Record(Win32DropReferenceTrace.EnterEvent, dataObject);
 
             effect = _data is null
                 ? Win32DropNativeMethods.DropEffectNone
-                : (uint)_router.DragEnter(_window.ScreenToLogical(point.X, point.Y), _data, (DragDropEffects)effect, ModifiersOf(keyState));
+                : (uint)_router.DragEnter(
+                    _window.ScreenToLogical(point.X, point.Y),
+                    _data,
+                    _allowedEffects,
+                    ModifiersOf(keyState));
         }
         catch (Exception ex)
         {
             Application.HandleNativeBoundary(ex);
-            _data = null;
+            ReleaseData();
             effect = Win32DropNativeMethods.DropEffectNone;
         }
 
@@ -166,7 +175,14 @@ internal sealed unsafe class Win32DropTarget : IDropTarget
             }
             else
             {
-                effect = (uint)_router.DragOver(_window.ScreenToLogical(point.X, point.Y), _data, (DragDropEffects)effect, ModifiersOf(keyState));
+                // OLE seeds pdwEffect on DragOver with the effect the target last returned, not
+                // with what the source allows. The source's mask is kept from DragEnter so a
+                // modifier that asks for another allowed action is not clamped to the old answer.
+                effect = (uint)_router.DragOver(
+                    _window.ScreenToLogical(point.X, point.Y),
+                    _data,
+                    _allowedEffects,
+                    ModifiersOf(keyState));
             }
         }
         catch (Exception ex)
@@ -190,37 +206,60 @@ internal sealed unsafe class Win32DropTarget : IDropTarget
             Application.HandleNativeBoundary(ex);
         }
 
-        _data = null;
+        ReleaseData();
         _dataObject = IntPtr.Zero;
+        _allowedEffects = DragDropEffects.None;
         return Win32DropNativeMethods.SOk;
     }
 
     /// <inheritdoc />
     public int Drop(IntPtr dataObject, uint keyState, Win32DropNativeMethods.POINT point, ref uint effect)
     {
+        DataObject? dropData = null;
+        var dropOwned = false;
         try
         {
-            // The data object handed to Drop is the authority: read it again rather than trusting
-            // whatever was cached at DragEnter, which a source is allowed to have replaced.
-            var data = Read(dataObject) ?? _data;
+            // The data object handed to Drop is the authority: a source is allowed to have replaced
+            // it since DragEnter. It is wrapped lazily, like the one from DragEnter.
+            dropData = dataObject != IntPtr.Zero ? CreateDataObject(dataObject, out dropOwned) : null;
+            var data = dropData ?? _data;
 
             // The second conversion of this pointer, sampled so the page can tell it apart from the
             // one at DragEnter. It is where the defect used to show first: the cached marshaller
             // released the borrowed reference on this path instead of at finalization.
             Win32DropReferenceTrace.Record(Win32DropReferenceTrace.DropEvent, dataObject);
 
+            var allowed = _allowedEffects != DragDropEffects.None
+                ? _allowedEffects
+                : (DragDropEffects)effect;
+
             effect = data is null
                 ? Win32DropNativeMethods.DropEffectNone
-                : (uint)_router.DragDrop(_window.ScreenToLogical(point.X, point.Y), data, (DragDropEffects)effect, ModifiersOf(keyState));
+                : (uint)_router.DragDrop(
+                    _window.ScreenToLogical(point.X, point.Y),
+                    data,
+                    allowed,
+                    ModifiersOf(keyState));
         }
         catch (Exception ex)
         {
             Application.HandleNativeBoundary(ex);
             effect = Win32DropNativeMethods.DropEffectNone;
         }
+        finally
+        {
+            if (dropOwned && dropData is not null && !ReferenceEquals(dropData, _data))
+            {
+                // Only a native wrapper is ours to release; a live in-process payload is owned by
+                // its drag session and must stay usable by the application.
+                dropData.Release();
+            }
 
-        _data = null;
-        _dataObject = IntPtr.Zero;
+            ReleaseData();
+            _dataObject = IntPtr.Zero;
+            _allowedEffects = DragDropEffects.None;
+        }
+
         return Win32DropNativeMethods.SOk;
     }
 
@@ -417,181 +456,36 @@ internal sealed unsafe class Win32DropTarget : IDropTarget
         return modifiers;
     }
 
-    /// <summary>Reads everything the library understands out of a dragged data object.</summary>
+    /// <summary>Wraps a borrowed <c>IDataObject</c> in a lazy data object, or resolves a live token.</summary>
     /// <remarks>
-    /// The pointer OLE passes is borrowed: the shell owns that reference and keeps using the object
-    /// for the rest of the drag, so this method must leave the count exactly as it found it.
+    /// The source takes one reference of its own and releases exactly that when the drag ends, so
+    /// the shell's borrowed reference is never touched. A local token resolves to the drag
+    /// session's live object instead, which must not be released by the target.
     /// </remarks>
-    private static unsafe DataObject? Read(IntPtr dataObject)
+    private static DataObject? CreateDataObject(IntPtr dataObject, out bool owned)
     {
-        if (dataObject == IntPtr.Zero)
+        var live = Win32DragData.TryResolveLive(dataObject);
+        if (live is not null)
         {
-            return null;
+            owned = false;
+            return live;
         }
 
-        // A wrapper takes ownership of whatever reference it is handed and releases it when it is
-        // finished, so the feature hands it one of its own rather than OLE's. Without this the
-        // wrapper believes it owns the shell's reference and decrements a count it never
-        // incremented when it is released - freeing an object the shell is still calling.
-        if (Marshal.AddRef(dataObject) <= 0)
-        {
-            return null;
-        }
-
-        // A unique wrapper is not cached and does not share a reference with any other conversion of
-        // the same pointer, which is what makes the release below deterministic. The cached wrapper
-        // ComInterfaceMarshaller returns cannot be released early at all: ComObject.FinalRelease()
-        // does nothing unless the object was created with CreateObjectFlags.UniqueInstance.
-        //
-        // Converting throws rather than returning null when the object does not answer the
-        // QueryInterface for IComDataObject, and the reference taken above is ours to give back on
-        // that path as well - otherwise a source offering an object the library cannot read leaks
-        // it. No test can reach this without a deliberately broken data object, which is why the
-        // guard lives here and the suite has no fake for it.
-        IComDataObject? com;
-        try
-        {
-            com = UniqueComInterfaceMarshaller<IComDataObject>.ConvertToManaged((void*)dataObject);
-        }
-        catch
-        {
-            Marshal.Release(dataObject);
-            throw;
-        }
-
-        if (com is null)
-        {
-            Marshal.Release(dataObject);
-            return null;
-        }
-
-        DataObject data = new();
-
-        try
-        {
-            var files = ReadFiles(com);
-            if (files.Length > 0)
-            {
-                data.SetFiles(files);
-            }
-
-            if (ReadText(com) is { Length: > 0 } text)
-            {
-                data.SetText(text);
-            }
-        }
-        finally
-        {
-            // Drops exactly the reference taken above, inside this call: OLE keeps its own, and the
-            // count the drop target samples is the same before and after every read. The runtime
-            // object behind the interface is the generated wrapper, which is always a ComObject.
-            if ((object)com is ComObject wrapper)
-            {
-                wrapper.FinalRelease();
-            }
-        }
-
-        // An empty object is still a drag: the source may be offering a format the library has no
-        // model for, and the handlers are the ones that decide whether that is useful.
-        return data;
+        var source = Win32DragData.TryCreate(dataObject);
+        owned = source is not null;
+        return source is null ? null : DataObject.FromSource(source);
     }
 
-    /// <summary>Reads the dropped files, if the source offers any.</summary>
-    private static string[] ReadFiles(IComDataObject com)
+    /// <summary>Releases the drag's data object and its platform source, if any.</summary>
+    private void ReleaseData()
     {
-        var format = FormatOf(Win32DropNativeMethods.CfHDrop);
-
-        if (com.GetData(format, out var medium) != Win32DropNativeMethods.SOk)
+        var data = _data;
+        var owned = _ownsData;
+        _data = null;
+        _ownsData = false;
+        if (owned)
         {
-            return [];
-        }
-
-        try
-        {
-            if (medium.Tymed != Win32DropInterfaces.TymedHGlobal || medium.Handle == IntPtr.Zero)
-            {
-                return [];
-            }
-
-            var count = Win32DropNativeMethods.DragQueryFileW(medium.Handle, Win32DropInterfaces.DragQueryFileCount, null, 0);
-            if (count == 0)
-            {
-                return [];
-            }
-
-            var files = new string[count];
-            var found = 0;
-
-            for (uint index = 0; index < count; index++)
-            {
-                var length = Win32DropNativeMethods.DragQueryFileW(medium.Handle, index, null, 0);
-                if (length == 0)
-                {
-                    continue;
-                }
-
-                var buffer = new char[length + 1];
-                if (Win32DropNativeMethods.DragQueryFileW(medium.Handle, index, buffer, (uint)buffer.Length) == 0)
-                {
-                    continue;
-                }
-
-                files[found++] = new string(buffer, 0, (int)length);
-            }
-
-            return found == count ? files : files[..found];
-        }
-        finally
-        {
-            Win32DropNativeMethods.ReleaseStgMedium(ref medium);
+            data?.Release();
         }
     }
-
-    /// <summary>Reads the dragged text, if the source offers any.</summary>
-    private static string? ReadText(IComDataObject com)
-    {
-        var format = FormatOf(Win32DropNativeMethods.CfUnicodeText);
-
-        if (com.GetData(format, out var medium) != Win32DropNativeMethods.SOk)
-        {
-            return null;
-        }
-
-        try
-        {
-            if (medium.Tymed != Win32DropInterfaces.TymedHGlobal || medium.Handle == IntPtr.Zero)
-            {
-                return null;
-            }
-
-            var pointer = Win32DropNativeMethods.GlobalLock(medium.Handle);
-            if (pointer == IntPtr.Zero)
-            {
-                return null;
-            }
-
-            try
-            {
-                return Marshal.PtrToStringUni(pointer);
-            }
-            finally
-            {
-                Win32DropNativeMethods.GlobalUnlock(medium.Handle);
-            }
-        }
-        finally
-        {
-            Win32DropNativeMethods.ReleaseStgMedium(ref medium);
-        }
-    }
-
-    /// <summary>Builds the request for one clipboard format, rendered as global memory.</summary>
-    private static FORMATETC FormatOf(uint clipboardFormat) =>
-        new()
-        {
-            cfFormat = (ushort)clipboardFormat,
-            dwAspect = Win32DropInterfaces.DvAspectContent,
-            lindex = -1,
-            tymed = Win32DropInterfaces.TymedHGlobal,
-        };
 }

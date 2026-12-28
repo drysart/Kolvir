@@ -22,6 +22,12 @@ internal static class Win32DropInterfaces
     /// <summary>The <c>IID_IDropTarget</c> identifier.</summary>
     internal static readonly Guid DropTargetId = new("00000122-0000-0000-C000-000000000046");
 
+    /// <summary>The <c>IID_IDropSource</c> identifier.</summary>
+    internal static readonly Guid DropSourceId = new("00000127-0000-0000-C000-000000000046");
+
+    /// <summary>The <c>IID_IEnumFORMATETC</c> identifier.</summary>
+    internal static readonly Guid EnumFormatEtcId = new("00000103-0000-0000-C000-000000000046");
+
     /// <summary>The <c>IID_IUnknown</c> identifier.</summary>
     internal static readonly Guid UnknownId = new("00000000-0000-0000-C000-000000000046");
 

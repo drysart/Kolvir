@@ -122,6 +122,12 @@ public sealed class Gtk4SkiaView : IDisposable
     private int _deferredRepaints;
     private bool _disposed;
 
+    /// <summary>True while a pointer press/move callback is dispatching into the host.</summary>
+    private bool _inDragGesture;
+
+    /// <summary>An outbound drag waiting to start at the tail of the current GTK input callback.</summary>
+    private PendingDragStart? _pendingDragStart;
+
     /// <summary>
     /// The last pointer position GTK reported. The scroll signal carries a delta but no position,
     /// so the wheel has to be routed to wherever the pointer was last seen.
@@ -508,6 +514,7 @@ public sealed class Gtk4SkiaView : IDisposable
         }
 
         _disposed = true;
+        _pendingDragStart = null;
 
         Theme.RemoveChangedHandler(OnThemeChanged);
         Host.RemoveInvalidatedHandler(OnHostInvalidated);
@@ -1129,15 +1136,18 @@ public sealed class Gtk4SkiaView : IDisposable
             args.Y,
             gesture.GetCurrentEventTime());
 
-        Host.ProcessMouseDown(
-            _pointer,
-            button,
-            Gtk4KeyMap.MapModifiers(gesture.GetCurrentEventState()),
-            Math.Max(args.NPress, 1));
+        DispatchDragGesture(() =>
+        {
+            Host.ProcessMouseDown(
+                _pointer,
+                button,
+                Gtk4KeyMap.MapModifiers(gesture.GetCurrentEventState()),
+                Math.Max(args.NPress, 1));
 
-        // This is the click that repositioned the caret. The focus-in above can still have pushed
-        // the previous control's caret, so the location is refreshed once the control has it.
-        MoveImCursor();
+            // This is the click that repositioned the caret. The focus-in above can still have pushed
+            // the previous control's caret, so the location is refreshed once the control has it.
+            MoveImCursor();
+        });
     }
 
     private void OnReleased(Gtk.GestureClick gesture, Gtk.GestureClick.ReleasedSignalArgs args)
@@ -1145,6 +1155,7 @@ public sealed class Gtk4SkiaView : IDisposable
         // The grab this release ends is the one a drag would have used, so it stops being usable
         // here rather than at the next unrelated event.
         LastPress = null;
+        _pendingDragStart = null;
 
         var button = ToMouseButton(gesture.GetCurrentButton());
         if (button == MouseButtons.None)
@@ -1206,14 +1217,95 @@ public sealed class Gtk4SkiaView : IDisposable
     private void OnCancelled(Gtk.Gesture gesture, Gtk.Gesture.CancelSignalArgs args)
     {
         LastPress = null;
+        _pendingDragStart = null;
         Host.ProcessCaptureLost();
     }
 
     private void OnMotion(Gtk.EventControllerMotion sender, Gtk.EventControllerMotion.MotionSignalArgs args)
     {
         _pointer = new SKPoint((float)args.X, (float)args.Y);
-        Host.ProcessMouseMove(_pointer);
+
+        if (LastPress is not null)
+        {
+            DispatchDragGesture(() => Host.ProcessMouseMove(_pointer));
+        }
+        else
+        {
+            Host.ProcessMouseMove(_pointer);
+        }
     }
+
+    /// <summary>
+    /// Queues an outbound drag for the tail of the current press/motion callback, after all Kolvir
+    /// application code has returned and while the GDK device/surface context is still live.
+    /// </summary>
+    internal bool TryQueueDragStart(Action<Gtk4DragStartContext> start)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+
+        if (_disposed
+            || _pendingDragStart is not null
+            || !_inDragGesture
+            || LastPress is not { Device: { } device } press)
+        {
+            return false;
+        }
+
+        var surface = _area.GetNative()?.GetSurface();
+        if (surface is null)
+        {
+            return false;
+        }
+
+        _pendingDragStart = new PendingDragStart(
+            start,
+            new Gtk4DragStartContext(surface, device, press.X, press.Y, press.Button, press.Time));
+        return true;
+    }
+
+    /// <summary>Releases the click gesture after GDK has taken the pointer for an outbound drag.</summary>
+    internal void ReleasePressForDrag() => ReleasePressToPlatform();
+
+    private void DispatchDragGesture(Action dispatch)
+    {
+        var previous = _inDragGesture;
+        _inDragGesture = true;
+        try
+        {
+            dispatch();
+        }
+        finally
+        {
+            ServicePendingDrag();
+            _inDragGesture = previous;
+        }
+    }
+
+    private void ServicePendingDrag()
+    {
+        var pending = _pendingDragStart;
+        if (pending is null)
+        {
+            return;
+        }
+
+        _pendingDragStart = null;
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            pending.Start(pending.Context);
+        }
+        catch (Exception ex)
+        {
+            Application.HandleNativeBoundary(ex);
+        }
+    }
+
+    private sealed record PendingDragStart(Action<Gtk4DragStartContext> Start, Gtk4DragStartContext Context);
 
     private void OnLeave(Gtk.EventControllerMotion sender, EventArgs args) => Host.ProcessMouseLeave();
 

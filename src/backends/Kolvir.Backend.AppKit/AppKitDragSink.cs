@@ -1,3 +1,6 @@
+using AppKit;
+using Foundation;
+using ObjCRuntime;
 using SkiaSharp;
 
 namespace Kolvir.Backend.AppKit;
@@ -23,43 +26,141 @@ public enum AppKitDragEffect
 }
 
 /// <summary>
-/// What a drag over the view carries: the files or text its pasteboard offered, the actions its
+/// A lazy reader over the pasteboard of a drag over the view: the types it offered, the actions the
 /// source allows, and the modifier keys that were down.
 /// </summary>
 /// <remarks>
-/// AppKit hands the payload over once, at the moment the drag enters, and the later calls only move
-/// it. The pointer is therefore passed alongside this on every call rather than held here.
+/// AppKit hands the pasteboard over at drag enter and keeps it valid for the drag, so the payload
+/// holds the pasteboard and reads a type only when the feature asks for it. That keeps a drag that
+/// carries a large image or a promised file from reading anything until a handler needs it.
 /// </remarks>
-public readonly struct AppKitDragPayload
+public sealed class AppKitDragPayload
 {
-    /// <summary>Creates a payload.</summary>
-    /// <param name="files">The full paths of the files the drag carries, or an empty array.</param>
-    /// <param name="text">The plain text the drag carries, or null.</param>
+    private readonly NSPasteboard _pasteboard;
+
+    /// <summary>Creates a payload over a dragged pasteboard.</summary>
+    /// <param name="pasteboard">The pasteboard AppKit reports for the drag.</param>
+    /// <param name="types">The pasteboard types the drag offers.</param>
     /// <param name="allowedEffects">What the drag source allows the view to do.</param>
     /// <param name="modifiers">The modifier keys held down.</param>
     public AppKitDragPayload(
-        string[] files,
-        string? text,
+        NSPasteboard pasteboard,
+        IReadOnlyList<string> types,
         AppKitDragEffect allowedEffects,
         Modifiers modifiers)
     {
-        Files = files;
-        Text = text;
+        ArgumentNullException.ThrowIfNull(pasteboard);
+        ArgumentNullException.ThrowIfNull(types);
+        _pasteboard = pasteboard;
+        Types = types;
         AllowedEffects = allowedEffects;
         Modifiers = modifiers;
     }
 
-    /// <summary>The full paths of the files the drag carries, or an empty array.</summary>
-    public string[] Files { get; }
-
-    /// <summary>The plain text the drag carries, or null.</summary>
-    public string? Text { get; }
+    /// <summary>The pasteboard types the drag offers.</summary>
+    public IReadOnlyList<string> Types { get; }
 
     /// <summary>What the drag source allows the view to do.</summary>
     public AppKitDragEffect AllowedEffects { get; }
 
     /// <summary>The modifier keys held down.</summary>
     public Modifiers Modifiers { get; }
+
+    /// <summary>Reads one pasteboard type as bytes, or null when it is absent.</summary>
+    /// <param name="type">The pasteboard type.</param>
+    public byte[]? ReadBytes(string type)
+    {
+        try
+        {
+            var data = _pasteboard.GetDataForType(type);
+            return data is null || data.Length.ToUInt64() == 0 ? null : data.ToArray();
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Reads one pasteboard type as a string, or null when it is absent.</summary>
+    /// <param name="type">The pasteboard type.</param>
+    public string? ReadString(string type)
+    {
+        try
+        {
+            return _pasteboard.GetStringForType(type);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The absolute URLs the pasteboard carries, file and web alike.</summary>
+    public IReadOnlyList<string> ReadUrls()
+    {
+        var urls = new List<string>();
+        try
+        {
+            var objects = _pasteboard.ReadObjectsForClasses([new Class(typeof(NSUrl))], null!);
+            if (objects is not null)
+            {
+                foreach (var value in objects)
+                {
+                    if (value is NSUrl { AbsoluteString: { Length: > 0 } absolute })
+                    {
+                        urls.Add(absolute);
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // The pasteboard may have gone away with the drag.
+        }
+
+        return urls;
+    }
+
+    /// <summary>The full paths of the local files the drag carries.</summary>
+    public IReadOnlyList<string> ReadFilePaths()
+    {
+        var paths = new List<string>();
+        try
+        {
+            var objects = _pasteboard.ReadObjectsForClasses([new Class(typeof(NSUrl))], null!);
+            if (objects is not null)
+            {
+                foreach (var value in objects)
+                {
+                    if (value is NSUrl { IsFileUrl: true, Path: { Length: > 0 } path })
+                    {
+                        paths.Add(path);
+                    }
+                }
+            }
+
+            if (paths.Count == 0 && _pasteboard.GetPropertyListForType("NSFilenamesPboardType") is NSArray legacy)
+            {
+                foreach (var value in legacy)
+                {
+                    if (value is NSString text)
+                    {
+                        var path = (string)text;
+                        if (!string.IsNullOrEmpty(path))
+                        {
+                            paths.Add(path);
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // The pasteboard may have gone away with the drag.
+        }
+
+        return paths;
+    }
 }
 
 /// <summary>
@@ -79,6 +180,9 @@ public readonly struct AppKitDragPayload
 /// </remarks>
 public interface IAppKitDragSink
 {
+    /// <summary>The pasteboard types the view should register for, from the feature's formats.</summary>
+    IReadOnlyList<string> DraggedTypes { get; }
+
     /// <summary>Reports a drag entering the view, and what a drop there would do.</summary>
     /// <param name="location">The pointer, in the view's own coordinates.</param>
     /// <param name="payload">What the drag carries.</param>

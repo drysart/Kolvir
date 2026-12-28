@@ -56,9 +56,6 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
     /// <summary>The pasteboard type of dragged plain text.</summary>
     private const string PlainTextType = "public.utf8-plain-text";
 
-    /// <summary>The effects a drop offers the drag source.</summary>
-    private const AppKitDragEffect DragEffects = AppKitDragEffect.Copy | AppKitDragEffect.Move;
-
     /// <summary>The pasteboard types this view is registered to receive as a drag destination.</summary>
     private static readonly string[] DragTypes = [FileUrlType, PlainTextType];
 
@@ -103,6 +100,12 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
     private int _deferredRepaints;
     private AppKitDragPayload? _dragPayload;
     private IAppKitDragSink? _dragSink;
+
+    /// <summary>The mouse event currently dispatching into the host, for outbound drag start timing.</summary>
+    private NSEvent? _activeDragEvent;
+
+    /// <summary>An outbound drag waiting to start at the tail of the current native event.</summary>
+    private Action<NSEvent>? _pendingDragStart;
 
     /// <summary>
     /// True while the press in flight was handed to the window server's drag, whose release may
@@ -201,7 +204,8 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
             }
             else
             {
-                RegisterForDraggedTypes(DragTypes);
+                var types = value.DraggedTypes;
+                RegisterForDraggedTypes(types is { Count: > 0 } ? types.ToArray() : DragTypes);
             }
         }
     }
@@ -786,12 +790,17 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
         _pressHandedOff = false;
 
         Window?.MakeFirstResponder(this);
-        _host.ProcessMouseDown(PointFrom(theEvent), MouseButtons.Left, ModifiersFrom(theEvent), ClickCountFrom(theEvent));
-        InvalidateCaretCoordinates();
+        DispatchDragGestureEvent(theEvent, () =>
+        {
+            _host.ProcessMouseDown(PointFrom(theEvent), MouseButtons.Left, ModifiersFrom(theEvent), ClickCountFrom(theEvent));
+            InvalidateCaretCoordinates();
+        });
     }
 
     public override void MouseUp(NSEvent theEvent)
     {
+        _pendingDragStart = null;
+
         // A press that became a platform window drag ended with the platform. AppKit says a
         // mouse-up may not get sent after performWindowDragWithEvent:, and one that does arrive
         // belongs to a gesture the UI no longer owns, so it is not routed.
@@ -805,7 +814,8 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
         InvalidateCaretCoordinates();
     }
 
-    public override void MouseDragged(NSEvent theEvent) => MoveTo(theEvent);
+    public override void MouseDragged(NSEvent theEvent) =>
+        DispatchDragGestureEvent(theEvent, () => MoveTo(theEvent));
 
     public override void MouseMoved(NSEvent theEvent) => MoveTo(theEvent);
 
@@ -833,15 +843,27 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
     /// </remarks>
     internal void NotifyPointerHandedOff()
     {
+        _pendingDragStart = null;
         _pressHandedOff = true;
         _host.ProcessCaptureLost();
     }
 
-    public override void RightMouseDown(NSEvent theEvent) =>
-        _host.ProcessMouseDown(PointFrom(theEvent), MouseButtons.Right, ModifiersFrom(theEvent), ClickCountFrom(theEvent));
+    public override void RightMouseDown(NSEvent theEvent)
+    {
+        _pressHandedOff = false;
+        DispatchDragGestureEvent(theEvent, () =>
+            _host.ProcessMouseDown(PointFrom(theEvent), MouseButtons.Right, ModifiersFrom(theEvent), ClickCountFrom(theEvent)));
+    }
 
     public override void RightMouseUp(NSEvent theEvent)
     {
+        _pendingDragStart = null;
+        if (_pressHandedOff)
+        {
+            _pressHandedOff = false;
+            return;
+        }
+
         var point = PointFrom(theEvent);
         _host.ProcessMouseUp(point, MouseButtons.Right, ModifiersFrom(theEvent));
 
@@ -850,13 +872,91 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
         _host.ProcessContextMenu(point);
     }
 
-    public override void OtherMouseDown(NSEvent theEvent) =>
-        _host.ProcessMouseDown(PointFrom(theEvent), MouseButtons.Middle, ModifiersFrom(theEvent), ClickCountFrom(theEvent));
+    public override void OtherMouseDown(NSEvent theEvent)
+    {
+        _pressHandedOff = false;
+        DispatchDragGestureEvent(theEvent, () =>
+            _host.ProcessMouseDown(PointFrom(theEvent), MouseButtons.Middle, ModifiersFrom(theEvent), ClickCountFrom(theEvent)));
+    }
 
-    public override void OtherMouseUp(NSEvent theEvent) =>
+    public override void OtherMouseUp(NSEvent theEvent)
+    {
+        _pendingDragStart = null;
+        if (_pressHandedOff)
+        {
+            _pressHandedOff = false;
+            return;
+        }
+
         _host.ProcessMouseUp(PointFrom(theEvent), MouseButtons.Middle, ModifiersFrom(theEvent));
+    }
 
-    public override void OtherMouseDragged(NSEvent theEvent) => MoveTo(theEvent);
+    public override void OtherMouseDragged(NSEvent theEvent) =>
+        DispatchDragGestureEvent(theEvent, () => MoveTo(theEvent));
+
+    /// <summary>
+    /// Queues an outbound drag to start after the current mouse event has finished dispatching
+    /// into Kolvir application code. Returns false when no pointer gesture event is active.
+    /// </summary>
+    internal bool TryQueueDragStart(Action<NSEvent> start)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+
+        if (_disposed
+            || _pendingDragStart is not null
+            || _activeDragEvent is not { } active
+            || !IsDragGestureEvent(active)
+            || NSEvent.CurrentPressedMouseButtons == UIntPtr.Zero)
+        {
+            return false;
+        }
+
+        _pendingDragStart = start;
+        return true;
+    }
+
+    /// <summary>Runs <paramref name="dispatch"/> for a mouse gesture event, then services a pending drag.</summary>
+    private void DispatchDragGestureEvent(NSEvent theEvent, Action dispatch)
+    {
+        var previous = _activeDragEvent;
+        _activeDragEvent = theEvent;
+        try
+        {
+            dispatch();
+        }
+        finally
+        {
+            ServicePendingDrag(theEvent);
+            _activeDragEvent = previous;
+        }
+    }
+
+    private void ServicePendingDrag(NSEvent theEvent)
+    {
+        var start = _pendingDragStart;
+        if (start is null)
+        {
+            return;
+        }
+
+        _pendingDragStart = null;
+        try
+        {
+            start(theEvent);
+        }
+        catch (Exception ex)
+        {
+            Application.HandleNativeBoundary(ex);
+        }
+    }
+
+    private static bool IsDragGestureEvent(NSEvent theEvent) => theEvent.Type is
+        NSEventType.LeftMouseDown
+        or NSEventType.LeftMouseDragged
+        or NSEventType.RightMouseDown
+        or NSEventType.RightMouseDragged
+        or NSEventType.OtherMouseDown
+        or NSEventType.OtherMouseDragged;
 
     /// <summary>
     /// How far one line of wheel scroll moves, in points. AppKit's own line height is ten points -
@@ -1599,18 +1699,18 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
         }
 
         _dragPayload = payload;
-        return ToOperation(_dragSink.DragEntered(PointFrom(sender), payload.Value));
+        return ToOperation(_dragSink.DragEntered(PointFrom(sender), payload));
     }
 
     /// <summary>Called as a drag moves over the view, and says what a drop there would do.</summary>
     public override NSDragOperation DraggingUpdated(INSDraggingInfo sender)
     {
-        if (_dragPayload is not { } payload || _dragSink is null)
+        if (_dragPayload is null || _dragSink is null)
         {
             return NSDragOperation.None;
         }
 
-        return ToOperation(_dragSink.DragUpdated(PointFrom(sender), payload));
+        return ToOperation(_dragSink.DragUpdated(PointFrom(sender), _dragPayload));
     }
 
     /// <summary>Called when the drag leaves the view without being dropped.</summary>
@@ -1634,12 +1734,12 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
         var payload = ReadDragPayload(sender) ?? _dragPayload;
         _dragPayload = null;
 
-        if (payload is not { } drop || _dragSink is null)
+        if (payload is null || _dragSink is null)
         {
             return false;
         }
 
-        return _dragSink.Dropped(PointFrom(sender), drop) != AppKitDragEffect.None;
+        return _dragSink.Dropped(PointFrom(sender), payload) != AppKitDragEffect.None;
     }
 
     /// <summary>
@@ -1665,6 +1765,8 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
 
             _metal?.Dispose();
             _metal = null;
+            _pendingDragStart = null;
+            _activeDragEvent = null;
 
             ReleaseBuffer();
 
@@ -1761,46 +1863,59 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
     }
 
     /// <summary>
-    /// Reads whatever the dragged pasteboard offers that the library understands. Files come first
-    /// because a file drag also carries its name as text, and the file is the more useful of the
-    /// two.
+    /// Wraps the dragged pasteboard in a lazy payload. The types and source operation mask are read
+    /// now; the representations themselves stay on the pasteboard until a handler asks for one.
     /// </summary>
-    /// <remarks>
-    /// Only file URLs count as files. A web URL is also an <see cref="NSUrl"/>, and its
-    /// <see cref="NSUrl.Path"/> is the URL's path rather than anything on disk, so an image dragged
-    /// out of a browser would otherwise arrive as a "file" called <c>/images/logo.png</c>.
-    /// </remarks>
     private static AppKitDragPayload? ReadDragPayload(INSDraggingInfo sender)
     {
         try
         {
             var pasteboard = sender.DraggingPasteboard;
-            var objects = pasteboard.ReadObjectsForClasses([new Class(typeof(NSUrl))], null!);
-            string[] paths = objects is null
-                ? []
-                :
-                [
-                    .. objects
-                        .OfType<NSUrl>()
-                        .Where(url => url.IsFileUrl)
-                        .Select(url => url.Path ?? string.Empty)
-                        .Where(path => path.Length > 0),
-                ];
-
-            if (paths.Length > 0)
+            var types = pasteboard.Types;
+            if (types is null || types.Length == 0)
             {
-                return new AppKitDragPayload(paths, null, DragEffects, DragModifiers());
+                return null;
             }
 
-            return pasteboard.GetStringForType(PlainTextType) is { Length: > 0 } text
-                ? new AppKitDragPayload([], text, DragEffects, DragModifiers())
-                : null;
+            return new AppKitDragPayload(
+                pasteboard,
+                types,
+                FromOperation(sender.DraggingSourceOperationMask),
+                DragModifiers());
         }
         catch (Exception ex)
         {
             Trace($"reading the dragged data failed: {ex.GetType().Name}: {ex.Message}");
             return null;
         }
+    }
+
+    /// <summary>Maps the source's allowed AppKit operations onto the backend's effect bits.</summary>
+    private static AppKitDragEffect FromOperation(NSDragOperation operation)
+    {
+        var effect = AppKitDragEffect.None;
+
+        if ((operation & NSDragOperation.Copy) != 0)
+        {
+            effect |= AppKitDragEffect.Copy;
+        }
+
+        if ((operation & NSDragOperation.Move) != 0)
+        {
+            effect |= AppKitDragEffect.Move;
+        }
+
+        if ((operation & NSDragOperation.Link) != 0)
+        {
+            effect |= AppKitDragEffect.Link;
+        }
+
+        if (effect == AppKitDragEffect.None && operation != NSDragOperation.None)
+        {
+            effect = AppKitDragEffect.Copy;
+        }
+
+        return effect;
     }
 
     /// <summary>Reads the modifier keys that are down right now, which AppKit keeps on the event.</summary>
@@ -1817,7 +1932,12 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
             return NSDragOperation.Move;
         }
 
-        return (effect & AppKitDragEffect.Copy) != 0 ? NSDragOperation.Copy : NSDragOperation.None;
+        if ((effect & AppKitDragEffect.Copy) != 0)
+        {
+            return NSDragOperation.Copy;
+        }
+
+        return (effect & AppKitDragEffect.Link) != 0 ? NSDragOperation.Link : NSDragOperation.None;
     }
 
     private static Modifiers ModifiersFrom(NSEvent theEvent) => AppKitKeyMap.ToModifiers(theEvent.ModifierFlags);
