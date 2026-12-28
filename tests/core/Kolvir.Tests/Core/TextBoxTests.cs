@@ -560,6 +560,112 @@ public sealed class TextBoxTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void AScrollBarInsideAMultiLineFieldShowsTheArrowCursor()
+    {
+        TestFont.Pin();
+        var text = string.Join("\n", Enumerable.Repeat("a line of text", 20));
+        var multiline = new TextBox(text) { Multiline = true };
+        using var scene = Box(text, out var box, multiline);
+        scene.Paint();
+
+        var bar = box.MultilineFeature?.VerticalScrollBar;
+        Assert.IsNotNull(bar, "the overflowing field should have a vertical bar");
+        var origin = bar.GetPositionInHost();
+        var overThumb = new SKPoint(origin.X + bar.ThumbRect.MidX, origin.Y + bar.ThumbRect.MidY);
+
+        scene.Host.ProcessMouseMove(overThumb);
+        Assert.AreEqual(Cursor.Default, scene.Host.Cursor, "the scrollbar shows the arrow, not the text cursor");
+
+        scene.Host.ProcessMouseMove(new SKPoint(8f, 8f));
+        Assert.AreEqual(Cursor.IBeam, scene.Host.Cursor, "the text area still shows the I-beam");
+    }
+
+    [TestMethod]
+    public void RepeatingLayoutReusesTheWrappedLines()
+    {
+        TestFont.Pin();
+        var text = string.Join(" ", Enumerable.Repeat("a wrapped sentence that takes more than one line.", 30));
+        var multiline = new TextBox(text) { Multiline = true, Dock = DockStyle.Fill };
+        var root = new Panel();
+        root.Controls.Add(multiline);
+        using var scene = HeadlessScene.Create(root, 200f, 120f);
+        scene.Paint();
+
+        var feature = (TextBoxMultiline)multiline.MultilineFeature!;
+        int builds = feature.LineBuildCount;
+        Assert.IsTrue(builds > 0, "the first layout should have split the text into lines");
+
+        root.PerformLayout();
+        root.PerformLayout();
+        scene.Paint();
+        Assert.AreEqual(builds, feature.LineBuildCount, "a pass that changed none of the inputs reuses the cached lines");
+
+        multiline.Text = text.Replace("wrapped", "longer");
+        scene.Paint();
+        Assert.IsTrue(feature.LineBuildCount > builds, "a text change rebuilds the lines");
+        builds = feature.LineBuildCount;
+
+        scene.Resize(260f, 120f);
+        scene.Paint();
+        Assert.IsTrue(feature.LineBuildCount > builds, "a width change rebuilds the lines");
+    }
+
+    [TestMethod]
+    public void SelectionRectsOfAScrolledMultiLineFieldStayInsideTheViewport()
+    {
+        TestFont.Pin();
+        var text = string.Join("\n", Enumerable.Repeat("a line of text", 30));
+        var multiline = new TextBox(text) { Multiline = true };
+        using var scene = Box(text, out var box, multiline);
+        scene.Paint();
+
+        box.SelectAll();
+        var feature = (TextBoxMultiline)box.MultilineFeature!;
+        feature.ScrollTo(box, box.Viewport, 0f, 105f, ScrollCause.Programmatic);
+
+        var rects = new List<SKRect>();
+        box.GetSelectionRects(0, text.Length, rects);
+
+        Assert.IsTrue(rects.Count > 0, "the scrolled selection should have visible rectangles");
+        Assert.IsTrue(
+            rects.Count < text.Split('\n').Length,
+            "lines outside the viewport should not produce rectangles");
+
+        var area = box.Viewport.Text;
+        foreach (var rect in rects)
+        {
+            Assert.IsTrue(
+                rect.Bottom > area.Top + 0.01f && rect.Top < area.Bottom - 0.01f,
+                $"rect {rect} should be inside the text viewport {area}");
+        }
+
+        Assert.AreEqual(area.Top, rects[0].Top, 0.5f, "the first visible line is clipped at the top of the viewport");
+        Assert.AreEqual(area.Bottom, rects[^1].Bottom, 0.5f, "the last visible line is clipped at the bottom of the viewport");
+    }
+
+    [TestMethod]
+    public void SelectionRectsMeasureThePartialEndsOfAMultiLineSelection()
+    {
+        TestFont.Pin();
+        const string content = "hello world\nsecond line";
+        var multiline = new TextBox(content) { Multiline = true };
+        using var scene = Box(content, out var box, multiline);
+        scene.Paint();
+
+        int start = 2;
+        int end = content.IndexOf("second", StringComparison.Ordinal) + 3;
+        var rects = new List<SKRect>();
+        box.GetSelectionRects(start, end - start, rects);
+
+        Assert.AreEqual(2, rects.Count, "the selection crosses the line break and yields one rect per line");
+        var area = box.Viewport.Text;
+        Assert.IsTrue(rects[0].Left > area.Left, "the first line is selected from inside the line");
+        Assert.IsTrue(rects[0].Right < area.Right, "and stops before the line's end");
+        Assert.AreEqual(area.Left, rects[1].Left, 0.5f, "the second line is selected from its start");
+        Assert.IsTrue(rects[1].Right > rects[1].Left && rects[1].Right < area.Right, "and stops inside the line");
+    }
+
+    [TestMethod]
     public void TypingOverASelectionReplacesIt()
     {
         using var scene = Box("one two three", out var box);

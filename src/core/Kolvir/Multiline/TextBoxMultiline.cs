@@ -50,19 +50,13 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
     // assignment at the text box in the walk and keeps a nearer container from beating it.
     private ScrollbarThemeState _scrollbarTheme = ScrollbarThemeState.Inherited;
 
-    private List<TextLine>? _lines;
-    private string? _linesText;
-    private Font? _linesFont;
-
-    /// <summary>
-    /// The resolution epoch the line breaks were measured under. A registration or unregistration
-    /// changes what a description resolves to without changing the description, so the font alone is
-    /// not enough to say the cached lines are still right.
-    /// </summary>
-    private int _linesFontEpoch = -1;
-    private char? _linesMask;
-    private float _linesWidth = float.NaN;
-    private bool _linesWrap;
+    // The lines the text was last split into for the content width, and the description they were
+    // built from: the same state is reused by layout, painting, hit testing and the caret until one
+    // of the inputs changes. The measure cache is separate because a measure wraps at the preferred
+    // width, which is not the box's own width, and sharing one slot would make a laid-out box
+    // re-wrap on every frame a parent measured it.
+    private readonly LineCache _contentLines = new();
+    private readonly LineCache _measureLines = new();
     private bool _wordWrap = true;
     private float? _preferredX;
     private int _preferredIndex = -1;
@@ -75,6 +69,9 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
         _textBox = textBox;
         _scroll = new ScrollBars(textBox);
     }
+
+    /// <summary>How many times the text has been split into visual lines; the line cache's observable.</summary>
+    internal int LineBuildCount { get; private set; }
 
     /// <summary>Turns multi-line editing on for <paramref name="textBox"/>, which must not have it yet.</summary>
     public static void Attach(TextBox textBox)
@@ -274,7 +271,7 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
     public SKSize Measure(TextBox textBox, TextBoxViewport viewport, SKSize availableSize)
     {
         float width = availableSize.Width > 0f ? MathF.Min(availableSize.Width, PreferredWidth) : PreferredWidth;
-        var lines = BuildLines(width, _wordWrap);
+        var lines = GetLines(_measureLines, width, _wordWrap);
 
         float widest = 0f;
         foreach (var line in lines)
@@ -351,7 +348,8 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
         {
             paint.Color = textBox.EffectiveEnabled ? textBox.EffectiveForeColor : Theme.DisabledForeground;
 
-            for (int i = 0; i < lines.Count; i++)
+            var (firstLine, lastLine) = VisibleLines(lines.Count, content.Height, offset.Y, lineHeight);
+            for (int i = firstLine; i <= lastLine; i++)
             {
                 var line = lines[i];
                 if (line.End <= line.Start)
@@ -468,17 +466,37 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
 
         int selectionStart = Math.Clamp(start, 0, textBox.Text.Length);
         int selectionEnd = Math.Clamp(start + length, 0, textBox.Text.Length);
-        if (selectionEnd <= selectionStart)
+        if (selectionEnd <= selectionStart || lines.Count == 0)
         {
             return;
         }
 
         float lineHeight = font.LineHeight;
+        if (lineHeight <= 0f)
+        {
+            return;
+        }
 
-        for (int i = 0; i < lines.Count; i++)
+        // Only the lines the viewport shows can contribute a rectangle - every other line clamps
+        // away - so a selection covering a whole document measures the visible band rather than
+        // every line in the document on every frame.
+        var (firstVisible, lastVisible) = VisibleLines(lines.Count, content.Height, offset.Y, lineHeight);
+        if (firstVisible > lastVisible)
+        {
+            return;
+        }
+
+        int firstLine = Math.Max(LineOfIndex(lines, selectionStart), firstVisible);
+
+        for (int i = firstLine; i <= lastVisible; i++)
         {
             var line = lines[i];
-            if (selectionEnd <= line.Start || selectionStart > line.End)
+            if (selectionEnd <= line.Start)
+            {
+                break;
+            }
+
+            if (selectionStart > line.End)
             {
                 continue;
             }
@@ -486,8 +504,10 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
             int from = TextCluster.Snap(display, Math.Max(selectionStart, line.Start));
             int to = TextCluster.Snap(display, Math.Min(selectionEnd, line.End));
 
-            float left = MeasureWidth(font, display, line.Start, from);
-            float right = MeasureWidth(font, display, line.Start, to);
+            // The interior lines of a selection start at the line's own edge and end at its own
+            // edge, so their widths are already known and need no measurement.
+            float left = from <= line.Start ? 0f : MeasureWidth(font, display, line.Start, from);
+            float right = to >= line.End ? line.Width : MeasureWidth(font, display, line.Start, to);
 
             // A selected line break is drawn as a small block past the end of its line, so the
             // break is visibly part of the selection. A soft wrap has no character there, so it
@@ -677,9 +697,8 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
     /// <inheritdoc />
     public void Dispose()
     {
-        _lines = null;
-        _linesText = null;
-        _linesFont = null;
+        _contentLines.Clear();
+        _measureLines.Clear();
         _scroll.Dispose();
     }
 
@@ -694,8 +713,7 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
             return SKSize.Empty;
         }
 
-        var lines = BuildLines(area.Width, _wordWrap);
-        CacheLines(lines, area.Width, _wordWrap);
+        var lines = GetLines(_contentLines, area.Width, _wordWrap);
 
         float widest = 0f;
         foreach (var line in lines)
@@ -723,34 +741,39 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
             width = float.PositiveInfinity;
         }
 
-        var font = _textBox.EffectiveFont;
-        char? mask = MaskOf();
-        bool current =
-            _lines is not null &&
-            ReferenceEquals(_linesText, _textBox.Text) &&
-            _linesFontEpoch == FontManager.Epoch &&
-            font.Equals(_linesFont) &&
-            _linesMask == mask &&
-            _linesWrap == _wordWrap &&
-            MathF.Abs(_linesWidth - width) < 0.01f;
-
-        if (!current)
-        {
-            CacheLines(BuildLines(width, _wordWrap), width, _wordWrap);
-        }
-
-        return _lines!;
+        return GetLines(_contentLines, width, _wordWrap);
     }
 
-    private void CacheLines(List<TextLine> lines, float width, bool wrap)
+    /// <summary>
+    /// Returns the visual lines for <paramref name="width"/>, rebuilding them only when the text,
+    /// the font or the wrapping inputs differ from the ones the cache was built for.
+    /// </summary>
+    /// <remarks>
+    /// Splitting a large document into visual lines measures every word, so doing it again for a
+    /// layout pass that changed none of those inputs is what made a scroll that happened to
+    /// relayout the box slow. The cache keeps the last two widths because a wrapping box with a
+    /// vertical bar probes at the full width and then lays out at the narrower gutted width on
+    /// every pass; keeping both makes the next pass hit instead of re-wrapping the text at full
+    /// width only to throw it away.
+    /// </remarks>
+    private List<TextLine> GetLines(LineCache cache, float width, bool wrap)
     {
-        _lines = lines;
-        _linesText = _textBox.Text;
-        _linesFont = _textBox.EffectiveFont;
-        _linesFontEpoch = FontManager.Epoch;
-        _linesMask = MaskOf();
-        _linesWidth = width;
-        _linesWrap = wrap;
+        var text = _textBox.Text;
+        var font = _textBox.EffectiveFont;
+        char? mask = MaskOf();
+
+        if (!cache.Matches(text, font, mask, wrap))
+        {
+            cache.Reset(text, font, mask, wrap);
+        }
+
+        if (!cache.TryGet(width, out var lines))
+        {
+            lines = BuildLines(width, wrap);
+            cache.Store(width, lines);
+        }
+
+        return lines;
     }
 
     /// <summary>The mask character the text is drawn with, or null when it is drawn as it is.</summary>
@@ -789,6 +812,8 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
     /// </summary>
     private List<TextLine> BuildLines(float wrapWidth, bool wrap)
     {
+        LineBuildCount++;
+
         var display = DisplayText();
         var lines = new List<TextLine>();
 
@@ -901,6 +926,27 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
         start = Math.Clamp(start, 0, display.Length);
         end = Math.Clamp(end, start, display.Length);
         return font.MeasureWidth(display[start..end]);
+    }
+
+    /// <summary>
+    /// The range of visual lines whose rows overlap the viewport, given the content height, the
+    /// vertical paint offset (the negated scroll offset) and a uniform line height.
+    /// </summary>
+    private static (int First, int Last) VisibleLines(int count, float contentHeight, float offsetY, float lineHeight)
+    {
+        if (count <= 0)
+        {
+            return (1, 0);
+        }
+
+        if (lineHeight <= 0f)
+        {
+            return (0, count - 1);
+        }
+
+        int first = Math.Max(0, (int)MathF.Floor(-offsetY / lineHeight));
+        int last = Math.Min(count - 1, (int)MathF.Ceiling((contentHeight - offsetY) / lineHeight) - 1);
+        return (first, last);
     }
 
     /// <summary>The visual line an index is drawn on: the first one whose range reaches it.</summary>
@@ -1082,5 +1128,79 @@ internal sealed class TextBoxMultiline : ITextBoxMultiline, IHasScrollbarTheme
         public bool HasNewline { get; }
 
         public float Width { get; }
+    }
+
+    /// <summary>
+    /// The visual lines last built for up to two wrapping widths, together with the inputs that
+    /// built them.
+    /// </summary>
+    /// <remarks>
+    /// A resolution epoch is part of the matching because a font registration changes what a
+    /// description resolves to without changing the description, so the font alone does not say the
+    /// lines are still right.
+    /// </remarks>
+    private sealed class LineCache
+    {
+        private string? _text;
+        private Font? _font;
+        private int _fontEpoch = -1;
+        private char? _mask;
+        private bool _wrap;
+
+        private float _recentWidth = float.NaN;
+        private List<TextLine>? _recent;
+        private float _olderWidth = float.NaN;
+        private List<TextLine>? _older;
+
+        public void Clear() => Reset(null, null, null, false);
+
+        public bool Matches(string text, Font font, char? mask, bool wrap) =>
+            ReferenceEquals(_text, text) &&
+            _fontEpoch == FontManager.Epoch &&
+            font.Equals(_font) &&
+            _mask == mask &&
+            _wrap == wrap;
+
+        public void Reset(string? text, Font? font, char? mask, bool wrap)
+        {
+            _text = text;
+            _font = font;
+            _fontEpoch = FontManager.Epoch;
+            _mask = mask;
+            _wrap = wrap;
+            _recentWidth = float.NaN;
+            _recent = null;
+            _olderWidth = float.NaN;
+            _older = null;
+        }
+
+        public bool TryGet(float width, out List<TextLine> lines)
+        {
+            if (_recent is not null && SameWidth(_recentWidth, width))
+            {
+                lines = _recent;
+                return true;
+            }
+
+            if (_older is not null && SameWidth(_olderWidth, width))
+            {
+                lines = _older;
+                return true;
+            }
+
+            lines = null!;
+            return false;
+        }
+
+        public void Store(float width, List<TextLine> lines)
+        {
+            _olderWidth = _recentWidth;
+            _older = _recent;
+            _recentWidth = width;
+            _recent = lines;
+        }
+
+        private static bool SameWidth(float left, float right) =>
+            left == right || MathF.Abs(left - right) < 0.01f;
     }
 }

@@ -50,6 +50,11 @@ public class ScrollBar : Control, ISelectionBarrier, IHasScrollbarTheme
     public ScrollBar()
     {
         TabStop = true;
+
+        // A scrollbar always shows the arrow, whatever cursor its container uses: inside a text
+        // box the inherited cursor is the I-beam, and a bar that showed an I-beam over its thumb
+        // looked like part of the text.
+        Cursor = Kolvir.Cursor.Default;
     }
 
     /// <summary>Adds a handler that runs when the user scrolls the bar.</summary>
