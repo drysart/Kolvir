@@ -36,9 +36,19 @@
 /// touches anything (<see cref="OnUiThread"/>). A loader may therefore load anywhere and notify from
 /// anywhere; only the manager's own caller-facing members require the UI thread.
 /// </para>
+/// <para>
+/// A host with no <see cref="Application"/> has no UI thread to marshal to, and its loader callbacks
+/// can still arrive on pool threads concurrently - a test host's async continuations, a pool-thread
+/// send finishing. Every entry point therefore takes <see cref="_sync"/> around the manager's state,
+/// so only one thread touches the queue, the index or the walk flags at a time in that host too. The
+/// lock is re-entrant, so the callbacks a walk makes on its own thread still run inline.
+/// </para>
 /// </remarks>
 internal sealed class AssetLoadManager : IAssetLoadManager
 {
+    /// <summary>Serializes the manager's state for hosts with no UI thread to own it.</summary>
+    private readonly object _sync = new();
+
     /// <summary>
     /// Every request the manager is holding, keyed by handle identity rather than by equality: two
     /// handles for one URI are two requests, and a loader type that overrode <c>Equals</c> would
@@ -87,46 +97,49 @@ internal sealed class AssetLoadManager : IAssetLoadManager
         ArgumentNullException.ThrowIfNull(loader);
         EnsureUiThread();
 
-        if (_live.ContainsKey(loader))
+        lock (_sync)
         {
-            throw new InvalidOperationException(
-                "This loader already has a request outstanding, and a handle is for one request at a " +
-                "time. Make a second handle for a second request, or wait for this one to finish: an " +
-                "instance may be submitted again once its request has ended.");
+            if (_live.ContainsKey(loader))
+            {
+                throw new InvalidOperationException(
+                    "This loader already has a request outstanding, and a handle is for one request at a " +
+                    "time. Make a second handle for a second request, or wait for this one to finish: an " +
+                    "instance may be submitted again once its request has ended.");
+            }
+
+            var request = new AssetLoadRequest<TResult>(loader, onStarted, _nextSequence++, cancellationToken);
+
+            // Subscribed before the request is inserted, and released on every exit path. Nothing can
+            // fire between the two on one thread, so the ordering only matters if a loader chooses to
+            // raise a notification from its own Add method - which would find no request to act on
+            // rather than a half-built one.
+            request.PrioritySubscription = loader.AddPriorityChangedHandler(OnPriorityChanged);
+            request.CanLoadNowSubscription = loader.AddCanLoadNowChangedHandler(OnCanLoadNowChanged);
+
+            _live.Add(loader, request);
+            _queue.Insert(IndexFor(request), request);
+
+            if (loader.CanLoadNow)
+            {
+                _startable.Add(request);
+            }
+
+            // A token that is already cancelled runs this callback inline, on the queued path: nothing
+            // was started, so there is nothing to stop, and the caller is answered cancelled before
+            // this method returns.
+            request.CancellationRegistration = cancellationToken.Register(() => OnCallerCancelled(request));
+
+            if (request.IsFinished)
+            {
+                // The registration above fired before it could be stored on the request, so the path
+                // that answered the caller could not release it. This is the one place that has to.
+                request.DetachCancellation();
+            }
+
+            Walk();
+
+            return request.Completion;
         }
-
-        var request = new AssetLoadRequest<TResult>(loader, onStarted, _nextSequence++, cancellationToken);
-
-        // Subscribed before the request is inserted, and released on every exit path. Nothing can fire
-        // between the two on one thread, so the ordering only matters if a loader chooses to raise a
-        // notification from its own Add method - which would find no request to act on rather than a
-        // half-built one.
-        request.PrioritySubscription = loader.AddPriorityChangedHandler(OnPriorityChanged);
-        request.CanLoadNowSubscription = loader.AddCanLoadNowChangedHandler(OnCanLoadNowChanged);
-
-        _live.Add(loader, request);
-        _queue.Insert(IndexFor(request), request);
-
-        if (loader.CanLoadNow)
-        {
-            _startable.Add(request);
-        }
-
-        // A token that is already cancelled runs this callback inline, on the queued path: nothing
-        // was started, so there is nothing to stop, and the caller is answered cancelled before this
-        // method returns.
-        request.CancellationRegistration = cancellationToken.Register(() => OnCallerCancelled(request));
-
-        if (request.IsFinished)
-        {
-            // The registration above fired before it could be stored on the request, so the path that
-            // answered the caller could not release it. This is the one place that has to.
-            request.DetachCancellation();
-        }
-
-        Walk();
-
-        return request.Completion;
     }
 
     /// <inheritdoc/>
@@ -134,26 +147,29 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     {
         EnsureUiThread();
 
-        var snapshots = new List<AssetLoadSnapshot>(_live.Count);
-
-        foreach (AssetLoadRequest request in _live.Values)
+        lock (_sync)
         {
-            snapshots.Add(new AssetLoadSnapshot(
-                request.Loader,
-                request.Loader.Priority,
-                request.Sequence,
-                request.Phase,
-                request.Loader.CanLoadNow));
+            var snapshots = new List<AssetLoadSnapshot>(_live.Count);
+
+            foreach (AssetLoadRequest request in _live.Values)
+            {
+                snapshots.Add(new AssetLoadSnapshot(
+                    request.Loader,
+                    request.Loader.Priority,
+                    request.Sequence,
+                    request.Phase,
+                    request.Loader.CanLoadNow));
+            }
+
+            snapshots.Sort(static (left, right) =>
+            {
+                int byPriority = right.Priority.CompareTo(left.Priority);
+
+                return byPriority != 0 ? byPriority : left.Sequence.CompareTo(right.Sequence);
+            });
+
+            return snapshots;
         }
-
-        snapshots.Sort(static (left, right) =>
-        {
-            int byPriority = right.Priority.CompareTo(left.Priority);
-
-            return byPriority != 0 ? byPriority : left.Sequence.CompareTo(right.Sequence);
-        });
-
-        return snapshots;
     }
 
     /// <summary>
@@ -212,7 +228,8 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     /// effect of its own notification when it returns - it sees it when the loop next turns, which is
     /// what a real application already lives with for every load that starts as a fetch finishes on a
     /// pool thread. With no application in the process there is no loop to defer to and the walk runs
-    /// where it is: a test host and a headless render have one thread and no turn to lose.
+    /// where it is, under the lock its caller already holds or takes: a test host and a headless
+    /// render have no turn to lose, and the lock serializes the callbacks that arrive concurrently.
     /// </para>
     /// <para>
     /// The flag is cleared before the walk runs, so a notification that arrives while the drain is
@@ -236,8 +253,11 @@ internal sealed class AssetLoadManager : IAssetLoadManager
 
         application.BeginInvoke(() =>
         {
-            _walkScheduled = false;
-            Walk();
+            lock (_sync)
+            {
+                _walkScheduled = false;
+                Walk();
+            }
         });
     }
 
@@ -749,19 +769,30 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     /// </para>
     /// <para>
     /// With no application in the process there is no UI thread to move to, and the action runs where
-    /// it is, which is what keeps a test host and a headless render working: they have one thread, so
-    /// there is no queue to race.
+    /// it is, under <see cref="_sync"/>: a test host and a headless render have no loop yet still have
+    /// pool threads completing loads and raising availability notifications, so the lock is what keeps
+    /// those callbacks from touching the queue at the same time as the caller's own call.
     /// </para>
     /// </remarks>
     private void OnUiThread(Action action)
     {
         if (Application.Current is not { } application || application.CheckAccess())
         {
-            action();
+            lock (_sync)
+            {
+                action();
+            }
+
             return;
         }
 
-        application.BeginInvoke(action);
+        application.BeginInvoke(() =>
+        {
+            lock (_sync)
+            {
+                action();
+            }
+        });
     }
 
     /// <summary>
@@ -776,7 +807,8 @@ internal sealed class AssetLoadManager : IAssetLoadManager
     /// thread rather than refused, because the loader cannot know which thread it is on and has no
     /// caller to report a refusal to; see <see cref="OnUiThread(Action)"/>.
     /// With no application in the process there is no UI thread to be off, so the check passes: a
-    /// test host and a headless render are both in that state, and neither has a queue to race.
+    /// test host and a headless render are both in that state, and the lock every entry point takes is
+    /// what serializes their callers and callbacks instead.
     /// </remarks>
     private static void EnsureUiThread()
     {

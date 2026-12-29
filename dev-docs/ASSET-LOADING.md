@@ -719,14 +719,18 @@ post of its own and never being walked from a pool thread are different claims, 
 a hedge on the first: what the manager does do is refuse to let a foreign thread mutate the queue, so
 the notifications it receives are moved onto the UI thread before they touch anything, by an
 `OnUiThread` helper that runs them inline when it is already on it and posts them through
-`Application.BeginInvoke` when it is not.
+`Application.BeginInvoke` when it is not. In a host with no `Application` there is no UI thread to
+post to, and its loader callbacks can still arrive on pool threads; the manager takes a lock around
+its state there, so a notification cannot mutate the queue while the caller's own call is in the
+middle of one.
 
 **Calling `LoadAsync` from another thread throws.** The queue is UI-thread state, so a call from a pool
 thread is a bug rather than something to marshal: it throws `InvalidOperationException`, checked with
 `Application.CheckAccess` (`src/core/Kolvir/Application/Application.cs`), which is the same stance
 `UiSynchronizationContext.Send` takes and for the same reason - a silent marshal would hide the race
 between the caller and the walk rather than remove it, and the caller would then believe it had ordered
-something it had not.
+something it had not. In a host with no `Application` there is no UI thread to be off, so the check
+passes; the lock every entry point takes is what serializes callers and callbacks there.
 
 What that does not cover is the loader's own internals, which may of course run anywhere: a fetch is
 somebody else's thread. The boundary is crossed in both directions, and by different things. The token

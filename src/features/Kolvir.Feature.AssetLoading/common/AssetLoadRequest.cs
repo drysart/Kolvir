@@ -152,14 +152,20 @@ internal abstract class AssetLoadRequest
     }
 
     /// <summary>
-    /// Releases the cancellation registration and forgets it. Disposing a default registration is a
-    /// no-op, and disposing one whose callback is already running on this thread does not wait for
-    /// itself, so every exit path can call this without knowing which path it is.
+    /// Releases the cancellation registration and forgets it. Unregistering a default registration is
+    /// a no-op, and an already-fired registration is simply forgotten.
     /// </summary>
+    /// <remarks>
+    /// Unregistered rather than disposed: disposing blocks until an in-flight registration callback
+    /// running on another thread has finished, and that callback takes the manager's lock to apply the
+    /// cancellation - which this is called while holding. Unregistering removes the callback without
+    /// waiting for one that is already running; that callback reaches ApplyCancellation, finds the
+    /// request finished or already answered, and returns.
+    /// </remarks>
     public void DetachCancellation()
     {
         CancellationTokenRegistration registration = CancellationRegistration;
         CancellationRegistration = default;
-        registration.Dispose();
+        registration.Unregister();
     }
 }

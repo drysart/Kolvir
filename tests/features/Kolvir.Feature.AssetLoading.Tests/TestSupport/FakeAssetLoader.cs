@@ -37,11 +37,19 @@ internal sealed class FakeAssetLoader<TResult> : IAssetLoader<TResult>
         get
         {
             CanLoadNowReads++;
+            OnCanLoadNowRead?.Invoke();
             return _canLoadNow;
         }
 
         set => _canLoadNow = value;
     }
+
+    /// <summary>An action invoked at the end of every <see cref="CanLoadNow"/> read.</summary>
+    /// <remarks>
+    /// For a test that needs the manager to be in the middle of one of its own calls, so a
+    /// notification raised on another thread can be observed waiting for it.
+    /// </remarks>
+    public Action? OnCanLoadNowRead { get; set; }
 
     /// <summary>
     /// How many times the manager has asked this loader whether it may start, which is what a walk
