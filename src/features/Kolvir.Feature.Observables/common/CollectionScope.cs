@@ -69,9 +69,15 @@ internal sealed class CollectionScope
             return _seen.Contains(source);
         }
 
-        foreach (var dependency in _dependencies)
+        // Walked by index over the count seen on entry rather than with an enumerator: equality is the
+        // source's own, and a source whose Equals reads an observable publishes a dependency into this
+        // very scope while it is being compared - which an enumerator would refuse as a modified
+        // collection.
+        var count = _dependencies.Count;
+
+        for (var index = 0; index < count; index++)
         {
-            if (dependency.Equals(source))
+            if (_dependencies[index].Equals(source))
             {
                 return true;
             }
