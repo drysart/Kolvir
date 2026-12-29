@@ -331,4 +331,111 @@ public sealed class CollectDependenciesTests
             Assert.AreSame(values[index], run.Dependencies[index], "first-read order survives the switch to hashing");
         }
     }
+
+    [TestMethod]
+    public void AReadOnAnotherThreadDoesNotPublishIntoThisThreadsRun()
+    {
+        // The run in flight belongs to the thread running it. A read on another thread - a background
+        // load, a timer, a worker - sees no run of its own and must publish into none: adding to a
+        // list that the collecting thread is enumerating is what breaks a render with "Collection was
+        // modified".
+        var mine = Observable.CreateValue(1);
+        var foreign = Observable.CreateValue(2);
+        var raised = 0;
+        string? failure = null;
+
+        using var run = Observable.CollectDependencies(
+            () =>
+            {
+                _ = mine.Value;
+
+                var worker = new Thread(() =>
+                {
+                    try
+                    {
+                        _ = foreign.Value;
+                    }
+                    catch (Exception exception)
+                    {
+                        failure = exception.Message;
+                    }
+                });
+
+                worker.Start();
+                Assert.IsTrue(worker.Join(TimeSpan.FromSeconds(5)), "the background read finished");
+            },
+            _ => raised++);
+
+        Assert.IsNull(failure, "the background read did not throw");
+        Assert.AreEqual(1, run.Dependencies.Count, "only this thread's read is a dependency of this run");
+        Assert.AreSame(mine, run.Dependencies[0], "and it is the value this thread read");
+
+        foreign.Value = 3;
+
+        Assert.AreEqual(0, raised, "the background read did not subscribe the run to it either");
+    }
+
+    [TestMethod]
+    public void EqualityThatReadsAnObservableDoesNotBreakTheCollectingRun()
+    {
+        // De-duplication asks a source whether it equals another, and equality is the source's own. A
+        // source whose Equals reads an observable publishes that read into the same scope while the
+        // scope is scanning it: the scan has to tolerate the list growing under it.
+        var sideEffect = Observable.CreateValue(7);
+        var first = new ComparingSource(sideEffect);
+        var second = Observable.CreateValue(2);
+
+        using var run = Observable.CollectDependencies(
+            () =>
+            {
+                ((IObservableEventSource)first).DependUpon();
+                _ = second.Value;
+            },
+            _ => { });
+
+        Assert.IsFalse(run.IsFaulted, "the scan survived the list growing during a comparison");
+        Assert.AreEqual(3, run.Dependencies.Count, "and the read made by the comparison was collected too");
+        Assert.AreSame(first, run.Dependencies[0], "first read first");
+        Assert.AreSame(sideEffect, run.Dependencies[1], "then what comparing it read");
+        Assert.AreSame(second, run.Dependencies[2], "and the read that caused the comparison");
+    }
+
+    /// <summary>A source whose equality reads an observable once, to simulate a key that recomputes.</summary>
+    private sealed class ComparingSource(IObservableMutableValue<int> sideEffect) : IObservableEventSource
+    {
+        private bool _armed = true;
+
+        public bool IsDisposed => false;
+
+        public IDisposable AddObservableEventRaisedHandler(Action<IObservableEventSource> handler) => new Release();
+
+        public void RemoveObservableEventRaisedHandler(Action<IObservableEventSource> handler) { }
+
+        public void DependUpon() => Observable.PublishRead(this);
+
+        public void RaiseEvent() { }
+
+        public override bool Equals(object? obj)
+        {
+            if (ReferenceEquals(this, obj))
+            {
+                return true;
+            }
+
+            if (_armed)
+            {
+                _armed = false;
+                _ = sideEffect.Value;
+            }
+
+            return false;
+        }
+
+        public override int GetHashCode() => 0;
+
+        private sealed class Release : IDisposable
+        {
+            public void Dispose() { }
+        }
+    }
 }

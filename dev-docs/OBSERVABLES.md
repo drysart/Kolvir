@@ -315,11 +315,13 @@ the path is reduced to a file name only when a message is built (section 11 reco
 
 ### 3.9 Single-threaded, with no locks
 
-Every observable is UI-thread state. Reads are a static field check and a `bool`; writes and raises
-are list operations; the evaluation depth is a plain `int` on the same thread. No locks, no `Interlocked`,
-no `volatile`. Debug builds assert the thread that created the first source, so a mistake is a message
-in development rather than a heisenbug in production. A background thread that changes state marshals,
-exactly as it does to touch a control.
+Every observable is UI-thread state. Reads are a thread-static field check and a `bool`; writes and
+raises are list operations; the evaluation depth is a thread-static `int`. The collection scope in
+flight is thread-static as well, so a read made on another thread sees no run and publishes nothing
+rather than joining a run that is underway on this one. No locks, no `Interlocked`, no `volatile`.
+Debug builds assert the thread that created the first source, so a mistake is a message in development
+rather than a heisenbug in production. A background thread that changes state marshals, exactly as it
+does to touch a control.
 
 ### 3.10 Dropping a reference is free; `Dispose` is the escape hatch
 

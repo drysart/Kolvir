@@ -22,7 +22,13 @@ namespace Kolvir.Feature.Observables;
 public static partial class Observable
 {
     private static int _maxEventStackSize = 50;
+
+    // Counted per thread: the depth is the nesting of this thread's call stack, so a raise or a cold
+    // read on another thread must not push or unwind it.
+    [ThreadStatic]
     private static int _depth;
+
+    [ThreadStatic]
     private static bool _isOverflowed;
 
     /// <summary>

@@ -11,6 +11,12 @@ namespace Kolvir.Feature.Observables;
 /// (dev-docs/OBSERVABLES.md section 3.9).
 /// </para>
 /// <para>
+/// The slot is per-thread, so a read made on another thread can never publish into a run that is
+/// happening on this one: it sees no run at all and does nothing. Without that, a background read
+/// arriving while a render is collecting would append to the render's dependency list mid-collection
+/// and break its enumeration.
+/// </para>
+/// <para>
 /// Being in a scope says nothing about what a change may do. A body is free to write, and a write it
 /// made to something it had already read raises straight back into the run through the subscription
 /// that read took - a loop, stopped by the evaluation depth and not here (see
@@ -24,6 +30,7 @@ namespace Kolvir.Feature.Observables;
 /// </remarks>
 internal static class ReadScope
 {
+    [ThreadStatic]
     private static CollectionScope? _current;
 
     /// <summary>Records a read, or does nothing when no run is in progress.</summary>
