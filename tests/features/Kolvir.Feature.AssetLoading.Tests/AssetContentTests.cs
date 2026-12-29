@@ -144,6 +144,52 @@ public sealed class AssetContentTests : AssetLoadingTestBase
             "the loader disposes the content on the failing path too, which is the case that would otherwise be a stuck connection");
     }
 
+    [TestMethod]
+    public async Task ABodyThatThrowsOnDisposeStillAnswersTheCaller()
+    {
+        var transport = new StubAssetTransport();
+        var failure = new InvalidOperationException("the body failed to close");
+        var decoder = new StubAssetDecoder<string> { OnDecode = _ => "value" };
+
+        using ServiceProvider provider = CreateProvider(services =>
+        {
+            services.AddAssetLoading();
+            services.AddAssetTransport(transport);
+            services.AddAssetDecoder(decoder);
+        });
+
+        IAssetLoaderProvider loaderProvider = provider.GetRequiredService<IAssetLoaderProvider>();
+        Assert.IsTrue(loaderProvider.TryCreateAssetLoader<string>("any", out IAssetLoader<string>? loader));
+        Assert.IsNotNull(loader);
+
+        transport.Last!.Content = () => new AssetContent(new ThrowingDisposeStream(failure));
+
+        Task<string> load = loader.LoadAsync(CancellationToken.None);
+        var thrown = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => load.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.AreSame(failure, thrown, "the failure is delivered rather than leaving the caller waiting");
+    }
+
+    /// <summary>A stream whose close fails, which used to escape the discarded completion task.</summary>
+    private sealed class ThrowingDisposeStream : MemoryStream
+    {
+        private readonly Exception _failure;
+
+        public ThrowingDisposeStream(Exception failure) => _failure = failure;
+
+        /// <inheritdoc/>
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+
+            if (disposing)
+            {
+                throw _failure;
+            }
+        }
+    }
+
     /// <summary>A decoder that fails without ever reading, so the failure is the decoder's own.</summary>
     private sealed class ThrowingDecoder : IAssetDecoder<string>
     {

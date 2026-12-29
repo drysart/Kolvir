@@ -177,74 +177,84 @@ internal sealed class AssetLoader<TResult> : IAssetLoader<TResult>
     /// </remarks>
     private async Task CompleteAsync(TaskCompletionSource<TResult> completion, CancellationToken cancellationToken)
     {
-        Task<AssetContent> fetch = _fetch.FetchAsync(cancellationToken);
-
-        await Task.WhenAny(fetch);
-
-        if (fetch.IsCanceled)
+        try
         {
-            completion.SetCanceled(cancellationToken);
+            Task<AssetContent> fetch = _fetch.FetchAsync(cancellationToken);
 
-            return;
-        }
+            await Task.WhenAny(fetch);
 
-        if (fetch.IsFaulted)
-        {
-            completion.SetException(fetch.Exception!.InnerException ?? fetch.Exception!);
-
-            return;
-        }
-
-        TResult? result = default;
-        Exception? error = null;
-        bool canceled = false;
-
-        // The content is disposed before the completion is set, so a caller that resumes inline on its
-        // result sees the stream already closed rather than racing the `using` (section 3.4).
-        using (AssetContent content = fetch.Result)
-        {
-            Task<TResult>? decode;
-
-            try
+            if (fetch.IsCanceled)
             {
-                decode = _decoder.DecodeAsync(content, cancellationToken);
-            }
-            catch (Exception thrown)
-            {
-                error = thrown;
-                decode = null;
+                completion.SetCanceled(cancellationToken);
+
+                return;
             }
 
-            if (decode is not null)
+            if (fetch.IsFaulted)
             {
-                await Task.WhenAny(decode);
+                completion.SetException(fetch.Exception!.InnerException ?? fetch.Exception!);
 
-                if (decode.IsCanceled)
+                return;
+            }
+
+            TResult? result = default;
+            Exception? error = null;
+            bool canceled = false;
+
+            // The content is disposed before the completion is set, so a caller that resumes inline on
+            // its result sees the stream already closed rather than racing the `using` (section 3.4).
+            using (AssetContent content = fetch.Result)
+            {
+                Task<TResult>? decode;
+
+                try
                 {
-                    canceled = true;
+                    decode = _decoder.DecodeAsync(content, cancellationToken);
                 }
-                else if (decode.IsFaulted)
+                catch (Exception thrown)
                 {
-                    error = decode.Exception!.InnerException ?? decode.Exception!;
+                    error = thrown;
+                    decode = null;
                 }
-                else
+
+                if (decode is not null)
                 {
-                    result = decode.Result;
+                    await Task.WhenAny(decode);
+
+                    if (decode.IsCanceled)
+                    {
+                        canceled = true;
+                    }
+                    else if (decode.IsFaulted)
+                    {
+                        error = decode.Exception!.InnerException ?? decode.Exception!;
+                    }
+                    else
+                    {
+                        result = decode.Result;
+                    }
                 }
             }
-        }
 
-        if (canceled)
-        {
-            completion.SetCanceled(cancellationToken);
+            if (canceled)
+            {
+                completion.SetCanceled(cancellationToken);
+            }
+            else if (error is not null)
+            {
+                completion.SetException(error);
+            }
+            else
+            {
+                completion.SetResult(result!);
+            }
         }
-        else if (error is not null)
+        catch (Exception failure)
         {
-            completion.SetException(error);
-        }
-        else
-        {
-            completion.SetResult(result!);
+            // This task is discarded when it starts, so an exception escaping it would never reach
+            // the caller and the caller would wait forever. Everything unexpected - a fetch that
+            // throws before its task exists, a body that fails to dispose - answers the caller here.
+            completion.TrySetException(failure);
         }
     }
 
