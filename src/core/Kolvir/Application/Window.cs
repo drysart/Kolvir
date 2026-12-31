@@ -38,6 +38,7 @@ public sealed partial class Window : IDisposable, IHasScrollbarTheme
     private readonly IWindowHook[] _windowHooks;
     private Control? _content;
     private MenuBar? _menuBar;
+    private ToolTip? _toolTip;
     private Window? _owner;
     private bool _clientSizeSet;
     private bool _isShown;
@@ -139,6 +140,31 @@ public sealed partial class Window : IDisposable, IHasScrollbarTheme
 
     /// <summary>The host that paints this window's control tree.</summary>
     public UiHost Host { get; }
+
+    /// <summary>
+    /// The <see cref="ToolTip"/> shared by the controls in this window. The instance is created on
+    /// the first read and the same instance answers every later read, until the window is disposed.
+    /// </summary>
+    /// <remarks>
+    /// The window owns the tooltip and disposes it with the rest of the window. Controls normally get
+    /// their text through <see cref="ToolTipExtensions"/>, which adds and removes them on this
+    /// instance as they join and leave the window; a caller that needs settings such as
+    /// <see cref="ToolTip.InitialDelay"/> changes them here.
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">The window has been closed.</exception>
+    public ToolTip ToolTip
+    {
+        get
+        {
+            if (_toolTip is not null)
+            {
+                return _toolTip;
+            }
+
+            ObjectDisposedException.ThrowIf(_isClosed, this);
+            return _toolTip = new ToolTip();
+        }
+    }
 
     /// <summary>
     /// Finds a control in this window's control tree whose <see cref="Control.Id"/> is
@@ -938,6 +964,9 @@ public sealed partial class Window : IDisposable, IHasScrollbarTheme
 
         // Nothing hands back a disposed control, and the host is not left pointing at one either.
         Host.Root = null;
+
+        // After the tree, so controls still detach from a live tooltip while they are disposed.
+        _toolTip?.Dispose();
 
         // The scope, and the hook instances in it, are still alive here; that is what makes this
         // the last point at which a hook can reach other scoped services. The tree was disposed

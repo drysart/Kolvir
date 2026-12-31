@@ -37,6 +37,7 @@ public class Control : IDisposable
     private Action<object>? _inertChanged;
     private Action<object>? _addedToTree;
     private Action<object>? _removedFromTree;
+    private Action<object>? _hostChanged;
     private Action<object>? _disposing;
     private Action<ContextMenuEventArgs>? _contextMenuOpening;
     private Action<object, SelectionTextEventArgs>? _selectionText;
@@ -618,6 +619,23 @@ public class Control : IDisposable
     }
 
     /// <summary>
+    /// Adds an internal handler that runs when this control's resolved <see cref="Host"/> changes,
+    /// including when the tree it is in is attached to or detached from a host above it.
+    /// </summary>
+    internal IDisposable AddHostChangedHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _hostChanged += handler;
+        return new HandlerToken<Action<object>>(RemoveHostChangedHandler, handler);
+    }
+
+    internal void RemoveHostChangedHandler(Action<object> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        _hostChanged -= handler;
+    }
+
+    /// <summary>
     /// Adds a handler that runs once when the control is disposed, before the resources it owns
     /// are released, so that it can still cancel outstanding work and read the control.
     /// </summary>
@@ -970,6 +988,11 @@ public class Control : IDisposable
             // control now sits, so what the old chain contributed is no longer the answer. The
             // layout follows from the add or remove that moved it.
             InvalidateAppearanceTree();
+
+            // A host is resolved through the parent chain, so joining or leaving a hosted tree moves
+            // every host-dependent answer for the subtree, even where the tree notifications below
+            // have nothing to say.
+            NotifyHostChanged(previousHost);
 
             // Announced last, so a handler that asks Parent, Host or Services sees the tree it is
             // being told about rather than the one it is leaving. The guard above is what makes a
@@ -4392,6 +4415,7 @@ public class Control : IDisposable
 
     internal void AttachHost(UiHost? host)
     {
+        var previousHost = Host;
         var previous = _host;
 
         // Only a change of host can change which host's frost bookkeeping this subtree belongs to,
@@ -4409,6 +4433,34 @@ public class Control : IDisposable
 
         _host = host;
         UpdateDisplayed();
+        NotifyHostChanged(previousHost);
+    }
+
+    /// <summary>
+    /// Tells the subtree that its resolved host moved. A control with a host of its own is the top
+    /// of its own host chain, so neither it nor its descendants changed when the tree around it did.
+    /// </summary>
+    private void NotifyHostChanged(UiHost? previousHost)
+    {
+        var host = Host;
+
+        if (ReferenceEquals(previousHost, host))
+        {
+            return;
+        }
+
+        _hostChanged?.Invoke(this);
+
+        if (_controls is not { Count: > 0 } children)
+        {
+            return;
+        }
+
+        for (int i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            child.NotifyHostChanged(child._host ?? previousHost);
+        }
     }
 
     /// <summary>Called after a child is added. Re-runs layout and repaints.</summary>
