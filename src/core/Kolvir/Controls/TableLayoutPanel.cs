@@ -252,6 +252,30 @@ public class TableLayoutPanel : Panel
         return TableLayoutPanelExtensions.GetCellPadding(control);
     }
 
+    /// <summary>
+    /// Sets where a control sits inside its cell when the cell is larger than it, or restores
+    /// <see cref="ContentAlignment.TopLeft"/> with that value.
+    /// </summary>
+    /// <remarks>
+    /// Attached to the control for the same reason the position is, and reachable without C# 14 for
+    /// the same reason <see cref="SetCellPosition(Control, int, int)"/> is.
+    /// </remarks>
+    public void SetCellContentAlignment(Control control, ContentAlignment alignment)
+    {
+        ArgumentNullException.ThrowIfNull(control);
+        TableLayoutPanelExtensions.SetCellContentAlignment(control, alignment);
+    }
+
+    /// <summary>
+    /// Where a control sits inside its cell when the cell is larger than it. Defaults to
+    /// <see cref="ContentAlignment.TopLeft"/>.
+    /// </summary>
+    public ContentAlignment GetCellContentAlignment(Control control)
+    {
+        ArgumentNullException.ThrowIfNull(control);
+        return TableLayoutPanelExtensions.GetCellContentAlignment(control);
+    }
+
     /// <summary>Adds a child at a specific cell.</summary>
     public void Add(Control control, int column, int row)
     {
@@ -515,6 +539,11 @@ public class TableLayoutPanel : Panel
     /// <param name="child">The child in the cell.</param>
     /// <param name="inner">The cell's box, after its padding.</param>
     /// <returns>The rectangle the child would be arranged at.</returns>
+    /// <remarks>
+    /// A docked child is placed by its edge; a non-docked one by its
+    /// <see cref="TableLayoutPanelExtensions"/> <c>TableCellContentAlignment</c>, which defaults to
+    /// the top-left corner.
+    /// </remarks>
     private SKRect PlaceInCell(Control child, SKRect inner)
     {
         var childBounds = child.Bounds;
@@ -546,6 +575,12 @@ public class TableLayoutPanel : Panel
                 break;
             case DockStyle.Bottom:
                 bounds = new SKRect(inner.Left, inner.Bottom - size.Height, inner.Left + size.Width, inner.Bottom);
+                break;
+            case DockStyle.None:
+                bounds = Geometry.Align(
+                    size,
+                    inner,
+                    TableLayoutPanelExtensions.GetCellContentAlignment(child));
                 break;
         }
 
@@ -712,9 +747,9 @@ public class TableLayoutPanel : Panel
         var columns = new float[columnStyles.Count];
         var rows = new float[rowStyles.Count];
 
-        // What each track needs at least, which is what a measure answers with. Absolute tracks need
-        // their value; AutoSize and percent ones are grown from what is in them, and only a measure
-        // asks for the array - a layout pass has no use for it.
+        // What each percent track needs at least, which is what a measure answers with: Absolute and
+        // AutoSize tracks are already sized in columns and rows, and only a measure asks for the
+        // arrays - a layout pass has no use for them.
         float[]? columnMinimums = forMeasure ? new float[columnStyles.Count] : null;
         float[]? rowMinimums = forMeasure ? new float[rowStyles.Count] : null;
 
@@ -724,11 +759,6 @@ public class TableLayoutPanel : Panel
             if (style.SizeType == SizeType.Absolute)
             {
                 columns[i] = style.Value;
-
-                if (columnMinimums is not null)
-                {
-                    columnMinimums[i] = style.Value;
-                }
             }
         }
 
@@ -738,11 +768,6 @@ public class TableLayoutPanel : Panel
             if (style.SizeType == SizeType.Absolute)
             {
                 rows[i] = style.Value;
-
-                if (rowMinimums is not null)
-                {
-                    rowMinimums[i] = style.Value;
-                }
             }
         }
 
@@ -752,6 +777,12 @@ public class TableLayoutPanel : Panel
         // and the text is cut off.
         var known = (float[])columns.Clone();
         DistributePercent(columnStyles, known, availableSize.Width);
+
+        // The minimum a percent track has to hold can only be worked out once the AutoSize tracks
+        // alongside it have taken all the room their own content asks for, so these are collected
+        // and answered after the walk rather than grown order-dependently inside it.
+        List<(int First, int Last, float Required)>? percentColumnNeeds = null;
+        List<(int First, int Last, float Required)>? percentRowNeeds = null;
 
         foreach (var child in Controls)
         {
@@ -842,18 +873,30 @@ public class TableLayoutPanel : Panel
 
             if (percentColumn)
             {
-                // AutoSize tracks in the span take the cell's need first, in the minimums array as
-                // they do in the layout's; only what they leave is a percent track's to hold.
                 float required = wantedWidth + margin.Horizontal + padding.Horizontal;
-                GrowSpannedTracks(columnMinimums!, columnStyles, column, lastColumn, required);
-                GrowPercentMinimums(columnMinimums!, columnStyles, column, lastColumn, required);
+                (percentColumnNeeds ??= []).Add((column, lastColumn, required));
             }
 
             if (percentRow)
             {
                 float required = wantedHeight + margin.Vertical + padding.Vertical;
-                GrowSpannedTracks(rowMinimums!, rowStyles, row, lastRow, required);
-                GrowPercentMinimums(rowMinimums!, rowStyles, row, lastRow, required);
+                (percentRowNeeds ??= []).Add((row, lastRow, required));
+            }
+        }
+
+        if (percentColumnNeeds is not null)
+        {
+            foreach (var (first, last, required) in percentColumnNeeds)
+            {
+                GrowPercentMinimums(columnMinimums!, columnStyles, first, last, required, columns);
+            }
+        }
+
+        if (percentRowNeeds is not null)
+        {
+            foreach (var (first, last, required) in percentRowNeeds)
+            {
+                GrowPercentMinimums(rowMinimums!, rowStyles, first, last, required, rows);
             }
         }
 
@@ -1122,13 +1165,24 @@ public class TableLayoutPanel : Panel
     /// Grows the AutoSize tracks of a span so together they hold <paramref name="required"/>.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A child that spans tracks asks for room over the whole span, so the shortfall is shared equally
     /// between the AutoSize tracks it covers instead of loading the whole of it onto the first. With a
     /// span of one track - the ordinary case - that is the same as sizing that track to the child.
-    /// Absolute and percent tracks keep their sizes: content cannot claim them in a layout pass.
+    /// Absolute tracks keep their sizes: content cannot claim them in a layout pass.
+    /// </para>
+    /// <para>
+    /// A span that includes a Percent track grows none of its AutoSize tracks: the flexible track
+    /// already takes whatever room the fixed and AutoSize tracks leave, so it is the one that has to
+    /// hold the spanning child rather than stretching its neighbours past their own content. This is
+    /// what makes an <c>AutoSize, Percent, AutoSize</c> grid keep the outer columns at their content
+    /// widths when a cell below spans all three.
+    /// </para>
+    /// <para>
     /// The room a child asks for is a measurement of what it holds or the number of pixels it asked
     /// for, whichever is larger, so the child's own request is what a track is grown by and not the
     /// rectangle the table arranged it into.
+    /// </para>
     /// </remarks>
     private static void GrowSpannedTracks<T>(float[] sizes, IList<T> styles, int first, int last, float required)
         where T : RowOrColumnStyle
@@ -1137,6 +1191,11 @@ public class TableLayoutPanel : Panel
         int autoTracks = 0;
         for (int i = first; i <= last; i++)
         {
+            if (styles[i].SizeType == SizeType.Percent)
+            {
+                return;
+            }
+
             spanned += sizes[i];
             if (styles[i].SizeType == SizeType.AutoSize)
             {
@@ -1165,28 +1224,44 @@ public class TableLayoutPanel : Panel
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The measure's counterpart of the percent half of <see cref="GrowSpannedTracks"/>, and it runs
-    /// after that function has grown the span's AutoSize tracks in the same minimums array. What is
-    /// left over is what a percent track has to be for the cell, so a cell's need ends up attributed
-    /// to the tracks that can hold it exactly once: an AutoSize track first, and only what that does
-    /// not cover to the percent tracks the cell also spans.
+    /// Called once the AutoSize tracks in <paramref name="sizes"/> are settled. The room a span
+    /// already has is what its fixed and AutoSize tracks hold plus what its percent tracks have
+    /// already been given; only the shortfall is shared equally between the percent tracks the span
+    /// covers. That is what carries a spanning cell's need without attributing any of it to the
+    /// AutoSize tracks beside them, so those stay the size of their own content.
     /// </para>
     /// <para>
     /// A percent track with nothing in it stays at zero, which is what makes an empty spacer ask for
     /// no room. An Absolute track takes no part: its pixels are not content's to claim.
     /// </para>
     /// </remarks>
-    private static void GrowPercentMinimums<T>(float[] minimums, IList<T> styles, int first, int last, float required)
+    /// <param name="minimums">The percent minimums being grown, indexed by track.</param>
+    /// <param name="styles">The tracks' styles.</param>
+    /// <param name="first">The first track the span covers.</param>
+    /// <param name="last">The last track the span covers.</param>
+    /// <param name="required">The room the spanning child needs across the span.</param>
+    /// <param name="sizes">The fixed and AutoSize sizes the other tracks hold.</param>
+    private static void GrowPercentMinimums<T>(
+        float[] minimums,
+        IList<T> styles,
+        int first,
+        int last,
+        float required,
+        float[] sizes)
         where T : RowOrColumnStyle
     {
         float spanned = 0f;
         int percentTracks = 0;
         for (int i = first; i <= last; i++)
         {
-            spanned += minimums[i];
             if (styles[i].SizeType == SizeType.Percent)
             {
+                spanned += minimums[i];
                 percentTracks++;
+            }
+            else
+            {
+                spanned += sizes[i];
             }
         }
 
@@ -1207,17 +1282,13 @@ public class TableLayoutPanel : Panel
     }
 
     /// <summary>
-    /// Replaces each percent track's size with its content minimum, and keeps an AutoSize track from
-    /// measuring smaller than its share of a span it does not own outright.
+    /// Replaces each percent track's size with its content minimum, keeping the fixed and AutoSize
+    /// tracks at the sizes their own content gave them.
     /// </summary>
     /// <remarks>
     /// What a measure answers with: the tracks it has already sized - Absolute by its value and
-    /// AutoSize by its content - stay, and a percent track becomes the least its own content needs,
-    /// which is zero for one with nothing in it. An AutoSize track that shares a cell's span with a
-    /// percent one is the exception to "keep": a layout pass can load the whole of a span's need onto
-    /// the percent track, and a measure that took that size alone would report the cell's content as
-    /// narrower than it is once the percent share is replaced by the track's own minimum. The larger
-    /// of the two is the least the track holds.
+    /// AutoSize by its content - stay, and a percent track becomes the least its content and any
+    /// spanning cell need, which is zero for one with nothing in it.
     /// </remarks>
     private static void ApplyMinimums<T>(IList<T> styles, float[] sizes, float[] minimums)
         where T : RowOrColumnStyle
@@ -1227,10 +1298,6 @@ public class TableLayoutPanel : Panel
             if (styles[i].SizeType == SizeType.Percent)
             {
                 sizes[i] = minimums[i];
-            }
-            else if (styles[i].SizeType == SizeType.AutoSize)
-            {
-                sizes[i] = MathF.Max(sizes[i], minimums[i]);
             }
         }
     }
