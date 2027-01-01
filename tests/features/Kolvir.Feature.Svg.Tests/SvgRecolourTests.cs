@@ -26,12 +26,8 @@ public sealed class SvgRecolourTests : SvgTestBase
     [TestMethod]
     public void CurrentColorDefaultsToBlack()
     {
-        var image = Show(SvgFixtures.Stream(SvgFixtures.CurrentColorIcon));
-        image.Dock = DockStyle.Fill;
-        image.SizeMode = SizeMode.StretchImage;
-
-        using var scene = SvgScene.Create(image, 40f, 40f);
-        var pixel = scene.PixelAt(20, 30);
+        using var data = Factory.LoadFromStream(SvgFixtures.Stream(SvgFixtures.CurrentColorIcon));
+        var pixel = PixelOf(data, 12, 18);
 
         Assert.AreEqual(SKColors.Black.Red, pixel.Red, "SVG's own default for currentColor is black");
         Assert.AreEqual(0, pixel.Green, "in every channel");
@@ -43,19 +39,118 @@ public sealed class SvgRecolourTests : SvgTestBase
     {
         var green = new SKColor(0x33, 0x99, 0x33);
 
-        var image = new Image
-        {
-            Dock = DockStyle.Fill,
-            SizeMode = SizeMode.StretchImage,
-            Source = LoadColoured(SvgFixtures.Stream(SvgFixtures.CurrentColorIcon), green),
-        };
-
-        using var scene = SvgScene.Create(image, 40f, 40f);
-        var pixel = scene.PixelAt(20, 30);
+        using var data = LoadColoured(SvgFixtures.Stream(SvgFixtures.CurrentColorIcon), green);
+        var pixel = PixelOf(data, 12, 18);
 
         Assert.AreEqual(green.Red, pixel.Red, "the tint's red");
         Assert.AreEqual(green.Green, pixel.Green, "its green");
         Assert.AreEqual(green.Blue, pixel.Blue, "and its blue");
+    }
+
+    [TestMethod]
+    public void AnImageForeColorDrivesCurrentColorAndUpdatesWhenItChanges()
+    {
+        var green = new SKColor(0x33, 0x99, 0x33);
+        var purple = new SKColor(0x99, 0x33, 0x99);
+
+        var image = new Image
+        {
+            Dock = DockStyle.Fill,
+            SizeMode = SizeMode.StretchImage,
+            ForeColor = green,
+            Source = Factory.LoadFromStream(SvgFixtures.Stream(SvgFixtures.CurrentColorIcon)),
+        };
+
+        using var scene = SvgScene.Create(image, 40f, 40f);
+        var painted = scene.PixelAt(20, 30);
+        Assert.AreEqual(green.Red, painted.Red, "the control's red");
+        Assert.AreEqual(green.Green, painted.Green, "its green");
+        Assert.AreEqual(green.Blue, painted.Blue, "and its blue");
+
+        image.ForeColor = purple;
+
+        painted = scene.PixelAt(20, 30);
+        Assert.AreEqual(purple.Red, painted.Red, "the replacement red");
+        Assert.AreEqual(purple.Green, painted.Green, "its green");
+        Assert.AreEqual(purple.Blue, painted.Blue, "and its blue");
+    }
+
+    [TestMethod]
+    public void TwoImagesSharingOneSvgDataUseTheirOwnForeColor()
+    {
+        var green = new SKColor(0x33, 0x99, 0x33);
+        var purple = new SKColor(0x99, 0x33, 0x99);
+
+        using var data = Factory.LoadFromStream(SvgFixtures.Stream(SvgFixtures.CurrentColorIcon));
+
+        var first = new Image
+        {
+            Dock = DockStyle.Fill,
+            SizeMode = SizeMode.StretchImage,
+            ForeColor = green,
+            Source = data,
+        };
+
+        var second = new Image
+        {
+            Dock = DockStyle.Fill,
+            SizeMode = SizeMode.StretchImage,
+            ForeColor = purple,
+            Source = data,
+        };
+
+        SKColor firstPixel;
+        using (var firstScene = SvgScene.Create(first, 40f, 40f))
+        {
+            firstPixel = firstScene.PixelAt(20, 30);
+        }
+
+        SKColor secondPixel;
+        using (var secondScene = SvgScene.Create(second, 40f, 40f))
+        {
+            secondPixel = secondScene.PixelAt(20, 30);
+        }
+
+        Assert.AreEqual(green, firstPixel, "the first control uses its own foreground color");
+        Assert.AreEqual(purple, secondPixel, "and the second uses its own");
+    }
+
+    [TestMethod]
+    public void GetCurrentFrameRendersAtTheRequestedSizeWithoutChangingNaturalSize()
+    {
+        var green = new SKColor(0x33, 0x99, 0x33);
+        using var data = Factory.LoadFromStream(SvgFixtures.Stream(SvgFixtures.CurrentColorIcon));
+
+        SKPicture? render = data.GetCurrentFrame(new RenderImageFrameArgs
+        {
+            ForeColor = green,
+            RenderSize = new SKSize(48f, 48f),
+        });
+
+        Assert.IsNotNull(render, "the source produced a frame");
+        Assert.AreEqual(data.NaturalSize, render.CullRect.Size, "the logical bounds stay the document's size");
+
+        using var bitmap = new SKBitmap(48, 48);
+        using (var canvas = new SKCanvas(bitmap))
+        {
+            canvas.Scale(2f, 2f);
+            canvas.DrawPicture(render);
+            canvas.Flush();
+        }
+
+        Assert.AreEqual(green, bitmap.GetPixel(24, 36), "and the requested color and size both apply");
+    }
+
+    private static SKColor PixelOf(ImageData data, int x, int y)
+    {
+        using var bitmap = new SKBitmap((int)data.NaturalSize.Width, (int)data.NaturalSize.Height);
+        using (var canvas = new SKCanvas(bitmap))
+        {
+            canvas.DrawPicture(data.GetCurrentFrame()!);
+            canvas.Flush();
+        }
+
+        return bitmap.GetPixel(x, y);
     }
 
     [TestMethod]

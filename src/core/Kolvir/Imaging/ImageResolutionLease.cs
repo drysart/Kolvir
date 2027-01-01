@@ -17,7 +17,7 @@ namespace Kolvir;
 /// </para>
 /// <para>
 /// Disposing the lease twice is a no-op. A lease whose image has been disposed reports no frames
-/// rather than throwing, matching <see cref="ImageData.CurrentFrame"/>.
+/// rather than throwing, matching <see cref="ImageData.GetCurrentFrame"/>.
 /// </para>
 /// </remarks>
 public sealed class ImageResolutionLease : IDisposable
@@ -53,7 +53,8 @@ public sealed class ImageResolutionLease : IDisposable
     /// <summary>The frame at a logical position within one pass, or null when this lease is no
     /// longer usable.</summary>
     /// <param name="position">The position within one pass, as <see cref="ImageData.Position"/>.</param>
-    public SKPicture? FrameAt(TimeSpan position)
+    /// <param name="args">Per-call rendering options.</param>
+    public SKPicture? FrameAt(TimeSpan position, RenderImageFrameArgs args = default)
     {
         if (_disposed || _owner is null || _owner.IsDisposed)
         {
@@ -61,8 +62,8 @@ public sealed class ImageResolutionLease : IDisposable
         }
 
         return _materialization is { } materialization
-            ? materialization.FrameAt(position)
-            : _source?.FrameAt(position);
+            ? materialization.FrameAt(position, args)
+            : _source?.FrameAt(position, args);
     }
 
     /// <summary>How long until the picture changes at a position, or null when nothing will change

@@ -95,7 +95,7 @@ internal sealed class SvgRasterTwinPage : DemoPage
     {
         using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(source));
         using var data = Images.LoadFromStream(stream);
-        var picture = data.CurrentFrame!;
+        var picture = data.GetCurrentFrame()!;
 
         using var surface = SKSurface.Create(new SKImageInfo(size, size));
         surface.Canvas.Clear(SKColors.Transparent);

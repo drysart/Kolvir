@@ -50,7 +50,7 @@ public sealed class ImageIdleReleaseTests : HeadlessTestBase
                 backend.Drain();
 
                 Assert.AreEqual(ImageResidency.Detached, data.Residency, "the idle wait released the decoded pixels");
-                Assert.IsNull(data.CurrentFrame);
+                Assert.IsNull(data.GetCurrentFrame());
                 Assert.IsFalse(backend.Timer.IsRunning, "and the idle wait is not left running");
 
                 image.Visible = true;
@@ -310,7 +310,7 @@ public sealed class ImageIdleReleaseTests : HeadlessTestBase
             PumpUntil(backend, () => data.Residency == ImageResidency.Decoded, "showing the animation rehydrates it");
 
             Assert.AreEqual(ImageResidency.Decoded, data.Residency);
-            Assert.IsNotNull(data.CurrentFrame);
+            Assert.IsNotNull(data.GetCurrentFrame());
             Assert.AreEqual(TimeSpan.FromMilliseconds(450), data.Position, "the frame is the one the clock says, not the one it left on");
         });
     }
@@ -390,7 +390,7 @@ public sealed class ImageIdleReleaseTests : HeadlessTestBase
 
         public bool Loops { get; init; }
 
-        public SKPicture FrameAt(TimeSpan position) =>
+        public SKPicture FrameAt(TimeSpan position, RenderImageFrameArgs args = default) =>
             position.Ticks < _duration.Ticks / 2 ? _frames[0] : _frames[1];
 
         public TimeSpan? TimeUntilNextFrame(TimeSpan position)

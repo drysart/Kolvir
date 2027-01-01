@@ -5493,8 +5493,15 @@ public interface IImageDataSource : IDisposable
     TimeSpan Duration { get; }                        // Zero for a still picture
     SKSize NaturalSize { get; }                       // fixed for the source, never per-frame
     bool Loops { get; }                               // what the file declares
-    SKPicture FrameAt(TimeSpan position);             // position already wrapped and clamped
+    bool SupportsRenderSize => false;                 // can honour RenderImageFrameArgs.RenderSize
+    SKPicture FrameAt(TimeSpan position, RenderImageFrameArgs args = default);
     TimeSpan? TimeUntilNextFrame(TimeSpan position);  // null when there is nothing to wait for
+}
+
+public readonly record struct RenderImageFrameArgs
+{
+    public SKColor? ForeColor { get; init; }          // per-caller currentColor
+    public SKSize? RenderSize { get; init; }          // target physical pixel size
 }
 
 public sealed class ImageData : IDisposable
@@ -5507,7 +5514,7 @@ public sealed class ImageData : IDisposable
     public bool Loop { get; set; }                    // starts from the source, then it is yours
     public bool IsPlaying { get; }
     public TimeSpan Position { get; }
-    public SKPicture? CurrentFrame { get; }
+    public SKPicture? GetCurrentFrame(RenderImageFrameArgs args = default);
 
     public void Play();
     public void Pause();
@@ -5520,6 +5527,12 @@ public sealed class ImageData : IDisposable
 provider seam hands its sources through it. `disposePictureWithData` is the ownership switch that
 matters: true gives the data the picture, and the source that produces it has to outlive every
 picture it hands out.
+
+`RenderImageFrameArgs` carries rendering choices per caller rather than mutating the shared
+`ImageData`: `ForeColor` is passed on every frame request, so two controls showing one image can
+resolve SVG `currentColor` differently, and `RenderSize` lets a source render at the requested
+physical pixel size instead of scaling a natural-resolution picture. `Image` passes its
+`EffectiveForeColor` on every frame and includes it in the display-materialisation cache key.
 
 `NaturalSize` is fixed for the source rather than measured from the current frame. It is what an
 `AutoSize` control measures and the size every `SizeMode` treats as the picture's own; on a control
@@ -5739,11 +5752,23 @@ icon always has one.
 
 #### Recolouring: `currentColor`
 
-An icon that draws with `currentColor` can follow the palette, and nothing else can be recoloured
-without rewriting the document:
+An icon that draws with `currentColor` follows the `Image` control's `EffectiveForeColor` - whether
+the image came from `SourceUri`, a manual factory load, or a shared `ImageData`. The color is passed
+per frame through `RenderImageFrameArgs`, so two controls sharing one SVG still render their own
+foreground colors, and changing `ForeColor`, inheriting a color, or switching palettes repaints the
+icon without disposing or reloading the `ImageData`:
 
 ```csharp
-image.Source = factory.LoadFromPath("icons/badge.svg", new SvgOptions
+image.ForeColor = Theme.Accent;
+image.Source = factory.LoadFromPath("icons/badge.svg");
+```
+
+For direct factory calls and code drawing `ImageData` itself, `SvgOptions.CurrentColor` sets the
+default when no per-frame `ForeColor` is passed; assigning that data to an `Image` control uses the
+control's `EffectiveForeColor` instead:
+
+```csharp
+using ImageData badge = factory.LoadFromPath("icons/badge.svg", new SvgOptions
 {
     CurrentColor = Theme.Foreground,
 });
@@ -5752,24 +5777,8 @@ image.Source = factory.LoadFromPath("icons/badge.svg", new SvgOptions
 The colour is resolved **while the document is parsed**, because that is when the renderer resolves
 `currentColor`, so the parse cache is keyed on the colour as well as the bytes. Two colours of one
 document are two parses; every load after that at either colour is a cache hit and a fresh recording.
-Switching a small palette back and forth therefore settles and stops parsing, which is what makes it
-safe to reload icons on a theme change:
-
-```csharp
-Theme.AddChangedHandler(_ =>
-{
-    image.Image?.Dispose();
-    image.Source = factory.LoadFromPath("icons/badge.svg", new SvgOptions
-    {
-        CurrentColor = Theme.Foreground,
-    });
-});
-```
-
-Reloading recolours also shows the ownership rule in use: the control does not dispose what it was
-showing, so the handler disposes the previous `ImageData` itself before assigning the next one.
-A document that fails to parse throws out of the load, which is where the code that asked for it can
-catch it.
+Switching a small palette back and forth therefore settles and stops parsing. A document that fails
+to parse throws out of the load, which is where the code that asked for it can catch it.
 
 #### Caching
 

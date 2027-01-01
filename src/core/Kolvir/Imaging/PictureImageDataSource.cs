@@ -53,7 +53,8 @@ public sealed class PictureImageDataSource : IImageDataSource
 
     /// <summary>The one picture, whatever the position.</summary>
     /// <param name="position">Ignored: a still image looks the same everywhere.</param>
-    public SKPicture FrameAt(TimeSpan position) => _picture;
+    /// <param name="args">Ignored: a picture cannot recolour or re-render itself.</param>
+    public SKPicture FrameAt(TimeSpan position, RenderImageFrameArgs args = default) => _picture;
 
     /// <summary>A still image never changes, so there is nothing to wait for.</summary>
     /// <param name="position">Ignored.</param>

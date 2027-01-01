@@ -65,7 +65,9 @@ public class Image : Control
     private ImageRenderResolution _renderResolution = ImageRenderResolution.Full;
     private SKSize? _maximumRenderSize;
     private ImageResolutionLease? _displayLease;
+    private SKColor? _displayLeaseForeColor;
     private bool _acquiringDisplay;
+    private SKColor? _acquiringDisplayForeColor;
     private bool _acquiringFull;
     private int _displayGeneration;
     private TimeSpan _idleReleaseTimeout = TimeSpan.FromSeconds(30);
@@ -514,7 +516,7 @@ public class Image : Control
 
         if (_renderResolution == ImageRenderResolution.DisplaySize)
         {
-            EnsureDisplayLease(destination, natural);
+            EnsureDisplayLease(destination, natural, EffectiveForeColor);
         }
         else
         {
@@ -529,10 +531,13 @@ public class Image : Control
             }
         }
 
+        var frameArgs = new RenderImageFrameArgs { ForeColor = EffectiveForeColor };
+
         // Prefer the display copy when there is one, so a control drawing a thumbnail does not
         // touch (or need) the full-resolution frames. The proxy keeps each source frame's bounds,
         // so the same destination transform lays both out identically.
-        SKPicture? frame = _displayLease?.FrameAt(image.Position) ?? image.CurrentFrame;
+        SKPicture? frame = _displayLease?.FrameAt(image.Position, frameArgs)
+            ?? image.GetCurrentFrame(frameArgs);
         if (frame is null)
         {
             // No resident pixels yet - for example while a reloadable source is being obtained
@@ -746,7 +751,7 @@ public class Image : Control
     /// Starts a display-size acquire when the control has no copy or the current one no longer
     /// suits the destination, using a little headroom so small layout changes do not rebuild.
     /// </summary>
-    private void EnsureDisplayLease(SKRect destination, SKSize natural)
+    private void EnsureDisplayLease(SKRect destination, SKSize natural, SKColor foreColor)
     {
         if (_image is not { } image)
         {
@@ -776,19 +781,32 @@ public class Image : Control
 
         if (_displayLease is { } current)
         {
-            SKSize have = current.PixelSize;
-            bool tooSmall = desired.Width > have.Width + 0.5f || desired.Height > have.Height + 0.5f;
-            bool tooLarge = have.Width > desired.Width * 2f && have.Height > desired.Height * 2f;
-
-            if (!tooSmall && !tooLarge)
+            if (!Nullable.Equals(_displayLeaseForeColor, foreColor))
             {
-                return;
+                ResetDisplayLease();
+            }
+            else
+            {
+                SKSize have = current.PixelSize;
+                bool tooSmall = desired.Width > have.Width + 0.5f || desired.Height > have.Height + 0.5f;
+                bool tooLarge = have.Width > desired.Width * 2f && have.Height > desired.Height * 2f;
+
+                if (!tooSmall && !tooLarge)
+                {
+                    return;
+                }
             }
         }
 
         if (_acquiringDisplay)
         {
-            return;
+            if (Nullable.Equals(_acquiringDisplayForeColor, foreColor))
+            {
+                return;
+            }
+
+            _displayGeneration++;
+            _acquiringDisplay = false;
         }
 
         // A quarter of headroom, and whole pixels. A request as large as the image comes back as
@@ -799,17 +817,21 @@ public class Image : Control
             MathF.Min(natural.Height, MathF.Max(1f, MathF.Ceiling(desired.Height * Headroom))));
 
         _acquiringDisplay = true;
+        _acquiringDisplayForeColor = foreColor;
         int generation = _displayGeneration;
-        _ = AcquireDisplayLeaseAsync(image, requested, generation);
+        _ = AcquireDisplayLeaseAsync(image, requested, foreColor, generation);
     }
 
-    private async Task AcquireDisplayLeaseAsync(ImageData image, SKSize requested, int generation)
+    private async Task AcquireDisplayLeaseAsync(ImageData image, SKSize requested, SKColor foreColor, int generation)
     {
         ImageResolutionLease? lease = null;
 
         try
         {
-            lease = await image.AcquireDisplayAsync(requested, IsDisplayed).ConfigureAwait(true);
+            lease = await image.AcquireDisplayAsync(
+                requested,
+                IsDisplayed,
+                new RenderImageFrameArgs { ForeColor = foreColor }).ConfigureAwait(true);
         }
         catch (Exception)
         {
@@ -824,7 +846,17 @@ public class Image : Control
             return;
         }
 
+        if (!Nullable.Equals(EffectiveForeColor, foreColor))
+        {
+            lease?.Dispose();
+            _acquiringDisplay = false;
+            _acquiringDisplayForeColor = null;
+            Invalidate();
+            return;
+        }
+
         _acquiringDisplay = false;
+        _acquiringDisplayForeColor = null;
 
         if (lease is null)
         {
@@ -833,6 +865,7 @@ public class Image : Control
 
         ImageResolutionLease? previous = _displayLease;
         _displayLease = lease;
+        _displayLeaseForeColor = foreColor;
         previous?.Dispose();
 
         // The display copy is now what is drawn; a reloadable source can let its full-resolution
@@ -898,10 +931,12 @@ public class Image : Control
     {
         _displayGeneration++;
         _acquiringDisplay = false;
+        _acquiringDisplayForeColor = null;
         _acquiringFull = false;
 
         ImageResolutionLease? lease = _displayLease;
         _displayLease = null;
+        _displayLeaseForeColor = null;
         lease?.Dispose();
     }
 

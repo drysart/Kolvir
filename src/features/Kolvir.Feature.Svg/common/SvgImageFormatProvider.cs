@@ -43,10 +43,16 @@ public sealed class SvgImageFormatProvider : IImageFormatProvider
     /// Parses the document, or serves it from the cache, and returns data that owns its recording.
     /// </summary>
     /// <remarks>
-    /// <c>currentColor</c> comes from <see cref="SvgOptions"/> when the caller passed one and is
-    /// SVG's own default - black - otherwise, because a provider has no other way to be told a
-    /// colour. <see cref="SvgImageDataFactoryExtensions"/> is the discoverable spelling of that
-    /// call.
+    /// <para>
+    /// The returned <see cref="ImageData"/> wraps a color- and size-aware source. A caller that
+    /// draws it directly gets values from <see cref="SvgOptions.CurrentColor"/> and the document's
+    /// natural size; an <see cref="Image"/> control passes its <see cref="Control.EffectiveForeColor"/>
+    /// on every frame, so <c>currentColor</c> follows the control without mutating shared data.
+    /// </para>
+    /// <para>
+    /// <see cref="SvgImageDataFactoryExtensions"/> is the discoverable spelling of a typed option
+    /// load.
+    /// </para>
     /// </remarks>
     public ImageData Create(Stream stream, string? extensionHint, IImageFormatOptions? options)
     {
@@ -64,7 +70,6 @@ public sealed class SvgImageFormatProvider : IImageFormatProvider
         using var buffer = new MemoryStream();
         stream.CopyTo(buffer);
 
-        var picture = SvgCache.Get(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), svg?.CurrentColor).Record();
-        return ImageData.FromPicture(picture, disposePictureWithData: true);
+        return new ImageData(new SvgImageDataSource(buffer.ToArray(), svg?.CurrentColor));
     }
 }

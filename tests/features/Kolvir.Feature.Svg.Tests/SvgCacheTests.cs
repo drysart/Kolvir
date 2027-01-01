@@ -53,7 +53,7 @@ public sealed class SvgCacheTests : SvgTestBase
         using var first = Factory.LoadFromStream(SvgFixtures.Stream(SvgFixtures.Square));
         using var second = Factory.LoadFromStream(SvgFixtures.Stream(SvgFixtures.Square));
 
-        Assert.AreNotSame(first.CurrentFrame, second.CurrentFrame, "each load gets its own recording");
+        Assert.AreNotSame(first.GetCurrentFrame(), second.GetCurrentFrame(), "each load gets its own recording");
 
         var image = new Image { Source = first, Dock = DockStyle.Fill, SizeMode = SizeMode.StretchImage };
         second.Dispose();

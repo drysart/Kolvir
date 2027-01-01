@@ -72,7 +72,7 @@ internal sealed class WebpFrameSource : IImageDataSource, IImageDataSourceMemory
         * 4L;
 
     /// <inheritdoc />
-    public SKPicture FrameAt(TimeSpan position)
+    public SKPicture FrameAt(TimeSpan position, RenderImageFrameArgs args = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 

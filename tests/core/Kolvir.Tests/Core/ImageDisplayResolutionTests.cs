@@ -35,7 +35,7 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
                 Assert.AreEqual(ImageResidency.Decoded, data.Residency, "the full pixels stay resident until asked to leave");
                 Assert.IsTrue(data.ReleaseDecodedPixels(), "a display lease does not pin the full pixels");
                 Assert.AreEqual(ImageResidency.Detached, data.Residency);
-                Assert.IsNull(data.CurrentFrame);
+                Assert.IsNull(data.GetCurrentFrame());
                 Assert.IsNotNull(display.FrameAt(TimeSpan.Zero), "the display copy survives the full release");
             }
 
@@ -93,7 +93,7 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
 
             Assert.AreEqual(ImageResidency.Encoded, data.Residency, "building a proxy does not materialise full pixels");
             Assert.AreEqual(0, data.DecodedByteSize);
-            Assert.IsNull(data.CurrentFrame);
+            Assert.IsNull(data.GetCurrentFrame());
         }
 
         Assert.AreEqual(0, data.DisplayMaterializationCount);
@@ -121,7 +121,7 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
                 Assert.AreEqual(new SKSize(20f, 10f), display.PixelSize);
                 Assert.IsNotNull(display.FrameAt(TimeSpan.Zero));
                 Assert.AreEqual(ImageResidency.Detached, data.Residency, "the path image stays detached");
-                Assert.IsNull(data.CurrentFrame);
+                Assert.IsNull(data.GetCurrentFrame());
             }
 
             File.Delete(path);
@@ -498,7 +498,7 @@ public sealed class ImageDisplayResolutionTests : HeadlessTestBase
 
         public bool Loops { get; init; }
 
-        public SKPicture FrameAt(TimeSpan position) =>
+        public SKPicture FrameAt(TimeSpan position, RenderImageFrameArgs args = default) =>
             position.Ticks < _duration.Ticks / 2 ? _frames[0] : _frames[1];
 
         public TimeSpan? TimeUntilNextFrame(TimeSpan position)

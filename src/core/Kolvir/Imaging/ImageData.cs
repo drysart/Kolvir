@@ -52,7 +52,7 @@ public sealed class ImageData : IDisposable
     private Task? _rehydrating;
     private CancellationTokenSource? _rehydrateCancellation;
     private readonly List<ImageMaterialization> _displays = [];
-    private readonly Dictionary<SKSize, DisplayBuild> _displayBuilds = new();
+    private readonly Dictionary<DisplayKey, DisplayBuild> _displayBuilds = new();
     private Action<object>? _residencyChanged;
     private TimeSpan _position;
     private TimeSpan _anchorPosition;
@@ -188,14 +188,18 @@ public sealed class ImageData : IDisposable
         }
     }
 
-    /// <summary>The picture at <see cref="Position"/>.</summary>
+    /// <summary>The picture at <see cref="Position"/>, with optional per-call rendering args.</summary>
+    /// <param name="args">
+    /// Rendering options for this caller, such as a foreground color or target pixel size. A source
+    /// that does not support an option ignores it.
+    /// </param>
     /// <remarks>
     /// Owned by this object: a viewer draws it and never disposes it. Null once this object is
     /// disposed, or while the image is <see cref="ImageResidency.Encoded"/> or
     /// <see cref="ImageResidency.Detached"/> and has no resident pixels.
     /// </remarks>
-    public SKPicture? CurrentFrame =>
-        _disposed || _source is null ? null : _source.FrameAt(Position);
+    public SKPicture? GetCurrentFrame(RenderImageFrameArgs args = default) =>
+        _disposed || _source is null ? null : _source.FrameAt(Position, args);
 
     /// <summary>What this image currently holds in memory.</summary>
     public ImageResidency Residency => _residency;
@@ -272,7 +276,7 @@ public sealed class ImageData : IDisposable
     /// After a successful release the residency is <see cref="ImageResidency.Encoded"/> when encoded
     /// bytes are retained, otherwise <see cref="ImageResidency.Detached"/>.
     /// <see cref="NaturalSize"/>, <see cref="Duration"/> and playback state survive; only
-    /// <see cref="CurrentFrame"/> becomes null until the pixels are acquired again.
+    /// <see cref="GetCurrentFrame"/> returns null until the pixels are acquired again.
     /// </remarks>
     public bool ReleaseDecodedPixels()
     {
@@ -395,6 +399,11 @@ public sealed class ImageData : IDisposable
     /// <param name="maximumPixelSize">The largest pixel size the caller will draw at.</param>
     /// <param name="isVisible">Whether the requesting control is on screen, passed on to a
     /// retriever that may care about priority.</param>
+    /// <param name="args">
+    /// Per-call rendering options. The foreground color is part of the materialisation's cache key
+    /// so controls sharing one image can show different colors; a source that can render at a
+    /// requested size receives the resolved target size.
+    /// </param>
     /// <param name="cancellationToken">Cancels this caller's wait; a build already in progress for
     /// other callers is not cancelled.</param>
     /// <returns>
@@ -410,9 +419,9 @@ public sealed class ImageData : IDisposable
     /// alive; when the last lease on one is disposed, its pixels are dropped.
     /// </para>
     /// <para>
-    /// Concurrent acquires of the same size share one build. A build that fails leaves the image as
-    /// it was. A control that always resizes should use the hysteresis the <see cref="Image"/>
-    /// control applies rather than calling this for every pixel of a drag.
+    /// Concurrent acquires of the same size and foreground color share one build. A build that
+    /// fails leaves the image as it was. A control that always resizes should use the hysteresis
+    /// the <see cref="Image"/> control applies rather than calling this for every pixel of a drag.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maximumPixelSize"/> is not
@@ -422,6 +431,7 @@ public sealed class ImageData : IDisposable
     public async Task<ImageResolutionLease> AcquireDisplayAsync(
         SKSize maximumPixelSize,
         bool isVisible,
+        RenderImageFrameArgs args = default,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -456,17 +466,18 @@ public sealed class ImageData : IDisposable
             return await AcquireFullResolutionAsync(cancellationToken).ConfigureAwait(true);
         }
 
-        ImageMaterialization? existing = FindDisplay(target);
+        ImageMaterialization? existing = FindDisplay(target, args.ForeColor);
         if (existing is not null)
         {
             existing.Pin();
             return new ImageResolutionLease(this, existing);
         }
 
-        if (!_displayBuilds.TryGetValue(target, out DisplayBuild? build))
+        var key = new DisplayKey(target, args.ForeColor);
+        if (!_displayBuilds.TryGetValue(key, out DisplayBuild? build))
         {
-            build = new DisplayBuild { Task = BuildDisplayAsync(target, isVisible) };
-            _displayBuilds[target] = build;
+            build = new DisplayBuild { Task = BuildDisplayAsync(target, isVisible, args) };
+            _displayBuilds[key] = build;
         }
 
         build.Waiters++;
@@ -489,7 +500,7 @@ public sealed class ImageData : IDisposable
 
             if (build.Waiters == 0)
             {
-                _displayBuilds.Remove(target);
+                _displayBuilds.Remove(key);
 
                 if (build.Task.IsCompletedSuccessfully)
                 {
@@ -704,13 +715,15 @@ public sealed class ImageData : IDisposable
         return source;
     }
 
-    /// <summary>One in-flight display build, shared by every caller asking for the same size.</summary>
+    /// <summary>One in-flight display build, shared by every caller asking for the same size and color.</summary>
     private sealed class DisplayBuild
     {
         internal required Task<ImageMaterialization> Task { get; init; }
 
         internal int Waiters { get; set; }
     }
+
+    private readonly record struct DisplayKey(SKSize Size, SKColor? ForeColor);
 
     /// <summary>Called by a lease being disposed.</summary>
     /// <param name="wasFullResolution">True when the disposed lease was a full-resolution one.</param>
@@ -814,7 +827,7 @@ public sealed class ImageData : IDisposable
 
     /// <summary>Builds one display materialisation, from the resident full source when there is one
     /// and otherwise by retrieving the image again.</summary>
-    private async Task<ImageMaterialization> BuildDisplayAsync(SKSize target, bool isVisible)
+    private async Task<ImageMaterialization> BuildDisplayAsync(SKSize target, bool isVisible, RenderImageFrameArgs args)
     {
         IImageDataSource? fullSource = null;
         IImageDataSource? retrievedSource = null;
@@ -844,7 +857,7 @@ public sealed class ImageData : IDisposable
 
             IImageDataSource source = fullSource ?? retrievedSource!;
             IImageDataSource proxy = await Task.Run(
-                () => ProxyImageDataSource.Build(source, _naturalSize, target)).ConfigureAwait(true);
+                () => ProxyImageDataSource.Build(source, _naturalSize, target, args)).ConfigureAwait(true);
 
             if (_disposed)
             {
@@ -852,7 +865,7 @@ public sealed class ImageData : IDisposable
                 throw new ObjectDisposedException(nameof(ImageData));
             }
 
-            var materialization = new ImageMaterialization(proxy, target);
+            var materialization = new ImageMaterialization(proxy, target, args.ForeColor);
             _displays.Add(materialization);
 
             return materialization;
@@ -868,11 +881,12 @@ public sealed class ImageData : IDisposable
         }
     }
 
-    private ImageMaterialization? FindDisplay(SKSize target)
+    private ImageMaterialization? FindDisplay(SKSize target, SKColor? foreColor)
     {
         foreach (ImageMaterialization materialization in _displays)
         {
-            if (materialization.PixelSize.Equals(target))
+            if (materialization.PixelSize.Equals(target)
+                && Nullable.Equals(materialization.ForeColor, foreColor))
             {
                 return materialization;
             }

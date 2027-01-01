@@ -421,7 +421,7 @@ public sealed class WebpDecodingTests
 
         var bitmap = new SKBitmap(width, height);
         using var canvas = new SKCanvas(bitmap);
-        canvas.DrawPicture(data.CurrentFrame!);
+        canvas.DrawPicture(data.GetCurrentFrame()!);
         return bitmap;
     }
 

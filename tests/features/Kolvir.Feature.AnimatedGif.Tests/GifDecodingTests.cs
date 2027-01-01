@@ -258,7 +258,7 @@ public sealed class GifDecodingTests
 
         var bitmap = new SKBitmap(4, 4);
         using var canvas = new SKCanvas(bitmap);
-        canvas.DrawPicture(data.CurrentFrame!);
+        canvas.DrawPicture(data.GetCurrentFrame()!);
         return bitmap;
     }
 

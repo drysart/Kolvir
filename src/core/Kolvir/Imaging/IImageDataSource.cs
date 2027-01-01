@@ -53,14 +53,24 @@ public interface IImageDataSource : IDisposable
     /// </remarks>
     bool Loops { get; }
 
+    /// <summary>
+    /// Whether this source can render directly at a requested pixel size instead of returning a
+    /// natural-resolution picture for the caller to scale.
+    /// </summary>
+    bool SupportsRenderSize => false;
+
     /// <summary>The picture to show at a position within one pass.</summary>
     /// <param name="position">
     /// The position in the pass. It is already wrapped into <c>[0, Duration]</c> when the data loops
     /// and clamped to the same range when it does not, so a source never has to decide what a
     /// position past the end means.
     /// </param>
+    /// <param name="args">
+    /// Per-call rendering options. A source that can recolour or render at a requested size uses
+    /// them; one that cannot ignores the values it does not understand.
+    /// </param>
     /// <returns>The picture at that position, owned by the source.</returns>
-    SKPicture FrameAt(TimeSpan position);
+    SKPicture FrameAt(TimeSpan position, RenderImageFrameArgs args = default);
 
     /// <summary>
     /// How long from <paramref name="position"/> until the picture changes, or null when nothing
