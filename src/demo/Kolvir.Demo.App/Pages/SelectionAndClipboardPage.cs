@@ -48,7 +48,7 @@ internal sealed class SelectionAndClipboardPage : DemoPage
             Margin = new Thickness(0f, 0f, 0f, 6f),
             Selectable = true,
         };
-        whole.AddClickHandler(_ => SetStatus("Whole-control button clicked - a drag over it selects the button as one unit."));
+        whole.AddClickHandler((_, _) => SetStatus("Whole-control button clicked - a drag over it selects the button as one unit."));
         card.Controls.Add(whole);
 
         card.Controls.Add(new TextBox

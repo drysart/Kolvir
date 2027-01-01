@@ -591,7 +591,7 @@ public class Toast : Control
     }
 
     /// <summary>Clears the close glyph's hover and press states when the pointer leaves.</summary>
-    protected override void OnMouseLeave()
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
         if (_closeHot || _closePressed)
         {
@@ -601,7 +601,7 @@ public class Toast : Control
             Invalidate();
         }
 
-        base.OnMouseLeave();
+        base.OnMouseLeave(e);
     }
 
     /// <summary>Dismisses an open message on Escape, Enter or Space, and claims the key.</summary>

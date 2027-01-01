@@ -387,9 +387,9 @@ public class TabControl : Control
     }
 
     /// <summary>Clears the hot tab and scroll arrow when the pointer leaves the control.</summary>
-    protected override void OnMouseLeave()
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
-        base.OnMouseLeave();
+        base.OnMouseLeave(e);
 
         if (_hotIndex == -1 && _hotScrollArrow == -1)
         {

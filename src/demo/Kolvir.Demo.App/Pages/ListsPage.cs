@@ -67,7 +67,7 @@ internal sealed class ListsPage : DemoPage
             Style = ButtonStyle.Secondary,
         };
 
-        modeButton.AddClickHandler(_ =>
+        modeButton.AddClickHandler((_, _) =>
         {
             var mode = list.SelectionMode switch
             {

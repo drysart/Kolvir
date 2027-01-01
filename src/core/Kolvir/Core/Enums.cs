@@ -350,8 +350,9 @@ public enum Cursor
 }
 
 /// <summary>
-/// The mouse button a pointer event is about. Flagged, so a caller can name more than one, though
-/// the input pipeline reports a single button per event.
+/// The mouse button a pointer event is about. Flagged, so a caller can name more than one, and
+/// <see cref="MouseEventArgs.Buttons"/> reports the set held at the time; the event's own
+/// <see cref="MouseEventArgs.Button"/> names the one button the event changed.
 /// </summary>
 [Flags]
 public enum MouseButtons

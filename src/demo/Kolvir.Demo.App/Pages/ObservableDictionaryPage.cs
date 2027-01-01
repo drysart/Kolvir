@@ -109,14 +109,14 @@ internal sealed class ObservableDictionaryPage : DemoPage
         var wholesale = ButtonRow();
 
         var edit = Action("Edit theme");
-        edit.AddClickHandler(_ =>
+        edit.AddClickHandler((_, _) =>
         {
             _settings["theme"] = $"dark {++_serial}";
             SetStatus("One ItemChanged record: the theme row re-rendered, the key list and the size did not.");
         });
 
         var editAll = Action("Edit every value");
-        editAll.AddClickHandler(_ =>
+        editAll.AddClickHandler((_, _) =>
         {
             // One batch, so one event with a record per key - every row re-renders once, the key list not
             // at all.
@@ -132,14 +132,14 @@ internal sealed class ObservableDictionaryPage : DemoPage
         });
 
         var add = Action("Add a key");
-        add.AddClickHandler(_ =>
+        add.AddClickHandler((_, _) =>
         {
             _settings[$"extra {++_serial}"] = "new";
             SetStatus("ItemAdded: the key list re-rendered for the new row, and the size moved with it.");
         });
 
         var remove = Action("Remove last extra");
-        remove.AddClickHandler(_ =>
+        remove.AddClickHandler((_, _) =>
         {
             var extra = _settings.Keys.FirstOrDefault(key => key.StartsWith("extra ", StringComparison.OrdinalIgnoreCase));
 
@@ -154,7 +154,7 @@ internal sealed class ObservableDictionaryPage : DemoPage
         });
 
         var tryAdd = Action("TryAdd theme");
-        tryAdd.AddClickHandler(_ =>
+        tryAdd.AddClickHandler((_, _) =>
         {
             // The add-if-absent the interface has and IDictionary does not: false, and nothing raised,
             // because nothing changed.
@@ -165,14 +165,14 @@ internal sealed class ObservableDictionaryPage : DemoPage
         });
 
         var clear = Action("Clear");
-        clear.AddClickHandler(_ =>
+        clear.AddClickHandler((_, _) =>
         {
             _settings.Clear();
             SetStatus("One DictionaryCleared record, however many keys there were.");
         });
 
         var sixty = Action("Add sixty keys");
-        sixty.AddClickHandler(_ =>
+        sixty.AddClickHandler((_, _) =>
         {
             _settings.BeginChangeBatch();
 

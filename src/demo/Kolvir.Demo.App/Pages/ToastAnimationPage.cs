@@ -59,7 +59,7 @@ internal sealed class ToastAnimationPage : DemoPage
             AutoSize = true,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        show.AddClickHandler(_ =>
+        show.AddClickHandler((_, _) =>
         {
             toast.Show();
             SetStatus($"Showing over {toast.ShowDuration?.TotalMilliseconds} ms - it is already taking its room.");
@@ -72,7 +72,7 @@ internal sealed class ToastAnimationPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        dismiss.AddClickHandler(_ =>
+        dismiss.AddClickHandler((_, _) =>
         {
             toast.Dismiss();
             SetStatus(

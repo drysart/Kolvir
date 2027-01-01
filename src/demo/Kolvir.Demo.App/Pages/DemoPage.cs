@@ -250,7 +250,7 @@ internal abstract class DemoPage
             Margin = new Thickness(0f, 0f, 0f, 8f),
         };
 
-        button.AddClickHandler(_ => onClick());
+        button.AddClickHandler((_, _) => onClick());
         return button;
     }
 
@@ -269,7 +269,7 @@ internal abstract class DemoPage
             Border = SimpleBorder.Rounded(13f),
         };
 
-        chip.AddClickHandler(_ => SetStatus($"Inline chip '{text}' clicked."));
+        chip.AddClickHandler((_, _) => SetStatus($"Inline chip '{text}' clicked."));
         return chip;
     }
 

@@ -36,7 +36,7 @@ internal static class Architecture
             ClientSize = new SKSize(640f, 420f),
         };
 
-        save.AddClickHandler(_ => Console.WriteLine("saved"));
+        save.AddClickHandler((_, _) => Console.WriteLine("saved"));
         return window;
     }
 
@@ -48,7 +48,7 @@ internal static class Architecture
 
     private static void Unsubscribe(Button save)
     {
-        IDisposable subscription = save.AddClickHandler(_ => Console.WriteLine("saved again"));
+        IDisposable subscription = save.AddClickHandler((_, _) => Console.WriteLine("saved again"));
         subscription.Dispose();
     }
 

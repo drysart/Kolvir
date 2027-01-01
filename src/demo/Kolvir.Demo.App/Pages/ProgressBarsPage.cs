@@ -77,7 +77,7 @@ internal sealed class ProgressBarsPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        step.AddClickHandler(_ =>
+        step.AddClickHandler((_, _) =>
         {
             if (continuous.Value >= continuous.Maximum)
             {
@@ -96,7 +96,7 @@ internal sealed class ProgressBarsPage : DemoPage
             AutoSize = true,
             Style = ButtonStyle.Secondary,
         };
-        reset.AddClickHandler(_ =>
+        reset.AddClickHandler((_, _) =>
         {
             continuous.Value = 0f;
             readout.Text = "0%";

@@ -109,7 +109,7 @@ internal sealed class ObservableSetPage : DemoPage
         var cap = ButtonRow();
 
         var toggleRust = Action("Toggle rust");
-        toggleRust.AddClickHandler(_ =>
+        toggleRust.AddClickHandler((_, _) =>
         {
             // Removing when it is there and adding when it is not is one record either way, and wakes one
             // chip either way.
@@ -124,7 +124,7 @@ internal sealed class ObservableSetPage : DemoPage
         });
 
         var toggleGtk = Action("Toggle gtk");
-        toggleGtk.AddClickHandler(_ =>
+        toggleGtk.AddClickHandler((_, _) =>
         {
             if (_tags.Remove("gtk"))
             {
@@ -137,35 +137,35 @@ internal sealed class ObservableSetPage : DemoPage
         });
 
         var two = Action("Add two at once");
-        two.AddClickHandler(_ =>
+        two.AddClickHandler((_, _) =>
         {
             _tags.UnionWith(["win32", "gtk"]);
             SetStatus("One event with one record per tag that actually arrived; the copy applied them in order.");
         });
 
         var removeTwo = Action("Remove two");
-        removeTwo.AddClickHandler(_ =>
+        removeTwo.AddClickHandler((_, _) =>
         {
             _tags.ExceptWith(["win32", "gtk"]);
             SetStatus("One event, one record per tag that left - and nothing at all if neither was there.");
         });
 
         var everything = Action("Toggle everything");
-        everything.AddClickHandler(_ =>
+        everything.AddClickHandler((_, _) =>
         {
             _tags.SymmetricExceptWith(Tags);
             SetStatus("One event: every chip moved, and the removals are reported before the additions.");
         });
 
         var clear = Action("Clear");
-        clear.AddClickHandler(_ =>
+        clear.AddClickHandler((_, _) =>
         {
             _tags.Clear();
             SetStatus("One SetCleared record, however many tags there were.");
         });
 
         var sixty = Action("Add sixty at once");
-        sixty.AddClickHandler(_ =>
+        sixty.AddClickHandler((_, _) =>
         {
             var batch = new List<string>(60);
 

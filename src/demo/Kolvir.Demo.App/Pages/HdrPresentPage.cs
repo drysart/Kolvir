@@ -96,7 +96,7 @@ internal sealed class HdrPresentPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 6f, 0f, 6f),
         };
-        _preference.AddClickHandler(_ => TogglePreference());
+        _preference.AddClickHandler((_, _) => TogglePreference());
 
         card.Controls.Add(_preference);
         card.Controls.Add(_note);

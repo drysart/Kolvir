@@ -98,7 +98,7 @@ internal sealed class GroupBoxesPage : DemoPage
                 Style = ButtonStyle.Secondary,
                 Bounds = new SKRect(0f, i * 30f, 160f, (i * 30f) + 26f),
             };
-            row.AddClickHandler(_ => SetStatus($"Row {i + 1} clicked inside a group box."));
+            row.AddClickHandler((_, _) => SetStatus($"Row {i + 1} clicked inside a group box."));
             list.Controls.Add(row);
         }
 

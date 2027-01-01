@@ -93,8 +93,8 @@ internal sealed class GifFramesPage : DemoPage
             readout.Text = $"Frame {index + 1} of {starts.Count} - starts at {starts[index].TotalMilliseconds:0} ms";
         }
 
-        previous.AddClickHandler(_ => Show(index - 1));
-        next.AddClickHandler(_ => Show(index + 1));
+        previous.AddClickHandler((_, _) => Show(index - 1));
+        next.AddClickHandler((_, _) => Show(index + 1));
         Show(0);
 
         return card;

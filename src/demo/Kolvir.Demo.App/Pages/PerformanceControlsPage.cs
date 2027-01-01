@@ -159,7 +159,7 @@ internal sealed class PerformanceControlsPage : DemoPage
                 Style = ButtonStyle.Secondary,
                 Margin = new Thickness(0f, 0f, 6f, 0f),
             };
-            button.AddClickHandler(_ => onClick());
+            button.AddClickHandler((_, _) => onClick());
             return button;
         }
 

@@ -103,7 +103,7 @@ internal sealed class ObservableListPage : DemoPage
         var row = ButtonRow();
 
         var add = Action("Add");
-        add.AddClickHandler(_ =>
+        add.AddClickHandler((_, _) =>
         {
             _serial++;
             _tasks.Add($"Task {_serial}");
@@ -111,7 +111,7 @@ internal sealed class ObservableListPage : DemoPage
         });
 
         var insert = Action("Insert first");
-        insert.AddClickHandler(_ =>
+        insert.AddClickHandler((_, _) =>
         {
             _serial++;
             _tasks.Insert(0, $"Urgent {_serial}");
@@ -119,7 +119,7 @@ internal sealed class ObservableListPage : DemoPage
         });
 
         var rename = Action("Rename row 1");
-        rename.AddClickHandler(_ =>
+        rename.AddClickHandler((_, _) =>
         {
             if (_tasks.Count == 0)
             {
@@ -133,7 +133,7 @@ internal sealed class ObservableListPage : DemoPage
         });
 
         var move = Action("Move first to last");
-        move.AddClickHandler(_ =>
+        move.AddClickHandler((_, _) =>
         {
             if (_tasks.Count < 2)
             {
@@ -146,7 +146,7 @@ internal sealed class ObservableListPage : DemoPage
         });
 
         var remove = Action("Remove last");
-        remove.AddClickHandler(_ =>
+        remove.AddClickHandler((_, _) =>
         {
             if (_tasks.Count == 0)
             {
@@ -159,14 +159,14 @@ internal sealed class ObservableListPage : DemoPage
         });
 
         var clear = Action("Clear");
-        clear.AddClickHandler(_ =>
+        clear.AddClickHandler((_, _) =>
         {
             _tasks.Clear();
             SetStatus("One ListCleared record, however many items there were.");
         });
 
         var batch = Action("Add five in a batch");
-        batch.AddClickHandler(_ =>
+        batch.AddClickHandler((_, _) =>
         {
             _tasks.BeginChangeBatch();
             for (var index = 0; index < 5; index++)
@@ -180,7 +180,7 @@ internal sealed class ObservableListPage : DemoPage
         });
 
         var tooMany = Action("Add sixty in a batch");
-        tooMany.AddClickHandler(_ =>
+        tooMany.AddClickHandler((_, _) =>
         {
             _tasks.BeginChangeBatch();
 

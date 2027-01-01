@@ -135,7 +135,7 @@ internal sealed class StackPanelPage : DemoPage
             HorizontalAlignment = alignment,
             VerticalAlignment = alignment,
         };
-        button.AddClickHandler(_ => SetStatus($"{text} clicked - placed {alignment} across the stack."));
+        button.AddClickHandler((_, _) => SetStatus($"{text} clicked - placed {alignment} across the stack."));
         return button;
     }
 }

@@ -106,7 +106,7 @@ internal sealed class VirtualDomPage : DemoPage
                         Text = "Add a row",
                         Style = ButtonStyle.Primary,
                         Margin = new Thickness(0f, 0f, 0f, 8f),
-                        Click = _ => Add(),
+                        Click = (_, _) => Add(),
                     },
                     new VLabel
                     {
@@ -285,7 +285,7 @@ internal sealed class VirtualDomPage : DemoPage
             Text = text,
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(4f, 0f, 0f, 0f),
-            Click = _ => pressed(),
+            Click = (_, _) => pressed(),
         };
     }
 }

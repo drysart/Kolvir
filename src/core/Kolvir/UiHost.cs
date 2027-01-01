@@ -87,6 +87,9 @@ public sealed class UiHost
     private Control? _pressTarget;
     private SKPoint _pressLocation;
     private int _pressClickCount = 1;
+    private MouseButtons _pressedButtons;
+    private Modifiers _pointerModifiers;
+    private bool _contextMenuSuppressed;
     private Control? _focused;
     private SKPoint? _mousePosition;
     private Control? _selectionOwner;
@@ -1852,27 +1855,33 @@ public sealed class UiHost
     /// wherever the pointer is.
     /// </summary>
     /// <param name="location">The pointer position, in logical client pixels.</param>
+    /// <param name="modifiers">The modifier keys held while the pointer moved.</param>
     /// <remarks>
     /// A press only turns into a selection once the pointer has travelled
     /// <see cref="SelectionDragThreshold"/> from where it was pressed, so a plain click still reaches
     /// the control underneath.
     /// </remarks>
-    public void ProcessMouseMove(SKPoint location) => Guard(() =>
+    public void ProcessMouseMove(SKPoint location, Modifiers modifiers = Modifiers.None) => Guard(() =>
     {
         _mousePosition = location;
+        _pointerModifiers = modifiers;
 
         var hit = HitTest(location, hover: true);
 
         if (!ReferenceEquals(hit, _hovered))
         {
-            SetHovered(hit);
+            SetHovered(hit, location, modifiers);
         }
 
         var target = _captured ?? hit;
 
         if (target is not null)
         {
-            Route(new MouseEventArgs(ToLocal(target, location))
+            Route(new MouseEventArgs(
+                ToLocal(target, location),
+                modifiers: modifiers,
+                clickCount: 0,
+                buttons: _pressedButtons)
             {
                 Target = target,
                 Kind = InputEventKind.PointerMove,
@@ -1939,6 +1948,7 @@ public sealed class UiHost
         // A press is aimed at whatever is under it, so any arrangement the last frame's drags asked
         // for runs first: one press per gesture can afford it, where the moves that queue it cannot.
         FlushArrangements();
+        _contextMenuSuppressed = false;
 
         if (_windowHost is { } ownerHost)
         {
@@ -1953,6 +1963,9 @@ public sealed class UiHost
                 return;
             }
         }
+
+        _pressedButtons |= button;
+        _pointerModifiers = modifiers;
 
         var hit = HitTest(location);
         _captured = hit;
@@ -2000,7 +2013,7 @@ public sealed class UiHost
         // override changes the target, not the ladder (**D7**-**D9**, **D19**).
         var target = _captured ?? hit;
 
-        Route(new MouseEventArgs(ToLocal(target, location), button, modifiers, clickCount)
+        Route(new MouseEventArgs(ToLocal(target, location), button, modifiers, clickCount, buttons: _pressedButtons)
         {
             Target = target,
             Kind = InputEventKind.PointerPress,
@@ -2089,6 +2102,9 @@ public sealed class UiHost
     /// <param name="modifiers">The modifier keys held while the button was released.</param>
     public void ProcessMouseUp(SKPoint location, MouseButtons button = MouseButtons.Left, Modifiers modifiers = Modifiers.None) => Guard(() =>
     {
+        _pressedButtons &= ~button;
+        _pointerModifiers = modifiers;
+
         if (button == MouseButtons.Left)
         {
             _selecting = false;
@@ -2118,12 +2134,22 @@ public sealed class UiHost
 
         if (target is not null)
         {
-            Route(new MouseEventArgs(ToLocal(target, location), button, modifiers, clicks)
+            var e = new MouseEventArgs(ToLocal(target, location), button, modifiers, clicks, buttons: _pressedButtons)
             {
                 Target = target,
                 Kind = InputEventKind.PointerRelease,
                 HostLocation = location,
-            });
+            };
+
+            Route(e);
+
+            // A right click's click event owns the context menu as its default action: a click
+            // handler that suppresses the event's default keeps the platform's following context
+            // menu request from raising any context menu events.
+            if (button == MouseButtons.Right)
+            {
+                _contextMenuSuppressed = e.DefaultPrevented || e.Handled;
+            }
         }
 
         // Whoever was owning the cursor while the button was down has let go, and the pointer has not
@@ -2234,8 +2260,9 @@ public sealed class UiHost
     /// <summary>Clears the hover state when the pointer leaves the surface.</summary>
     public void ProcessMouseLeave() => Guard(() =>
     {
+        var location = _mousePosition;
         _mousePosition = null;
-        SetHovered(null);
+        SetHovered(null, location, _pointerModifiers);
         SetCursor(Cursor.Default);
     });
 
@@ -2263,6 +2290,8 @@ public sealed class UiHost
     {
         _captured = null;
         _pressTarget = null;
+        _pressedButtons = MouseButtons.None;
+        _contextMenuSuppressed = false;
         _selecting = false;
         _draggingSelection = false;
         RefreshCursor();
@@ -2273,14 +2302,18 @@ public sealed class UiHost
     /// control whose hover changed.
     /// </summary>
     /// <param name="hit">The control under the pointer, or null when the pointer left the surface.</param>
+    /// <param name="location">The pointer position, in logical client pixels; defaults to the last move.</param>
+    /// <param name="modifiers">The modifier keys held while the pointer entered or left.</param>
     /// <remarks>
     /// The pointer is over one control and over each of that control's ancestors that asked to be
     /// told about their descendants (<see cref="Control.HoverIncludesChildren"/>), so that chain is
     /// what the events travel along: a leave goes deepest first, so a container hears about it after
     /// its child, and an enter goes shallowest first, so it hears before it.
     /// </remarks>
-    private void SetHovered(Control? hit)
+    private void SetHovered(Control? hit, SKPoint? location = null, Modifiers modifiers = Modifiers.None)
     {
+        var pointer = location ?? _mousePosition ?? SKPoint.Empty;
+
         _previousHoverChain.Clear();
         _previousHoverChain.AddRange(_hoverChain);
 
@@ -2319,7 +2352,8 @@ public sealed class UiHost
         {
             if (!_hoverChain.Contains(_previousHoverChain[i]))
             {
-                _previousHoverChain[i].RaiseMouseLeave();
+                var control = _previousHoverChain[i];
+                control.RaiseMouseLeave(HoverEventArgs(control, pointer, modifiers));
             }
         }
 
@@ -2327,10 +2361,18 @@ public sealed class UiHost
         {
             if (!_previousHoverChain.Contains(control))
             {
-                control.RaiseMouseEnter();
+                control.RaiseMouseEnter(HoverEventArgs(control, pointer, modifiers));
             }
         }
     }
+
+    /// <summary>Creates the event data for one hover enter or leave at <paramref name="location"/>.</summary>
+    private MouseEventArgs HoverEventArgs(Control control, SKPoint location, Modifiers modifiers) =>
+        new(control.HostToClient(location), modifiers: modifiers, clickCount: 0, buttons: _pressedButtons)
+        {
+            Target = control,
+            HostLocation = location,
+        };
 
     /// <summary>
     /// Routes a wheel turn to the control under the pointer. Returns true when something consumed
@@ -2357,6 +2399,8 @@ public sealed class UiHost
             return false;
         }
 
+        _pointerModifiers = modifiers;
+
         var target = _captured ?? HitTest(location);
 
         if (target is null)
@@ -2364,7 +2408,12 @@ public sealed class UiHost
             return false;
         }
 
-        var e = new MouseEventArgs(ToLocal(target, location), modifiers: modifiers, delta: delta)
+        var e = new MouseEventArgs(
+            ToLocal(target, location),
+            modifiers: modifiers,
+            clickCount: 0,
+            delta: delta,
+            buttons: _pressedButtons)
         {
             Target = target,
             Kind = InputEventKind.PointerWheel,
@@ -2380,8 +2429,9 @@ public sealed class UiHost
     /// Shows the context menu for <paramref name="location"/>. Adapters call this from the
     /// platform's own context menu event (on Windows, <c>WM_CONTEXTMENU</c>), which is why the
     /// host does not raise it from a right button release: the platform message already covers
-    /// both the mouse and the keyboard menu key. Returns true when a menu was handed to a
-    /// presenter.
+    /// both the mouse and the keyboard menu key. A right click's click event owns this menu as its
+    /// default action, so a click handler that prevents the default suppresses the menu events.
+    /// Returns true when a menu was handed to a presenter.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -2405,6 +2455,12 @@ public sealed class UiHost
     /// </remarks>
     public bool ProcessContextMenu(SKPoint location) => Guard(() =>
     {
+        if (_contextMenuSuppressed)
+        {
+            _contextMenuSuppressed = false;
+            return false;
+        }
+
         var hit = HitTest(location);
         var args = new ContextMenuEventArgs(hit, location)
         {
@@ -2517,6 +2573,8 @@ public sealed class UiHost
     public bool ProcessKeyDown(Key key, Modifiers modifiers = Modifiers.None, bool isRepeat = false) =>
         Guard(() =>
     {
+        _contextMenuSuppressed = false;
+
         if (FindSinkForKeyDown(key, modifiers, isRepeat) is not { } taker)
         {
             return RouteWindowKeyDown(key, modifiers, isRepeat, skipPath: false);

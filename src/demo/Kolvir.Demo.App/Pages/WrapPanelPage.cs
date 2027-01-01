@@ -68,7 +68,7 @@ internal sealed class WrapPanelPage : DemoPage
                 AutoSize = true,
                 Style = ButtonStyle.Secondary,
             };
-            chip.AddClickHandler(_ => SetStatus($"Tag \"{tag}\" clicked - the flow wrapped around it."));
+            chip.AddClickHandler((_, _) => SetStatus($"Tag \"{tag}\" clicked - the flow wrapped around it."));
             tags.Controls.Add(chip);
         }
 
@@ -160,7 +160,7 @@ internal sealed class WrapPanelPage : DemoPage
                 Border = Framed(4f),
                 BackColor = palette[index],
             };
-            swatch.AddClickHandler(_ => SetStatus(
+            swatch.AddClickHandler((_, _) => SetStatus(
                 $"Swatch #{index + 1} is {DescribeColor(palette[index])}; the column wrapped where it ran out of height."));
             swatches.Controls.Add(swatch);
         }

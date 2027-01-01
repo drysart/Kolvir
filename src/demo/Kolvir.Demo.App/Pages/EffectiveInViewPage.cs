@@ -172,7 +172,7 @@ internal sealed class EffectiveInViewPage : DemoPage
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
 
-        button.AddClickHandler(_ => onClick());
+        button.AddClickHandler((_, _) => onClick());
         return button;
     }
 

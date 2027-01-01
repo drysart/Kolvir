@@ -66,7 +66,7 @@ internal sealed class DocumentPage : ObservableComponent<DocumentModel>
                 Dock = DockStyle.Top,
                 AutoSize = true,
                 Text = "Rename this document",
-                Click = _ => _rename(args.DataModel),
+                Click = (_, _) => _rename(args.DataModel),
             },
             new VButton
             {
@@ -74,7 +74,7 @@ internal sealed class DocumentPage : ObservableComponent<DocumentModel>
                 Dock = DockStyle.Top,
                 AutoSize = true,
                 Text = "Close this document",
-                Click = _ => _close(args.DataModel),
+                Click = (_, _) => _close(args.DataModel),
             },
 
             // A split container is the control this sample cannot describe any other way: its two panels
@@ -123,7 +123,7 @@ internal sealed class DocumentPage : ObservableComponent<DocumentModel>
                 Dock = DockStyle.Top,
                 AutoSize = true,
                 Text = "Change the table's rows",
-                Click = _ => _shape.Value = (_shape.Value + 1) % Shapes,
+                Click = (_, _) => _shape.Value = (_shape.Value + 1) % Shapes,
             },
             new VTableLayoutPanel
             {
@@ -161,7 +161,7 @@ internal sealed class DocumentPage : ObservableComponent<DocumentModel>
                         TableRow = _row.Value,
                         AutoSize = true,
                         Text = "Move this button down a row",
-                        Click = _ => Shift(),
+                        Click = (_, _) => Shift(),
                     },
                     new VButton
                     {
@@ -171,7 +171,7 @@ internal sealed class DocumentPage : ObservableComponent<DocumentModel>
                         TableRowSpan = 2,
                         AutoSize = true,
                         Text = "Show a popup",
-                        Click = anchor => ShowPopup((Control)anchor),
+                        Click = (anchor, _) => ShowPopup((Control)anchor),
                     },
                 ],
             },

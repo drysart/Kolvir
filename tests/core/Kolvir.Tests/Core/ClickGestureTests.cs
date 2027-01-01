@@ -26,7 +26,7 @@ public sealed class ClickGestureTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(panel, 100f, 100f);
 
         int clicks = 0;
-        panel.AddClickHandler(_ => clicks++);
+        panel.AddClickHandler((_, _) => clicks++);
 
         scene.ClickAt(new SKPoint(50f, 50f));
 
@@ -45,7 +45,7 @@ public sealed class ClickGestureTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(panel, 100f, 100f);
 
         int clicks = 0;
-        panel.AddClickHandler(_ => clicks++);
+        panel.AddClickHandler((_, _) => clicks++);
 
         var pressed = new SKPoint(20f, 50f);
         scene.Host.ProcessMouseMove(pressed);
@@ -65,7 +65,7 @@ public sealed class ClickGestureTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(panel, 100f, 100f);
 
         int clicks = 0;
-        panel.AddClickHandler(_ => clicks++);
+        panel.AddClickHandler((_, _) => clicks++);
 
         var pressed = new SKPoint(50f, 50f);
         scene.Host.ProcessMouseMove(pressed);
@@ -87,7 +87,7 @@ public sealed class ClickGestureTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(panel, 100f, 100f);
 
         int clicks = 0;
-        panel.AddClickHandler(_ => clicks++);
+        panel.AddClickHandler((_, _) => clicks++);
 
         var pressed = new SKPoint(50f, 99f);
         scene.Host.ProcessMouseMove(pressed);
@@ -110,8 +110,8 @@ public sealed class ClickGestureTests : HeadlessTestBase
 
         int clicks = 0;
         int doubleClicks = 0;
-        panel.AddClickHandler(_ => clicks++);
-        panel.AddDoubleClickHandler(_ => doubleClicks++);
+        panel.AddClickHandler((_, _) => clicks++);
+        panel.AddDoubleClickHandler((_, _) => doubleClicks++);
 
         var point = new SKPoint(50f, 50f);
         scene.ClickAt(point);
@@ -134,7 +134,7 @@ public sealed class ClickGestureTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(panel, 100f, 100f);
 
         int clicks = 0;
-        panel.AddClickHandler(_ => clicks++);
+        panel.AddClickHandler((_, _) => clicks++);
 
         var pressed = new SKPoint(50f, 50f);
         scene.Host.ProcessMouseMove(pressed);
@@ -159,7 +159,7 @@ public sealed class ClickGestureTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(button, 100f, 40f);
 
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         scene.Click(button);
 
@@ -204,11 +204,143 @@ public sealed class ClickGestureTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(tab, 100f, 100f);
 
         int clicks = 0;
-        tab.AddClickHandler(_ => clicks++);
+        tab.AddClickHandler((_, _) => clicks++);
 
         scene.ClickAt(new SKPoint(50f, 50f));
 
         Assert.AreEqual(1, clicks, "the press reached the container behind the decoration");
+    }
+
+    /// <summary>
+    /// Click, double click and the press/release around them carry the pointer in the control's own
+    /// coordinates, the button and modifiers, and the held-button set.
+    /// </summary>
+    [TestMethod]
+    public void AClickCarriesThePointerButtonAndModifiersInTheControlsOwnCoordinates()
+    {
+        var child = new Panel { Bounds = new SKRect(40f, 30f, 140f, 90f), Padding = Thickness.Empty };
+        var root = new Panel { Padding = Thickness.Empty };
+        root.Controls.Add(child);
+        using var scene = HeadlessScene.Create(root, 200f, 120f);
+
+        MouseEventArgs? down = null;
+        MouseEventArgs? up = null;
+        MouseEventArgs? click = null;
+        child.AddMouseDownHandler((_, e) => down = e);
+        child.AddMouseUpHandler((_, e) => up = e);
+        child.AddClickHandler((_, e) => click = e);
+
+        var point = new SKPoint(60f, 50f);
+        var modifiers = Modifiers.Shift | Modifiers.Control;
+        scene.Host.ProcessMouseMove(point, modifiers);
+        scene.Host.ProcessMouseDown(point, MouseButtons.Left, modifiers);
+        scene.Host.ProcessMouseUp(point, MouseButtons.Left, modifiers);
+
+        Assert.IsNotNull(down);
+        Assert.IsNotNull(up);
+        Assert.IsNotNull(click);
+
+        Assert.AreEqual(20f, down.Location.X, 0.01f);
+        Assert.AreEqual(20f, down.Location.Y, 0.01f);
+        Assert.AreEqual(MouseButtons.Left, down.Button);
+        Assert.AreEqual(MouseButtons.Left, down.Buttons);
+        Assert.AreEqual(modifiers, down.Modifiers);
+
+        Assert.AreEqual(20f, up.Location.X, 0.01f);
+        Assert.AreEqual(20f, up.Location.Y, 0.01f);
+        Assert.AreEqual(MouseButtons.Left, up.Button);
+        Assert.AreEqual(MouseButtons.None, up.Buttons, "the released button is no longer held");
+        Assert.AreEqual(modifiers, up.Modifiers);
+
+        Assert.AreSame(child, click.Target);
+        Assert.AreEqual(20f, click.Location.X, 0.01f);
+        Assert.AreEqual(20f, click.Location.Y, 0.01f);
+        Assert.AreEqual(MouseButtons.Left, click.Button);
+        Assert.AreEqual(modifiers, click.Modifiers);
+        Assert.AreEqual(1, click.ClickCount);
+    }
+
+    /// <summary>The double click receives the same pointer details, with the count that made it one.</summary>
+    [TestMethod]
+    public void ADoubleClickCarriesThePointerDetailsAndClickCount()
+    {
+        using var panel = new Panel { Padding = Thickness.Empty };
+        using var scene = HeadlessScene.Create(panel, 100f, 100f);
+
+        MouseEventArgs? click = null;
+        MouseEventArgs? doubleClick = null;
+        panel.AddClickHandler((_, e) => click = e);
+        panel.AddDoubleClickHandler((_, e) => doubleClick = e);
+
+        var point = new SKPoint(30f, 40f);
+        scene.Host.ProcessMouseMove(point);
+        scene.Host.ProcessMouseDown(point, MouseButtons.Left, Modifiers.Alt, clickCount: 2);
+        scene.Host.ProcessMouseUp(point, MouseButtons.Left, Modifiers.Alt);
+
+        Assert.IsNotNull(click);
+        Assert.IsNotNull(doubleClick);
+        Assert.AreEqual(2, click.ClickCount);
+        Assert.AreEqual(2, doubleClick.ClickCount);
+        Assert.AreEqual(point.X, doubleClick.Location.X, 0.01f);
+        Assert.AreEqual(point.Y, doubleClick.Location.Y, 0.01f);
+        Assert.AreEqual(MouseButtons.Left, doubleClick.Button);
+        Assert.AreEqual(Modifiers.Alt, doubleClick.Modifiers);
+        Assert.AreSame(panel, doubleClick.Target);
+    }
+
+    /// <summary>
+    /// A non-left button down and up carry their own button in the event data, and release clears it.
+    /// A right-click also completes the click gesture and names the right button.
+    /// </summary>
+    [TestMethod]
+    public void ARightButtonPressAndReleaseCarryTheButtonAndRaiseTheClick()
+    {
+        using var panel = new Panel { Padding = Thickness.Empty };
+        using var scene = HeadlessScene.Create(panel, 100f, 100f);
+
+        MouseEventArgs? down = null;
+        MouseEventArgs? up = null;
+        MouseEventArgs? click = null;
+        panel.AddMouseDownHandler((_, e) => down = e);
+        panel.AddMouseUpHandler((_, e) => up = e);
+        panel.AddClickHandler((_, e) => click = e);
+
+        var point = new SKPoint(25f, 35f);
+        scene.Host.ProcessMouseMove(point);
+        scene.Host.ProcessMouseDown(point, MouseButtons.Right, Modifiers.Alt);
+        scene.Host.ProcessMouseUp(point, MouseButtons.Right, Modifiers.Alt);
+
+        Assert.IsNotNull(down);
+        Assert.IsNotNull(up);
+        Assert.IsNotNull(click);
+        Assert.AreEqual(MouseButtons.Right, down.Button);
+        Assert.AreEqual(MouseButtons.Right, down.Buttons);
+        Assert.AreEqual(MouseButtons.Right, up.Button);
+        Assert.AreEqual(MouseButtons.None, up.Buttons);
+        Assert.AreEqual(MouseButtons.Right, click.Button);
+        Assert.AreEqual(MouseButtons.None, click.Buttons);
+        Assert.AreEqual(Modifiers.Alt, click.Modifiers);
+        Assert.AreEqual(1, click.ClickCount);
+    }
+
+    /// <summary>A keyboard activation still supplies event data, with no pointer button involved.</summary>
+    [TestMethod]
+    public void AKeyboardClickReceivesEmptyPointerDataAimedAtTheControl()
+    {
+        var button = new Button("Go") { Dock = DockStyle.Fill };
+        using var scene = HeadlessScene.Create(button, 200f, 80f);
+
+        MouseEventArgs? click = null;
+        button.AddClickHandler((_, e) => click = e);
+        button.Focus();
+
+        scene.TypeKey(Key.Space);
+
+        Assert.IsNotNull(click);
+        Assert.AreSame(button, click.Target);
+        Assert.AreEqual(SKPoint.Empty, click.Location);
+        Assert.AreEqual(MouseButtons.None, click.Button);
+        Assert.AreEqual(MouseButtons.None, click.Buttons);
     }
 
     /// <summary>A panel that shows what a control does with <see cref="Control.CancelClick"/>.</summary>

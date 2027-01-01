@@ -568,7 +568,7 @@ internal sealed class Win32PopupWindow : IPopupWindow
             _trackingLeave = NativeMethods.TrackMouseEvent(ref track);
         }
 
-        _host.ProcessMouseMove(ToLogical(lParam));
+        _host.ProcessMouseMove(ToLogical(lParam), CurrentModifiers());
     }
 
     private void OnMouseDown(IntPtr hwnd, IntPtr lParam, MouseButtons button)

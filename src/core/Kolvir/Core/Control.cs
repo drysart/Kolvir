@@ -15,14 +15,14 @@ namespace Kolvir;
 /// </remarks>
 public class Control : IDisposable
 {
-    private Action<object>? _click;
-    private Action<object>? _doubleClick;
+    private Action<object, MouseEventArgs>? _click;
+    private Action<object, MouseEventArgs>? _doubleClick;
     private Action<object, MouseEventArgs>? _mouseDown;
     private Action<object, MouseEventArgs>? _mouseUp;
     private Action<object, MouseEventArgs>? _mouseMove;
     private Action<object, MouseEventArgs>? _mouseWheel;
-    private Action<object>? _mouseEnter;
-    private Action<object>? _mouseLeave;
+    private Action<object, MouseEventArgs>? _mouseEnter;
+    private Action<object, MouseEventArgs>? _mouseLeave;
     private Action<object, InputEventArgs>? _inputCapture;
     private Action<object, InputEventArgs>? _inputBubble;
     private Action<object, KeyEventArgs>? _keyDown;
@@ -138,9 +138,10 @@ public class Control : IDisposable
     private Union<SKColor, ThemeColor>? _inheritedBackColor;
     private Union<SKColor, ThemeColor>? _inheritedForeColor;
 
-    // Where the press that may become a click landed, in this control's coordinates, or null when
-    // this control is not the one it landed on.
+    // Where the press that may become a click landed, in this control's coordinates, and which
+    // button made it; both null when this control is not the one the press landed on.
     private SKPoint? _pressPoint;
+    private MouseButtons _pressButton;
 
     /// <summary>
     /// Creates a control named after its own type, which is what <see cref="Name"/> starts as.
@@ -152,19 +153,21 @@ public class Control : IDisposable
 
     /// <summary>
     /// Adds a handler that runs when the control is activated, which for most controls is a click
-    /// and for a derived control is whatever it treats as one.
+    /// and for a derived control is whatever it treats as one. A right click is a click too; its
+    /// event data names <see cref="MouseButtons.Right"/>, and the context menu is its default
+    /// action, which a handler can suppress with <see cref="InputEventArgs.PreventDefault"/>.
     /// </summary>
-    /// <param name="handler">The handler, which receives the control.</param>
+    /// <param name="handler">The handler, which receives the control and the event data.</param>
     /// <returns>A subscription that removes the handler when it is disposed.</returns>
-    public IDisposable AddClickHandler(Action<object> handler)
+    public IDisposable AddClickHandler(Action<object, MouseEventArgs> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         _click += handler;
-        return new HandlerToken<Action<object>>(RemoveClickHandler, handler);
+        return new HandlerToken<Action<object, MouseEventArgs>>(RemoveClickHandler, handler);
     }
 
     /// <summary>Removes a handler that <see cref="AddClickHandler"/> added.</summary>
-    public void RemoveClickHandler(Action<object> handler)
+    public void RemoveClickHandler(Action<object, MouseEventArgs> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         _click -= handler;
@@ -174,17 +177,17 @@ public class Control : IDisposable
     /// Adds a handler that runs when the control is clicked twice in the platform's double-click
     /// time, which is also a click: the second press raises this *and* <see cref="AddClickHandler"/>.
     /// </summary>
-    /// <param name="handler">The handler, which receives the control.</param>
+    /// <param name="handler">The handler, which receives the control and the event data.</param>
     /// <returns>A subscription that removes the handler when it is disposed.</returns>
-    public IDisposable AddDoubleClickHandler(Action<object> handler)
+    public IDisposable AddDoubleClickHandler(Action<object, MouseEventArgs> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         _doubleClick += handler;
-        return new HandlerToken<Action<object>>(RemoveDoubleClickHandler, handler);
+        return new HandlerToken<Action<object, MouseEventArgs>>(RemoveDoubleClickHandler, handler);
     }
 
     /// <summary>Removes a handler that <see cref="AddDoubleClickHandler"/> added.</summary>
-    public void RemoveDoubleClickHandler(Action<object> handler)
+    public void RemoveDoubleClickHandler(Action<object, MouseEventArgs> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         _doubleClick -= handler;
@@ -264,34 +267,34 @@ public class Control : IDisposable
     }
 
     /// <summary>Adds a handler that runs when the pointer enters the control.</summary>
-    /// <param name="handler">The handler, which receives the control.</param>
+    /// <param name="handler">The handler, which receives the control and the event data.</param>
     /// <returns>A subscription that removes the handler when it is disposed.</returns>
-    public IDisposable AddMouseEnterHandler(Action<object> handler)
+    public IDisposable AddMouseEnterHandler(Action<object, MouseEventArgs> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         _mouseEnter += handler;
-        return new HandlerToken<Action<object>>(RemoveMouseEnterHandler, handler);
+        return new HandlerToken<Action<object, MouseEventArgs>>(RemoveMouseEnterHandler, handler);
     }
 
     /// <summary>Removes a handler that <see cref="AddMouseEnterHandler"/> added.</summary>
-    public void RemoveMouseEnterHandler(Action<object> handler)
+    public void RemoveMouseEnterHandler(Action<object, MouseEventArgs> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         _mouseEnter -= handler;
     }
 
     /// <summary>Adds a handler that runs when the pointer leaves the control.</summary>
-    /// <param name="handler">The handler, which receives the control.</param>
+    /// <param name="handler">The handler, which receives the control and the event data.</param>
     /// <returns>A subscription that removes the handler when it is disposed.</returns>
-    public IDisposable AddMouseLeaveHandler(Action<object> handler)
+    public IDisposable AddMouseLeaveHandler(Action<object, MouseEventArgs> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         _mouseLeave += handler;
-        return new HandlerToken<Action<object>>(RemoveMouseLeaveHandler, handler);
+        return new HandlerToken<Action<object, MouseEventArgs>>(RemoveMouseLeaveHandler, handler);
     }
 
     /// <summary>Removes a handler that <see cref="AddMouseLeaveHandler"/> added.</summary>
-    public void RemoveMouseLeaveHandler(Action<object> handler)
+    public void RemoveMouseLeaveHandler(Action<object, MouseEventArgs> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         _mouseLeave -= handler;
@@ -4539,13 +4542,15 @@ public class Control : IDisposable
 
         // The control the press landed on remembers where it landed: a click is a press and a release
         // in the same part of the same control, and only this control can say what its own parts are.
-        if (ReferenceEquals(e.Target, this) && e.Button == MouseButtons.Left)
+        if (ReferenceEquals(e.Target, this) && e.Button != MouseButtons.None)
         {
             _pressPoint = e.Location;
+            _pressButton = e.Button;
         }
         else
         {
             _pressPoint = null;
+            _pressButton = MouseButtons.None;
         }
 
         OnMouseDown(e);
@@ -4567,14 +4572,16 @@ public class Control : IDisposable
         // whether the two points were in the part of it that acts.
         if (ReferenceEquals(e.Target, this)
             && e.ClickCount > 0
+            && e.Button == _pressButton
             && _pressPoint is { } press
             && IsClickPoint(press)
             && IsClickPoint(e.Location))
         {
-            RaiseClick(e.ClickCount);
+            RaiseClick(e);
         }
 
         _pressPoint = null;
+        _pressButton = MouseButtons.None;
     }
 
     /// <summary>
@@ -4582,22 +4589,41 @@ public class Control : IDisposable
     /// no longer means anything - the pointer left it, it lost the focus, it was disabled - calls
     /// this, so the release that follows raises nothing.
     /// </summary>
-    protected void CancelClick() => _pressPoint = null;
+    protected void CancelClick()
+    {
+        _pressPoint = null;
+        _pressButton = MouseButtons.None;
+    }
 
     /// <summary>
     /// Raises the click for a gesture that qualifies, and the double click when the press was the
     /// second of a pair.
     /// </summary>
-    /// <param name="clickCount">How many consecutive clicks the release represents, from the platform.</param>
-    protected void RaiseClick(int clickCount)
+    /// <param name="e">The event data for the release that completed the gesture.</param>
+    protected void RaiseClick(MouseEventArgs e)
     {
-        OnClick();
+        OnClick(e);
 
-        if (clickCount >= 2)
+        if (e.ClickCount >= 2)
         {
-            OnDoubleClick();
+            OnDoubleClick(e);
         }
     }
+
+    /// <summary>
+    /// Raises the click for a gesture that qualifies, and the double click when the press was the
+    /// second of a pair, from a count alone.
+    /// </summary>
+    /// <param name="clickCount">How many consecutive clicks the release represents, from the platform.</param>
+    protected void RaiseClick(int clickCount) =>
+        RaiseClick(new MouseEventArgs(SKPoint.Empty, clickCount: clickCount) { Target = this });
+
+    /// <summary>
+    /// Raises a click that did not come from the pointer - a keyboard activation - carrying empty
+    /// pointer data aimed at this control.
+    /// </summary>
+    protected void RaiseClick() =>
+        RaiseClick(new MouseEventArgs(SKPoint.Empty) { Target = this });
 
     /// <summary>
     /// Whether a press or release at this point is part of a click, which is what a control with
@@ -4630,7 +4656,7 @@ public class Control : IDisposable
         }
     }
 
-    internal void RaiseMouseEnter()
+    internal void RaiseMouseEnter(MouseEventArgs e)
     {
         if (IsMouseOver)
         {
@@ -4651,10 +4677,10 @@ public class Control : IDisposable
             Invalidate();
         }
 
-        OnMouseEnter();
+        OnMouseEnter(e);
     }
 
-    internal void RaiseMouseLeave()
+    internal void RaiseMouseLeave(MouseEventArgs e)
     {
         if (!IsMouseOver)
         {
@@ -4668,7 +4694,7 @@ public class Control : IDisposable
             Invalidate();
         }
 
-        OnMouseLeave();
+        OnMouseLeave(e);
     }
 
     /// <summary>Delivers a key press to the control. The args carry whether it was consumed.</summary>
@@ -4866,14 +4892,14 @@ public class Control : IDisposable
     /// control whose appearance depends on it, so such a control overrides this and invalidates
     /// what it draws.
     /// </summary>
-    protected virtual void OnMouseEnter() => _mouseEnter?.Invoke(this);
+    protected virtual void OnMouseEnter(MouseEventArgs e) => _mouseEnter?.Invoke(this, e);
 
     /// <summary>
     /// Called when the pointer leaves the control. The default raises
     /// <see cref="AddMouseLeaveHandler"/>; like <see cref="OnMouseEnter"/> it does not repaint, so a
     /// control with a hover look invalidates what it draws itself.
     /// </summary>
-    protected virtual void OnMouseLeave() => _mouseLeave?.Invoke(this);
+    protected virtual void OnMouseLeave(MouseEventArgs e) => _mouseLeave?.Invoke(this, e);
 
     /// <summary>
     /// Called when the control has been clicked, or activated from the keyboard. The base raises the
@@ -4888,13 +4914,13 @@ public class Control : IDisposable
     /// both roads to agree overrides this, as <see cref="ToggleControl"/> does to apply
     /// <see cref="ToggleControl.AutoCheck"/> once per activation.
     /// </remarks>
-    protected virtual void OnClick() => _click?.Invoke(this);
+    protected virtual void OnClick(MouseEventArgs e) => _click?.Invoke(this, e);
 
     /// <summary>
     /// Called when the control is clicked twice within the platform's double-click time, after
     /// <see cref="OnClick"/>. The default raises <see cref="AddDoubleClickHandler"/>.
     /// </summary>
-    protected virtual void OnDoubleClick() => _doubleClick?.Invoke(this);
+    protected virtual void OnDoubleClick(MouseEventArgs e) => _doubleClick?.Invoke(this, e);
 
     /// <summary>
     /// Called when a key goes down while the control has the focus. The default raises

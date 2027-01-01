@@ -351,7 +351,7 @@ public class DateTimePicker : TextBox
     }
 
     /// <summary>Clears the calendar button's hover state when the pointer leaves the field.</summary>
-    protected override void OnMouseLeave()
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
         if (_hotButton)
         {
@@ -359,7 +359,7 @@ public class DateTimePicker : TextBox
             Invalidate();
         }
 
-        base.OnMouseLeave();
+        base.OnMouseLeave(e);
     }
 
     /// <summary>
@@ -1296,7 +1296,7 @@ public class DateTimePicker : TextBox
             }
         }
 
-        protected override void OnMouseLeave()
+        protected override void OnMouseLeave(MouseEventArgs e)
         {
             if (_hot >= 0)
             {

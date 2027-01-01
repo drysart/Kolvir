@@ -461,11 +461,17 @@ body has to choose between `RaiseKeyDown` and `RaiseKeyUp`. `None` is the zero v
 stamped dispatch nothing rather than silently reading as a press.
 
 `KeyEventArgs` and `MouseEventArgs` derive from `InputEventArgs` and keep their own payload: `Key`,
-`Modifiers`, `Location`, `Button`, `ClickCount`, `Delta`. Their `Handled` is the inherited one - the
-same property, with one meaning instead of two. `KeyEventArgs` also carries `IsRepeat` (D22), and
-`MouseEventArgs` overrides `ForControl` to re-express `Location` in the receiving control's
-coordinates (`EventArgs.cs:211`), which is what lets a handler test the position against `Bounds`
-without converting anything.
+`Modifiers`, `Location`, `Button`, `Buttons`, `ClickCount`, `Delta`, and the host-relative
+`HostLocation`. Their `Handled` is the inherited one - the same property, with one meaning instead
+of two. `KeyEventArgs` also carries `IsRepeat` (D22), and `MouseEventArgs` overrides `ForControl` to
+re-express `Location` in the receiving control's coordinates (`EventArgs.cs:211`), which is what
+lets a handler test the position against `Bounds` without converting anything. `Button` names the
+button a press, release or click is about; `Buttons` is the set of buttons held at the time, which
+is how a move reports a drag in progress. The same `MouseEventArgs` is delivered to the click,
+double-click and hover enter/leave handlers, with the pointer localized to that control and the
+click's button and modifiers carried over from the release that completed it. A keyboard activation
+supplies event data with no pointer location or button (`Target` is the control, `Location` is
+empty, and `Button`/`Buttons` are `MouseButtons.None`).
 
 Five rules are readable from that body, and each of them is why the dispatch belongs there.
 
@@ -1052,7 +1058,11 @@ capture), how far the pointer travelled (a release past `DragThreshold` is the e
 scrollbar thumb or a splitter does not also click), and how many clicks the platform counted the press
 as (`GetDoubleClickTime` and `SM_CXDOUBLECLK` on Win32, `NSEvent.clickCount` on macOS, the GTK4 press
 count on GTK), which is what the release carries so a control can raise `DoubleClick` without a clock
-of its own. What the control contributes is the part the host cannot know: `IsClickPoint` for a control
+of its own. The gesture is not left-button only: a right click raises `Click` with
+`MouseEventArgs.Button` set to `MouseButtons.Right`, and the context menu is that click event's
+default action. The host therefore suppresses the platform's context menu request when the click
+event's default was prevented (or handled), and raises no context menu opening events or menu for
+that gesture. What the control contributes is the part the host cannot know: `IsClickPoint` for a control
 with regions of its own - `SplitButton` excludes its arrow - asked at both ends, so a gesture that
 starts in one region and ends in another is neither; and `CancelClick()` for a control that throws the
 press away, as a button does when the pointer leaves it.
@@ -1062,9 +1072,11 @@ enter and leave are state; this says a click is a fact about one control, not a 
 ancestors: a container is not clicked by a click on its child, and a handler that wants a click
 anywhere inside itself asks for it on the child or makes the child `Inert`, which takes it out of the
 hit test so the press reaches the container behind it. The keyboard takes the same road where it has
-one - Space and Enter call `OnClick()` directly, because a key activation has no pointer gesture to
-speak for it - and a control that wants both to agree overrides `OnClick`, which is where
-`ToggleControl` applies `AutoCheck`.
+one - Space and Enter raise the click through `RaiseClick()`, because a key activation has no
+pointer gesture to speak for it - and a control that wants both to agree overrides `OnClick`, which
+is where `ToggleControl` applies `AutoCheck`. Both roads deliver `MouseEventArgs` to the handler:
+the pointer gesture carries the release's location, button, modifiers and click count, while the
+keyboard activation carries empty pointer data aimed at the control.
 
 ## 5. Taking part, and who already does
 

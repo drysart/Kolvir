@@ -99,7 +99,7 @@ internal sealed class ToastPage : DemoPage
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
 
-        button.AddClickHandler(_ =>
+        button.AddClickHandler((_, _) =>
         {
             toast.Text = message;
             toast.Severity = severity;

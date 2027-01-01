@@ -83,7 +83,7 @@ internal sealed class TreeViewPage : DemoPage
             Margin = new Thickness(0f, 0f, 6f, 0f),
         };
 
-        expand.AddClickHandler(_ =>
+        expand.AddClickHandler((_, _) =>
         {
             tree.ExpandAll();
             SetStatus($"{tree.ItemCount} rows visible.");
@@ -97,7 +97,7 @@ internal sealed class TreeViewPage : DemoPage
             Margin = new Thickness(0f, 0f, 6f, 0f),
         };
 
-        collapse.AddClickHandler(_ =>
+        collapse.AddClickHandler((_, _) =>
         {
             tree.CollapseAll();
             SetStatus($"{tree.ItemCount} rows visible.");
@@ -110,7 +110,7 @@ internal sealed class TreeViewPage : DemoPage
             Style = ButtonStyle.Secondary,
         };
 
-        grow.AddClickHandler(_ =>
+        grow.AddClickHandler((_, _) =>
         {
             // The branch is built while it is still detached, so filling it costs nothing; adding it
             // to the tree is the one rebuild.

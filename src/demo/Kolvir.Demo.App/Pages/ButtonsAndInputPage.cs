@@ -28,7 +28,7 @@ internal sealed class ButtonsAndInputPage : DemoPage
             Style = ButtonStyle.Primary,
             Margin = new Thickness(0f, 0f, 0f, 10f),
         };
-        primary.AddClickHandler(_ =>
+        primary.AddClickHandler((_, _) =>
         {
             int clicks = Shell.CountAClick();
             SetStatus($"Primary action clicked {clicks} time(s).");
@@ -42,7 +42,7 @@ internal sealed class ButtonsAndInputPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 0f, 10f),
         };
-        enableSwitch.AddClickHandler(_ =>
+        enableSwitch.AddClickHandler((_, _) =>
         {
             primary.Enabled = !primary.EffectiveEnabled;
             enableSwitch.Text = primary.EffectiveEnabled ? "Disable primary" : "Enable primary";
@@ -57,7 +57,7 @@ internal sealed class ButtonsAndInputPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 0f, 10f),
         };
-        secondary.AddClickHandler(_ => SetStatus("Secondary action clicked."));
+        secondary.AddClickHandler((_, _) => SetStatus("Secondary action clicked."));
         card.Controls.Add(secondary);
 
         var ghost = new Button("Ghost action")
@@ -67,7 +67,7 @@ internal sealed class ButtonsAndInputPage : DemoPage
             Style = ButtonStyle.Ghost,
             Margin = new Thickness(0f, 0f, 0f, 10f),
         };
-        ghost.AddClickHandler(_ => SetStatus("Ghost action clicked."));
+        ghost.AddClickHandler((_, _) => SetStatus("Ghost action clicked."));
         card.Controls.Add(ghost);
 
         card.Controls.Add(new Label("Tab moves focus between controls; Enter or Space activates the focused button.")

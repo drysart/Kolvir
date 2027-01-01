@@ -449,7 +449,7 @@ public class Expander : Panel
     }
 
     /// <summary>Clears the header's hover and press state when the pointer leaves the control.</summary>
-    protected override void OnMouseLeave()
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
         _headerHot = false;
 
@@ -459,7 +459,7 @@ public class Expander : Panel
             ReleaseMouseCapture();
         }
 
-        base.OnMouseLeave();
+        base.OnMouseLeave(e);
     }
 
     /// <summary>

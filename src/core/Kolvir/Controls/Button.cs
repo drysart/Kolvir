@@ -187,18 +187,18 @@ public class Button : Control
     }
 
     /// <inheritdoc />
-    protected override void OnMouseEnter()
+    protected override void OnMouseEnter(MouseEventArgs e)
     {
-        base.OnMouseEnter();
+        base.OnMouseEnter(e);
         Invalidate();
     }
 
     /// <summary>
     /// Cancels a press the pointer has left, so a press that wanders off the button does not click.
     /// </summary>
-    protected override void OnMouseLeave()
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
-        base.OnMouseLeave();
+        base.OnMouseLeave(e);
 
         if (IsPressed)
         {
@@ -236,7 +236,7 @@ public class Button : Control
             IsPressed = false;
             e.Handled = true;
             Invalidate();
-            OnClick();
+            RaiseClick();
         }
     }
 

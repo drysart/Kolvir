@@ -79,7 +79,7 @@ internal sealed class ColorDialogPage : DemoPage
             Style = ButtonStyle.Primary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        choose.AddClickHandler(_ => ShowColorDialog());
+        choose.AddClickHandler((_, _) => ShowColorDialog());
 
         var reset = new Button("Reset")
         {
@@ -87,7 +87,7 @@ internal sealed class ColorDialogPage : DemoPage
             AutoSize = true,
             Style = ButtonStyle.Secondary,
         };
-        reset.AddClickHandler(_ => ResetColorDialog());
+        reset.AddClickHandler((_, _) => ResetColorDialog());
 
         buttons.Controls.Add(choose);
         buttons.Controls.Add(reset);

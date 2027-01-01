@@ -413,7 +413,7 @@ public class RichLabel : Control
             SetHoverSpan(span);
         }
 
-        span?.RaiseMouseMove(new SpanEventArgs(span, e.Location, e.Button, e.Modifiers, e.ClickCount));
+        span?.RaiseMouseMove(new SpanEventArgs(span, e.Location, e.Button, e.Modifiers, e.ClickCount, e.Buttons));
         base.OnMouseMove(e);
     }
 
@@ -429,7 +429,7 @@ public class RichLabel : Control
         {
             span.IsPressed = true;
             _pressedSpan = span;
-            span.RaiseMouseDown(new SpanEventArgs(span, e.Location, e.Button, e.Modifiers, e.ClickCount));
+            span.RaiseMouseDown(new SpanEventArgs(span, e.Location, e.Button, e.Modifiers, e.ClickCount, e.Buttons));
             Invalidate();
         }
 
@@ -448,11 +448,11 @@ public class RichLabel : Control
         if (pressed is not null)
         {
             pressed.IsPressed = false;
-            pressed.RaiseMouseUp(new SpanEventArgs(pressed, e.Location, e.Button, e.Modifiers, e.ClickCount));
+            pressed.RaiseMouseUp(new SpanEventArgs(pressed, e.Location, e.Button, e.Modifiers, e.ClickCount, e.Buttons));
 
             if (ReferenceEquals(pressed, SpanAt(e.Location)))
             {
-                var args = new SpanEventArgs(pressed, e.Location, e.Button, e.Modifiers, e.ClickCount);
+                var args = new SpanEventArgs(pressed, e.Location, e.Button, e.Modifiers, e.ClickCount, e.Buttons);
                 pressed.RaiseClick(args);
                 _spanClick?.Invoke(this, args);
             }
@@ -466,10 +466,10 @@ public class RichLabel : Control
     /// <summary>
     /// Clears the hovered span, so its highlight goes away and its mouse-leave handler runs.
     /// </summary>
-    protected override void OnMouseLeave()
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
         SetHoverSpan(null);
-        base.OnMouseLeave();
+        base.OnMouseLeave(e);
     }
 
     /// <summary>

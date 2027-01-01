@@ -49,7 +49,7 @@ internal sealed class BusyOverlayPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        toggle.AddClickHandler(_ =>
+        toggle.AddClickHandler((_, _) =>
         {
             spinner.IsBusy = !spinner.IsBusy;
             toggle.Text = spinner.IsBusy ? "Stop the spinner" : "Start the spinner";
@@ -66,7 +66,7 @@ internal sealed class BusyOverlayPage : DemoPage
             Style = ButtonStyle.Ghost,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        heavy.AddClickHandler(_ => SetStatus("A spinner's ring thickness is a property, not a theme value."));
+        heavy.AddClickHandler((_, _) => SetStatus("A spinner's ring thickness is a property, not a theme value."));
 
         row.Controls.Add(new BusyIndicator
         {
@@ -126,7 +126,7 @@ internal sealed class BusyOverlayPage : DemoPage
             Margin = new Thickness(0f, 0f, 0f, 8f),
         };
         int actions = 0;
-        action.AddClickHandler(_ =>
+        action.AddClickHandler((_, _) =>
         {
             actions++;
             readout.Text = $"The panel's button has been pressed {actions} time(s).";
@@ -178,7 +178,7 @@ internal sealed class BusyOverlayPage : DemoPage
             Enabled = false,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        block.AddClickHandler(_ =>
+        block.AddClickHandler((_, _) =>
         {
             overlay.Visible = true;
             block.Enabled = false;
@@ -191,7 +191,7 @@ internal sealed class BusyOverlayPage : DemoPage
             AutoSize = true,
             Style = ButtonStyle.Secondary,
         };
-        unblock.AddClickHandler(_ =>
+        unblock.AddClickHandler((_, _) =>
         {
             overlay.Visible = false;
             block.Enabled = true;

@@ -417,7 +417,7 @@ public sealed class PopupTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(root, 480f, 320f);
 
         var clicks = 0;
-        other.AddClickHandler(_ => clicks++);
+        other.AddClickHandler((_, _) => clicks++);
 
         var content = new Panel();
         var task = anchor.ShowPopupAsync(content, SizedPopup());
@@ -1709,7 +1709,7 @@ public sealed class PopupTests : HeadlessTestBase
 
         var button = new Button("Fire");
         var clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         var content = new Panel { Padding = Thickness.Empty };
         content.Controls.Add(button);

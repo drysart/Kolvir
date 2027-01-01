@@ -134,9 +134,9 @@ internal enum InputEventKind
 }
 
 /// <summary>
-/// Event data for a pointer event over a control: a move, a button press or release, or a wheel
-/// turn. <see cref="Location"/> is in the receiving control's own coordinates, so a handler can
-/// test it against that control's bounds.
+/// Event data for a mouse or pointer event over a control: a move, a button press or release, a
+/// click or double click, pointer enter or leave, or a wheel turn. <see cref="Location"/> is in the
+/// receiving control's own coordinates, so a handler can test it against that control's bounds.
 /// </summary>
 /// <remarks>
 /// Every pointer event travels the same two passes as a key, so <see cref="InputEventArgs.Handled"/>
@@ -159,15 +159,21 @@ public class MouseEventArgs : InputEventArgs
     /// <param name="delta">
     /// How far a wheel turn scrolls, in logical pixels; zero for an event that is not a wheel turn.
     /// </param>
+    /// <param name="buttons">
+    /// The set of buttons held down at the time of the event. When omitted, a button event reports
+    /// its own <paramref name="button"/> as held and every other event reports none.
+    /// </param>
     public MouseEventArgs(
         SKPoint location,
         MouseButtons button = MouseButtons.None,
         Modifiers modifiers = Modifiers.None,
         int clickCount = 1,
-        float delta = 0f)
+        float delta = 0f,
+        MouseButtons? buttons = null)
     {
         Location = location;
         Button = button;
+        Buttons = buttons ?? button;
         Modifiers = modifiers;
         ClickCount = clickCount;
         Delta = delta;
@@ -177,10 +183,17 @@ public class MouseEventArgs : InputEventArgs
     public SKPoint Location { get; }
 
     /// <summary>
-    /// The button the event is about: the one pressed or released. It is
-    /// <see cref="MouseButtons.None"/> for a move and for a wheel turn.
+    /// The button the event is about: the one pressed, released or clicked. It is
+    /// <see cref="MouseButtons.None"/> for a move, a wheel turn, hover enter/leave, or a keyboard
+    /// activation.
     /// </summary>
     public MouseButtons Button { get; }
+
+    /// <summary>
+    /// The set of mouse buttons held down when the event happened, as a bitmask. For a press this
+    /// includes the pressed button; for a release it excludes the released button.
+    /// </summary>
+    public MouseButtons Buttons { get; }
 
     /// <summary>Modifier keys held when the event happened.</summary>
     public Modifiers Modifiers { get; }
@@ -204,10 +217,10 @@ public class MouseEventArgs : InputEventArgs
     public float Delta { get; }
 
     /// <summary>
-    /// The pointer position in the host's coordinates, which is what a copy for another node on the
-    /// path is computed from. Only an event the host is routing carries one.
+    /// The pointer position in the host's coordinates, which is the space the platform reports the
+    /// pointer in. Only an event the host is routing carries one.
     /// </summary>
-    internal SKPoint HostLocation { get; init; }
+    public SKPoint HostLocation { get; internal init; }
 
     /// <inheritdoc/>
     internal override InputEventArgs ForControl(Control control)
@@ -231,13 +244,15 @@ public class MouseEventArgs : InputEventArgs
             Button,
             Modifiers,
             ClickCount,
-            Delta)
+            Delta,
+            Buttons)
         {
             Target = Target,
             Kind = Kind,
             IsCapturing = IsCapturing,
             Handled = Handled,
             DefaultPrevented = DefaultPrevented,
+            HostLocation = HostLocation,
         };
     }
 }

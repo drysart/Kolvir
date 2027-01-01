@@ -170,7 +170,7 @@ internal sealed class GifScrollPage : DemoPage
             Bounds = new SKRect(210f, 2f, 360f, 32f),
         };
 
-        away.AddClickHandler(_ =>
+        away.AddClickHandler((_, _) =>
         {
             SetStatus("The picture is scrolled out of view; the timeline is not.");
 
@@ -180,7 +180,7 @@ internal sealed class GifScrollPage : DemoPage
             owned = viewport.VerticalOffset;
             CycleAway();
         });
-        back.AddClickHandler(_ =>
+        back.AddClickHandler((_, _) =>
         {
             SetStatus("The picture is back; the frame is the one the clock reached.");
 

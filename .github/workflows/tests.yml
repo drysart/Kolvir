@@ -155,6 +155,8 @@ jobs:
           dotnet restore tests/features/Kolvir.Feature.AnimatedWebp.Tests/Kolvir.Feature.AnimatedWebp.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Tests/Kolvir.Feature.AssetLoading.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Http.Tests/Kolvir.Feature.AssetLoading.Http.Tests.csproj --nologo
+          dotnet restore tests/features/Kolvir.Feature.AssetLoading.File.Tests/Kolvir.Feature.AssetLoading.File.Tests.csproj --nologo
+          dotnet restore tests/features/Kolvir.Feature.AssetLoading.EmbeddedResource.Tests/Kolvir.Feature.AssetLoading.EmbeddedResource.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.AssetLoading.Audio.Tests/Kolvir.Feature.AssetLoading.Audio.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.Audio.Tests/Kolvir.Feature.Audio.Tests.csproj --nologo
           dotnet restore tests/features/Kolvir.Feature.Automation.Tests/Kolvir.Feature.Automation.Tests.csproj --nologo
@@ -256,6 +258,32 @@ jobs:
           dotnet test tests/features/Kolvir.Feature.AssetLoading.Http.Tests/Kolvir.Feature.AssetLoading.Http.Tests.csproj --no-restore --nologo \
             --filter "TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
             --logger "trx;LogFileName=assetloading.http.trx" \
+            --results-directory "$RUNNER_TEMP/test-results" \
+            --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+
+      # The local-file transport's suite: temporary files stand in for the transport's URIs, so it
+      # needs no network and no display, and its assertions cover path forms, relative resolution and
+      # failure when a file is missing.
+      - name: Test the local-file asset loading transport
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test tests/features/Kolvir.Feature.AssetLoading.File.Tests/Kolvir.Feature.AssetLoading.File.Tests.csproj --no-restore --nologo \
+            --filter "TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
+            --logger "trx;LogFileName=assetloading.file.trx" \
+            --results-directory "$RUNNER_TEMP/test-results" \
+            --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+
+      # The embedded-resource transport's suite: the fixture is compiled into the test assembly, so
+      # it exercises resource lookup, URI parsing and missing-resource failures without loading any
+      # assembly beyond the ones the test process already has.
+      - name: Test the embedded-resource asset loading transport
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test tests/features/Kolvir.Feature.AssetLoading.EmbeddedResource.Tests/Kolvir.Feature.AssetLoading.EmbeddedResource.Tests.csproj --no-restore --nologo \
+            --filter "TestCategory!=Platform.Win32&TestCategory!=Platform.AppKit&TestCategory!=Platform.Gtk4" \
+            --logger "trx;LogFileName=assetloading.embeddedresource.trx" \
             --results-directory "$RUNNER_TEMP/test-results" \
             --blame-hang-timeout 5m 2>&1 | tee -a "$RUNNER_TEMP/test.log"
 
