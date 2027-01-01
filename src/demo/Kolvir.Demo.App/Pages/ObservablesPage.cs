@@ -71,7 +71,7 @@ internal sealed class ObservablesPage : DemoPage
 
         var rename = Action("Rename");
         var counter = 0;
-        rename.AddClickHandler(_ =>
+        rename.AddClickHandler((_, _) =>
         {
             counter++;
             _model.Name = $"Kolvir {1 + (counter % 3)}.0";
@@ -79,21 +79,21 @@ internal sealed class ObservablesPage : DemoPage
         });
 
         var note = Action("Add a note");
-        note.AddClickHandler(_ =>
+        note.AddClickHandler((_, _) =>
         {
             _model.Notes++;
             SetStatus($"{_model.Notes} note(s). The card re-rendered on its own.");
         });
 
         var urgent = Action("Toggle urgent");
-        urgent.AddClickHandler(_ =>
+        urgent.AddClickHandler((_, _) =>
         {
             _model.Urgent = !_model.Urgent;
             SetStatus(_model.Urgent ? "Marked urgent." : "No longer urgent.");
         });
 
         var all = Action("Change all three");
-        all.AddClickHandler(_ =>
+        all.AddClickHandler((_, _) =>
         {
             // Three writes, three raises, three invalidations of the same component in one handler -
             // and one render, because the frame is the deadline and the component is marked once.

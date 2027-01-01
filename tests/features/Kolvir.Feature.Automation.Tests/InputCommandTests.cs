@@ -33,7 +33,7 @@ public sealed class InputCommandTests
 
         int clicks = 0;
         var button = new Button("Go") { Name = "go", Width = 120f, Height = 32f };
-        using IDisposable subscription = button.AddClickHandler(_ => clicks++);
+        using IDisposable subscription = button.AddClickHandler((_, _) => clicks++);
 
         TestWindow.Open(harness, "Input", new Panel { Controls = { button } });
 
@@ -83,7 +83,7 @@ public sealed class InputCommandTests
         var box = new TextBox { Name = "editor", Text = "abc", Width = 160f, Height = 28f };
         var panel = new Panel { Name = "board", Controls = { button, box } };
 
-        using IDisposable onButton = button.AddClickHandler(_ => clicks++);
+        using IDisposable onButton = button.AddClickHandler((_, _) => clicks++);
 
         TestWindow.Open(harness, "Disabled", panel);
 
@@ -253,7 +253,7 @@ public sealed class InputCommandTests
         TestWindow.Open(harness, "Centre", new Panel { Controls = { button } });
 
         int clicks = 0;
-        using IDisposable subscription = button.AddClickHandler(_ => clicks++);
+        using IDisposable subscription = button.AddClickHandler((_, _) => clicks++);
 
         using JsonDocument reply = ProtocolHarness.Json(
             harness.SendWithFrame("""{"id":1,"cmd":"input","action":"click","window":"w1","controlName":"go"}"""));

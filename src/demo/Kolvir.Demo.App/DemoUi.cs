@@ -488,7 +488,7 @@ public sealed class DemoUi
             Margin = new Thickness(8f, 20f, 28f, 0f),
         };
 
-        button.AddClickHandler(_ => SetAppearance(Theme.IsDarkMode ? Palette.Light : Palette.Dark));
+        button.AddClickHandler((_, _) => SetAppearance(Theme.IsDarkMode ? Palette.Light : Palette.Dark));
 
         return button;
     }
@@ -519,7 +519,7 @@ public sealed class DemoUi
             Margin = new Thickness(8f, 20f, 8f, 0f),
         };
 
-        button.AddClickHandler(_ => ShowOwnedWindow());
+        button.AddClickHandler((_, _) => ShowOwnedWindow());
 
         return button;
     }
@@ -551,7 +551,7 @@ public sealed class DemoUi
             AutoSize = true,
             Margin = new Thickness(8f, 16f, 28f, 16f),
         };
-        resetButton.AddClickHandler(_ =>
+        resetButton.AddClickHandler((_, _) =>
         {
             ResetClicks();
         });
@@ -566,7 +566,7 @@ public sealed class DemoUi
             AutoSize = true,
             Margin = new Thickness(8f, 16f, 0f, 16f),
         };
-        gcButton.AddClickHandler(_ =>
+        gcButton.AddClickHandler((_, _) =>
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();
@@ -586,7 +586,7 @@ public sealed class DemoUi
             AutoSize = true,
             Margin = new Thickness(8f, 16f, 0f, 16f),
         };
-        purgeButton.AddClickHandler(_ => SetStatus(Win32SkiaCachePurge.Purge(_chromeWindow).Describe()));
+        purgeButton.AddClickHandler((_, _) => SetStatus(Win32SkiaCachePurge.Purge(_chromeWindow).Describe()));
 #endif
 
         // Always visible, not a transient status: a screenshot of this window has to say which

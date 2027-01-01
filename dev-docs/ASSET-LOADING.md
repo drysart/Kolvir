@@ -1,9 +1,11 @@
 ﻿# Asset loading - design note
 
-Status: **shipped feature; the manager, the `Image` integration, the HTTP transport, the two decoders
-and the demo page are all in the tree.** Rung: **3**, and there are four packages:
-`Kolvir.Feature.AssetLoading` holds the manager and its interfaces (sections 2 and 5), the seam and the
-`Image` integration (section 6); `Kolvir.Feature.AssetLoading.Http` is the `http`/`https` transport,
+Status: **shipped feature; the manager, the `Image` integration, the HTTP, local-file and
+embedded-resource transports, the two decoders and the demo page are all in the tree.** Rung: **3**, and
+there are six packages: `Kolvir.Feature.AssetLoading` holds the manager and its interfaces (sections 2
+and 5), the seam and the `Image` integration (section 6); `Kolvir.Feature.AssetLoading.Http` is the
+`http`/`https` transport, `Kolvir.Feature.AssetLoading.File` is the `file:` transport, and
+`Kolvir.Feature.AssetLoading.EmbeddedResource` is the `res://` transport;
 `Kolvir.Feature.AssetLoading.Imaging` and `Kolvir.Feature.AssetLoading.Audio` are the two decoders; and
 the demo page of section 7 is the `asset-loading` page of `src/demo/Kolvir.Demo.App/`. So this is the
 record of a shipped feature rather than a design with pieces outstanding; only section 9 is still
@@ -245,9 +247,14 @@ reason first-match-wins was right for factories (2.3).
 ### 2.2 Registration
 
 ```csharp
-// An application's own transport and decoder, registered separately.
+// The shipped transports register separately, each with one call.
+services.AddFileAssetTransport();                 // file: URIs, absolute or relative paths
+services.AddEmbeddedResourceAssetTransport();     // res://<assemblyname>/<resourcename> URIs
+services.AddHttpAssetTransport();                 // http and https URIs
+
+// Or an application's own transport and decoder, registered separately.
 services.AddAssetLoading();
-services.AddAssetTransport(new EmbeddedResourceTransport());    // where the bytes come from
+services.AddAssetTransport(new MyTransport());                  // where the bytes come from
 services.AddAssetDecoder(new MyConfigDecoder(serializer));      // what they become
 
 // Or the pair for images over http, in one call from Kolvir.Feature.AssetLoading.Imaging.
@@ -262,12 +269,22 @@ takes one of our capability packages.
 is per scheme or per store and claims URIs; a decoder is per result type and turns a content into one
 value. Registration order is the transports' claim order (2.3).
 
-**Both take an instance, so the implementation types are internal.** `HttpAssetTransport` and
-`ImageAssetDecoder` are the packages' own business; an application names `AddHttpAssetTransport(options)`,
-`AddImageAssetDecoding()` or one of the conveniences, and an application writing a decoder of its own
-writes five lines rather than implementing an abstract base. That is also why the shipped HTTP and
-imaging entry points are `AddHttpAssetTransport`/`AddImageAssetDecoding` rather than a constructor call:
-a registration is the API, and the class behind it can move.
+**Both take an instance, so the implementation types are internal.** `HttpAssetTransport`,
+`FileAssetTransport`, `EmbeddedResourceAssetTransport` and `ImageAssetDecoder` are the packages' own
+business; an application names `AddHttpAssetTransport(options)`, `AddFileAssetTransport(options)`,
+`AddEmbeddedResourceAssetTransport()`, `AddImageAssetDecoding()` or one of the conveniences, and an
+application writing a decoder of its own writes five lines rather than implementing an abstract base.
+That is also why the shipped transport and imaging entry points are registrations rather than
+constructor calls: a registration is the API, and the class behind it can move.
+
+**The local-file and embedded-resource transports.** `AddFileAssetTransport()` claims any URI starting
+with `file:` and treats what follows as a rooted or relative local path, decoding percent escapes;
+`FileAssetTransportOptions.BaseDirectory` can anchor relative paths when the current directory is not
+the right one. `AddEmbeddedResourceAssetTransport()` claims `res://<assemblyname>/<resourcename>`,
+looks the assembly up among the assemblies already loaded in the process, and opens the manifest
+resource stream by name. It never calls `Assembly.Load` or reflects over types, so it is
+AOT-compatible and trimming-safe; like the HTTP transport, it claims a well-formed URI even when the
+file, assembly or resource is missing and reports the failure when the fetch runs.
 
 Three consequences are worth stating rather than leaving to be discovered:
 
@@ -1294,12 +1311,13 @@ pair. One package to install and one thing to learn, and the `Image` members are
 they trim per member rather than costing every consumer of the package.
 
 **A transport and a decoder each get a package, because a package may name a thing only if it is that
-thing.** `Kolvir.Feature.AssetLoading.Http` is the `http`/`https` transport and names no result type;
-`Kolvir.Feature.AssetLoading.Imaging` and `Kolvir.Feature.AssetLoading.Audio` are the two decoders, and
-each ships the one-call `AddHttpAssetLoading()`/`AddHttpAudioLoading()` for its own result type
-([ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md) D11). The base package keeps the `Image`
-integration - and therefore keeps its core reference - because moving it would change the `using` line
-in every application that already uses `SourceUri`.
+thing.** `Kolvir.Feature.AssetLoading.Http`, `Kolvir.Feature.AssetLoading.File` and
+`Kolvir.Feature.AssetLoading.EmbeddedResource` are the `http`/`https`, `file:` and `res://` transports
+and name no result type; `Kolvir.Feature.AssetLoading.Imaging` and `Kolvir.Feature.AssetLoading.Audio`
+are the two decoders, and each ships the one-call `AddHttpAssetLoading()`/`AddHttpAudioLoading()` for
+its own result type ([ASSET-TRANSPORT-SPLIT-PLAN.md](ASSET-TRANSPORT-SPLIT-PLAN.md) D11). The base
+package keeps the `Image` integration - and therefore keeps its core reference - because moving it
+would change the `using` line in every application that already uses `SourceUri`.
 
 **It references `Kolvir.Feature.EffectiveInView`, and that is the price of one package.** The priority
 mapping is `EffectiveInView` -> `Priority` (3.15), so the dependency is not incidental: without it the

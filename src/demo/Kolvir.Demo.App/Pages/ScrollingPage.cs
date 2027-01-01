@@ -145,7 +145,7 @@ internal sealed class ScrollingPage : DemoPage
                 Style = ButtonStyle.Secondary,
                 Bounds = new SKRect(0f, i * 24f, 124f, (i * 24f) + 22f),
             };
-            row.AddClickHandler(_ => SetStatus($"Row {i + 1} clicked - hit testing follows the scroll offset."));
+            row.AddClickHandler((_, _) => SetStatus($"Row {i + 1} clicked - hit testing follows the scroll offset."));
             list.Controls.Add(row);
         }
 

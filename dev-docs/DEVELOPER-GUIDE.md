@@ -52,6 +52,12 @@ src/
       common/                 the manager and its queue, the loader and factory interfaces, the
                               provider, the priority anchors, the diagnostics snapshot, the opt-in
       windows/ macos/ linux/  empty: a queue, two interfaces and a registration are delegates
+    Kolvir.Feature.AssetLoading.File/ local-file asset transport: all portable
+      common/                 file: URI parsing, relative-path resolution, and file stream fetches
+      windows/ macos/ linux/  empty: opening a local file is the runtime's own API on every platform
+    Kolvir.Feature.AssetLoading.EmbeddedResource/ manifest-resource asset transport: all portable
+      common/                 res:// parsing, loaded-assembly lookup, and manifest stream fetches
+      windows/ macos/ linux/  empty: manifest streams are read without reflection on every platform
     Kolvir.Feature.Svg/       SVG images, as a separate package: same layout, all portable
       common/                 the format provider, the parse cache, the currentColor load helpers
       windows/ macos/ linux/  empty: Svg.Skia renders to an SKPicture on every platform
@@ -252,6 +258,10 @@ A rung-3 feature is a package of its own, so its tests are an assembly of their 
 dotnet test tests/features/Kolvir.Feature.DragDrop.Tests/Kolvir.Feature.DragDrop.Tests.csproj
 dotnet test tests/features/Kolvir.Feature.Animations.Tests/Kolvir.Feature.Animations.Tests.csproj
 dotnet test tests/features/Kolvir.Feature.AssetLoading.Tests/Kolvir.Feature.AssetLoading.Tests.csproj
+dotnet test tests/features/Kolvir.Feature.AssetLoading.Http.Tests/Kolvir.Feature.AssetLoading.Http.Tests.csproj
+dotnet test tests/features/Kolvir.Feature.AssetLoading.File.Tests/Kolvir.Feature.AssetLoading.File.Tests.csproj
+dotnet test tests/features/Kolvir.Feature.AssetLoading.EmbeddedResource.Tests/Kolvir.Feature.AssetLoading.EmbeddedResource.Tests.csproj
+dotnet test tests/features/Kolvir.Feature.AssetLoading.Audio.Tests/Kolvir.Feature.AssetLoading.Audio.Tests.csproj
 dotnet test tests/features/Kolvir.Feature.Svg.Tests/Kolvir.Feature.Svg.Tests.csproj
 dotnet test tests/features/Kolvir.Feature.AnimatedGif.Tests/Kolvir.Feature.AnimatedGif.Tests.csproj
 dotnet test tests/features/Kolvir.Feature.AnimatedWebp.Tests/Kolvir.Feature.AnimatedWebp.Tests.csproj
@@ -260,7 +270,7 @@ dotnet test tests/features/Kolvir.Feature.WoffFonts.Tests/Kolvir.Feature.WoffFon
 dotnet test tests/features/Kolvir.Feature.Automation.Tests/Kolvir.Feature.Automation.Tests.csproj
 ```
 
-All nine portable suites are what the `Tests` workflow dispatches, on all three platforms.
+These portable suites are what the `Tests` workflow dispatches, on all three platforms.
 
 `Kolvir.Feature.Audio.Tests` renders the way the rest of the matrix does - its realtime driver produces a
 block only when the test asks for one - with one part that cannot: its native half starts the Rust render
@@ -384,7 +394,7 @@ var host = new UiHost { ClearColor = SKColors.White };   // or ThemeColor.Backgr
 var root = new Panel { BackColor = Theme.Background, Padding = new Thickness(16) };
 
 var button = new Button("Say hello") { Dock = DockStyle.Fill, TableColumn = 1, TableRow = 1 };
-button.AddClickHandler(_ => Console.WriteLine("clicked"));
+button.AddClickHandler((_, _) => Console.WriteLine("clicked"));
 
 // A cell is attached to the control, not held by the table, so a child can name its own place
 // in the initializer that creates it: no variables, and nothing to assign afterwards.
@@ -738,7 +748,12 @@ target is the control under the pointer, or the control the host captured - a pr
 control it lands on, and a control can capture deliberately for a drag - and setting `Handled` in
 either pass stops the event exactly as it does for a key. Each node is offered the event in its own
 coordinates: `MouseEventArgs.Location` is relative to the control that is being asked, so a handler
-can test the position against `Bounds` without converting anything.
+can test the position against `Bounds` without converting anything. `Button` names the button a
+press, release or click is about and `Buttons` is the set of buttons currently held, so a move
+reports a drag in progress; `Modifiers`, `ClickCount` and `Delta` describe the rest of the event.
+Click, double-click and hover enter/leave handlers receive the same `MouseEventArgs`, with the
+pointer localized to the control, and a keyboard activation supplies event data with no pointer
+location or button.
 
 The path stops at an inert control. A control whose `EffectiveInert` is true - one that is `Inert`,
 and one that is disabled, since a disabled control cannot be reached either - is never offered the
@@ -832,8 +847,8 @@ button's private business.
 // A tab is a panel with a glyph in it: the click belongs to the panel, and the glyph is decoration.
 new VStackPanel
 {
-    Click = _ => sessions.Select(session),
-    DoubleClick = _ => sessions.Open(session),
+    Click = (_, _) => sessions.Select(session),
+    DoubleClick = (_, _) => sessions.Open(session),
     Children = [new VImage { Source = tab.Image, Inert = true }],   // not in the hit test
 }
 ```
@@ -2549,7 +2564,7 @@ disabling or hiding the button closes an open menu.
 
 ```csharp
 var save = new SplitButton("Save") { Dock = DockStyle.Top, AutoSize = true };
-save.AddClickHandler(_ => document.Save());          // the main area
+save.AddClickHandler((_, _) => document.Save());          // the main area
 save.Menu.Add("Save as...", () => document.SaveAs());
 save.Menu.Add("Export as PDF", () => document.Export());
 
@@ -3515,7 +3530,9 @@ falls back to a whole-surface repaint: correct and slow rather than local and st
 installed on the host. The library owns the model; the presenter decides how to draw it, and there
 are two families of presenter: the platform's own menus, and the portable one that draws every menu
 with Skia. The portable one is the default, because a menu drawn from Skia is the same menu on
-every platform and can carry icons, submenus and controls in a row.
+every platform and can carry icons, submenus and controls in a row. A right click raises `Click`
+first; the context menu is its default action, so a click handler that calls `e.PreventDefault()`
+(or handles the event) suppresses the context menu opening handlers and the menu for that gesture.
 
 | Piece | What it does |
 | --- | --- |
@@ -6246,7 +6263,7 @@ VNode content = new VPanel
     Children =
     [
         new VLabel { Text = "Ready" },
-        new VButton { Text = "Go", Click = _ => Go() },
+        new VButton { Text = "Go", Click = (_, _) => Go() },
     ],
 };
 ```
@@ -6511,8 +6528,8 @@ internal sealed class Counter : Component
         Padding = new Thickness(8f),
         Children =
         [
-            new VButton { Text = $"{_count} clicks", Click = _ => Count() },
-            new VButton { Text = "Clear", Click = _ => Clear() },
+            new VButton { Text = $"{_count} clicks", Click = (_, _) => Count() },
+            new VButton { Text = "Clear", Click = (_, _) => Clear() },
         ],
     };
 

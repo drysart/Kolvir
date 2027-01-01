@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A feature package, in the four-folder layout of FEATURE-COST-POLICY.md section 4: `common/`
+       compiles into every target framework and each platform folder into the one framework that can
+       use it, so a single `dotnet pack` writes one `lib/` folder and one dependency group per
+       platform. Nothing in this assembly runs unless an application calls AddFileAssetTransport(). -->
+  <PropertyGroup>
+    <!-- The frameworks a package ships for: every platform, which is what `dotnet pack` needs and what
+         the pack job asks for by name. Everything else gets the platform it is running on plus the
+         portable framework, from KolvirTargetFrameworks in Directory.Build.props, so a build only
+         needs the workload of the platform it is on. -->
+    <TargetFrameworks>$(KolvirTargetFrameworks)</TargetFrameworks>
+    <RootNamespace>Kolvir.Feature.AssetLoading.File</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- AOT compatible for the same reason the library is: an application that opts in publishes the
+         same way whether it did or not. There is no reflection here - the URI is parsed as a path and
+         the file is opened through the runtime's own file APIs. -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Local-file asset transport for Kolvir: opens file: URIs (absolute or relative paths) and hands the file stream to a decoder.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The only reference: the seam the transport implements and the registration infrastructure. -->
+    <ProjectReference Include="..\Kolvir.Feature.AssetLoading\Kolvir.Feature.AssetLoading.csproj" />
+  </ItemGroup>
+
+  <!-- The transport and fetch handle are internal: an application names AddFileAssetTransport() and
+       the options, never the fetch. The suite drives the transport through the same manager an
+       application uses. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kolvir.Feature.AssetLoading.File.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="windows\**;linux\**;macos\**" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Include="windows\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-macos'">
+    <Compile Include="macos\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="linux\**\*.cs" />
+  </ItemGroup>
+
+</Project>

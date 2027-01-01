@@ -178,7 +178,7 @@ public sealed class ControlModelTests : HeadlessTestBase
 
         using var scene = HeadlessScene.Create(panel, 200f, 100f);
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         scene.Click(button);
         Assert.AreEqual(1, clicks, "an enabled tree should deliver the click");
@@ -199,7 +199,7 @@ public sealed class ControlModelTests : HeadlessTestBase
 
         using var scene = HeadlessScene.Create(panel, 200f, 100f);
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         panel.Visible = false;
         scene.Click(button);
@@ -511,7 +511,7 @@ public sealed class ControlModelTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(button, 200f, 80f);
 
         int clicks = 0;
-        var token = button.AddClickHandler(_ => clicks++);
+        var token = button.AddClickHandler((_, _) => clicks++);
 
         scene.Click(button);
         Assert.AreEqual(1, clicks);
@@ -526,7 +526,7 @@ public sealed class ControlModelTests : HeadlessTestBase
     public void DisposingATokenTwiceDoesNothing()
     {
         var button = new Button("Go");
-        var token = button.AddClickHandler(_ => { });
+        var token = button.AddClickHandler((_, _) => { });
 
         token.Dispose();
         token.Dispose();
@@ -539,7 +539,7 @@ public sealed class ControlModelTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(button, 200f, 80f);
 
         int clicks = 0;
-        void OnClick(object _) => clicks++;
+        void OnClick(object _, MouseEventArgs __) => clicks++;
 
         button.AddClickHandler(OnClick);
         scene.Click(button);

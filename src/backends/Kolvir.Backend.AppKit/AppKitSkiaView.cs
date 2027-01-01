@@ -1779,7 +1779,7 @@ internal sealed class AppKitSkiaView : NSView, INSTextInputClient
 
     private void MoveTo(NSEvent theEvent)
     {
-        _host.ProcessMouseMove(PointFrom(theEvent));
+        _host.ProcessMouseMove(PointFrom(theEvent), ModifiersFrom(theEvent));
 
         // AppKit re-applies the arrow cursor on every move unless the view claims otherwise, so
         // the cursor the control asked for has to be re-asserted here.

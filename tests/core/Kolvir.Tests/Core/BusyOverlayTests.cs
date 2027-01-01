@@ -116,7 +116,7 @@ public sealed class BusyOverlayTests : HeadlessTestBase
         root.Controls.Add(content);
 
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         using var scene = HeadlessScene.Create(root, 300f, 200f);
 

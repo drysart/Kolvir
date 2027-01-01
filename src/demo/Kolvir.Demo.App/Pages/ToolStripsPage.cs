@@ -156,7 +156,7 @@ internal sealed class ToolStripsPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 6f, 0f),
         };
-        start.AddClickHandler(_ =>
+        start.AddClickHandler((_, _) =>
         {
             progress.Value = 0f;
             SyncPercent();
@@ -170,7 +170,7 @@ internal sealed class ToolStripsPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 6f, 0f),
         };
-        step.AddClickHandler(_ =>
+        step.AddClickHandler((_, _) =>
         {
             progress.Value = MathF.Min(progress.Maximum, progress.Value + 10f);
             SyncPercent();
@@ -184,7 +184,7 @@ internal sealed class ToolStripsPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 6f, 0f),
         };
-        finish.AddClickHandler(_ =>
+        finish.AddClickHandler((_, _) =>
         {
             progress.Value = progress.Maximum;
             SyncPercent();

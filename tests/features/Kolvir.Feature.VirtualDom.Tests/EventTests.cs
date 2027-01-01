@@ -15,7 +15,7 @@ public sealed class EventTests
     {
         using var session = new Session();
         int clicks = 0;
-        Action<object> handler = _ => clicks++;
+        Action<object, MouseEventArgs> handler = (_, _) => clicks++;
 
         session.Update(new VButton { Dock = DockStyle.Fill, Text = "go", Click = handler });
         session.Click();
@@ -37,14 +37,14 @@ public sealed class EventTests
         {
             Dock = DockStyle.Fill,
             Text = "go",
-            Click = _ => first++,
+            Click = (_, _) => first++,
         });
 
         session.Update(new VButton
         {
             Dock = DockStyle.Fill,
             Text = "go",
-            Click = _ => second++,
+            Click = (_, _) => second++,
         });
 
         session.Click();
@@ -59,7 +59,7 @@ public sealed class EventTests
         using var session = new Session();
         int clicks = 0;
 
-        session.Update(new VButton { Dock = DockStyle.Fill, Text = "go", Click = _ => clicks++ });
+        session.Update(new VButton { Dock = DockStyle.Fill, Text = "go", Click = (_, _) => clicks++ });
         session.Update(new VButton { Dock = DockStyle.Fill, Text = "go" });
         session.Click();
 
@@ -71,7 +71,7 @@ public sealed class EventTests
     {
         using var session = new Session();
         int clicks = 0;
-        Action<object> handler = _ => clicks++;
+        Action<object, MouseEventArgs> handler = (_, _) => clicks++;
 
         session.Update(new VButton { Dock = DockStyle.Fill, Text = "go", Click = handler });
         session.Update(new VButton { Dock = DockStyle.Fill, Text = "pressed", Click = handler });

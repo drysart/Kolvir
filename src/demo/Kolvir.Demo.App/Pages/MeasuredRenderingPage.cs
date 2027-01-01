@@ -91,7 +91,7 @@ internal sealed class MeasuredRenderingPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        _measureButton.AddClickHandler(_ => StartMeasurement());
+        _measureButton.AddClickHandler((_, _) => StartMeasurement());
 
         _damageButton = new Button("Damage: full")
         {
@@ -100,7 +100,7 @@ internal sealed class MeasuredRenderingPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        _damageButton.AddClickHandler(_ => ToggleDamage());
+        _damageButton.AddClickHandler((_, _) => ToggleDamage());
 
         var buttons = Row(32f);
         buttons.Controls.Add(_measureButton);

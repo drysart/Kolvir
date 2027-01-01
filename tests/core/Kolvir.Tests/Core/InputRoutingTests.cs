@@ -1132,10 +1132,10 @@ public sealed class InputRoutingTests : HeadlessTestBase
         using var scene = HeadlessScene.Create(outer, 200f, 120f);
 
         var order = new List<string>();
-        outer.AddMouseEnterHandler(_ => order.Add("outer enter"));
-        outer.AddMouseLeaveHandler(_ => order.Add("outer leave"));
-        child.AddMouseEnterHandler(_ => order.Add("child enter"));
-        child.AddMouseLeaveHandler(_ => order.Add("child leave"));
+        outer.AddMouseEnterHandler((_, _) => order.Add("outer enter"));
+        outer.AddMouseLeaveHandler((_, _) => order.Add("outer leave"));
+        child.AddMouseEnterHandler((_, _) => order.Add("child enter"));
+        child.AddMouseLeaveHandler((_, _) => order.Add("child leave"));
 
         scene.MoveTo(new SKPoint(50f, 50f));
 
@@ -1159,6 +1159,65 @@ public sealed class InputRoutingTests : HeadlessTestBase
             new[] { "outer leave" },
             order,
             "and leaving the surface ends the container's hover too");
+    }
+
+    [TestMethod]
+    public void HoverEnterAndLeaveCarryThePointerInTheControlsOwnCoordinates()
+    {
+        var child = new Panel { Bounds = new SKRect(20f, 20f, 120f, 80f), Padding = Thickness.Empty };
+        var outer = new Panel { Padding = Thickness.Empty };
+        outer.Controls.Add(child);
+        using var scene = HeadlessScene.Create(outer, 200f, 120f);
+
+        MouseEventArgs? enter = null;
+        MouseEventArgs? leave = null;
+        child.AddMouseEnterHandler((_, e) => enter = e);
+        child.AddMouseLeaveHandler((_, e) => leave = e);
+
+        scene.Host.ProcessMouseMove(new SKPoint(50f, 50f), Modifiers.Alt);
+
+        Assert.IsNotNull(enter);
+        Assert.AreSame(child, enter.Target);
+        Assert.AreEqual(30f, enter.Location.X, 0.01f);
+        Assert.AreEqual(30f, enter.Location.Y, 0.01f);
+        Assert.AreEqual(new SKPoint(50f, 50f), enter.HostLocation);
+        Assert.AreEqual(MouseButtons.None, enter.Button);
+        Assert.AreEqual(Modifiers.Alt, enter.Modifiers);
+
+        scene.Host.ProcessMouseMove(new SKPoint(5f, 5f), Modifiers.Shift);
+
+        Assert.IsNotNull(leave);
+        Assert.AreSame(child, leave.Target);
+        Assert.AreEqual(-15f, leave.Location.X, 0.01f);
+        Assert.AreEqual(-15f, leave.Location.Y, 0.01f);
+        Assert.AreEqual(new SKPoint(5f, 5f), leave.HostLocation);
+        Assert.AreEqual(MouseButtons.None, leave.Button);
+        Assert.AreEqual(Modifiers.Shift, leave.Modifiers);
+    }
+
+    [TestMethod]
+    public void MouseMoveCarriesTheButtonsCurrentlyHeld()
+    {
+        using var panel = new Panel { Padding = Thickness.Empty };
+        using var scene = HeadlessScene.Create(panel, 100f, 100f);
+
+        var moves = new List<MouseEventArgs>();
+        panel.AddMouseMoveHandler((_, e) => moves.Add(e));
+
+        var pressed = new SKPoint(10f, 10f);
+        var dragged = new SKPoint(20f, 20f);
+        scene.Host.ProcessMouseMove(pressed);
+        scene.Host.ProcessMouseDown(pressed, MouseButtons.Left);
+        scene.Host.ProcessMouseMove(dragged);
+        scene.Host.ProcessMouseUp(dragged, MouseButtons.Left);
+        scene.Host.ProcessMouseMove(pressed);
+
+        Assert.AreEqual(3, moves.Count);
+        Assert.AreEqual(MouseButtons.None, moves[0].Buttons);
+        Assert.AreEqual(MouseButtons.Left, moves[1].Buttons, "the held button travels with the move");
+        Assert.AreEqual(MouseButtons.None, moves[1].Button, "and a move names no changed button");
+        Assert.AreEqual(MouseButtons.None, moves[2].Buttons, "the release cleared it");
+        Assert.AreEqual(new SKPoint(20f, 20f), moves[1].Location);
     }
 
     [TestMethod]
@@ -1193,6 +1252,68 @@ public sealed class InputRoutingTests : HeadlessTestBase
         Assert.IsTrue(scene.Host.ProcessContextMenu(point), "the right-click still shows a menu");
         Assert.AreEqual(1, presses, "the right press travelled the path first");
         Assert.AreEqual("Own row", presenter.Shown!.Items[0].Text, "and the menu is the control's own, unchanged");
+    }
+
+    [TestMethod]
+    public void ARightClickRaisesTheContextMenuWhenItsClickHandlerDoesNotSuppressTheDefault()
+    {
+        var panel = new Panel { Padding = Thickness.Empty };
+        panel.ContextMenu = new ContextMenu().Add("Own row");
+        using var scene = HeadlessScene.Create(panel, 200f, 120f);
+
+        using var presenter = new RecordingPresenter();
+
+        int clicks = 0;
+        int menuEvents = 0;
+        panel.AddClickHandler((_, e) =>
+        {
+            clicks++;
+            Assert.AreEqual(MouseButtons.Right, e.Button, "the click names the right button");
+        });
+        using (panel.AddContextMenuOpeningHandler(_ => menuEvents++))
+        {
+            var point = new SKPoint(50f, 50f);
+            scene.Host.ProcessMouseDown(point, MouseButtons.Right);
+            scene.Host.ProcessMouseUp(point, MouseButtons.Right);
+
+            Assert.IsTrue(scene.Host.ProcessContextMenu(point), "the default context menu opens");
+        }
+
+        Assert.AreEqual(1, clicks);
+        Assert.AreEqual(1, menuEvents, "the context menu opening handler sees the right click's menu");
+        Assert.IsNotNull(presenter.Shown);
+    }
+
+    [TestMethod]
+    public void ARightClickClickHandlerCanSuppressTheContextMenuEvents()
+    {
+        var panel = new Panel { Padding = Thickness.Empty };
+        panel.ContextMenu = new ContextMenu().Add("Own row");
+        using var scene = HeadlessScene.Create(panel, 200f, 120f);
+
+        using var presenter = new RecordingPresenter();
+
+        int clicks = 0;
+        int menuEvents = 0;
+        panel.AddClickHandler((_, e) =>
+        {
+            clicks++;
+            e.PreventDefault();
+        });
+        using (panel.AddContextMenuOpeningHandler(_ => menuEvents++))
+        {
+            var point = new SKPoint(50f, 50f);
+            scene.Host.ProcessMouseDown(point, MouseButtons.Right);
+            scene.Host.ProcessMouseUp(point, MouseButtons.Right);
+
+            Assert.IsFalse(
+                scene.Host.ProcessContextMenu(point),
+                "suppressing the click's default keeps the context menu from opening");
+        }
+
+        Assert.AreEqual(1, clicks);
+        Assert.AreEqual(0, menuEvents, "no context menu opening events run when the click suppressed its default");
+        Assert.IsNull(presenter.Shown, "and no menu is handed to the presenter");
     }
 
     /// <summary>A control that records the pointer handling it receives, and can claim wheel turns.</summary>

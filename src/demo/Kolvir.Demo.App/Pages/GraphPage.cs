@@ -104,7 +104,7 @@ internal sealed class GraphPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        button.AddClickHandler(_ => action());
+        button.AddClickHandler((_, _) => action());
         return button;
     }
 

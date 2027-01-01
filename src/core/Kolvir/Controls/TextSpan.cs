@@ -29,13 +29,15 @@ public class SpanEventArgs : MouseEventArgs
     /// <param name="button">The mouse button involved, if any.</param>
     /// <param name="modifiers">The modifiers held at the time of the event.</param>
     /// <param name="clickCount">How many clicks the press completes.</param>
+    /// <param name="buttons">The set of buttons held at the time of the event.</param>
     public SpanEventArgs(
         TextSpan span,
         SKPoint location,
         MouseButtons button = MouseButtons.None,
         Modifiers modifiers = Modifiers.None,
-        int clickCount = 1)
-        : base(location, button, modifiers, clickCount)
+        int clickCount = 1,
+        MouseButtons? buttons = null)
+        : base(location, button, modifiers, clickCount, buttons: buttons)
     {
         Span = span;
     }

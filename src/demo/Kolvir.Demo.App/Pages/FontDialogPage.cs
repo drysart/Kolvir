@@ -78,7 +78,7 @@ internal sealed class FontDialogPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        choose.AddClickHandler(_ => ShowFontDialog());
+        choose.AddClickHandler((_, _) => ShowFontDialog());
 
         var reset = new Button("Reset")
         {
@@ -86,7 +86,7 @@ internal sealed class FontDialogPage : DemoPage
             AutoSize = true,
             Style = ButtonStyle.Secondary,
         };
-        reset.AddClickHandler(_ => ResetFontDialog());
+        reset.AddClickHandler((_, _) => ResetFontDialog());
 
         buttons.Controls.Add(choose);
         buttons.Controls.Add(reset);

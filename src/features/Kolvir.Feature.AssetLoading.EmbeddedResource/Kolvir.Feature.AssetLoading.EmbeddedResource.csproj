@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A feature package, in the four-folder layout of FEATURE-COST-POLICY.md section 4: `common/`
+       compiles into every target framework and each platform folder into the one framework that can
+       use it, so a single `dotnet pack` writes one `lib/` folder and one dependency group per
+       platform. Nothing in this assembly runs unless an application calls
+       AddEmbeddedResourceAssetTransport(). -->
+  <PropertyGroup>
+    <!-- The frameworks a package ships for: every platform, which is what `dotnet pack` needs and what
+         the pack job asks for by name. Everything else gets the platform it is running on plus the
+         portable framework, from KolvirTargetFrameworks in Directory.Build.props, so a build only
+         needs the workload of the platform it is on. -->
+    <TargetFrameworks>$(KolvirTargetFrameworks)</TargetFrameworks>
+    <RootNamespace>Kolvir.Feature.AssetLoading.EmbeddedResource</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- AOT compatible: the assembly is found by walking the assemblies already loaded in the process
+         rather than through Assembly.Load, and the manifest stream is read by its string name. There
+         is no reflection over types or members for the trimmer to discover or discard. -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Embedded-resource asset transport for Kolvir: opens res://&lt;assembly&gt;/&lt;resource&gt; URIs from loaded assemblies and hands the resource stream to a decoder.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The only reference: the seam the transport implements and the registration infrastructure. -->
+    <ProjectReference Include="..\Kolvir.Feature.AssetLoading\Kolvir.Feature.AssetLoading.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kolvir.Feature.AssetLoading.EmbeddedResource.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="windows\**;linux\**;macos\**" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Include="windows\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-macos'">
+    <Compile Include="macos\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="linux\**\*.cs" />
+  </ItemGroup>
+
+</Project>

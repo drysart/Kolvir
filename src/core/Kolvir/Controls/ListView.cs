@@ -827,9 +827,9 @@ public class ListView : VirtualList
     }
 
     /// <summary>Clears the hot column when the pointer leaves the control.</summary>
-    protected override void OnMouseLeave()
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
-        base.OnMouseLeave();
+        base.OnMouseLeave(e);
 
         if (_hotColumn < 0)
         {

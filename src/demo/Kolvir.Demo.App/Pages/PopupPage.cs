@@ -154,7 +154,7 @@ internal sealed class PopupPage : DemoPage
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
 
-        button.AddClickHandler(_ => onClick(button));
+        button.AddClickHandler((_, _) => onClick(button));
         return button;
     }
 
@@ -264,7 +264,7 @@ internal sealed class PopupPage : DemoPage
 
         // The page's one handler written as async directly. Everything after the await is a control,
         // which is the demo of the UI-thread context as well as of the popup API.
-        button.AddClickHandler(async _ =>
+        button.AddClickHandler(async (_, _) =>
         {
             if (OwnerWindow is null)
             {
@@ -570,7 +570,7 @@ internal sealed class PopupPage : DemoPage
             Margin = new Thickness(0f, 0f, 0f, 8f),
         };
 
-        activate.AddClickHandler(_ =>
+        activate.AddClickHandler((_, _) =>
         {
             activations++;
             count.Text = $"Activations: {activations}";
@@ -585,7 +585,7 @@ internal sealed class PopupPage : DemoPage
             Margin = new Thickness(0f),
         };
 
-        close.AddClickHandler(_ => content.ClosePopup());
+        close.AddClickHandler((_, _) => content.ClosePopup());
 
         content.Controls.Add(count);
         content.Controls.Add(activate);
@@ -641,7 +641,7 @@ internal sealed class PopupPage : DemoPage
             Margin = new Thickness(0f),
         };
 
-        close.AddClickHandler(_ => content.ClosePopup());
+        close.AddClickHandler((_, _) => content.ClosePopup());
         content.Controls.Add(close);
 
         var task = anchor.ShowPopupAsync(content, new PopupOptions
@@ -694,7 +694,7 @@ internal sealed class PopupPage : DemoPage
             Style = ButtonStyle.Primary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        ok.AddClickHandler(_ => content.ClosePopup(PopupResult.Closed("OK")));
+        ok.AddClickHandler((_, _) => content.ClosePopup(PopupResult.Closed("OK")));
 
         var cancel = new Button("Cancel")
         {
@@ -703,7 +703,7 @@ internal sealed class PopupPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        cancel.AddClickHandler(_ => content.ClosePopup());
+        cancel.AddClickHandler((_, _) => content.ClosePopup());
 
         row.Controls.Add(ok);
         row.Controls.Add(cancel);
@@ -737,7 +737,7 @@ internal sealed class PopupPage : DemoPage
                 Style = ButtonStyle.Primary,
                 Margin = new Thickness(0f, 2f, 0f, 0f),
             };
-            close.AddClickHandler(_ => content.ClosePopup());
+            close.AddClickHandler((_, _) => content.ClosePopup());
             content.Controls.Add(close);
         }
 
@@ -921,7 +921,7 @@ internal sealed class PopupPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        insert.AddClickHandler(_ => inserted.Text = $"The box holds \"{box.Text}\".");
+        insert.AddClickHandler((_, _) => inserted.Text = $"The box holds \"{box.Text}\".");
 
         var close = new Button("Close")
         {
@@ -930,7 +930,7 @@ internal sealed class PopupPage : DemoPage
             Style = ButtonStyle.Primary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        close.AddClickHandler(_ => card.ClosePopup(PopupResult.Closed(box.Text)));
+        close.AddClickHandler((_, _) => card.ClosePopup(PopupResult.Closed(box.Text)));
 
         row.Controls.Add(insert);
         row.Controls.Add(close);
@@ -957,7 +957,7 @@ internal sealed class PopupPage : DemoPage
 
         // Another async handler, this time on a control inside the popup: the label it writes after
         // the await belongs to the outer popup, which is still on screen while the inner one closes.
-        open.AddClickHandler(async _ =>
+        open.AddClickHandler(async (_, _) =>
         {
             try
             {
@@ -985,7 +985,7 @@ internal sealed class PopupPage : DemoPage
             Style = ButtonStyle.Primary,
             Margin = new Thickness(0f),
         };
-        close.AddClickHandler(_ => card.ClosePopup());
+        close.AddClickHandler((_, _) => card.ClosePopup());
         card.Controls.Add(close);
 
         return card;
@@ -1004,7 +1004,7 @@ internal sealed class PopupPage : DemoPage
             Style = ButtonStyle.Primary,
             Margin = new Thickness(0f, 2f, 0f, 0f),
         };
-        close.AddClickHandler(_ => card.ClosePopup(PopupResult.Closed("inner")));
+        close.AddClickHandler((_, _) => card.ClosePopup(PopupResult.Closed("inner")));
         card.Controls.Add(close);
         return card;
     }
@@ -1024,7 +1024,7 @@ internal sealed class PopupPage : DemoPage
             Style = ButtonStyle.Primary,
             Margin = new Thickness(0f, 2f, 0f, 0f),
         };
-        close.AddClickHandler(_ => card.ClosePopup());
+        close.AddClickHandler((_, _) => card.ClosePopup());
         card.Controls.Add(close);
         return card;
     }

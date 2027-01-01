@@ -26,7 +26,7 @@ public sealed class SplitButtonTests : HeadlessTestBase
         using var scene = Scene(button, 160f);
 
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         scene.ClickAt(MainAreaPoint(button));
 
@@ -46,7 +46,7 @@ public sealed class SplitButtonTests : HeadlessTestBase
         using var scene = Scene(button, 160f);
 
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         scene.ClickAt(ArrowPoint(button));
 
@@ -68,7 +68,7 @@ public sealed class SplitButtonTests : HeadlessTestBase
         using var scene = Scene(button, 160f);
 
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         scene.MoveTo(ArrowPoint(button));
         scene.Host.ProcessMouseDown(ArrowPoint(button), MouseButtons.Left, Modifiers.None);
@@ -141,7 +141,7 @@ public sealed class SplitButtonTests : HeadlessTestBase
         using var scene = Scene(button, 160f);
 
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         scene.ClickAt(MainAreaPoint(button));
         scene.ClickAt(ArrowPoint(button));
@@ -205,7 +205,7 @@ public sealed class SplitButtonTests : HeadlessTestBase
         using var scene = Scene(button, 200f);
 
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         scene.ClickAt(MainAreaPoint(button));
 
@@ -226,7 +226,7 @@ public sealed class SplitButtonTests : HeadlessTestBase
         using var scene = Scene(button, 200f);
 
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         // A drop-down button has no second region: the chevron is decoration on the one face, not a
         // half that means something else, so a press on it is the same click as a press beside it.

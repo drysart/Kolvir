@@ -108,7 +108,7 @@ internal sealed class AnimatedWebpPage : DemoPage
             seeking = false;
         }
 
-        playPause.AddClickHandler(_ =>
+        playPause.AddClickHandler((_, _) =>
         {
             if (data.IsPlaying)
             {

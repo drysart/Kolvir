@@ -265,7 +265,7 @@ public class SplitButton : Button
     }
 
     /// <summary>Clears the arrow's hover and press states when the pointer leaves the button.</summary>
-    protected override void OnMouseLeave()
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
         if (_arrowHot)
         {
@@ -273,7 +273,7 @@ public class SplitButton : Button
         }
 
         _arrowPressed = false;
-        base.OnMouseLeave();
+        base.OnMouseLeave(e);
     }
 
     /// <summary>Opens the menu on Down, when the menu has items, and claims the key.</summary>
@@ -411,9 +411,9 @@ public class DropDownButton : SplitButton
     protected override bool IsClickPoint(SKPoint pointInLocal) => Geometry.Contains(ClientRect, pointInLocal);
 
     /// <summary>Opens the menu, then raises <see cref="Control.AddClickHandler"/>.</summary>
-    protected override void OnClick()
+    protected override void OnClick(MouseEventArgs e)
     {
         OpenDropDown();
-        base.OnClick();
+        base.OnClick(e);
     }
 }

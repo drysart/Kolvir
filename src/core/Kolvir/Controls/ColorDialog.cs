@@ -80,7 +80,7 @@ public sealed class ColorDialog
             Style = ButtonStyle.Primary,
             Margin = new Thickness(8f, 0f, 0f, 0f),
         };
-        _accept.AddClickHandler(_ => Accept());
+        _accept.AddClickHandler((_, _) => Accept());
 
         _cancel = new Button("Cancel")
         {
@@ -88,7 +88,7 @@ public sealed class ColorDialog
             AutoSize = true,
             Style = ButtonStyle.Secondary,
         };
-        _cancel.AddClickHandler(_ => Cancel());
+        _cancel.AddClickHandler((_, _) => Cancel());
 
         var buttons = new Panel
         {

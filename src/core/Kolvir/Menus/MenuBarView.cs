@@ -258,9 +258,9 @@ public sealed class MenuBarView : Control
     }
 
     /// <inheritdoc />
-    protected override void OnMouseLeave()
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
-        base.OnMouseLeave();
+        base.OnMouseLeave(e);
 
         if (_hovered < 0)
         {

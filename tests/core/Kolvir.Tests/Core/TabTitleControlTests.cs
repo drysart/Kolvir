@@ -129,7 +129,7 @@ public sealed class TabTitleControlTests : HeadlessTestBase
         var second = new TabPage("Second") { TitleControl = CreateTitleControl() };
         var secondButton = CloseButtonOf(second.TitleControl!);
         var clicks = 0;
-        secondButton.AddClickHandler(_ => clicks++);
+        secondButton.AddClickHandler((_, _) => clicks++);
 
         using var tabs = CreateTabs(page, second);
         using var scene = HeadlessScene.Create(tabs, 480f, 240f);
@@ -148,7 +148,7 @@ public sealed class TabTitleControlTests : HeadlessTestBase
         var page = new TabPage("Only") { TitleControl = CreateTitleControl() };
         var button = CloseButtonOf(page.TitleControl!);
         var clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         using var tabs = CreateTabs(page, new TabPage("Other"));
         using var scene = HeadlessScene.Create(tabs, 480f, 240f);
@@ -219,7 +219,7 @@ public sealed class TabTitleControlTests : HeadlessTestBase
         var center = scene.CenterOf(buttons[^1]);
         Assert.IsTrue(center.X < 480f, "the last tab is scrolled into view");
 
-        buttons[^1].AddClickHandler(_ => clicks[^1]++);
+        buttons[^1].AddClickHandler((_, _) => clicks[^1]++);
         scene.Click(buttons[^1]);
         Assert.AreEqual(1, clicks[^1], "and its close button works there");
     }

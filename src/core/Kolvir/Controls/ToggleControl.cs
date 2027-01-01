@@ -317,14 +317,14 @@ public abstract class ToggleControl : Control
     /// Every click reaches this - the gesture a press and its release make, and the keyboard's Space,
     /// which has no pointer gesture to speak for it - so a subclass sees exactly one per activation.
     /// </summary>
-    protected override void OnClick()
+    protected override void OnClick(MouseEventArgs e)
     {
         if (AutoCheck)
         {
             CheckState = NextCheckState();
         }
 
-        base.OnClick();
+        base.OnClick(e);
     }
 
     /// <summary>Runs after <see cref="CheckState"/> has changed and this control has been invalidated.</summary>
@@ -365,9 +365,9 @@ public abstract class ToggleControl : Control
     }
 
     /// <summary>Repaints so the glyph picks up its hover colours.</summary>
-    protected override void OnMouseEnter()
+    protected override void OnMouseEnter(MouseEventArgs e)
     {
-        base.OnMouseEnter();
+        base.OnMouseEnter(e);
         Invalidate();
     }
 
@@ -375,9 +375,9 @@ public abstract class ToggleControl : Control
     /// Abandons a press the pointer has left: the pressed state and the capture are cleared, so
     /// releasing elsewhere cannot toggle the control, and the hover colours are repainted away.
     /// </summary>
-    protected override void OnMouseLeave()
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
-        base.OnMouseLeave();
+        base.OnMouseLeave(e);
 
         if (IsPressed)
         {
@@ -412,7 +412,7 @@ public abstract class ToggleControl : Control
             IsPressed = false;
             e.Handled = true;
             Invalidate();
-            OnClick();
+            RaiseClick();
         }
     }
 

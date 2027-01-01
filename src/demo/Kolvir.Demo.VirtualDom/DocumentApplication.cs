@@ -122,7 +122,7 @@ internal sealed class DocumentApplication : ApplicationComponent
                     Dock = DockStyle.Top,
                     AutoSize = true,
                     Text = "Open a document",
-                    Click = _ => AddDocument(),
+                    Click = (_, _) => AddDocument(),
                 },
                 new VButton
                 {
@@ -131,7 +131,7 @@ internal sealed class DocumentApplication : ApplicationComponent
                     AutoSize = true,
                     Enabled = count > 0,
                     Text = "Rename the first document",
-                    Click = _ => RenameFirst(),
+                    Click = (_, _) => RenameFirst(),
                 },
                 new VButton
                 {
@@ -140,7 +140,7 @@ internal sealed class DocumentApplication : ApplicationComponent
                     AutoSize = true,
                     Enabled = count > 0,
                     Text = "Tidy windows",
-                    Click = _ => TidyWindows(),
+                    Click = (_, _) => TidyWindows(),
                 },
                 new VButton
                 {
@@ -148,7 +148,7 @@ internal sealed class DocumentApplication : ApplicationComponent
                     Dock = DockStyle.Top,
                     AutoSize = true,
                     Text = "Quit",
-                    Click = _ => Application.Current?.Exit(),
+                    Click = (_, _) => Application.Current?.Exit(),
                 },
             ],
         };

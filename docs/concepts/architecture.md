@@ -52,7 +52,7 @@ var window = new Window("Notes", new StackPanel
     ClientSize = new SKSize(640f, 420f),
 };
 
-save.AddClickHandler(_ => Console.WriteLine("saved"));
+save.AddClickHandler((_, _) => Console.WriteLine("saved"));
 ```
 
 A control does not need a name to be reached: the variable you built it into is the one your handlers
@@ -66,7 +66,7 @@ of `Add...Handler` and `Remove...Handler` methods, and the `Add` call returns a 
 unsubscribes when it is disposed:
 
 ```csharp
-IDisposable subscription = save.AddClickHandler(_ => Console.WriteLine("saved again"));
+IDisposable subscription = save.AddClickHandler((_, _) => Console.WriteLine("saved again"));
 subscription.Dispose();
 ```
 

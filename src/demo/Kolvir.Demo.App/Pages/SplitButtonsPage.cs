@@ -45,7 +45,7 @@ internal sealed class SplitButtonsPage : DemoPage
             AutoSize = true,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        save.AddClickHandler(_ => SetStatus("Split button: the main area ran Save."));
+        save.AddClickHandler((_, _) => SetStatus("Split button: the main area ran Save."));
         save.Menu.Add("Save as...", () => SetStatus("Split button: Save as... chosen from the menu."));
         save.Menu.Add("Save a copy", () => SetStatus("Split button: Save a copy chosen from the menu."));
         save.Menu.AddSeparator();
@@ -59,7 +59,7 @@ internal sealed class SplitButtonsPage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        more.AddClickHandler(_ => SetStatus("Drop-down button: the menu opened from the whole face."));
+        more.AddClickHandler((_, _) => SetStatus("Drop-down button: the menu opened from the whole face."));
         more.Menu.Add("Rename", () => SetStatus("Drop-down button: Rename chosen from the menu."));
         more.Menu.Add("Archive", () => SetStatus("Drop-down button: Archive chosen from the menu."));
         row.Controls.Add(more);

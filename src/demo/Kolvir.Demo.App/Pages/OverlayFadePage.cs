@@ -69,7 +69,7 @@ internal sealed class OverlayFadePage : DemoPage
             Margin = new Thickness(0f, 0f, 0f, 8f),
         };
         int actions = 0;
-        action.AddClickHandler(_ =>
+        action.AddClickHandler((_, _) =>
         {
             actions++;
             readout.Text = $"The panel's button has been pressed {actions} time(s).";
@@ -120,7 +120,7 @@ internal sealed class OverlayFadePage : DemoPage
             Enabled = false,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        block.AddClickHandler(_ =>
+        block.AddClickHandler((_, _) =>
         {
             overlay.Visible = true;
             block.Enabled = false;
@@ -133,7 +133,7 @@ internal sealed class OverlayFadePage : DemoPage
             AutoSize = true,
             Style = ButtonStyle.Secondary,
         };
-        unblock.AddClickHandler(_ =>
+        unblock.AddClickHandler((_, _) =>
         {
             overlay.Visible = false;
             block.Enabled = true;

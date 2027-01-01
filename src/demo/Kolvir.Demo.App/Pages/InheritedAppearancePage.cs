@@ -71,7 +71,7 @@ internal sealed class InheritedAppearancePage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        grow.AddClickHandler(_ => SetAppearanceDemo(size: 21f));
+        grow.AddClickHandler((_, _) => SetAppearanceDemo(size: 21f));
 
         var themeFace = new Button("Use the bundled face everywhere")
         {
@@ -80,7 +80,7 @@ internal sealed class InheritedAppearancePage : DemoPage
             Style = ButtonStyle.Secondary,
             Margin = new Thickness(0f, 0f, 8f, 0f),
         };
-        themeFace.AddClickHandler(_ =>
+        themeFace.AddClickHandler((_, _) =>
         {
             Theme.FontFamily = DemoFont.Register();
             UpdateAppearanceReadout();
@@ -92,7 +92,7 @@ internal sealed class InheritedAppearancePage : DemoPage
             AutoSize = true,
             Style = ButtonStyle.Secondary,
         };
-        reset.AddClickHandler(_ =>
+        reset.AddClickHandler((_, _) =>
         {
             _appearanceStage?.Font = PropertyValue.Inherited;
             Theme.FontFamily = null;

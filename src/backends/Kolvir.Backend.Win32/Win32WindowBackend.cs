@@ -3105,7 +3105,7 @@ public sealed class Win32WindowBackend : IWindowBackend
             return;
         }
 
-        _host.ProcessMouseMove(ToLogical(lParam));
+        _host.ProcessMouseMove(ToLogical(lParam), CurrentModifiers());
     }
 
     /// <summary>

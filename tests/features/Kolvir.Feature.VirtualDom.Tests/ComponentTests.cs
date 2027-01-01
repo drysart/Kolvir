@@ -273,7 +273,7 @@ public sealed class ComponentTests
                 // laid-out button to land on, rather than whatever a second docked child left over.
                 Children =
                 [
-                    new VButton { Dock = DockStyle.Fill, Text = $"{_count} clicks", Click = _ => Add() },
+                    new VButton { Dock = DockStyle.Fill, Text = $"{_count} clicks", Click = (_, _) => Add() },
                 ],
             };
         }
@@ -312,7 +312,7 @@ public sealed class ComponentTests
                 Dock = DockStyle.Fill,
                 Children =
                 [
-                    new VButton { Dock = DockStyle.Fill, Text = $"{_count} clicks", Click = _ => Add() },
+                    new VButton { Dock = DockStyle.Fill, Text = $"{_count} clicks", Click = (_, _) => Add() },
                 ],
             };
         }

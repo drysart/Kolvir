@@ -70,7 +70,7 @@ public sealed class InputControlTests : HeadlessTestBase
         var button = new Button("Go") { Dock = DockStyle.Fill };
         using var scene = HeadlessScene.Create(button, 200f, 80f);
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         scene.Click(button);
 
@@ -85,7 +85,7 @@ public sealed class InputControlTests : HeadlessTestBase
         panel.Controls.Add(button);
         using var scene = HeadlessScene.Create(panel, 200f, 120f);
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         scene.Press(button);
         scene.Host.ProcessMouseMove(new SKPoint(10f, 110f));
@@ -121,7 +121,7 @@ public sealed class InputControlTests : HeadlessTestBase
         var button = new Button("Go") { Dock = DockStyle.Fill };
         using var scene = HeadlessScene.Create(button, 200f, 80f);
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
         button.Focus();
 
         scene.TypeKey(Key.Enter);
@@ -137,7 +137,7 @@ public sealed class InputControlTests : HeadlessTestBase
         var button = new Button("Go") { Dock = DockStyle.Fill };
         using var scene = HeadlessScene.Create(button, 200f, 80f);
         int clicks = 0;
-        button.AddClickHandler(_ => clicks++);
+        button.AddClickHandler((_, _) => clicks++);
 
         button.Enabled = false;
         scene.Click(button);
@@ -200,7 +200,7 @@ public sealed class InputControlTests : HeadlessTestBase
         var check = new CheckBox("Enable") { Dock = DockStyle.Fill, AutoCheck = false };
         using var scene = HeadlessScene.Create(check, 240f, 60f);
         int clicks = 0;
-        check.AddClickHandler(_ => clicks++);
+        check.AddClickHandler((_, _) => clicks++);
 
         scene.Click(check);
 

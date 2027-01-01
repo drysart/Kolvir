@@ -201,7 +201,7 @@ public sealed class ToolTip : IDisposable
         _timer.Dispose();
     }
 
-    private void OnOwnerEnter(object sender)
+    private void OnOwnerEnter(object sender, MouseEventArgs e)
     {
         if (_disposed || sender is not Control control)
         {
@@ -232,7 +232,7 @@ public sealed class ToolTip : IDisposable
         _timer.Start();
     }
 
-    private void OnOwnerLeave(object sender)
+    private void OnOwnerLeave(object sender, MouseEventArgs e)
     {
         if (sender is not Control control)
         {

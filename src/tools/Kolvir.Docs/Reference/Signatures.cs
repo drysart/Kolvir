@@ -64,7 +64,7 @@ internal static class Signatures
 
     /// <summary>A method's declaration.</summary>
     /// <param name="method">The method.</param>
-    /// <returns>Such as <c>public IDisposable AddClickHandler(Action&lt;object&gt; handler)</c>.</returns>
+    /// <returns>Such as <c>public IDisposable AddClickHandler(Action&lt;object, MouseEventArgs&gt; handler)</c>.</returns>
     internal static string ForMethod(MethodInfo method)
     {
         string generic = method.IsGenericMethodDefinition

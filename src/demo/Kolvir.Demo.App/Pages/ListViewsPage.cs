@@ -129,7 +129,7 @@ internal sealed class ListViewsPage : DemoPage
             Margin = new Thickness(0f, 0f, 6f, 0f),
         };
 
-        clearSort.AddClickHandler(_ =>
+        clearSort.AddClickHandler((_, _) =>
         {
             details.SortOrder = SortOrder.None;
             sortCaption.Text = "Click a column header to sort";
@@ -143,7 +143,7 @@ internal sealed class ListViewsPage : DemoPage
             Style = ButtonStyle.Secondary,
         };
 
-        grow.AddClickHandler(_ =>
+        grow.AddClickHandler((_, _) =>
         {
             details.BeginUpdate();
             try
@@ -180,7 +180,7 @@ internal sealed class ListViewsPage : DemoPage
             Margin = new Thickness(6f, 0f, 0f, 0f),
         };
 
-        lockWidths.AddClickHandler(_ =>
+        lockWidths.AddClickHandler((_, _) =>
         {
             details.AllowColumnResize = !details.AllowColumnResize;
             lockWidths.Text = details.AllowColumnResize ? "Lock widths" : "Unlock widths";
