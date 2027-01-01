@@ -78,6 +78,62 @@ public sealed class ContainerLayoutTests : HeadlessTestBase
     }
 
     [TestMethod]
+    public void PaddingPlacesFreelyPositionedChildrenRelativeToTheContentArea()
+    {
+        var panel = Plain();
+        panel.Padding = new Thickness(7f);
+        var child = Plain();
+        child.Bounds = new SKRect(0f, 0f, 30f, 20f);
+        panel.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+
+        Assert.AreEqual(new SKRect(7f, 7f, 37f, 27f), child.Bounds, "the child starts inside the padding");
+
+        scene.Host.PerformLayout();
+        Assert.AreEqual(new SKRect(7f, 7f, 37f, 27f), child.Bounds, "a further pass does not add the padding again");
+
+        panel.Padding = new Thickness(12f);
+        scene.Host.PerformLayout();
+        Assert.AreEqual(new SKRect(12f, 12f, 42f, 32f), child.Bounds, "changing the padding moves the child with it");
+    }
+
+    [TestMethod]
+    public void PaddingOffsetsAFreeChildInsideABorderToo()
+    {
+        var panel = Plain();
+        panel.Border = SimpleBorder.Thin;
+        panel.Padding = new Thickness(7f);
+        var child = Plain();
+        child.Bounds = new SKRect(0f, 0f, 30f, 20f);
+        panel.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+
+        Assert.AreEqual(
+            new SKRect(8f, 8f, 38f, 28f),
+            child.Bounds,
+            "the frame takes a pixel and the padding takes seven");
+    }
+
+    [TestMethod]
+    public void PaddingAddsToAFreeChildsOwnOffset()
+    {
+        var panel = Plain();
+        panel.Padding = new Thickness(7f);
+        var child = Plain();
+        child.Bounds = new SKRect(3f, 5f, 33f, 25f);
+        panel.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(panel, 200f, 100f);
+
+        Assert.AreEqual(
+            new SKRect(10f, 12f, 40f, 32f),
+            child.Bounds,
+            "the child's own offset is measured from the content origin, not the panel edge");
+    }
+
+    [TestMethod]
     public void AVerticalStackRunsChildrenTopToBottomWithTheSpacingBetweenThem()
     {
         var stack = new StackPanel { Dock = DockStyle.Fill, Spacing = 6f };

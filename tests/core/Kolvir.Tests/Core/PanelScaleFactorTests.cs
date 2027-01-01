@@ -39,11 +39,14 @@ public sealed class PanelScaleFactorTests : HeadlessTestBase
         Assert.AreEqual(1f, panel.ScaleFactor, "the default is a multiplier of one");
         Assert.AreEqual(new SKRect(0f, 0f, 200f, 160f), panel.Bounds);
         Assert.AreEqual(new SKRect(8f, 8f, 192f, 152f), fill.Bounds, "a Fill child fills the padded area");
-        Assert.AreEqual(new SKRect(10f, 10f, 30f, 20f), fixedChild.Bounds);
+        Assert.AreEqual(
+            new SKRect(18f, 18f, 38f, 28f),
+            fixedChild.Bounds,
+            "a free child is inset by the panel's padding as well");
 
-        Assert.AreSame(fixedChild, panel.HitTest(new SKPoint(20f, 15f)), "the fixed child is under the point");
+        Assert.AreSame(fixedChild, panel.HitTest(new SKPoint(25f, 25f)), "the fixed child is under the point");
         Assert.AreSame(fill, panel.HitTest(new SKPoint(150f, 150f)), "the panel itself is under the point");
-        Assert.AreEqual(new SKPoint(20f, 15f), fixedChild.ClientToHost(new SKPoint(10f, 5f)));
+        Assert.AreEqual(new SKPoint(28f, 23f), fixedChild.ClientToHost(new SKPoint(10f, 5f)));
 
         // Measure holds the room the child occupies, not just its size: the fixed child sits at 10,10
         // and is 20 x 10, so the extent runs to 30,20 and the panel adds its 8 px padding.

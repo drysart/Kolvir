@@ -22,6 +22,11 @@ namespace Kolvir;
 /// <see cref="GroupBox"/> and <see cref="TabPage"/> do.
 /// </para>
 /// <para>
+/// The frame and padding inset every child, not only the docked ones: a freely positioned child's
+/// <see cref="Control.Left"/> and <see cref="Control.Top"/> are measured from the content origin, so
+/// a child at zero sits one border and one padding inside the panel's client edge.
+/// </para>
+/// <para>
 /// Each axis can scroll independently through <see cref="HorizontalScroll"/> and
 /// <see cref="VerticalScroll"/>. A visible scrollbar takes a gutter out of the client area
 /// (classic, non-overlay style) and the remaining <see cref="ViewportRect"/> clips the children.
@@ -453,8 +458,16 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
                 continue;
             }
 
-            float left = OffsetOf(child.Left, childSpace.Width);
-            float top = OffsetOf(child.Top, childSpace.Height);
+            // A pixel offset is the caller's request relative to the content origin, not the
+            // arranged bounds - those carry the panel's padding too, and reading them back here
+            // would count the padding twice. A percentage or auto is still a request the layout
+            // answers, so it is resolved against the room offered as before.
+            float left = child.Left.IsAbsolute
+                ? child.RequestedLocation.X
+                : OffsetOf(child.Left, childSpace.Width);
+            float top = child.Top.IsAbsolute
+                ? child.RequestedLocation.Y
+                : OffsetOf(child.Top, childSpace.Height);
 
             freeWidth = MathF.Max(freeWidth, left + childSize.Width + child.Margin.Right);
             freeHeight = MathF.Max(freeHeight, top + childSize.Height + child.Margin.Bottom);
@@ -1148,7 +1161,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
     {
         SetResolveArea(area);
         LayoutDockedChildren(area);
-        SizeFreeChildren(area);
+        PositionFreeChildren(area);
         return MeasureExtent(area);
     }
 
@@ -1193,32 +1206,52 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
             foreach (var index in fillChildren)
             {
                 var child = Controls[index];
-                child.SetArrangedBounds(Geometry.Deflate(remaining, child.Margin));
+                child.SetArrangedBoundsPreservingRequest(Geometry.Deflate(remaining, child.Margin));
             }
         }
 
         return remaining;
     }
 
-    /// <summary>Sizes the freely positioned children that ask to be sized to their content.</summary>
-    private void SizeFreeChildren(SKRect area)
+    /// <summary>
+    /// Places the freely positioned children in <paramref name="area"/> and sizes the ones that ask
+    /// to be sized to their content.
+    /// </summary>
+    /// <remarks>
+    /// A free child's requested position is measured from the content origin, so the panel's border
+    /// and padding move it in just as they move a docked child. The requests the panel has to answer
+    /// itself - a percentage or <c>auto</c> - are left for <see cref="Control"/>'s request pass, which
+    /// resolves them against the same area.
+    /// </remarks>
+    private void PositionFreeChildren(SKRect area)
     {
         if (!HasChildren)
         {
             return;
         }
 
-        // Freely positioned children keep their own position; only their size is resolved here.
         foreach (var child in Controls)
         {
-            if (!child.Visible || child.Dock != DockStyle.None || !child.AutoSize || ExcludedFromLayout(child))
+            if (!child.Visible || child.Dock != DockStyle.None || ExcludedFromLayout(child))
             {
                 continue;
             }
 
-            var desired = child.Measure(new SKSize(area.Width, area.Height));
             var bounds = child.Bounds;
-            child.SetArrangedBounds(new SKRect(bounds.Left, bounds.Top, bounds.Left + desired.Width, bounds.Top + desired.Height));
+            var desired = child.AutoSize
+                ? child.Measure(new SKSize(area.Width, area.Height))
+                : SKSize.Empty;
+            float width = child.AutoSize ? desired.Width : bounds.Width;
+            float height = child.AutoSize ? desired.Height : bounds.Height;
+
+            float left = child.Left.IsAbsolute
+                ? area.Left + child.RequestedLocation.X
+                : bounds.Left;
+            float top = child.Top.IsAbsolute
+                ? area.Top + child.RequestedLocation.Y
+                : bounds.Top;
+
+            child.SetArrangedBoundsPreservingRequest(new SKRect(left, top, left + width, top + height));
         }
     }
 
@@ -1274,7 +1307,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
                     remaining.Top + margin.Top,
                     remaining.Right - margin.Right,
                     remaining.Top + margin.Top + height);
-                child.SetArrangedBounds(bounds);
+                child.SetArrangedBoundsPreservingRequest(bounds);
                 return new SKRect(remaining.Left, bounds.Bottom + margin.Bottom, remaining.Right, remaining.Bottom);
             }
 
@@ -1286,7 +1319,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
                     remaining.Bottom - margin.Bottom - height,
                     remaining.Right - margin.Right,
                     remaining.Bottom - margin.Bottom);
-                child.SetArrangedBounds(bounds);
+                child.SetArrangedBoundsPreservingRequest(bounds);
                 return new SKRect(remaining.Left, remaining.Top, remaining.Right, bounds.Top - margin.Top);
             }
 
@@ -1298,7 +1331,7 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
                     remaining.Top + margin.Top,
                     remaining.Left + margin.Left + width,
                     remaining.Bottom - margin.Bottom);
-                child.SetArrangedBounds(bounds);
+                child.SetArrangedBoundsPreservingRequest(bounds);
                 return new SKRect(bounds.Right + margin.Right, remaining.Top, remaining.Right, remaining.Bottom);
             }
 
@@ -1310,12 +1343,12 @@ public class Panel : Control, IScrollHost, IHasScrollbarTheme
                     remaining.Top + margin.Top,
                     remaining.Right - margin.Right,
                     remaining.Bottom - margin.Bottom);
-                child.SetArrangedBounds(bounds);
+                child.SetArrangedBoundsPreservingRequest(bounds);
                 return new SKRect(remaining.Left, remaining.Top, bounds.Left - margin.Left, remaining.Bottom);
             }
 
             case DockStyle.Fill:
-                child.SetArrangedBounds(new SKRect(
+                child.SetArrangedBoundsPreservingRequest(new SKRect(
                     remaining.Left + margin.Left,
                     remaining.Top + margin.Top,
                     remaining.Right - margin.Right,

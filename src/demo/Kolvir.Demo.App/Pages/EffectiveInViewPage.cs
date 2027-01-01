@@ -92,7 +92,7 @@ internal sealed class EffectiveInViewPage : DemoPage
             var label = new Label(RowText(row, inView: false))
             {
                 AutoSize = false,
-                Bounds = new SKRect(4f, 4f + (index * 26f), 360f, 26f + (index * 26f)),
+                Bounds = new SKRect(0f, index * 26f, 356f, (index * 26f) + 22f),
                 BackColor = Theme.Secondary,
                 ForeColor = ThemeColor.MutedForeground,
                 TextAlign = ContentAlignment.MiddleLeft,
@@ -113,7 +113,7 @@ internal sealed class EffectiveInViewPage : DemoPage
 
         _cover = new Panel
         {
-            Bounds = new SKRect(4f, 4f + (4 * 26f), 360f, 26f + (4 * 26f)),
+            Bounds = new SKRect(0f, 4 * 26f, 356f, (4 * 26f) + 22f),
             BackColor = Theme.Surface,
         };
 

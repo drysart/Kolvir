@@ -42,6 +42,12 @@ public class Control : IDisposable
     private Action<ContextMenuEventArgs>? _contextMenuOpening;
     private Action<object, SelectionTextEventArgs>? _selectionText;
     private SKRect _bounds;
+
+    // The top-left the caller last asked for, kept apart from _bounds because a container that
+    // arranges this control into a different rectangle - a padded panel shifting a free child into
+    // its content area, for one - leaves the request alone, just as requesting a percentage or
+    // auto leaves the bounds for the layout to answer.
+    private SKPoint _requestedLocation;
     private SKSize _desiredSize;
     private SKSize _minimumSize;
     private SKSize _maximumSize = new(float.PositiveInfinity, float.PositiveInfinity);
@@ -1203,6 +1209,7 @@ public class Control : IDisposable
             HasOwnWidth = true;
             HasOwnHeight = true;
             InvalidateMeasure();
+            _requestedLocation = Geometry.Normalize(value).Location;
             ApplyBounds(value);
         }
     }
@@ -1218,6 +1225,7 @@ public class Control : IDisposable
         {
             _leftRequest = null;
             _topRequest = null;
+            _requestedLocation = value;
             ApplyBounds(new SKRect(value.X, value.Y, value.X + _bounds.Width, value.Y + _bounds.Height));
         }
     }
@@ -1384,11 +1392,38 @@ public class Control : IDisposable
 
     /// <summary>
     /// Sets the rectangle a container arranged this control into. Unlike <see cref="Bounds"/> it
-    /// leaves the requests alone: arranging a child answers what it asked for rather than replacing
-    /// the request with the answer.
+    /// leaves the length requests alone: arranging a child answers what it asked for rather than
+    /// replacing the request with the answer.
     /// </summary>
     /// <param name="value">The rectangle, in the parent's client coordinates.</param>
-    internal void SetArrangedBounds(SKRect value) => ApplyBounds(value);
+    /// <remarks>
+    /// The new position is remembered as where the control now asks to be, which is what lets a
+    /// container that moves a child itself - a custom <see cref="Panel"/> arranging a free child in
+    /// <see cref="Control.OnLayout"/> - keep that position through the next pass. A container whose
+    /// children keep their own request and only get inset by its chrome calls
+    /// <see cref="SetArrangedBoundsPreservingRequest"/> instead.
+    /// </remarks>
+    internal void SetArrangedBounds(SKRect value)
+    {
+        _requestedLocation = Geometry.Normalize(value).Location;
+        ApplyBounds(value);
+    }
+
+    /// <summary>
+    /// Sets the rectangle a container arranged this control into without changing the position it
+    /// asks to be at.
+    /// </summary>
+    /// <param name="value">The rectangle, in the parent's client coordinates.</param>
+    internal void SetArrangedBoundsPreservingRequest(SKRect value) => ApplyBounds(value);
+
+    /// <summary>The top-left corner the caller last asked for, in the parent's content space.</summary>
+    /// <remarks>
+    /// A container whose content starts away from its client origin - a <see cref="Panel"/> with a
+    /// border or padding - reads this so the position the caller assigned stays relative to the
+    /// content area across passes. Arranging a child with
+    /// <see cref="SetArrangedBoundsPreservingRequest"/> leaves it alone.
+    /// </remarks>
+    internal SKPoint RequestedLocation => _requestedLocation;
 
     /// <summary>
     /// A distance from the parent's edge: applied now when it is a number of pixels, and kept as a
@@ -1403,6 +1438,9 @@ public class Control : IDisposable
         }
 
         request = null;
+        _requestedLocation = horizontal
+            ? new SKPoint(value.Value, _requestedLocation.Y)
+            : new SKPoint(_requestedLocation.X, value.Value);
 
         var bounds = _bounds;
         ApplyBounds(horizontal

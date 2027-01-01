@@ -143,7 +143,7 @@ internal sealed class ScrollingPage : DemoPage
             {
                 AutoSize = false,
                 Style = ButtonStyle.Secondary,
-                Bounds = new SKRect(4f, 4f + (i * 24f), 128f, 26f + (i * 24f)),
+                Bounds = new SKRect(0f, i * 24f, 124f, (i * 24f) + 22f),
             };
             row.AddClickHandler(_ => SetStatus($"Row {i + 1} clicked - hit testing follows the scroll offset."));
             list.Controls.Add(row);
@@ -179,7 +179,7 @@ internal sealed class ScrollingPage : DemoPage
                 BackColor = Theme.Secondary,
                 ForeColor = ThemeColor.MutedForeground,
                 TextAlign = ContentAlignment.MiddleCenter,
-                Bounds = new SKRect(4f + (i * 92f), 4f, 88f + (i * 92f), 16f),
+                Bounds = new SKRect(i * 92f, 0f, (i * 92f) + 84f, 12f),
             });
         }
 

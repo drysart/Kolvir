@@ -414,7 +414,8 @@ A `Panel` has no padding of its own: it paints no background, draws no border an
 unless `BackColor`, `Border` and `Padding` are assigned. The root above wants a 16 px gutter, so it
 says so. A class that wants a padding as part of its own look sets it in its constructor - `GroupBox`,
 `TabPage` and `StackPanel` are examples in the library - rather than relying on a default from the
-base type.
+base type. The frame and the padding inset every child, including a freely positioned one: a child at
+`Left = 0, Top = 0` starts at the content origin, one border plus one padding inside the panel.
 
 A cell's padding is the table's `CellPadding` unless the control sets `TableCellPadding`, in which
 case its own value is what the cell is measured with and arranged in - one cell can sit tighter or
@@ -1209,7 +1210,7 @@ for (int i = 0; i < 20; i++)
 {
     list.Controls.Add(new Button($"Row {i}")
     {
-        Bounds = new SKRect(4f, 4f + (i * 28f), 200f, 32f + (i * 28f)),
+        Bounds = new SKRect(0f, i * 28f, 200f, (i * 28f) + 28f),
     });
 }
 
