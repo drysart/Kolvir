@@ -129,7 +129,7 @@ has to read `--classic-menus` before it can build a backend.
 | `BackColor` | `BackColor` | The background a control assigned: a colour, a palette role, or inherit; a transparent class default paints nothing |
 | `UiHost` | the window/`Form` | Owns the root control, lays out, paints into an `SKCanvas`, routes input, tracks hover/capture/focus |
 | `Panel` | `Panel` | Docking layout, `None`/`Automatic`/`Always` scrolling per axis, a `ScrollbarTheme` for its bars, and `ScaleFactor` to zoom the subtree. It paints no background and draws no border of its own - assign `BackColor` and `Border` for a card |
-| `TableLayoutPanel` | `TableLayoutPanel` | Absolute / Percent / AutoSize rows and columns, `CellPadding` with a per-cell `TableCellPadding` that overrides it, per-cell positions, track names and spans attached to the child, and a row style that can line its cells up on their text baselines |
+| `TableLayoutPanel` | `TableLayoutPanel` | Absolute / Percent / AutoSize rows and columns, `CellPadding` with a per-cell `TableCellPadding` that overrides it, per-cell content alignment, per-cell positions, track names and spans attached to the child, and a row style that can line its cells up on their text baselines |
 | `SplitContainer` | `SplitContainer` | Two panels with a draggable splitter, min/max sizes, and which of them a resize keeps |
 | `WrapPanel` | `FlowLayoutPanel` (wrapping) | Items flow along one axis and start a new line at the available size, with a gap between items and lines |
 | `GroupBox` | `GroupBox` | Labelled frame: the caption sits in a break in the top edge and the content is laid out below it. It is a `Panel` whose border is `SimpleBorder.Thin.WithCornerRadius(8f).WithControlText()` |
@@ -422,6 +422,11 @@ case its own value is what the cell is measured with and arranged in - one cell 
 looser than the grid around it without a second table or a spacer. It is attached to the child for the
 same reason the cell is, and setting it back to null returns that cell to the table's padding.
 
+A control that is not docked sits at the top-left of its cell unless it asks for another placement
+with `TableCellContentAlignment` - one of the nine `ContentAlignment` values, defaulting to
+`TopLeft`. It aligns the control inside the box the cell's padding leaves, and docked children are
+placed by their docking instead.
+
 A `Percent` track is a share of leftover room at arrange time and content at measure time, and the
 difference is the whole reason a spacer row works. When the table has a size - it is docked, or given
 a width and a height - the percent rows and columns split whatever the `Absolute` and `AutoSize`
@@ -497,9 +502,11 @@ moment a style with that name is added.
 `GetCellPosition` and `GetCellSpan` are the resolved answer, so a named cell's position is worth
 reading rather than assuming; `GetCellColumn` and `GetCellRow` read back the spec that was assigned.
 A span can come from either a range or `TableColumnSpan`, and the one assigned most recently is the
-one the table arranges - assigning the span drops the range's end. `Name` is part of a style's value
-equality, so assigning a sequence that differs only in a name is a rename the table applies rather
-than an assignment it drops as saying nothing new.
+one the table arranges - assigning the span drops the range's end. A span that includes a `Percent`
+track never widens the `AutoSize` tracks beside it: the flexible track takes what the spanning cell
+needs, so an `AutoSize, Percent, AutoSize` grid keeps its outer columns at their own content widths.
+`Name` is part of a style's value equality, so assigning a sequence that differs only in a name is a
+rename the table applies rather than an assignment it drops as saying nothing new.
 
 Reading a spec back as an `int` gives the index for an index spec and `-1` for a name or a range, so
 a name cannot pass for a position by accident; `child.TableColumn == 2` compiles and means "was this

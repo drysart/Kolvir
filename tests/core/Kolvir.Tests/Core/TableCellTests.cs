@@ -200,6 +200,68 @@ public sealed class TableCellTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ASpanningChildAcrossAPercentColumnDoesNotWidenTheAutoSizeColumns(bool spanningFirst)
+    {
+        var table = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            Padding = Thickness.Empty,
+            CellPadding = Thickness.Empty,
+            ColumnStyles =
+            {
+                ColumnStyle.AutoSize(),
+                ColumnStyle.Percent(100f),
+                ColumnStyle.AutoSize(),
+            },
+            RowStyles =
+            {
+                RowStyle.AutoSize(),
+                RowStyle.AutoSize(),
+            },
+        };
+
+        using var left = Fixed(column: 0, row: 0, width: 32f, height: 32f);
+        using var middle = Fixed(column: 1, row: 0, width: 40f, height: 20f);
+        using var right = Fixed(column: 2, row: 0, width: 28f, height: 28f);
+        using var spanning = Fixed(column: 0, row: 1, width: 200f, height: 20f);
+        spanning.TableColumnSpan = 3;
+
+        if (spanningFirst)
+        {
+            table.Controls.Add(spanning);
+        }
+
+        table.Controls.Add(left);
+        table.Controls.Add(middle);
+        table.Controls.Add(right);
+
+        if (!spanningFirst)
+        {
+            table.Controls.Add(spanning);
+        }
+
+        using var scene = HeadlessScene.Create(table, 300f, 100f);
+
+        Assert.AreEqual(new SKRect(0f, 0f, 32f, 32f), left.Bounds, "the first AutoSize column stays 32 wide");
+        Assert.AreEqual(
+            new SKRect(272f, 0f, 300f, 28f),
+            right.Bounds,
+            "the last AutoSize column stays 28 wide and the percent column takes the rest");
+        Assert.AreEqual(
+            new SKRect(0f, 32f, 200f, 52f),
+            spanning.Bounds,
+            "the spanning child fits inside the whole spanned cell without growing its neighbours");
+
+        Assert.AreEqual(
+            200f,
+            table.Measure(new SKSize(1000f, 1000f)).Width,
+            0.01f,
+            "the measurement asks for the outer columns plus what the spanning cell needs beyond them");
+    }
+
+    [TestMethod]
     public void SettingTheSpanOfAChildAlreadyInTheTableWidensIt()
     {
         using var table = Grid();
@@ -344,6 +406,108 @@ public sealed class TableCellTests
         // both columns and squeeze the child into the middle of its own cell.
         Assert.AreEqual(new SKRect(5f, 5f, 193f, 127f), child.Bounds);
     }
+
+    [TestMethod]
+    public void ACellsContentAlignmentDefaultsToTopLeft()
+    {
+        using var table = Filled(Thickness.Empty);
+        using var child = Fixed(column: 0, row: 0, width: 20f, height: 10f);
+        table.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(table, 100f, 50f);
+
+        Assert.AreEqual(ContentAlignment.TopLeft, child.TableCellContentAlignment);
+        Assert.AreEqual(ContentAlignment.TopLeft, table.GetCellContentAlignment(child));
+        Assert.AreEqual(new SKRect(0f, 0f, 20f, 10f), child.Bounds);
+    }
+
+    [TestMethod]
+    [DataRow(ContentAlignment.TopLeft, 0f, 0f)]
+    [DataRow(ContentAlignment.TopCenter, 40f, 0f)]
+    [DataRow(ContentAlignment.TopRight, 80f, 0f)]
+    [DataRow(ContentAlignment.MiddleLeft, 0f, 20f)]
+    [DataRow(ContentAlignment.MiddleCenter, 40f, 20f)]
+    [DataRow(ContentAlignment.MiddleRight, 80f, 20f)]
+    [DataRow(ContentAlignment.BottomLeft, 0f, 40f)]
+    [DataRow(ContentAlignment.BottomCenter, 40f, 40f)]
+    [DataRow(ContentAlignment.BottomRight, 80f, 40f)]
+    public void EveryContentAlignmentPlacesANonDockedChildInsideALargerCell(
+        ContentAlignment alignment,
+        float left,
+        float top)
+    {
+        using var table = Filled(Thickness.Empty);
+        using var child = Fixed(column: 0, row: 0, width: 20f, height: 10f);
+        child.TableCellContentAlignment = alignment;
+        table.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(table, 100f, 50f);
+
+        Assert.AreEqual(new SKRect(left, top, left + 20f, top + 10f), child.Bounds);
+    }
+
+    [TestMethod]
+    public void ContentAlignmentUsesTheSpaceInsideTheCellsPadding()
+    {
+        using var table = Filled(new Thickness(5f));
+        using var child = Fixed(column: 0, row: 0, width: 20f, height: 10f);
+        child.TableCellContentAlignment = ContentAlignment.BottomCenter;
+        table.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(table, 100f, 50f);
+
+        Assert.AreEqual(
+            new SKRect(40f, 35f, 60f, 45f),
+            child.Bounds,
+            "centred across the padded cell and pinned to its padded bottom");
+    }
+
+    [TestMethod]
+    public void ADockedChildIgnoresTheCellsContentAlignment()
+    {
+        using var table = Filled(Thickness.Empty);
+        using var fill = Filling(column: 0, row: 0);
+        fill.TableCellContentAlignment = ContentAlignment.BottomRight;
+        using var right = Fixed(column: 0, row: 0, width: 20f, height: 10f);
+        right.Dock = DockStyle.Right;
+        right.TableCellContentAlignment = ContentAlignment.BottomRight;
+        table.Controls.Add(fill);
+        table.Controls.Add(right);
+
+        using var scene = HeadlessScene.Create(table, 100f, 50f);
+
+        Assert.AreEqual(new SKRect(0f, 0f, 100f, 50f), fill.Bounds, "Fill takes the whole cell");
+        Assert.AreEqual(new SKRect(80f, 0f, 100f, 10f), right.Bounds, "Right keeps its edge");
+    }
+
+    [TestMethod]
+    public void SettingTheAlignmentOfAChildAlreadyInTheTableLaysItOutAgain()
+    {
+        using var table = Filled(Thickness.Empty);
+        using var child = Fixed(column: 0, row: 0, width: 20f, height: 10f);
+        table.Controls.Add(child);
+
+        using var scene = HeadlessScene.Create(table, 100f, 50f);
+        Assert.AreEqual(new SKRect(0f, 0f, 20f, 10f), child.Bounds, "the top-left default to start with");
+
+        // No PerformLayout here, for the same reason as the cell: the property is the whole API.
+        child.TableCellContentAlignment = ContentAlignment.BottomRight;
+        Assert.AreEqual(new SKRect(80f, 40f, 100f, 50f), child.Bounds);
+
+        table.SetCellContentAlignment(child, ContentAlignment.TopLeft);
+        Assert.AreEqual(ContentAlignment.TopLeft, table.GetCellContentAlignment(child));
+        Assert.AreEqual(ContentAlignment.TopLeft, child.TableCellContentAlignment);
+        Assert.AreEqual(new SKRect(0f, 0f, 20f, 10f), child.Bounds, "laid out again with the cleared alignment");
+    }
+
+    private static Panel Fixed(int column, int row, float width, float height) => new()
+    {
+        Padding = Thickness.Empty,
+        Dock = DockStyle.None,
+        Bounds = new SKRect(0f, 0f, width, height),
+        TableColumn = column,
+        TableRow = row,
+    };
 
     private static TableLayoutPanel Grid() => new()
     {

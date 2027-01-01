@@ -21,7 +21,8 @@ namespace Kolvir;
 /// <see cref="TableLayoutPanel.GetCellColumn"/> and <see cref="TableLayoutPanel.GetCellRow"/> read the
 /// <see cref="TableRowOrColumnSpec"/> back the way the two position properties write it, and
 /// <see cref="TableLayoutPanel.SetCellPadding"/> and <see cref="TableLayoutPanel.GetCellPadding"/>
-/// reach the padding the same way.
+/// reach the padding the same way, and <see cref="TableLayoutPanel.SetCellContentAlignment"/> and
+/// <see cref="TableLayoutPanel.GetCellContentAlignment"/> reach the content alignment.
 /// </remarks>
 public static class TableLayoutPanelExtensions
 {
@@ -44,6 +45,25 @@ public static class TableLayoutPanelExtensions
     /// <summary>The padding a control asked for in its cell, or null where it never asked for one.</summary>
     internal static Thickness? GetCellPadding(Control control) =>
         Cells.TryGetValue(control, out var cell) ? cell.Padding : null;
+
+    /// <summary>
+    /// Where a control asks to sit inside its cell, or <see cref="ContentAlignment.TopLeft"/> where it
+    /// never asked.
+    /// </summary>
+    internal static ContentAlignment GetCellContentAlignment(Control control) =>
+        Cells.TryGetValue(control, out var cell) ? cell.ContentAlignment : ContentAlignment.TopLeft;
+
+    /// <summary>Sets where a control sits inside its cell when the cell is larger than the control.</summary>
+    internal static void SetCellContentAlignment(Control control, ContentAlignment alignment)
+    {
+        if (GetCellContentAlignment(control) == alignment)
+        {
+            return;
+        }
+
+        Cells.GetOrCreateValue(control).ContentAlignment = alignment;
+        InvalidateParent(control);
+    }
 
     /// <summary>
     /// Sets the padding a control keeps inside its cell, or clears it with null so the table's
@@ -233,6 +253,22 @@ public static class TableLayoutPanelExtensions
             get => GetCellPadding(control);
             set => SetCellPadding(control, value);
         }
+
+        /// <summary>
+        /// Where this control sits inside its cell when the cell is larger than it: its horizontal and
+        /// vertical alignment within the space the cell's padding leaves. Defaults to
+        /// <see cref="ContentAlignment.TopLeft"/>.
+        /// </summary>
+        /// <remarks>
+        /// A <see cref="DockStyle.Fill"/>, <see cref="DockStyle.Right"/> or
+        /// <see cref="DockStyle.Bottom"/> child is placed by its docking rather than by this value.
+        /// Setting it while the control is in a table lays the table out again.
+        /// </remarks>
+        public ContentAlignment TableCellContentAlignment
+        {
+            get => GetCellContentAlignment(control);
+            set => SetCellContentAlignment(control, value);
+        }
     }
 
     /// <summary>What is attached to a control that has been given a cell or a span.</summary>
@@ -247,5 +283,7 @@ public static class TableLayoutPanelExtensions
         public int RowSpan = 1;
 
         public Thickness? Padding;
+
+        public ContentAlignment ContentAlignment = ContentAlignment.TopLeft;
     }
 }
