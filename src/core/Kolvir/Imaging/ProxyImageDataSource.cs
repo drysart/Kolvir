@@ -48,12 +48,31 @@ internal sealed class ProxyImageDataSource : IImageDataSource, IImageDataSourceM
 
     /// <summary>Builds a display-resolution copy of <paramref name="source"/> no larger than
     /// <paramref name="targetPixelSize"/>, keeping its aspect ratio.</summary>
-    internal static ProxyImageDataSource Build(IImageDataSource source, SKSize naturalSize, SKSize targetPixelSize)
+    /// <param name="source">The timeline to copy frames from.</param>
+    /// <param name="naturalSize">The source's logical size.</param>
+    /// <param name="targetPixelSize">The largest pixel size the copy may occupy.</param>
+    /// <param name="args">The per-call rendering options, including the foreground color.</param>
+    internal static ProxyImageDataSource Build(
+        IImageDataSource source,
+        SKSize naturalSize,
+        SKSize targetPixelSize,
+        RenderImageFrameArgs args = default)
     {
         float scale = ScaleFor(naturalSize, targetPixelSize);
         SKSize pixelSize = new(
             MathF.Max(1f, MathF.Ceiling(naturalSize.Width * scale)),
             MathF.Max(1f, MathF.Ceiling(naturalSize.Height * scale)));
+
+        bool direct = source.SupportsRenderSize;
+        RenderImageFrameArgs frameArgs = direct
+            ? args with { RenderSize = pixelSize }
+            : args;
+
+        SKPicture Render(TimeSpan at)
+        {
+            SKPicture frame = source.FrameAt(at, frameArgs);
+            return direct ? CopyFrame(frame) : ScaleFrame(frame, scale);
+        }
 
         var frames = new List<SKPicture>();
         var starts = new List<TimeSpan>();
@@ -61,7 +80,7 @@ internal sealed class ProxyImageDataSource : IImageDataSource, IImageDataSourceM
 
         if (duration <= TimeSpan.Zero)
         {
-            frames.Add(ScaleFrame(source.FrameAt(TimeSpan.Zero), scale));
+            frames.Add(Render(TimeSpan.Zero));
             starts.Add(TimeSpan.Zero);
         }
         else
@@ -70,7 +89,7 @@ internal sealed class ProxyImageDataSource : IImageDataSource, IImageDataSourceM
 
             for (int count = 0; count < MaxFrames; count++)
             {
-                frames.Add(ScaleFrame(source.FrameAt(position), scale));
+                frames.Add(Render(position));
                 starts.Add(position);
 
                 if (source.TimeUntilNextFrame(position) is not { } wait || wait <= TimeSpan.Zero)
@@ -122,6 +141,15 @@ internal sealed class ProxyImageDataSource : IImageDataSource, IImageDataSourceM
         return Math.Clamp(scale, 0f, 1f);
     }
 
+    private static SKPicture CopyFrame(SKPicture frame)
+    {
+        using var recorder = new SKPictureRecorder();
+        SKRect bounds = frame.CullRect;
+        SKCanvas canvas = recorder.BeginRecording(bounds);
+        canvas.DrawPicture(frame);
+        return recorder.EndRecording();
+    }
+
     private static SKPicture ScaleFrame(SKPicture frame, float scale)
     {
         SKRect bounds = frame.CullRect;
@@ -169,7 +197,7 @@ internal sealed class ProxyImageDataSource : IImageDataSource, IImageDataSourceM
     public bool Loops => _loops;
 
     /// <inheritdoc/>
-    public SKPicture FrameAt(TimeSpan position)
+    public SKPicture FrameAt(TimeSpan position, RenderImageFrameArgs args = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         return _frames[_frames.Length == 1 ? 0 : IndexAt(position)];

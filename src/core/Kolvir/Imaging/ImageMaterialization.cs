@@ -12,13 +12,16 @@ internal sealed class ImageMaterialization : IDisposable
     private int _pins;
     private bool _disposed;
 
-    internal ImageMaterialization(IImageDataSource source, SKSize pixelSize)
+    internal ImageMaterialization(IImageDataSource source, SKSize pixelSize, SKColor? foreColor = null)
     {
         _source = source;
         PixelSize = pixelSize;
+        ForeColor = foreColor;
     }
 
     internal SKSize PixelSize { get; }
+
+    internal SKColor? ForeColor { get; }
 
     internal int Pins => _pins;
 
@@ -39,8 +42,8 @@ internal sealed class ImageMaterialization : IDisposable
         return _pins == 0;
     }
 
-    internal SKPicture? FrameAt(TimeSpan position) =>
-        _disposed ? null : _source.FrameAt(position);
+    internal SKPicture? FrameAt(TimeSpan position, RenderImageFrameArgs args = default) =>
+        _disposed ? null : _source.FrameAt(position, args);
 
     internal TimeSpan? TimeUntilNextFrame(TimeSpan position) =>
         _disposed ? null : _source.TimeUntilNextFrame(position);

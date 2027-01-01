@@ -44,7 +44,7 @@ public sealed class ImageAnimationTests : HeadlessTestBase
         _clock.Advance(350);
 
         Assert.AreEqual(TimeSpan.FromMilliseconds(350), data.Position, "the position follows the clock");
-        Assert.AreEqual(3f, data.CurrentFrame!.CullRect.Width, "and the frame is the one 350 ms is inside");
+        Assert.AreEqual(3f, data.GetCurrentFrame()!.CullRect.Width, "and the frame is the one 350 ms is inside");
 
         scene.Paint();
         Assert.IsNotNull(image.Source, "and the control is showing it");
@@ -114,7 +114,7 @@ public sealed class ImageAnimationTests : HeadlessTestBase
 
         Assert.IsTrue(looping.IsPlaying, "a looping animation keeps playing");
         Assert.AreEqual(TimeSpan.FromMilliseconds(50), looping.Position, "and wraps past the end");
-        Assert.AreEqual(1f, looping.CurrentFrame!.CullRect.Width, "to the frame that position is inside");
+        Assert.AreEqual(1f, looping.GetCurrentFrame()!.CullRect.Width, "to the frame that position is inside");
 
         _clock.Reset();
 
@@ -124,7 +124,7 @@ public sealed class ImageAnimationTests : HeadlessTestBase
 
         Assert.IsFalse(once.IsPlaying, "a one-shot animation stops");
         Assert.AreEqual(Data.LastPosition(once.Duration), once.Position, "on the last position in the pass");
-        Assert.AreEqual(4f, once.CurrentFrame!.CullRect.Width, "which is the last frame");
+        Assert.AreEqual(4f, once.GetCurrentFrame()!.CullRect.Width, "which is the last frame");
 
         once.Play();
         _clock.Advance(100);
@@ -259,7 +259,7 @@ public sealed class ImageAnimationTests : HeadlessTestBase
         scene.RunWhileShown(() =>
         {
             data.Play();
-            Assert.AreEqual(1f, data.CurrentFrame!.CullRect.Width, "the first frame");
+            Assert.AreEqual(1f, data.GetCurrentFrame()!.CullRect.Width, "the first frame");
 
             image.Visible = false;
             Assert.IsFalse(backend.Timer.IsRunning, "hidden, so no timer is running");
@@ -270,7 +270,7 @@ public sealed class ImageAnimationTests : HeadlessTestBase
 
             Assert.AreEqual(
                 3f,
-                data.CurrentFrame!.CullRect.Width,
+                data.GetCurrentFrame()!.CullRect.Width,
                 "showing it again lands on the frame 400 ms says, not the one it left on");
         });
     }
@@ -539,7 +539,7 @@ public sealed class ImageAnimationTests : HeadlessTestBase
 
         public SKSize NaturalSize => new(_frames[0].CullRect.Width, _frames[0].CullRect.Width);
 
-        public SKPicture FrameAt(TimeSpan position) => _frames[IndexAt(position)];
+        public SKPicture FrameAt(TimeSpan position, RenderImageFrameArgs args = default) => _frames[IndexAt(position)];
 
         public TimeSpan? TimeUntilNextFrame(TimeSpan position)
         {

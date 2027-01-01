@@ -31,7 +31,7 @@ internal sealed class TestImageDataSource : IImageDataSource
     public bool Loops => false;
 
     /// <inheritdoc/>
-    public SKPicture FrameAt(TimeSpan position) => Picture;
+    public SKPicture FrameAt(TimeSpan position, RenderImageFrameArgs args = default) => Picture;
 
     /// <inheritdoc/>
     public TimeSpan? TimeUntilNextFrame(TimeSpan position) => null;

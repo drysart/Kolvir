@@ -28,11 +28,11 @@ public sealed class ImageResidencyTests : HeadlessTestBase
             Assert.AreEqual(ImageResidency.Decoded, data.Residency);
             Assert.IsTrue(data.CanReload, "a path is its own recipe");
             Assert.AreEqual(4f * 2f * 4f, data.DecodedByteSize, "one decoded frame at four bytes a pixel");
-            Assert.IsNotNull(data.CurrentFrame);
+            Assert.IsNotNull(data.GetCurrentFrame());
 
             Assert.IsTrue(data.ReleaseDecodedPixels(), "the pixels are released");
             Assert.AreEqual(ImageResidency.Detached, data.Residency, "the path is the recipe that remains");
-            Assert.IsNull(data.CurrentFrame, "nothing is resident to draw");
+            Assert.IsNull(data.GetCurrentFrame(), "nothing is resident to draw");
             Assert.AreEqual(4f, data.NaturalSize.Width, "layout metadata survives the release");
             Assert.AreEqual(2f, data.NaturalSize.Height);
             Assert.AreEqual(0, data.DecodedByteSize);
@@ -43,7 +43,7 @@ public sealed class ImageResidencyTests : HeadlessTestBase
                 Assert.AreEqual(new SKSize(4f, 2f), lease.PixelSize);
                 Assert.IsTrue(lease.IsFullResolution);
                 Assert.IsNotNull(lease.FrameAt(TimeSpan.Zero), "the full-resolution frame is usable");
-                Assert.IsNotNull(data.CurrentFrame, "and the image itself is drawable again");
+                Assert.IsNotNull(data.GetCurrentFrame(), "and the image itself is drawable again");
                 Assert.AreEqual(4f * 2f * 4f, data.DecodedByteSize);
             }
 
@@ -65,7 +65,7 @@ public sealed class ImageResidencyTests : HeadlessTestBase
         Assert.IsFalse(data.ReleaseDecodedPixels(), "and is never trimmed");
         Assert.IsFalse(data.ReleaseEncodedData(), "there are no encoded bytes to drop either");
         Assert.AreEqual(ImageResidency.Decoded, data.Residency);
-        Assert.IsNotNull(data.CurrentFrame);
+        Assert.IsNotNull(data.GetCurrentFrame());
     }
 
     [TestMethod]
@@ -83,7 +83,7 @@ public sealed class ImageResidencyTests : HeadlessTestBase
 
         Assert.IsTrue(data.ReleaseDecodedPixels());
         Assert.AreEqual(ImageResidency.Encoded, data.Residency, "the encoded bytes remain");
-        Assert.IsNull(data.CurrentFrame);
+        Assert.IsNull(data.GetCurrentFrame());
         Assert.AreEqual(0, data.DecodedByteSize);
         Assert.AreEqual(png.Length, data.EncodedByteSize);
 
@@ -157,7 +157,7 @@ public sealed class ImageResidencyTests : HeadlessTestBase
 
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => data.AcquireFullResolutionAsync());
         Assert.AreEqual(ImageResidency.Detached, data.Residency, "a failed retrieve leaves the image unloaded");
-        Assert.IsNull(data.CurrentFrame);
+        Assert.IsNull(data.GetCurrentFrame());
     }
 
     [TestMethod]
@@ -270,7 +270,7 @@ public sealed class ImageResidencyTests : HeadlessTestBase
 
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => data.AcquireFullResolutionAsync());
             Assert.AreEqual(ImageResidency.Detached, data.Residency, "the mismatched image did not replace the metadata");
-            Assert.IsNull(data.CurrentFrame);
+            Assert.IsNull(data.GetCurrentFrame());
         }
         finally
         {
@@ -321,7 +321,7 @@ public sealed class ImageResidencyTests : HeadlessTestBase
 
         Assert.IsFalse(data.CanReload);
         Assert.IsFalse(data.ReleaseDecodedPixels());
-        Assert.IsNotNull(data.CurrentFrame);
+        Assert.IsNotNull(data.GetCurrentFrame());
     }
 
     [TestMethod]
@@ -407,7 +407,7 @@ public sealed class ImageResidencyTests : HeadlessTestBase
 
         public bool Loops { get; init; }
 
-        public SKPicture FrameAt(TimeSpan position) =>
+        public SKPicture FrameAt(TimeSpan position, RenderImageFrameArgs args = default) =>
             position.Ticks < _duration.Ticks / 2 ? _frames[0] : _frames[1];
 
         public TimeSpan? TimeUntilNextFrame(TimeSpan position)

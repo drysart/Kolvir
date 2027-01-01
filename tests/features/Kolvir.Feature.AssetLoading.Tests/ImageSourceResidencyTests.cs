@@ -42,7 +42,7 @@ public sealed class ImageSourceResidencyTests
 
         Assert.IsTrue(loaded.Data.ReleaseDecodedPixels());
         Assert.AreEqual(ImageResidency.Detached, loaded.Data.Residency);
-        Assert.IsNull(loaded.Data.CurrentFrame);
+        Assert.IsNull(loaded.Data.GetCurrentFrame());
 
         Task<ImageResolutionLease> acquire = loaded.Data.AcquireFullResolutionAsync(isVisible: false);
 

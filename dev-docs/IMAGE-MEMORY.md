@@ -121,7 +121,7 @@ dimensions) fails the retrieve rather than smuggling a different image into fixe
 public sealed class ImageData : IDisposable
 {
     // Existing members stay: NaturalSize, Duration, Loop, Position, Play, Pause, Seek,
-    // TimeUntilNextFrame, CurrentFrame, Changed.
+    // TimeUntilNextFrame, GetCurrentFrame, Changed.
 
     public ImageResidency Residency { get; }
     public bool CanReload { get; }
@@ -167,7 +167,7 @@ public sealed class ImageResolutionLease : IDisposable
     public bool IsFullResolution { get; }
 
     /// <summary>The frame at a logical position, or null when this materialisation is gone.</summary>
-    public SKPicture? FrameAt(TimeSpan position);
+    public SKPicture? FrameAt(TimeSpan position, RenderImageFrameArgs args = default);
     public TimeSpan? TimeUntilNextFrame(TimeSpan position);
 
     /// <summary>Releases this consumer's pin; the materialisation becomes reclaimable.</summary>
@@ -188,9 +188,9 @@ Rules:
 - Rehydrate is committed on the UI thread. A concurrent acquire is deduplicated; a request that
   goes stale (source replaced, control disposed) is discarded, using the generation/request-token
   pattern `ImageSourceLoadingState` already uses.
-- `CurrentFrame` keeps its meaning for a resident `Decoded` image; while `Encoded` or `Detached` it
-  returns null, the same way it does after disposal. The control paints from its lease, not from
-  `CurrentFrame`.
+- `GetCurrentFrame` keeps its meaning for a resident `Decoded` image; while `Encoded` or `Detached`
+  it returns null, the same way it does after disposal. The control paints from its lease, not from
+  `GetCurrentFrame`.
 
 ### Decoding at size
 
@@ -268,7 +268,7 @@ behaviour and memory.
    is larger than the requested size and reloadable, the acquisition may itself rehydrate from
    encoded bytes or a retriever at the requested size - so the full-resolution pixels need never be
    materialised at all.
-4. The returned lease's frames are cached in the control and drawn instead of `Source.CurrentFrame`.
+4. The returned lease's frames are cached in the control and drawn instead of `Source.GetCurrentFrame`.
    The control owns the lease and disposes it when `Source` changes, when the size tier changes, or
    when the control is disposed. The proxy is a derived view and is never exposed as `Source`.
 5. While the proxy lease is held and the source is `CanReload`, `ReleaseDecodedPixels()` is asked
@@ -280,7 +280,7 @@ the full materialisation and painting is unchanged.
 
 ### Reaching full resolution
 
-`Image.Source`, `Source.CurrentFrame` and the new leases mean the full-size image is never
+`Image.Source`, `Source.GetCurrentFrame` and the new leases mean the full-size image is never
 "unreachable". A right-click "Copy Image" handler does:
 
 ```csharp
@@ -393,7 +393,7 @@ Asset-loading specifics:
   touching state (the pattern already in `ImageSourceLoadingState.CompleteAsync`/`Load`).
 - **Disposal order.** `Image.Dispose` disposes its leases and proxy and stops its timers; it still
   never disposes `Source`. `ImageData.Dispose` disposes the source and retriever and invalidates
-  outstanding leases (their `FrameAt` returns null, matching today's `CurrentFrame` after
+  outstanding leases (their `FrameAt` returns null, matching today's `GetCurrentFrame` after
   disposal). A lease disposed after its image is a no-op.
 - **Handler pairs, tokens, re-entrancy.** Residency notifications follow the library's
   `Add*Handler`/`Remove*Handler` pair convention with `Action<object>` handlers. A handler may

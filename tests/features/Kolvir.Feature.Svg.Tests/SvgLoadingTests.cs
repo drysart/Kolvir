@@ -59,7 +59,7 @@ public sealed class SvgLoadingTests : SvgTestBase
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="10 20 30 40"><rect x="10" y="20" width="30" height="40"/></svg>
             """));
 
-        var bounds = data.CurrentFrame!.CullRect;
+        var bounds = data.GetCurrentFrame()!.CullRect;
         Assert.AreEqual(30f, bounds.Width, 0.01f, "the width is the viewBox's");
         Assert.AreEqual(40f, bounds.Height, 0.01f, "and the height is the viewBox's");
         Assert.AreEqual(0f, bounds.Left, 0.01f, "the recording starts at the content, not at the viewBox's minimum");

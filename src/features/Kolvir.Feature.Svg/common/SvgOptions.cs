@@ -8,10 +8,11 @@ namespace Kolvir.Feature.Svg;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <c>currentColor</c> is resolved while the document is parsed, so it is a load-time setting rather
-/// than something a loaded document can change afterwards. It also keys the parse cache: the same
-/// bytes at a different colour is a different parse, which is why this is an option and not a
-/// property on the data.
+/// <c>currentColor</c> is resolved while the document is parsed. This option supplies the default
+/// when a caller asks for a frame without a foreground color; an <see cref="Image"/> control instead
+/// passes its <see cref="Control.EffectiveForeColor"/> on each frame through
+/// <see cref="RenderImageFrameArgs"/>. Either way the color keys the parse cache: the same bytes at
+/// a different colour is a different parse, which is why this is not a property on the data.
 /// </para>
 /// <para>
 /// The typed spelling is

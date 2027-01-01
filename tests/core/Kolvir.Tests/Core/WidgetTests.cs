@@ -634,7 +634,7 @@ public sealed class WidgetTests : HeadlessTestBase
         image.Source = second;
 
         Assert.AreSame(second, image.Source, "the new image replaced the old one");
-        Assert.IsNotNull(first.CurrentFrame, "and the one it replaced is still usable");
+        Assert.IsNotNull(first.GetCurrentFrame(), "and the one it replaced is still usable");
         Assert.AreEqual(6f, second.NaturalSize.Width, "with the new image's width");
     }
 

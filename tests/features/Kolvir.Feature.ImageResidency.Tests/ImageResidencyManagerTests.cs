@@ -55,7 +55,7 @@ public sealed class ImageResidencyManagerTests
             WaitUntil(scene, () => data.Residency != Residency.Decoded, "the out-of-view idle wait should release the pixels");
 
             Assert.AreEqual(Residency.Detached, data.Residency);
-            Assert.IsNull(data.CurrentFrame);
+            Assert.IsNull(data.GetCurrentFrame());
 
             panel.ScrollTo(0f, 0f);
             scene.Layout();
@@ -66,7 +66,7 @@ public sealed class ImageResidencyManagerTests
             WaitUntil(scene, () => data.Residency == Residency.Decoded, "the visible image should obtain its pixels again");
 
             Assert.AreEqual(Residency.Decoded, data.Residency);
-            Assert.IsNotNull(data.CurrentFrame);
+            Assert.IsNotNull(data.GetCurrentFrame());
         }
         finally
         {
