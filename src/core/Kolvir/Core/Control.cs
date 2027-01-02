@@ -1602,7 +1602,9 @@ public class Control : IDisposable
     /// <summary>
     /// Whether this control is drawn. Hiding it also clears the keyboard focus if the control had
     /// it, and hides everything inside it as far as <see cref="EffectiveVisible"/> is concerned.
-    /// Hiding does not re-run layout, so a container keeps the room it gave the control.
+    /// Every container leaves an invisible child out of its measurement and arrangement, so a change
+    /// of this flag asks for a layout pass; the pass is deferred to the next frame, so until then the
+    /// control keeps the bounds the last pass gave it.
     /// </summary>
     public bool Visible
     {
@@ -1626,6 +1628,13 @@ public class Control : IDisposable
 
             OnVisibleChanged();
             UpdateDisplayed();
+
+            // Showing a control puts it back into the containers' measurement and arrangement, and
+            // hiding it takes it out again - which changes what those containers hold and where
+            // their other children sit. Without the pass a control shown after the window was
+            // resized keeps the bounds it had while it was visible before, and a hidden sibling
+            // keeps the room it no longer takes.
+            RequestLayout();
         }
     }
 
@@ -5109,9 +5118,10 @@ public class Control : IDisposable
     }
 
     /// <summary>
-    /// Called on a parent when one of its children changed visibility. Toggling visibility does not
-    /// re-run layout, so a container that caches where it placed its children uses this to drop the
-    /// cache rather than go on painting a child that is no longer there.
+    /// Called on a parent when one of its children changed visibility. The layout pass a visibility
+    /// change asks for is deferred to the next frame, so a container that caches where it placed its
+    /// children uses this to drop the cache rather than go on painting or hit testing a child that is
+    /// no longer there.
     /// </summary>
     internal virtual void OnChildVisibleChanged(Control child)
     {

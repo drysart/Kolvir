@@ -5,7 +5,9 @@ namespace Kolvir.Tests;
 
 /// <summary>
 /// Six properties change what their control measures at, and a measurement only counts when a pass
-/// from the top asks for it again - so each of these setters has to request one.
+/// from the top asks for it again - so each of these setters has to request one. Visibility is the
+/// same rule through another door: every container skips an invisible child, so changing the flag
+/// changes what the containers above hold and where their other children sit.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -296,6 +298,116 @@ public sealed class SetterLayoutRequestTests : HeadlessTestBase
             Assert.AreEqual(afterReset, passes, "a negative floor is the empty floor, and zero is no limit");
             Assert.AreEqual(reset, label.Bounds, "so neither of them moved anything");
         }
+    }
+
+    /// <summary>
+    /// Every container skips an invisible child, so a hidden control keeps whatever bounds the last
+    /// pass that included it gave it. Showing it again has to ask for a pass: without one a control
+    /// shown after the window was resized comes back at the size and place of the window before the
+    /// resize, which is what a scroll hint docked to the bottom of the message stream did.
+    /// </summary>
+    [TestMethod]
+    public void ShowingAHiddenDockedControlAfterAResizeDocksItToTheNewEdge()
+    {
+        using var font = TestFont.Pin();
+
+        var hint = new Label("Currently scrolled to view older messages.") { Dock = DockStyle.Bottom, AutoSize = true };
+        var host = new Panel { Padding = Thickness.Empty };
+        host.Controls.Add(hint);
+
+        using var scene = HeadlessScene.Create(host, 300f, 200f);
+
+        var shown = hint.Bounds;
+        Assert.AreEqual(300f, shown.Width, 0.01f, "the docked hint takes the width it was first shown at");
+        Assert.AreEqual(200f, shown.Bottom, 0.01f, "and sits against the bottom of the window");
+
+        hint.Visible = false;
+        scene.Resize(500f, 260f);
+
+        Assert.AreEqual(shown, hint.Bounds, "a hidden control is left out of the pass, so it keeps its bounds");
+
+        hint.Visible = true;
+
+        Assert.AreEqual(shown, hint.Bounds, "nothing is arranged until a frame is painted");
+
+        scene.Paint();
+
+        Assert.AreEqual(500f, hint.Bounds.Width, 0.01f, "the pass gives the shown control the new width");
+        Assert.AreEqual(260f, hint.Bounds.Bottom, 0.01f, "and docks it to the new bottom edge");
+    }
+
+    /// <summary>
+    /// A stack skips an invisible child, so hiding one takes its slot out of the run and showing it
+    /// puts the slot back. Both changes have to ask for a pass, or the siblings keep the positions
+    /// they had around the hidden child until something else forces a pass.
+    /// </summary>
+    [TestMethod]
+    public void HidingAndShowingAChildInAStackReclaimsAndRestoresItsSlotOnTheNextFrame()
+    {
+        var stack = new StackPanel
+        {
+            Dock = DockStyle.Fill,
+            Orientation = StackOrientation.Vertical,
+            Padding = Thickness.Empty,
+            Border = Border.None,
+        };
+
+        var first = new Panel { Height = 20f };
+        var middle = new Panel { Height = 20f };
+        var last = new Panel { Height = 20f };
+        stack.Controls.Add(first);
+        stack.Controls.Add(middle);
+        stack.Controls.Add(last);
+
+        using var scene = HeadlessScene.Create(stack, 200f, 100f);
+
+        Assert.AreEqual(40f, last.Bounds.Top, 0.01f, "the third row sits below the two before it");
+
+        middle.Visible = false;
+
+        Assert.AreEqual(40f, last.Bounds.Top, 0.01f, "nothing is arranged until a frame is painted");
+
+        scene.Paint();
+
+        Assert.AreEqual(20f, last.Bounds.Top, 0.01f, "the pass closes the gap the hidden row left");
+        Assert.AreEqual(0f, first.Bounds.Top, 0.01f, "and leaves the row above it where it was");
+
+        middle.Visible = true;
+        scene.Paint();
+
+        Assert.AreEqual(40f, last.Bounds.Top, 0.01f, "the pass gives the row its slot back and pushes the one below it down");
+        Assert.AreEqual(20f, middle.Bounds.Top, 0.01f, "and puts the row itself back between them");
+    }
+
+    /// <summary>
+    /// A virtual-DOM render writes every property it declared, so the same visibility arrives on
+    /// every render. An assignment that leaves the flag where it was is not a change and must not
+    /// ask for a pass.
+    /// </summary>
+    [TestMethod]
+    public void AssigningVisibilityTheControlAlreadyHasAsksForNothing()
+    {
+        var hint = new Label("hint") { Dock = DockStyle.Bottom, AutoSize = true };
+        var host = new Panel { Padding = Thickness.Empty };
+        host.Controls.Add(hint);
+
+        using var scene = HeadlessScene.Create(host, 300f, 200f);
+        hint.Visible = false;
+        scene.Paint();
+
+        int passes = 0;
+        using var subscription = UiHost.AddLayoutCompletedHandler(completed =>
+        {
+            if (ReferenceEquals(completed, scene.Host))
+            {
+                passes++;
+            }
+        });
+
+        hint.Visible = false;
+        scene.Paint();
+
+        Assert.AreEqual(0, passes, "assigning the visibility the control already holds asks for no pass");
     }
 
     /// <summary>An auto-sized control inside an auto-sized panel inside a docked root.</summary>
