@@ -532,9 +532,8 @@ internal sealed class MeasuredRenderingPage : DemoPage
                 : $"gfx: {path} - {renderer}";
             Shell.GraphicsReadout.Visible = true;
 
-            // Toggling visibility does not re-run layout - the control explains why in
-            // Control.OnChildVisibleChanged - so the footer has to be laid out explicitly or
-            // the newly visible label keeps the zero-width slot it had while hidden.
+            // Showing the readout asks for a layout pass, but that pass is deferred to the next
+            // frame. Lay the footer out here so the newly visible label has its slot immediately.
             Shell.GraphicsReadout.Parent?.PerformLayout();
         }
     }

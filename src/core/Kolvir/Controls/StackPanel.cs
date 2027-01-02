@@ -1266,9 +1266,10 @@ public class StackPanel : Panel
 
     internal override void OnChildVisibleChanged(Control child)
     {
-        // Hiding or showing a child does not re-run layout, so the cached run would keep painting
-        // and hit testing the child where it used to be. Dropping the cache falls back to walking
-        // the children until the next arrange pass rebuilds it.
+        // The layout pass a visibility change asks for is deferred to the next frame, so until it
+        // runs the cached run would keep painting and hit testing the child where it used to be.
+        // Dropping the cache falls back to walking the children until the next arrange pass rebuilds
+        // it.
         _runValid = false;
         base.OnChildVisibleChanged(child);
     }
